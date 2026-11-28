@@ -1,0 +1,68 @@
+{
+  "color": [
+    {
+      "name": "launch_background",
+      "value": "#111520"
+    },
+    {
+      "name": "page_surface",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "page_text",
+      "value": "#172E25"
+    },
+    {
+      "name": "page_secondary",
+      "value": "#53675E"
+    },
+    {
+      "name": "page_raised",
+      "value": "#EFF5F1"
+    },
+    {
+      "name": "page_rule",
+      "value": "#D9E3DE"
+    },
+    {
+      "name": "glass_outline",
+      "value": "#3350636A"
+    },
+    {
+      "name": "popup_material",
+      "value": "#ECF7FBF8"
+    },
+    {
+      "name": "comment_material",
+      "value": "#AADFEDE5"
+    },
+    {
+      "name": "settings_group_surface",
+      "value": "#EFF5F1"
+    },
+    {
+      "name": "settings_group_edge",
+      "value": "#00000000"
+    },
+    {
+      "name": "settings_chevron",
+      "value": "#81868B"
+    },
+    {
+      "name": "settings_badge_appearance",
+      "value": "#FA432E"
+    },
+    {
+      "name": "settings_badge_language",
+      "value": "#0099C8"
+    },
+    {
+      "name": "settings_badge_playback",
+      "value": "#513AFF"
+    },
+    {
+      "name": "settings_badge_information",
+      "value": "#4473C0"
+    }
+  ]
+}

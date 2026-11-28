@@ -1,0 +1,255 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { socket } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+interface PlaylistItem {
+  sequence: number;
+  start: number;
+  seconds: number;
+  bytes?: Uint8Array;
+  cachedPath?: string;
+}
+
+export class FragmentPlaylist {
+  private server = socket.constructTCPSocketServerInstance();
+  private decoder = new util.TextDecoder();
+  private encoder = new util.TextEncoder();
+  private connections = new Set<socket.TCPSocketConnection>();
+  private token = '/' + util.generateRandomUUID() + '/';
+  private init?: Uint8Array;
+  private items: PlaylistItem[] = [];
+  private alongside: number = 0;
+  private next: number = 0;
+  private closed: boolean = false;
+  private ended: boolean = false;
+  private base: string = '';
+  private sourceEnd: number = 0;
+  private startOffset: number = 0;
+  private targetDuration: number = 20;
+  private cachePath?: string;
+  private keepTimeline: boolean = false;
+  private inMemoryStart: number = 0;
+
+  constructor(cacheDirectory?: string) {
+    if (cacheDirectory) {
+      const path = cacheDirectory + '/qtube-stream-' + util.generateRandomUUID();
+      fs.mkdirSync(path);
+      this.cachePath = path;
+      this.keepTimeline = true;
+    }
+  }
+
+  async open(): Promise<string> {
+    this.server.on('connect', client => this.accept(client));
+    await this.server.listen({ address: '127.0.0.1', family: 1, port: 0 });
+    if (this.closed) {
+      await this.server.close().catch(() => {});
+      return '';
+    }
+    const bound = await this.server.getLocalAddress();
+    this.base = 'http://127.0.0.1:' + bound.port + this.token;
+    return this.base + 'stream.m3u8';
+  }
+
+  setInit(bytes: Uint8Array, timelineStart: number): void {
+    this.init = bytes;
+    this.sourceEnd = timelineStart;
+  }
+
+  async append(bytes: Uint8Array, seconds: number, end: boolean): Promise<void> {
+    if (this.closed || this.ended || !this.init || seconds <= 0 || seconds > 20) {
+      return;
+    }
+    while (this.alongside + bytes.byteLength > 52 * 1024 * 1024 &&
+      this.items.length - this.inMemoryStart >= 8) {
+      if (this.cachePath) {
+        await this.spillSegment(this.items[this.inMemoryStart], this.cachePath);
+        if (this.closed) {
+          return;
+        }
+        this.inMemoryStart++;
+      } else {
+        this.alongside -= this.items.shift()?.bytes?.length ?? 0;
+      }
+    }
+    this.items.push({ sequence: this.next++, start: this.sourceEnd, seconds, bytes });
+    this.sourceEnd += seconds;
+    this.alongside += bytes.byteLength;
+    this.ended = end;
+    hilog.info(0x0, 'QtubeRelay', 'Published media segment %{public}d through %{public}d ms, end=%{public}d',
+      this.next - 1, Math.round(this.sourceEnd * 1000), end ? 1 : 0);
+  }
+
+  private async spillSegment(item: PlaylistItem, cachePath: string): Promise<void> {
+    const bytes = item.bytes;
+    if (!bytes) {
+      return;
+    }
+    const filePath = cachePath + '/' + item.sequence.toString() + '.m4s';
+    const file = await fs.open(filePath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+    try {
+      const written = await fs.write(file.fd, bytes.buffer);
+      if (written !== bytes.length) {
+        throw new Error('Incomplete cached media segment');
+      }
+    } finally {
+      await fs.close(file);
+    }
+    item.cachedPath = filePath;
+    item.bytes = undefined;
+    this.alongside -= bytes.length;
+  }
+
+  private async readSegment(item: PlaylistItem): Promise<Uint8Array | undefined> {
+    if (item.bytes) {
+      return item.bytes;
+    }
+    if (!item.cachedPath) {
+      return undefined;
+    }
+    const file = await fs.open(item.cachedPath, fs.OpenMode.READ_ONLY);
+    try {
+      const bytes = new Uint8Array((await fs.stat(file.fd)).size);
+      return await fs.read(file.fd, bytes.buffer) === bytes.length ? bytes : undefined;
+    } finally {
+      await fs.close(file);
+    }
+  }
+
+  finish(): void {
+    if (!this.closed && !this.ended) {
+      this.ended = true;
+      hilog.info(0x0, 'QtubeRelay', 'Final playlist published');
+    }
+  }
+
+  isFinished(): boolean {
+    return this.ended;
+  }
+
+  hasStartupWindow(minimumSeconds: number = 12): boolean {
+    return this.ended || this.items.reduce((seconds, item) => seconds + item.seconds, 0) >= minimumSeconds;
+  }
+
+  beginNear(seconds: number, nativePlayback: boolean = false, preroll: number = 3): number {
+    if (nativePlayback) {
+      this.targetDuration = Math.max(8, ...this.items.map(item => Math.ceil(item.seconds)));
+    }
+    const earliest = nativePlayback ? Math.max(0, seconds - preroll) : seconds;
+    let index = 0;
+    while (index + 1 < this.items.length && this.items[index + 1].start <= earliest) {
+      index++;
+    }
+    this.items.splice(0, index).forEach(item => { this.alongside -= item.bytes?.length ?? 0; });
+    this.inMemoryStart = Math.max(0, this.inMemoryStart - index);
+    const begin = this.items[0]?.start ?? 0;
+    this.startOffset = nativePlayback ? 0 : Math.max(0, Math.min(seconds, this.sourceEnd) - begin);
+    return begin;
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const connection of this.connections) {
+      connection.close().catch(() => {});
+    }
+    this.connections.clear();
+    this.items = [];
+    this.init = undefined;
+    this.server.close().catch(() => {});
+    if (this.cachePath) {
+      fs.rmdir(this.cachePath).catch(() => {});
+    }
+  }
+
+  private accept(connection: socket.TCPSocketConnection): void {
+    if (this.closed || this.connections.size >= 12) {
+      connection.close().catch(() => {});
+      return;
+    }
+    this.connections.add(connection);
+    let received = '';
+    let handled = false;
+    const timeout = setTimeout(() => connection.close().catch(() => {}), 8000);
+    connection.on('close', () => {
+      clearTimeout(timeout);
+      this.connections.delete(connection);
+    });
+    connection.on('error', () => connection.close().catch(() => {}));
+    connection.on('message', event => {
+      if (handled) {
+        return;
+      }
+      received += this.decoder.decodeToString(new Uint8Array(event.message));
+      if (received.length > 8192) {
+        handled = true;
+        connection.close().catch(() => {});
+      } else if (received.includes('\r\n\r\n')) {
+        handled = true;
+        this.reply(connection, received).catch(() => {}).finally(() => {
+          this.connections.delete(connection);
+          connection.close().catch(() => {});
+        });
+      }
+    });
+  }
+
+  private manifest(): Uint8Array {
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:' + this.targetDuration,
+      '#EXT-X-MEDIA-SEQUENCE:' + (this.items[0]?.sequence ?? 0),
+      '#EXT-X-START:TIME-OFFSET=' + this.startOffset.toFixed(3) + ',PRECISE=YES', '#EXT-X-MAP:URI="' + this.base + 'init.mp4"'];
+    if (this.keepTimeline) {
+      lines.push('#EXT-X-PLAYLIST-TYPE:EVENT');
+    }
+    for (const item of this.items) {
+      lines.push('#EXTINF:' + item.seconds.toFixed(3) + ',', this.base + item.sequence + '.m4s');
+    }
+    if (this.ended) {
+      lines.push('#EXT-X-ENDLIST');
+    }
+    return this.encoder.encodeInto(lines.join('\n') + '\n');
+  }
+
+  private async reply(connection: socket.TCPSocketConnection, request: string): Promise<void> {
+    const match = /^(GET|HEAD) (\/[^ ]*) HTTP\/1\.[01]\r\n/.exec(request);
+    let type = 'video/mp4';
+    let content: Uint8Array | undefined;
+    if (match && match[2].startsWith(this.token)) {
+      const path = match[2].slice(this.token.length);
+      if (path === 'stream.m3u8') {
+        content = this.manifest();
+        type = 'application/vnd.apple.mpegurl';
+      } else if (path === 'init.mp4') {
+        content = this.init;
+      } else if (/^\d+\.m4s$/.test(path)) {
+        const number = Number.parseInt(path);
+        const first = this.items[0]?.sequence ?? 0;
+        const segment = this.items[number - first];
+        if (segment) {
+          content = await this.readSegment(segment);
+        }
+      }
+    }
+    let status = content ? '200 OK' : '404 Not Found';
+    let range = '';
+    const requested = /^Range: bytes=(\d+)-(\d*)\r?$/im.exec(request);
+    if (content && requested) {
+      const start = Number(requested[1]);
+      const end = Math.min(requested[2] ? Number(requested[2]) : content.length - 1, content.length - 1);
+      if (start <= end) {
+        range = 'Content-Range: bytes ' + start + '-' + end + '/' + content.length + '\r\n';
+        content = content.slice(start, end + 1);
+        status = '206 Partial Content';
+      } else {
+        content = undefined;
+        status = '416 Range Not Satisfiable';
+      }
+    }
+    const header = 'HTTP/1.1 ' + status + '\r\nContent-Type: ' + type + '\r\nContent-Length: ' +
+      (content?.length ?? 0) + '\r\nConnection: close\r\nCache-Control: no-store\r\n' + range + '\r\n';
+    await connection.send({ data: header });
+    if (content && match?.[1] === 'GET') {
+      await connection.send({ data: content.buffer });
+    }
+  }
+}

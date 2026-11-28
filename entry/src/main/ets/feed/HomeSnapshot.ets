@@ -1,0 +1,100 @@
+export interface HomeCard {
+  id: string;
+  title: string;
+  author: string;
+  avatar: string;
+  stats: string;
+  image: string;
+  duration: string;
+  shorts: boolean;
+  browsePath?: string;
+}
+
+export interface HomeSnapshot {
+  cards: HomeCard[];
+  labels: string[];
+  officialChannel: boolean;
+}
+
+export const HOME_DEFAULT = 'home';
+
+export const READ_HOME_CARDS = `
+(() => {
+  if (!['www.youtube.com', 'm.youtube.com'].includes(location.hostname)) return '';
+  const path = location.pathname.toLowerCase();
+  if (path !== '/' && path !== '/@youtube/videos') return '';
+  const root = document.querySelector('ytd-browse[page-subtype="home"]:not([hidden]), ytm-browse:not([hidden])')
+    || document.querySelector('ytd-browse:not([hidden])');
+  if (!root) return '';
+  const text = node => (node?.innerText || node?.getAttribute?.('aria-label') || node?.textContent || '')
+    .trim().replace(/\\s+/g, ' ');
+  const cards = [];
+  const seen = new Set();
+  const nodes = root.querySelectorAll('ytd-rich-item-renderer, ytd-video-renderer, '
+    + 'ytm-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer, ytm-grid-video-renderer, '
+    + 'ytm-shorts-lockup-view-model, shorts-lockup-view-model');
+  for (const node of nodes) {
+    if (node.closest('ytd-ad-slot-renderer, ytm-promoted-sparkles-web-renderer')) continue;
+    const links = [...node.querySelectorAll('a[href^="/watch?"], a[href^="/shorts/"]')];
+    const link = links.find(a => a.querySelector('img')) || links[0];
+    if (!link) continue;
+    const href = new URL(link.href, location.href);
+    const shorts = href.pathname.startsWith('/shorts/');
+    const id = shorts ? href.pathname.split('/')[2] : href.searchParams.get('v');
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id || '') || seen.has(id)) continue;
+    const heading = node.querySelector('.ytLockupMetadataViewModelTitle, #video-title, .YtmCompactMediaItemHeadline, '
+      + '.media-item-headline, .shortsLockupViewModelHostOutsideMetadataTitle, h3, h4');
+    const title = text(heading) || text(link);
+    if (!title) continue;
+    const meta = node.querySelector('.ytContentMetadataViewModelMetadataRow');
+    const field = [...(meta?.querySelectorAll(':scope > .ytContentMetadataViewModelMetadataText') || [])];
+    const authorField = field.find(item => item.querySelector('a[href^="/@"], a[href^="/channel/"], a[href^="/user/"]'));
+    const author = text(authorField || node.querySelector('.YtmCompactMediaItemByline, .media-item-byline, #channel-name'));
+    const count = field.find(item => item !== authorField);
+    const stats = count?.getAttribute('aria-label') || text(count)
+      || text(node.querySelector('.shortsLockupViewModelHostOutsideMetadataSubhead, #metadata-line, .YtmCompactMediaItemStats'));
+    const avatarUrl = node.querySelector('yt-avatar-shape img, .media-channel img, #avatar img')?.src || '';
+    const avatar = ['https://yt3.googleusercontent.com/', 'https://yt3.ggpht.com/']
+      .some(origin => avatarUrl.startsWith(origin)) ? avatarUrl : '';
+    const poster = (link.querySelector('img') || node.querySelector('img[src*="ytimg.com/vi"]'));
+    const url = poster?.currentSrc || poster?.src || '';
+    const image = url.startsWith('https://i.ytimg.com/') ? url : 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg';
+    const duration = text(node.querySelector('yt-thumbnail-overlay-time-status-renderer, '
+      + 'ytm-thumbnail-overlay-time-status-renderer, .ytThumbnailOverlayBadgeViewModelHost, .ytThumbnailOverlayBadgeViewModelBadge'));
+    seen.add(id);
+    cards.push({ id, title: title.slice(0, 230), author: author.slice(0, 100), avatar, stats: stats.slice(0, 100),
+      image, duration: duration.slice(0, 22), shorts });
+  }
+  return JSON.stringify(cards);
+})();
+`;
+
+export function decodeHomeCards(result: string): HomeCard[] {
+  try {
+    const body = result.startsWith('"') ? JSON.parse(result) as string : result;
+    return body ? JSON.parse(body) as HomeCard[] : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+export const ADVANCE_HOME_FEED = `
+(() => {
+  if (!['www.youtube.com', 'm.youtube.com'].includes(location.hostname)) return false;
+  const root = document.querySelector('ytd-browse[page-subtype="home"]:not([hidden]), ytm-browse:not([hidden])')
+    || document.querySelector('ytd-browse:not([hidden])');
+  if (!root) return false;
+  const continuations = [...root.querySelectorAll('ytd-continuation-item-renderer, ytm-continuation-item-renderer')]
+    .filter(item => !item.closest('ytd-rich-shelf-renderer, ytm-rich-shelf-renderer, ytm-horizontal-list-renderer'));
+  const continuation = continuations.at(-1);
+  if (continuation) {
+    continuation.scrollIntoView({ block: 'center' });
+    return true;
+  }
+  const last = [...root.querySelectorAll('ytd-rich-item-renderer, ytm-rich-item-renderer, ytm-video-with-context-renderer')]
+    .at(-1);
+  last?.scrollIntoView({ block: 'end' });
+  window.scrollTo(0, document.scrollingElement?.scrollHeight || document.body.scrollHeight);
+  return false;
+})();
+`;
