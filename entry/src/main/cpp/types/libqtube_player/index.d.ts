@@ -5,13 +5,19 @@ export interface MpvSnapshot {
   buffering: boolean;
   completed: boolean;
   droppedFrames: number;
+  decoderDroppedFrames: number;
   height: number;
+  hdrOutput: boolean;
   aspect: number;
   error: number;
 }
-export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number) => number;
+export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number,
+  hardwareDecode: boolean) => number;
 export const poll: (id: number) => MpvSnapshot;
 export const setPlaying: (id: number, playing: boolean) => boolean;
 export const resize: (id: number, width: number, height: number) => boolean;
 export const release: (id: number) => boolean;
 export const setCover: (id: number, enabled: boolean) => boolean;
+export const setZoom: (id: number, zoom: number) => boolean;
+
+export function supportsVideoHardware(codec: string, width: number, height: number, fps: number): boolean;

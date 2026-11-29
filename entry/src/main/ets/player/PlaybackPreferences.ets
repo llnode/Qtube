@@ -5,8 +5,9 @@ export interface SettingChoice {
 
 export const DEFAULT_QUALITY = 'hd1080';
 export const QUALITY_CHOICES: SettingChoice[] = [
+  { value: 'highres', label: '8K · 4320p' },
   { value: 'hd2160', label: '4K · 2160p' },
-  { value: 'hd1440', label: '1440p' },
+  { value: 'hd1440', label: '2K · 1440p' },
   { value: 'hd1080', label: '高清 · 1080p' },
   { value: 'hd720', label: '720p' },
   { value: 'auto', label: '自动' }

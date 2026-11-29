@@ -1,6 +1,7 @@
 import bridge from 'libqtube_player.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
 
 const TAG = 'QtubeMpv';
@@ -13,8 +14,11 @@ export class MpvControlPlayer {
   private clock: number;
   private lastLog: number = -3;
   private height: number = 0;
+  private dropped: number = 0;
+  private hdrOutput: boolean = false;
   private aspect: number = 0;
   private cover: boolean = false;
+  private zoom: number = 0;
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
   private lastTickAt: number = 0;
@@ -28,12 +32,14 @@ export class MpvControlPlayer {
   private onFailure?: () => void;
 
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
-    start: number, width: number, height: number, background?: BackgroundPlayback) {
+    start: number, width: number, height: number, background?: BackgroundPlayback, useTvHardware: boolean = false) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
     this.surfaceHeight = height;
-    this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height);
+    // OHCodec copy can produce corrupt frames on HarmonyOS PCs and TVs.
+    const hardwareDecode = useTvHardware || (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv');
+    this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height, hardwareDecode);
     this.wantsPlay = autoplay;
     this.clock = base;
     this.timer = setInterval(() => this.poll(), 150);
@@ -47,6 +53,8 @@ export class MpvControlPlayer {
       this.onFailure?.();
       return;
     }
+    this.dropped = sample.droppedFrames + sample.decoderDroppedFrames;
+    this.hdrOutput = sample.hdrOutput;
     if (sample.height > 0) {
       this.height = sample.height;
     }
@@ -85,9 +93,17 @@ export class MpvControlPlayer {
     this.background?.reportTimeline(this.clock);
     if (this.clock - this.lastLog >= 3) {
       this.lastLog = this.clock;
-      hilog.info(0, TAG, 'Position %{public}d ms, dropped frames %{public}d',
-        Math.round(this.clock * 1000), sample.droppedFrames);
+      hilog.info(0, TAG, 'Position %{public}d ms, output drops %{public}d, decoder drops %{public}d',
+        Math.round(this.clock * 1000), sample.droppedFrames, sample.decoderDroppedFrames);
     }
+  }
+
+  isHdrOutput(): boolean {
+    return this.hdrOutput;
+  }
+
+  droppedFrameCount(): number {
+    return this.dropped;
   }
 
   setStartHandler(handler: () => void): void {
@@ -140,6 +156,12 @@ export class MpvControlPlayer {
   setCover(enabled: boolean): void {
     if (this.id > 0 && this.cover !== enabled && bridge.setCover(this.id, enabled)) {
       this.cover = enabled;
+    }
+  }
+
+  setZoom(zoom: number): void {
+    if (this.id > 0 && Math.abs(this.zoom - zoom) >= 0.001 && bridge.setZoom(this.id, zoom)) {
+      this.zoom = zoom;
     }
   }
 

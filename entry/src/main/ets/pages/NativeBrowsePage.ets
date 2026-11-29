@@ -13,6 +13,12 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 const BROWSE_ORIGIN = 'https://www.youtube.com';
 const TEXT = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
+const CARD_GAP = 10;
+const BROWSE_INSET = 14;
+const SEARCH_CARD_MIN_WIDTH = 110;
+const SEARCH_CARD_MAX_WIDTH = 420;
+const SEARCH_CARD_DEFAULT_WIDTH = 278;
+const SEARCH_CARD_WIDE_WIDTH = 320;
 
 @Component
 export struct NativeBrowsePage {
@@ -20,6 +26,7 @@ export struct NativeBrowsePage {
   @Prop path: string;
   @Prop section: string;
   @Prop bottomPadding: number = 16;
+  @Prop viewportWidth: number = 0;
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
   @StorageProp('qtubeHistoryRevision') @Watch('reloadLocalHistory') historyRevision: number = 0;
   @State snapshot: BrowseSnapshot | undefined = undefined;
@@ -29,6 +36,8 @@ export struct NativeBrowsePage {
   @State channelTabs: BrowseLink[] = [];
   @State refreshing: boolean = false;
   @State localHistory: HomeCard[] = [];
+  @State searchGridWidth: number = 0;
+  @StorageLink('qtubeSearchCardWidth') searchCardWidth: number = 0;
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
   onSignIn: () => void = () => {};
@@ -45,6 +54,8 @@ export struct NativeBrowsePage {
   private historyStore?: PlaybackProgress;
   private historyRead: number = 0;
   private historyLimit: number = 50;
+  private searchPinchScale: number = 1;
+  private searchLastPinchAt: number = 0;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -236,15 +247,102 @@ export struct NativeBrowsePage {
     }).catch(() => {});
   }
 
-  private rows(): HomeCard[][] {
+  private rows(columns: number): HomeCard[][] {
     const remote = this.snapshot?.cards ?? [];
     const localIds = new Set(this.localHistory.map(card => card.id));
     const cards = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
     const result: HomeCard[][] = [];
-    for (let offset = 0; offset < cards.length; offset += 2) {
-      result.push(cards.slice(offset, offset + 2));
+    for (let offset = 0; offset < cards.length; offset += columns) {
+      result.push(cards.slice(offset, offset + columns));
     }
     return result;
+  }
+
+  private resultWidth(): number {
+    return this.searchGridWidth || Math.max(0, this.viewportWidth - 2 * BROWSE_INSET);
+  }
+
+  private searchColumns(): number {
+    const available = this.resultWidth();
+    if (available <= 0) {
+      return 2;
+    }
+    const width = available + CARD_GAP;
+    const preferred = this.searchCardWidth || (available >= 900 ? SEARCH_CARD_WIDE_WIDTH : SEARCH_CARD_DEFAULT_WIDTH);
+    return Math.max(1, Math.ceil(width / (preferred + CARD_GAP) - 0.0001));
+  }
+
+  private resizeSearchCards(): void {
+    const available = this.resultWidth();
+    if (available <= 0 || (this.searchPinchScale > 0.88 && this.searchPinchScale < 1.12)) {
+      return;
+    }
+    const width = available + CARD_GAP;
+    const minimum = Math.ceil(width / (SEARCH_CARD_MAX_WIDTH + CARD_GAP));
+    const maximum = Math.max(minimum, Math.floor(width / (SEARCH_CARD_MIN_WIDTH + CARD_GAP)));
+    const current = this.searchColumns();
+    const requested = current + (this.searchPinchScale >= 1.12 ? -1 : 1);
+    if (requested !== current && requested >= minimum && requested <= maximum) {
+      this.searchCardWidth = Math.min(SEARCH_CARD_MAX_WIDTH, Math.ceil(width / requested - CARD_GAP));
+    }
+  }
+
+  private emptyCardSlots(count: number): number[] {
+    const slots: number[] = [];
+    for (let index = 0; index < count; index++) {
+      slots.push(index);
+    }
+    return slots;
+  }
+
+  @Builder
+  cardRows(columns: number) {
+    ForEach(this.rows(columns), (cards: HomeCard[]) => {
+      Row({ space: CARD_GAP }) {
+        ForEach(cards, (card: HomeCard) => {
+          Column() {
+            qtubeVideoCard(card, () => {
+              if (this.section !== 'search' || Date.now() - this.searchLastPinchAt > 200) {
+                this.openCard(card);
+              }
+            }, 16 / 9, this.uiLocale)
+          }.layoutWeight(1)
+        }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.author + '|' + card.duration)
+        ForEach(this.emptyCardSlots(columns - cards.length), (index: number) => {
+          Blank().layoutWeight(1)
+        }, (index: number) => index.toString())
+      }.width('100%').alignItems(VerticalAlign.Top)
+    }, (cards: HomeCard[]) => columns.toString() + '|' +
+      cards.map(card => card.id + ':' + card.title + ':' + card.author + ':' + card.duration).join('|'))
+  }
+
+  @Builder
+  searchResults() {
+    Column({ space: 13 }) {
+      this.cardRows(this.searchColumns())
+    }.width('100%')
+      .onSizeChange((_previous: SizeOptions, current: SizeOptions) => {
+        const width = Number(current.width);
+        if (Number.isFinite(width) && width > 0 && Math.abs(width - this.searchGridWidth) >= 0.5) {
+          this.searchGridWidth = width;
+        }
+      })
+      .onTouch(event => {
+        if (event.touches.length > 1) {
+          this.searchLastPinchAt = Date.now();
+        }
+      })
+      .priorityGesture(PinchGesture({ fingers: 2, distance: 6 })
+        .onActionStart((event: GestureEvent) => {
+          this.searchLastPinchAt = Date.now();
+          this.searchPinchScale = event.scale;
+        })
+        .onActionUpdate((event: GestureEvent) => { this.searchPinchScale = event.scale; })
+        .onActionEnd(() => {
+          this.searchLastPinchAt = Date.now();
+          this.resizeSearchCards();
+        })
+        .onActionCancel(() => { this.searchLastPinchAt = Date.now(); }))
   }
 
   @Builder
@@ -417,18 +515,13 @@ export struct NativeBrowsePage {
               !this.snapshot.links.length && this.section !== 'mine' && !this.message) {
               Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
             }
-            ForEach(this.rows(), (cards: HomeCard[]) => {
-              Row({ space: 10 }) {
-                ForEach(cards, (card: HomeCard) => {
-                  Column() { qtubeVideoCard(card, () => this.openCard(card), 16 / 9, this.uiLocale) }.layoutWeight(1)
-                }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.author + '|' + card.duration)
-                if (cards.length === 1) {
-                  Blank().layoutWeight(1)
-                }
-              }.width('100%').alignItems(VerticalAlign.Top)
-            }, (cards: HomeCard[]) => cards.map(card => card.id + ':' + card.title + ':' + card.author + ':' + card.duration).join('|'))
+            if (this.section === 'search') {
+              this.searchResults()
+            } else {
+              this.cardRows(2)
+            }
           }.width('100%').alignItems(HorizontalAlign.Start).padding({
-            top: 13, left: 14, right: 14, bottom: this.bottomPadding
+            top: 13, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding
           })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => this.more())
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))

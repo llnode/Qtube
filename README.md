@@ -22,10 +22,20 @@ ohpm install --all
 hvigorw --mode module -p product=default -p module=entry@default assembleHap --no-daemon
 ```
 
-`fetch-mpv.sh` 从固定的 YourPipe 版本获取 libmpv 并校验 SHA-256。构建产物是 `entry/build/default/outputs/default/entry-default-unsigned.hap`。真机安装前，在 DevEco Studio 中配置自己的调试签名。
+`fetch-mpv.sh` 从固定的 YourPipe 版本获取 libmpv 并校验 SHA-256。构建产物是 `entry/build/default/outputs/default/entry-default-unsigned.hap`。
 
-在 macOS 上可用 `swift tools/render-icon.swift AppScope/resources/base/media/qtube_icon.png` 重新生成启动图标。
+统一构建目标为 API 26，最低兼容 API 24。应用根据运行设备的能力启用系统沉浸光感。真机安装前，在 DevEco Studio 中配置自己的调试签名。
+
+在 macOS 上用以下命令重新生成默认图标和手机高密度图标。
+
+```sh
+swift tools/render-icon.swift AppScope/resources/base/media/qtube_icon.png
+swift tools/render-icon.swift AppScope/resources/phone-xxldpi/media/qtube_icon.png 162
+swift tools/render-icon.swift AppScope/resources/phone-xxxldpi/media/qtube_icon.png 216
+```
 
 ## 许可证与鸣谢
 
 Qtube 源代码采用 [GNU GPL v3.0](LICENSE)。播放器依赖和图标的来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。Qtube 是独立项目。YouTube 及 YouTube Premium 的商标归各自权利人所有。
+
+[隐私政策 / Privacy Policy](docs/privacy.md)

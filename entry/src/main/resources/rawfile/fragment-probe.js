@@ -11,7 +11,8 @@
     (location.origin === appOrigin && location.pathname === '/watch-player'));
   if (!isClip && !isPlayer) return;
 
-  const limit = 12 * 1024 * 1024;
+  const tvMp4Relay = isClip && new URLSearchParams(location.hash.slice(1)).has('qtube-mp4');
+  const fragmentLimit = () => (tvMp4Relay || window.qtubeTvMp4Relay ? 32 : 12) * 1024 * 1024;
   const tracks = { audio: [], video: [] };
   const sizes = { audio: 0, video: 0 };
   let stopped = false;
@@ -29,7 +30,7 @@
       tracks[kind] = [];
       sizes[kind] = 0;
     }
-    if (sizes[kind] + bytes.byteLength > limit) return;
+    if (sizes[kind] + bytes.byteLength > fragmentLimit()) return;
     tracks[kind].push(new Uint8Array(bytes));
     sizes[kind] += bytes.byteLength;
   }
@@ -41,7 +42,8 @@
     const add = source.addSourceBuffer;
     const append = sourceBuffer.appendBuffer;
     const changeType = sourceBuffer.changeType;
-    const kind = type => /^video\/mp4;.*avc[13]/i.test(type) ? 'video' :
+    const videoCodec = tvMp4Relay ? /^video\/mp4;.*(?:avc[13]|vp09|av01)/i : /^video\/mp4;.*avc[13]/i;
+    const kind = type => videoCodec.test(type) ? 'video' :
       /^audio\/mp4;.*mp4a/i.test(type) ? 'audio' : undefined;
 
     // Keep both test tracks in ISO BMFF. This runs only in the diagnostic clip.
@@ -71,7 +73,8 @@
       append.call(this, data);
       const part = kinds.get(this);
       if (isClip && rolling && document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
-      if (!part || (audioRelay && part !== 'audio') || stopped || data.byteLength === 0 || data.byteLength > limit) return;
+      if (!part || (audioRelay && part !== 'audio') || stopped ||
+          data.byteLength === 0 || data.byteLength > fragmentLimit()) return;
       const view = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) :
         new Uint8Array(data);
       const bytes = view.slice().buffer;
@@ -209,7 +212,9 @@
     const table = children(one(children(one(media, 'minf')), 'stbl'));
     const description = parse(one(table, 'stsd'), 16);
     if (!description.length || description.some(entry =>
-        !(kind === 'video' ? ['avc1', 'avc3'] : ['mp4a']).includes(entry.type))) throw Error('Unsupported sample format');
+        !(kind === 'video' ? ['avc1', 'avc3', 'vp09', 'av01'] : ['mp4a']).includes(entry.type))) {
+      throw Error('Unsupported sample format');
+    }
     const clock = one(media, 'mdhd');
     const scale = view(clock).getUint32(clock[8] === 1 ? 28 : 20);
     if (!scale) throw Error('Missing track time scale');

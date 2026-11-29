@@ -3,9 +3,10 @@
     "name": "entry",
     "type": "entry",
     "mainElement": "EntryAbility",
-    "deviceTypes": ["phone", "tablet"],
+    "deviceTypes": ["phone", "tablet", "2in1", "tv"],
     "deliveryWithInstall": true,
     "installationFree": false,
+    "metadata": [{ "name": "ohos.arkui.UIMaterial.state", "value": "enable" }],
     "requestPermissions": [{ "name": "ohos.permission.INTERNET" }, { "name": "ohos.permission.GET_NETWORK_INFO" }, { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" }],
     "pages": "$profile:main_pages",
     "abilities": [{

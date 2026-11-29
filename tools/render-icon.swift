@@ -1,13 +1,22 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
 let size = 1024
+let renderSize = size * 2
+let outputSize = CommandLine.arguments.count > 2 ? Int(CommandLine.arguments[2]) : size
+guard let outputSize, (16...1024).contains(outputSize) else {
+    fatalError("Specify an output size between 16 and 1024 pixels.")
+}
 let space = CGColorSpace(name: CGColorSpace.sRGB)!
-let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
+let context = CGContext(data: nil, width: renderSize, height: renderSize, bitsPerComponent: 8,
                         bytesPerRow: 0, space: space,
                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+context.scaleBy(x: 2, y: 2)
+context.setAllowsAntialiasing(true)
+context.setShouldAntialias(true)
 func rgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> CGColor {
     CGColor(srgbRed: red, green: green, blue: blue, alpha: 1)
 }
@@ -37,13 +46,12 @@ letter.addCurve(to: point(87, 541), control1: point(234, 205), control2: point(9
 letter.addCurve(to: point(454, 921.6), control1: point(81, 765), control2: point(243, 921.6))
 letter.closeSubpath()
 
-// A dark rounded rectangle forms the counter of the q.
-let bowlCenter = point(470, 566)
-let screenWidth: CGFloat = 254
-let screenHeight = screenWidth * 20 / 29
-let screen = CGRect(x: bowlCenter.x - screenWidth / 2, y: bowlCenter.y - screenHeight / 2,
-                    width: screenWidth, height: screenHeight)
-letter.addRoundedRect(in: screen, cornerWidth: 61, cornerHeight: 61)
+// Open center of the lowercase q.
+let counterDiameter: CGFloat = 392
+let bowlCenter = point(452, 564)
+let counter = CGRect(x: bowlCenter.x - counterDiameter / 2, y: bowlCenter.y - counterDiameter / 2,
+                     width: counterDiameter, height: counterDiameter)
+letter.addEllipse(in: counter)
 
 context.saveGState()
 context.setShadow(offset: CGSize(width: 21, height: -23), blur: 40,
@@ -80,6 +88,14 @@ context.drawLinearGradient(edgeShadow, start: point(771, 122), end: point(660, 3
 context.restoreGState()
 
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
+let scaled = CGContext(data: nil, width: outputSize, height: outputSize, bitsPerComponent: 8,
+                       bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+var sourcePixels = vImage_Buffer(data: context.data, height: vImagePixelCount(renderSize),
+                                width: vImagePixelCount(renderSize), rowBytes: context.bytesPerRow)
+var outputPixels = vImage_Buffer(data: scaled.data, height: vImagePixelCount(outputSize),
+                                width: vImagePixelCount(outputSize), rowBytes: scaled.bytesPerRow)
+precondition(vImageScale_ARGB8888(&sourcePixels, &outputPixels, nil,
+                                 vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError)
 let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil)!
-CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+CGImageDestinationAddImage(destination, scaled.makeImage()!, nil)
 precondition(CGImageDestinationFinalize(destination))

@@ -33,6 +33,22 @@ export class BackgroundPlayback {
     this.seekTo = seekTo;
   }
 
+  setAsset(assetId: string, title: string): void {
+    this.assetId = assetId;
+    this.title = title;
+    this.artist = '';
+    this.artwork = undefined;
+    this.durationMs = 0;
+    this.positionMs = 0;
+    this.speed = 1;
+    if (this.session) {
+      this.queue = this.queue.then(async () => {
+        await this.publishMetadata();
+        await this.publishPlaybackState(this.playing);
+      }).catch(() => {});
+    }
+  }
+
   setPresentation(title: string, artist: string, artwork?: image.PixelMap | string): void {
     if (this.title === title && this.artist === artist && this.artwork === artwork) {
       return;

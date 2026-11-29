@@ -12,6 +12,16 @@ interface PlaylistItem {
   cachedPath?: string;
 }
 
+export interface PlaylistResponse {
+  bytes: Uint8Array;
+  type: string;
+}
+
+export interface PlaylistSource {
+  entry: string;
+  read(path: string): Promise<PlaylistResponse | undefined>;
+}
+
 export class FragmentPlaylist {
   private server = socket.constructTCPSocketServerInstance();
   private decoder = new util.TextDecoder();
@@ -25,6 +35,7 @@ export class FragmentPlaylist {
   private closed: boolean = false;
   private ended: boolean = false;
   private base: string = '';
+  private customSource?: PlaylistSource;
   private sourceEnd: number = 0;
   private startOffset: number = 0;
   private targetDuration: number = 20;
@@ -53,7 +64,11 @@ export class FragmentPlaylist {
     }
     const bound = await this.server.getLocalAddress();
     this.base = 'http://127.0.0.1:' + bound.port + this.token;
-    return this.base + (this.liveSource?.entryFile() ?? 'stream.m3u8');
+    return this.base + (this.customSource?.entry ?? this.liveSource?.entryFile() ?? 'stream.m3u8');
+  }
+
+  serve(source: PlaylistSource): void {
+    this.customSource = source;
   }
 
   setInit(bytes: Uint8Array, timelineStart: number): void {
@@ -136,6 +151,16 @@ export class FragmentPlaylist {
     return this.ended || this.items.reduce((seconds, item) => seconds + item.seconds, 0) >= minimumSeconds;
   }
 
+  hasStartupNear(position: number, runway: number, duration: number): boolean {
+    const first = this.items[0];
+    if (!first) {
+      return false;
+    }
+    const start = Math.max(position, first.start);
+    const needed = duration > 0 ? Math.min(start + runway, duration) : start + runway;
+    return this.sourceEnd >= needed || (this.ended && this.sourceEnd > start);
+  }
+
   beginNear(seconds: number, nativePlayback: boolean = false, preroll: number = 3): number {
     if (nativePlayback) {
       this.targetDuration = Math.max(8, ...this.items.map(item => Math.ceil(item.seconds)));
@@ -174,7 +199,7 @@ export class FragmentPlaylist {
     this.connections.add(connection);
     let received = '';
     let handled = false;
-    const timeout = setTimeout(() => connection.close().catch(() => {}), this.liveSource ? 12500 : 8000);
+    const timeout = setTimeout(() => connection.close().catch(() => {}), this.customSource ? 24000 : this.liveSource ? 12500 : 8000);
     connection.on('close', () => {
       clearTimeout(timeout);
       this.connections.delete(connection);
@@ -218,6 +243,7 @@ export class FragmentPlaylist {
     const match = /^(GET|HEAD) (\/[^ ]*) HTTP\/1\.[01]\r\n/.exec(request);
     let type = 'video/mp4';
     let content: Uint8Array | undefined;
+    let unavailable = false;
     if (match && match[2].startsWith(this.token)) {
       const path = match[2].slice(this.token.length);
       if (this.liveSource) {
@@ -225,6 +251,16 @@ export class FragmentPlaylist {
         if (remote) {
           content = remote.bytes;
           type = remote.type;
+        }
+      } else if (this.customSource) {
+        try {
+          const resource = await this.customSource.read(path);
+          if (resource) {
+            content = resource.bytes;
+            type = resource.type;
+          }
+        } catch (_) {
+          unavailable = true;
         }
       } else if (path === 'stream.m3u8') {
         content = this.manifest();
@@ -240,7 +276,7 @@ export class FragmentPlaylist {
         }
       }
     }
-    let status = content ? '200 OK' : '404 Not Found';
+    let status = content ? '200 OK' : unavailable ? '503 Service Unavailable' : '404 Not Found';
     let range = '';
     const requested = /^Range: bytes=(\d+)-(\d*)\r?$/im.exec(request);
     if (content && requested) {

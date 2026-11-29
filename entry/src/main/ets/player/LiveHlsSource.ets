@@ -185,30 +185,34 @@ export class LiveHlsSource {
     return { bytes: this.encoder.encodeInto(lines.join('\n') + '\n'), type: 'application/vnd.apple.mpegurl' };
   }
 
-  private async prepareMaster(): Promise<string> {
-    const challenge = /[/?]n[/=]([^/?&]+)/.exec(this.masterUrl)?.[1];
+  private prepareMaster(): Promise<string> {
+    return LiveHlsSource.resolveSource(this.masterUrl, this.playerScript);
+  }
+
+  static async resolveSource(source: string, playerScript: string): Promise<string> {
+    const challenge = /[/?&]n[/=]([^/?&]+)/.exec(source)?.[1];
     const script = /^https:\/\/www\.youtube\.com\/s\/player\/([a-fA-F0-9]+)\/[A-Za-z0-9_./-]+\/base\.js$/
-      .exec(this.playerScript);
+      .exec(playerScript);
     if (!challenge || !script) {
-      return this.masterUrl;
+      return source;
     }
     const request = http.createHttp();
     try {
-      const response = await request.request(this.playerScript, {
+      const response = await request.request(playerScript, {
         expectDataType: http.HttpDataType.STRING, connectTimeout: 4000, readTimeout: 6000
       });
       if (response.responseCode !== 200 || typeof response.result !== 'string') {
-        return this.masterUrl;
+        return source;
       }
       const prepared = JSON.parse(await solver.preprocessPlayer(response.result)) as SolverReply;
       if (prepared.type !== 'result' || !prepared.preprocessed_player ||
         !(await solver.preparePlayer(script[1], prepared.preprocessed_player)).prepared) {
-        return this.masterUrl;
+        return source;
       }
       const result = JSON.parse(await solver.decodeBatch(script[1], [], [challenge])) as SolverReply;
       const decoded = result.responses?.[0]?.data?.[challenge];
       if (decoded && /^[A-Za-z0-9_-]+$/.test(decoded) && decoded !== challenge) {
-        return this.masterUrl.replace('/n/' + challenge + '/', '/n/' + decoded + '/')
+        return source.replace('/n/' + challenge + '/', '/n/' + decoded + '/')
           .replace('n=' + challenge, 'n=' + decoded);
       }
     } catch (_) {
@@ -216,7 +220,7 @@ export class LiveHlsSource {
     } finally {
       request.destroy();
     }
-    return this.masterUrl;
+    return source;
   }
 
   private selectVariant(lines: string[]): string[] {

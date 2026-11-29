@@ -1,13 +1,16 @@
 import { HomeCard } from '../feed/HomeSnapshot';
 import { tr } from '../i18n/UiLanguage';
+import { ColorMetrics, LengthMetrics } from '@kit.ArkUI';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
 const SURFACE = '#FFFFFF';
 const LIGHT = $r('app.color.page_raised');
+export const TV_HOME_FIRST_CARD = 'qtube-tv-home-first-card';
 
 @Builder
-export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, locale: string = '') {
+export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, locale: string = '',
+  firstTvCard: boolean = false) {
   Column({ space: 4 }) {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Image(card.image).width('100%').height('100%').objectFit(ImageFit.Cover).alt(card.title)
@@ -33,5 +36,8 @@ export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number 
         .fontSize(12).fontColor(MUTED)
     }
   }.width('100%').alignItems(HorizontalAlign.Start)
+    .id(firstTvCard ? TV_HOME_FIRST_CARD : '')
+    .focusable(true).defaultFocus(firstTvCard)
+    .focusBox({ strokeColor: ColorMetrics.resourceColor($r('app.color.page_text')), strokeWidth: LengthMetrics.vp(3) })
     .accessibilityText(card.title).onClick(() => open())
 }

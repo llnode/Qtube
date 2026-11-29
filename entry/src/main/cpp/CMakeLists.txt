@@ -8,7 +8,7 @@ endif()
 
 add_library(qtube_player SHARED mpv_bridge.cpp)
 target_compile_features(qtube_player PRIVATE cxx_std_17)
-target_link_libraries(qtube_player PRIVATE ace_napi.z hilog_ndk.z dl)
+target_link_libraries(qtube_player PRIVATE ace_napi.z hilog_ndk.z native_media_codecbase dl)
 
 add_library(qtube_mpv_shim SHARED mpv_ohcodec_shim.cpp)
 add_dependencies(qtube_player qtube_mpv_shim)

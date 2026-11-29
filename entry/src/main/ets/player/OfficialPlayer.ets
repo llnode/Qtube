@@ -15,6 +15,8 @@ export interface PlayerState {
   pipReady: boolean;
   videoCodec: string;
   qualities?: string[];
+  formatSummary?: string;
+  sabrBootstrap?: string;
   pipStatus: string;
   pipDetail: string;
   pipSequence: number;
@@ -33,11 +35,17 @@ export function decodePlayer(value: string): PlayerState | undefined {
 
 export function playerPage(id: string, host: string, origin: string, officialControls: boolean,
   start: number, autoplay: boolean, enableCaptions: boolean, preferAvc: boolean, sourceOnly: boolean = false, locale: string = '',
-  quality: string = '', desiredPosition: number = 0, fileDownload: boolean = false): string {
+  quality: string = '', desiredPosition: number = 0, fileDownload: boolean = false,
+  tvMp4Relay: boolean = false, nativeSabr: boolean = false): string {
   const requestedHeight = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0');
   const flags: string[] = [];
-  if (preferAvc) {
+  if (tvMp4Relay) {
+    flags.push('qtube-mp4');
+  } else if (preferAvc) {
     flags.push('qtube-avc');
+  }
+  if (nativeSabr) {
+    flags.push('qtube-sabr');
   }
   if (quality) {
     flags.push('qtube-quality=' + encodeURIComponent(quality));
@@ -55,11 +63,19 @@ export function playerPage(id: string, host: string, origin: string, officialCon
   referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 <script>
 window.qtubeRequestedVideoHeight = ${requestedHeight};
+window.qtubeTvMp4Relay = ${tvMp4Relay};
 window.qtubeRequestedVideoStart = ${desiredPosition};
 window.qtubeFileDownload = ${fileDownload};
 const iframe = document.getElementById('player');
 const embedHost = ${JSON.stringify(host)};
 let qualities = [];
+let formatSummary = '';
+let sabrBootstrap = '';
+window.qtubeTakeSabrBootstrap = () => {
+  const value = sabrBootstrap;
+  sabrBootstrap = '';
+  return value;
+};
 let isLive = false, liveManifest = '', livePlayerScript = '';
 let videoCodec = '', pipReady = false, pipStatus = '', pipDetail = '', pipSequence = 0;
 window.addEventListener('message', event => {
@@ -76,6 +92,10 @@ window.addEventListener('message', event => {
     videoCodec = ['avc', 'vp9', 'av1'].includes(event.data.detail) ? event.data.detail : 'other';
   } else if (status === 'qualities' && typeof event.data.detail === 'string') {
     qualities = event.data.detail.split(',');
+  } else if (status === 'format-summary' && typeof event.data.detail === 'string') {
+    formatSummary = event.data.detail.slice(0, 1300);
+  } else if (status === 'sabr-source' && typeof event.data.detail === 'string' && event.data.detail.length <= 65536) {
+    sabrBootstrap = event.data.detail;
   } else if (status === 'ready') {
     pipReady = true;
   } else if (['entered','left','fallback','gesture-needed'].includes(status)) {
@@ -205,7 +225,8 @@ window.videoLinkPlayer = {
       seconds: ready ? player.getCurrentTime() || 0 : 0, duration: ready ? player.getDuration() || 0 : 0, error,
       rate: ready ? player.getPlaybackRate() || 1 : 1, rates: ready ? player.getAvailablePlaybackRates() : [1],
       captionSize: supportsCaptionSize() ? player.getOption('captions', 'fontSize') ?? 0 : -9,
-      videoCodec, qualities, pipReady, pipStatus, pipDetail, pipSequence };
+      videoCodec, qualities, formatSummary, sabrBootstrap: sabrBootstrap ? 'ready' : '',
+      pipReady, pipStatus, pipDetail, pipSequence };
   },
   requestPip() {
     iframe.contentWindow?.postMessage({ qtubePip: 'request' }, embedHost);

@@ -1,6 +1,7 @@
 import { webview } from '@kit.ArkWeb';
 import { UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 
@@ -39,8 +40,22 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(stage: window.WindowStage): void {
-    stage.loadContent('pages/Index').catch(() => {
+    this.loadMainPage(stage);
+  }
+
+  private async loadMainPage(stage: window.WindowStage): Promise<void> {
+    if (deviceInfo.deviceType !== 'tv') {
+      try {
+        const main = await stage.getMainWindow();
+        await main.setPreferredOrientation(window.Orientation.AUTO_ROTATION_RESTRICTED);
+      } catch (_) {
+        hilog.warn(0x0, 'VideoLink', 'Could not enable rotation for the main window');
+      }
+    }
+    try {
+      await stage.loadContent('pages/Index');
+    } catch (_) {
       hilog.error(0x0, 'VideoLink', 'Player page failed to load');
-    });
+    }
   }
 }

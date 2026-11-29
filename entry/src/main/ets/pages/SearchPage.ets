@@ -26,6 +26,7 @@ const RAISED = $r('app.color.page_raised');
 @Component
 export struct SearchPage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @Prop viewportWidth: number = 0;
   @State input: string = '';
   @State submitted: string = '';
   @State filter: string = '';
@@ -190,7 +191,7 @@ export struct SearchPage {
         if (this.submitted) {
           ForEach([this.resultPath(this.submitted, this.filter)], (path: string) => {
             NativeBrowsePage({
-              path, section: 'search', onVideo: card => this.onVideo(card),
+              path, section: 'search', viewportWidth: this.viewportWidth, onVideo: card => this.onVideo(card),
               onBrowse: (path, title) => this.onBrowse(path, title)
             })
           }, (path: string) => path)

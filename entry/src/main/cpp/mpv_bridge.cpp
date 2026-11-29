@@ -2,6 +2,8 @@
 
 #include <dlfcn.h>
 #include <hilog/log.h>
+#include <multimedia/player_framework/native_avcapability.h>
+#include <multimedia/player_framework/native_avcodec_base.h>
 #include <napi/native_api.h>
 
 #include <algorithm>
@@ -26,6 +28,7 @@ struct MpvApi {
     decltype(&mpv_command_async) command = nullptr;
     decltype(&mpv_wait_event) wait = nullptr;
     decltype(&mpv_observe_property) observe = nullptr;
+    decltype(&mpv_request_log_messages) requestLogs = nullptr;
     decltype(&mpv_error_string) error = nullptr;
 
     bool Load()
@@ -43,7 +46,8 @@ struct MpvApi {
             Symbol(library, terminate, "mpv_terminate_destroy") && Symbol(library, option, "mpv_set_option_string") &&
             Symbol(library, property, "mpv_set_property_async") && Symbol(library, command, "mpv_command_async") &&
             Symbol(library, wait, "mpv_wait_event") && Symbol(library, observe, "mpv_observe_property") &&
-            Symbol(library, error, "mpv_error_string");
+            Symbol(library, error, "mpv_error_string") &&
+            Symbol(library, requestLogs, "mpv_request_log_messages");
     }
 
     template<class T>
@@ -59,6 +63,7 @@ struct Player {
     mpv_handle* handle;
     double position = 0;
     int64_t droppedFrames = 0;
+    int64_t decoderDroppedFrames = 0;
     bool started = false;
     bool paused = false;
     bool buffering = false;
@@ -67,6 +72,7 @@ struct Player {
     int64_t height = 0;
     int64_t width = 0;
     int64_t displayHeight = 0;
+    bool hdrOutput = false;
 };
 std::map<int32_t, Player> players;
 int32_t nextPlayer = 0;
@@ -124,10 +130,10 @@ bool IsPrivateDownload(const std::string& path)
 
 napi_value Create(napi_env env, napi_callback_info info)
 {
-    size_t count = 6;
-    napi_value args[6];
+    size_t count = 7;
+    napi_value args[7];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
-    if (count != 6) {
+    if (count < 7) {
         return Number(env, 0);
     }
     const auto url = String(env, args[0]);
@@ -141,8 +147,11 @@ napi_value Create(napi_env env, napi_callback_info info)
     if (!available) {
         return Number(env, 0);
     }
+    const bool dash = url.size() >= 4 && url.compare(url.size() - 4, 4, ".mpd") == 0;
     bool playing = true;
     napi_get_value_bool(env, args[2], &playing);
+    bool hardwareDecode = true;
+    napi_get_value_bool(env, args[6], &hardwareDecode);
     auto* handle = mpv.create();
     if (!handle) {
         return Number(env, 0);
@@ -151,10 +160,13 @@ napi_value Create(napi_env env, napi_callback_info info)
         {"wid", surface.c_str()}, {"vo", "gpu-next"}, {"gpu-api", "vulkan"}, {"gpu-context", "ohosvk"},
         // Follow the input transfer function so SDR clips keep their SDR surface.
         {"target-colorspace-hint", "yes"}, {"target-colorspace-hint-mode", "source"},
-        {"ao", "ohaudio"}, {"hwdec", "ohcodec-copy"}, {"vd-lavc-software-fallback", "yes"},
+        {"ao", "ohaudio"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
+        {"hwdec-codecs", "h264,hevc,vp8,vp9,av1"},
         {"video-sync", "audio"}, {"framedrop", "vo"}, {"scale", "bilinear"}, {"cscale", "bilinear"},
-        {"audio-buffer", "0.4"}, {"demuxer-readahead-secs", "12"}, {"network-timeout", "12"},
-        {"demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", "7"},
+        {"audio-buffer", "0.4"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
+        {"cache", dash ? "yes" : "auto"}, {"hdr-compute-peak", dash ? "no" : "auto"},
+        {"vd-lavc-fast", dash ? "yes" : "no"},
+        {"demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
         {"config", "no"}, {"load-scripts", "no"}, {"ytdl", "no"}, {"osc", "no"},
         {"audio-display", "no"}
@@ -163,6 +175,22 @@ napi_value Create(napi_env env, napi_callback_info info)
         const int result = mpv.option(handle, name, value);
         if (result < 0) {
             OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "MPV option %{public}s: %{public}s", name, mpv.error(result));
+        }
+    }
+    if (dash) {
+        // Mirror YourPipe's lightweight HDR presentation path while keeping the source transfer.
+        for (const auto& [name, value] : std::initializer_list<std::pair<const char*, const char*>>{
+            {"dscale", "bilinear"}, {"dither", "no"}, {"deband", "no"},
+            {"correct-downscaling", "no"}, {"linear-downscaling", "no"}, {"sigmoid-upscaling", "no"},
+            {"vd-lavc-skiploopfilter", "nonkey"}, {"gpu-shader-cache", "yes"},
+            // Limit DASH read-ahead so a denied next segment does not trigger requests far ahead of the playhead.
+            {"cache-secs", "10"}, {"demuxer-max-bytes", "40MiB"}, {"demuxer-max-back-bytes", "8MiB"}
+        }) {
+            const int result = mpv.option(handle, name, value);
+            if (result < 0) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "MPV option %{public}s: %{public}s",
+                    name, mpv.error(result));
+            }
         }
     }
     double offset = 0;
@@ -181,6 +209,9 @@ napi_value Create(napi_env env, napi_callback_info info)
         Retire(handle);
         return Number(env, 0);
     }
+    if (dash) {
+        mpv.requestLogs(handle, "warn");
+    }
     mpv.observe(handle, 1, "time-pos", MPV_FORMAT_DOUBLE);
     mpv.observe(handle, 2, "pause", MPV_FORMAT_FLAG);
     mpv.observe(handle, 3, "paused-for-cache", MPV_FORMAT_FLAG);
@@ -191,6 +222,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     mpv.observe(handle, 8, "dheight", MPV_FORMAT_INT64);
     mpv.observe(handle, 9, "video-params/gamma", MPV_FORMAT_STRING);
     mpv.observe(handle, 10, "video-out-params/gamma", MPV_FORMAT_STRING);
+    mpv.observe(handle, 11, "decoder-frame-drop-count", MPV_FORMAT_INT64);
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
@@ -198,7 +230,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         return Number(env, 0);
     }
     const int32_t id = ++nextPlayer;
-    players.emplace(id, Player {handle, 0, 0, false, !playing});
+    players.emplace(id, Player {handle, 0, 0, 0, false, !playing});
     return Number(env, id);
 }
 
@@ -226,8 +258,13 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
         player.width = *static_cast<int64_t*>(property->data);
     } else if (id == 8 && property->format == MPV_FORMAT_INT64) {
         player.displayHeight = *static_cast<int64_t*>(property->data);
+    } else if (id == 11 && property->format == MPV_FORMAT_INT64) {
+        player.decoderDroppedFrames = *static_cast<int64_t*>(property->data);
     } else if ((id == 9 || id == 10) && property->format == MPV_FORMAT_STRING) {
         const char* transfer = *static_cast<char**>(property->data);
+        if (id == 10) {
+            player.hdrOutput = transfer && (std::string(transfer) == "pq" || std::string(transfer) == "hlg");
+        }
         if (transfer) {
             OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video %{public}s transfer %{public}s",
                 id == 9 ? "source" : "output", transfer);
@@ -244,6 +281,12 @@ void Drain(Player& player)
         }
         if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
             ReadProperty(player, static_cast<mpv_event_property*>(event->data), event->reply_userdata);
+        } else if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
+            const auto* log = static_cast<mpv_event_log_message*>(event->data);
+            if (log && log->prefix && log->text && std::string(log->prefix) == "vd" &&
+                std::string(log->text).find("://") == std::string::npos) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder detail %{public}s", log->text);
+            }
         } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
             player.started = true;
         } else if (event->event_id == MPV_EVENT_END_FILE) {
@@ -276,7 +319,9 @@ napi_value Poll(napi_env env, napi_callback_info info)
     napi_set_named_property(env, result, "buffering", Boolean(env, player.buffering));
     napi_set_named_property(env, result, "completed", Boolean(env, player.completed));
     napi_set_named_property(env, result, "droppedFrames", Number(env, player.droppedFrames));
+    napi_set_named_property(env, result, "decoderDroppedFrames", Number(env, player.decoderDroppedFrames));
     napi_set_named_property(env, result, "height", Number(env, player.height));
+    napi_set_named_property(env, result, "hdrOutput", Boolean(env, player.hdrOutput));
     const double aspect = player.displayHeight > 0 ? static_cast<double>(player.width) / player.displayHeight : 0;
     napi_set_named_property(env, result, "aspect", Number(env, aspect));
     napi_set_named_property(env, result, "error", Number(env, player.error));
@@ -334,6 +379,20 @@ napi_value SetCover(napi_env env, napi_callback_info info)
     return Boolean(env, mpv.property(it->second.handle, 3, "panscan", MPV_FORMAT_DOUBLE, &panscan) >= 0);
 }
 
+napi_value SetZoom(napi_env env, napi_callback_info info)
+{
+    size_t count = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    double zoom = 0;
+    if (it == players.end() || napi_get_value_double(env, args[1], &zoom) != napi_ok ||
+        !std::isfinite(zoom) || zoom < 0 || zoom > 2) {
+        return Boolean(env, false);
+    }
+    return Boolean(env, mpv.property(it->second.handle, 0, "video-zoom", MPV_FORMAT_DOUBLE, &zoom) >= 0);
+}
+
 napi_value Release(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
@@ -347,14 +406,41 @@ napi_value Release(napi_env env, napi_callback_info info)
     return Boolean(env, true);
 }
 
+napi_value SupportsVideoHardware(napi_env env, napi_callback_info info)
+{
+    size_t count = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    if (count != 4) {
+        return Boolean(env, false);
+    }
+    const auto codec = String(env, args[0]);
+    const char* mime = nullptr;
+    if (codec == "av1") {
+        mime = OH_AVCODEC_MIMETYPE_VIDEO_AV1;
+    } else if (codec == "vp9") {
+        mime = OH_AVCODEC_MIMETYPE_VIDEO_VP9;
+    } else if (codec == "hevc") {
+        mime = OH_AVCODEC_MIMETYPE_VIDEO_HEVC;
+    } else if (codec == "avc") {
+        mime = OH_AVCODEC_MIMETYPE_VIDEO_AVC;
+    }
+    auto* cap = mime ? OH_AVCodec_GetCapabilityByCategory(mime, false, HARDWARE) : nullptr;
+    const bool supported = cap && OH_AVCapability_AreVideoSizeAndFrameRateSupported(cap, Int(env, args[1]),
+        Int(env, args[2]), Int(env, args[3]));
+    return Boolean(env, supported);
+}
+
 napi_value Register(napi_env env, napi_value exports)
 {
     napi_property_descriptor bindings[] = {
+        {"supportsVideoHardware", nullptr, SupportsVideoHardware, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, Poll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setPlaying", nullptr, Playing, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resize", nullptr, Resize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setCover", nullptr, SetCover, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setZoom", nullptr, SetZoom, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"release", nullptr, Release, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     napi_define_properties(env, exports, sizeof(bindings) / sizeof(*bindings), bindings);

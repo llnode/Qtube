@@ -22,3 +22,5 @@ Qtube 的播放器桥接代码在 [entry/src/main/cpp](entry/src/main/cpp)。HAP
 YourPipe 的[较早一次重编译记录](https://github.com/Ember5843/YourPipe/commit/58d74467bb14f81ed644fed59388392ba65fe4cf)提到 `feat/demux-dash`、源码树 `c8ed44c237` 和 WSL 中的 `scripts/mpv.sh build`。0.7.2 所用二进制随后在 [79384e4](https://github.com/Ember5843/YourPipe/commit/79384e4685647fd63fffea0165531fa481a33226) 更新。核对源码时需取得该次构建实际使用的 mpv 与 FFmpeg 文件、未提交补丁、构建脚本及静态链接依赖的版本与补丁清单。
 
 Qtube 的直播 URL 解析器沿用了 [YourPipe 的本地 JSVM 桥接和 EJS bundle](https://github.com/Ember5843/YourPipe/tree/9316fac18d0797bb4b9159fdfef3dd5fa42e4e28/youtube_core/src/main/cpp)。原始声明保存在 [EJS 第三方声明](entry/src/main/cpp/third_party/live_solver/EJS_THIRD_PARTY_NOTICES.md)。
+
+电视高分辨率播放使用 [YourPipe 固定提交的 SABR 客户端及其依赖](https://github.com/Ember5843/YourPipe/tree/9316fac18d0797bb4b9159fdfef3dd5fa42e4e28/youtube_core)。源文件保留在 [SABR upstream](entry/src/main/ets/player/sabr/upstream)，Qtube 的取流和播放器衔接代码独立保存。
