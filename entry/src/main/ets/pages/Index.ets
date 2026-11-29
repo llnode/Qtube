@@ -135,6 +135,8 @@ struct Index {
   @State homePaging: boolean = false;
   @State retryMore: boolean = false;
   @State watchParams: WatchParams | undefined = undefined;
+  @State watchHistory: WatchParams[] = [];
+  @State watchHistoryIndex: number = -1;
   @State watchMinimized: boolean = false;
   @State watchSystemPip: boolean = false;
   @State watchAspect: number = 16 / 9;
@@ -170,7 +172,7 @@ struct Index {
   private shortsAnchor: string = '';
   private seenShorts: Set<string> = new Set();
   private shortsHistory: WatchParams[] = [];
-  private shortsIndex: number = -1;
+  @State shortsIndex: number = -1;
   private shortsPrefetchGeneration: number = -1;
   private shortMetrics: Map<string, ShortsCounts> = new Map();
   private shortReadyId: string = '';
@@ -1153,13 +1155,34 @@ struct Index {
     this.presentWatch({ id: card.id, title: card.title, kids: false });
   }
 
-  private presentWatch(params: WatchParams): void {
+  private presentWatch(params: WatchParams, fromHistory: boolean = false): void {
     if (this.watchParams?.id !== params.id || this.watchParams?.localPath !== params.localPath) {
+      if (!params.shorts && !fromHistory) {
+        this.watchHistory = [...this.watchHistory.slice(0, this.watchHistoryIndex + 1), params];
+        this.watchHistoryIndex = this.watchHistory.length - 1;
+      }
       this.watchAspect = params.shorts ? 9 / 16 : 16 / 9;
       this.watchSystemPip = false;
       this.watchParams = params;
     }
     this.watchMinimized = false;
+  }
+
+  private moveWatch(direction: number): void {
+    if (this.watchParams?.shorts) {
+      const index = this.shortsIndex + direction;
+      const short = this.shortsHistory[index];
+      if (short && !this.shortsBusy && !this.shortsSliding) {
+        this.activateShort(short, index);
+      }
+      return;
+    }
+    const index = this.watchHistoryIndex + direction;
+    const video = this.watchHistory[index];
+    if (video) {
+      this.watchHistoryIndex = index;
+      this.presentWatch(video, true);
+    }
   }
 
   private closeWatch(): void {
@@ -1760,6 +1783,10 @@ struct Index {
           onClose: () => this.closeWatch(),
           onOpenRelated: (related: WatchParams) => this.presentWatch(related),
           onNextShort: () => this.nextShort(),
+          hasPreviousVideo: params.shorts ? this.shortsIndex > 0 : this.watchHistoryIndex > 0,
+          hasQueuedVideo: !params.shorts && this.watchHistoryIndex + 1 < this.watchHistory.length,
+          onPreviousVideo: () => this.moveWatch(-1),
+          onQueuedVideo: () => this.moveWatch(1),
           onShortDragStart: () => this.beginShortDrag(params.id),
           onShortDragMove: (offset: number) => this.moveShortDrag(offset),
           onShortDragEnd: (offset: number, velocity: number) => this.finishShortDrag(offset, velocity),

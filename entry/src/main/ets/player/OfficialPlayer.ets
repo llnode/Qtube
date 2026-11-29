@@ -2,6 +2,9 @@ import { STREAM_QUALITIES } from './PlaybackPreferences';
 
 export interface PlayerState {
   ready: boolean;
+  isLive?: boolean;
+  liveManifest?: string;
+  livePlayerScript?: string;
   state: number;
   seconds: number;
   duration: number;
@@ -57,11 +60,19 @@ window.qtubeFileDownload = ${fileDownload};
 const iframe = document.getElementById('player');
 const embedHost = ${JSON.stringify(host)};
 let qualities = [];
+let isLive = false, liveManifest = '', livePlayerScript = '';
 let videoCodec = '', pipReady = false, pipStatus = '', pipDetail = '', pipSequence = 0;
 window.addEventListener('message', event => {
   if (event.source !== iframe.contentWindow || event.origin !== embedHost) return;
   const status = event.data?.qtubePip;
-  if (status === 'codec') {
+  if (status === 'live') {
+    isLive = true;
+    window.qtubeLiveRelay = true;
+  } else if (status === 'live-manifest' && typeof event.data.detail === 'string') {
+    liveManifest = event.data.detail;
+  } else if (status === 'live-player-script' && typeof event.data.detail === 'string') {
+    livePlayerScript = event.data.detail;
+  } else if (status === 'codec') {
     videoCodec = ['avc', 'vp9', 'av1'].includes(event.data.detail) ? event.data.detail : 'other';
   } else if (status === 'qualities' && typeof event.data.detail === 'string') {
     qualities = event.data.detail.split(',');
@@ -190,7 +201,7 @@ window.qtubeStopRelay = () => {
 const supportsCaptionSize = () => ready && Boolean(player.getOptions?.('captions')?.includes('fontSize'));
 window.videoLinkPlayer = {
   state() {
-    return { ready, state: ready ? player.getPlayerState() : -1,
+    return { ready, isLive, liveManifest, livePlayerScript, state: ready ? player.getPlayerState() : -1,
       seconds: ready ? player.getCurrentTime() || 0 : 0, duration: ready ? player.getDuration() || 0 : 0, error,
       rate: ready ? player.getPlaybackRate() || 1 : 1, rates: ready ? player.getAvailablePlaybackRates() : [1],
       captionSize: supportsCaptionSize() ? player.getOption('captions', 'fontSize') ?? 0 : -9,

@@ -132,6 +132,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     }
     const auto url = String(env, args[0]);
     const auto surface = String(env, args[1]);
+    const bool liveHls = url.size() >= 10 && url.compare(url.size() - 10, 10, "/live.m3u8") == 0;
     if ((url.rfind("http://127.0.0.1:", 0) != 0 && !IsPrivateDownload(url)) || surface.empty() ||
         surface.find_first_not_of("0123456789") != std::string::npos) {
         return Number(env, 0);
@@ -148,10 +149,12 @@ napi_value Create(napi_env env, napi_callback_info info)
     }
     const std::pair<const char*, const char*> options[] = {
         {"wid", surface.c_str()}, {"vo", "gpu-next"}, {"gpu-api", "vulkan"}, {"gpu-context", "ohosvk"},
+        // Follow the input transfer function so SDR clips keep their SDR surface.
+        {"target-colorspace-hint", "yes"}, {"target-colorspace-hint-mode", "source"},
         {"ao", "ohaudio"}, {"hwdec", "ohcodec-copy"}, {"vd-lavc-software-fallback", "yes"},
         {"video-sync", "audio"}, {"framedrop", "vo"}, {"scale", "bilinear"}, {"cscale", "bilinear"},
         {"audio-buffer", "0.4"}, {"demuxer-readahead-secs", "12"}, {"network-timeout", "12"},
-        {"demuxer-lavf-o", "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", "7"},
+        {"demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
         {"config", "no"}, {"load-scripts", "no"}, {"ytdl", "no"}, {"osc", "no"},
         {"audio-display", "no"}
@@ -186,6 +189,8 @@ napi_value Create(napi_env env, napi_callback_info info)
     mpv.observe(handle, 6, "height", MPV_FORMAT_INT64);
     mpv.observe(handle, 7, "dwidth", MPV_FORMAT_INT64);
     mpv.observe(handle, 8, "dheight", MPV_FORMAT_INT64);
+    mpv.observe(handle, 9, "video-params/gamma", MPV_FORMAT_STRING);
+    mpv.observe(handle, 10, "video-out-params/gamma", MPV_FORMAT_STRING);
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
@@ -221,6 +226,12 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
         player.width = *static_cast<int64_t*>(property->data);
     } else if (id == 8 && property->format == MPV_FORMAT_INT64) {
         player.displayHeight = *static_cast<int64_t*>(property->data);
+    } else if ((id == 9 || id == 10) && property->format == MPV_FORMAT_STRING) {
+        const char* transfer = *static_cast<char**>(property->data);
+        if (transfer) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video %{public}s transfer %{public}s",
+                id == 9 ? "source" : "output", transfer);
+        }
     }
 }
 

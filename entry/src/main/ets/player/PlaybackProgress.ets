@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
+import { HomeCard } from '../feed/HomeSnapshot';
 
 function resumable(seconds: number, duration: number): boolean {
   return seconds >= 10 && duration > 0 && duration - seconds > 10 && seconds / duration < 0.95;
@@ -19,7 +20,30 @@ export class PlaybackProgress {
     });
     await db.executeSql('CREATE TABLE IF NOT EXISTS checkpoints (' +
       'video_id TEXT PRIMARY KEY, position REAL NOT NULL, duration REAL NOT NULL)');
+    await db.executeSql('CREATE TABLE IF NOT EXISTS watch_history (' +
+      'video_id TEXT PRIMARY KEY, card TEXT NOT NULL, watched_at INTEGER NOT NULL)');
     return db;
+  }
+
+  async saveHistory(card: HomeCard, watchedAt: number): Promise<void> {
+    const db = await this.db;
+    await db.executeSql('INSERT INTO watch_history (video_id, card, watched_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(video_id) DO UPDATE SET card = excluded.card, watched_at = excluded.watched_at ' +
+      'WHERE excluded.watched_at >= watch_history.watched_at', [card.id, JSON.stringify(card), watchedAt]);
+  }
+
+  async readHistory(limit: number): Promise<HomeCard[]> {
+    const db = await this.db;
+    const rows = await db.querySql('SELECT card FROM watch_history ORDER BY watched_at DESC, video_id LIMIT ?', [limit]);
+    const result: HomeCard[] = [];
+    try {
+      while (rows.goToNextRow()) {
+        result.push(JSON.parse(rows.getString(0)) as HomeCard);
+      }
+    } finally {
+      rows.close();
+    }
+    return result;
   }
 
   async read(id: string): Promise<number> {

@@ -360,7 +360,7 @@
     const audio = readTrack(concat(tracks.audio), 2, 'audio');
     // The embed can append a low-resolution startup representation before the
     // quality request takes effect. Publish only the requested representation.
-    const requestedHeight = window.qtubeRequestedVideoHeight;
+    const requestedHeight = window.qtubeLiveRelay ? 0 : window.qtubeRequestedVideoHeight;
     if (requestedHeight > 0) {
       const header = view(video.header);
       const width = header.getUint32(header.byteLength - 8) / 65536;

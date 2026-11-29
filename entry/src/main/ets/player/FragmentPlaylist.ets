@@ -2,6 +2,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { LiveHlsSource } from './LiveHlsSource';
 
 interface PlaylistItem {
   sequence: number;
@@ -31,7 +32,10 @@ export class FragmentPlaylist {
   private keepTimeline: boolean = false;
   private inMemoryStart: number = 0;
 
-  constructor(cacheDirectory?: string) {
+  private readonly liveSource?: LiveHlsSource;
+
+  constructor(cacheDirectory?: string, liveSource?: LiveHlsSource) {
+    this.liveSource = liveSource;
     if (cacheDirectory) {
       const path = cacheDirectory + '/qtube-stream-' + util.generateRandomUUID();
       fs.mkdirSync(path);
@@ -49,7 +53,7 @@ export class FragmentPlaylist {
     }
     const bound = await this.server.getLocalAddress();
     this.base = 'http://127.0.0.1:' + bound.port + this.token;
-    return this.base + 'stream.m3u8';
+    return this.base + (this.liveSource?.entryFile() ?? 'stream.m3u8');
   }
 
   setInit(bytes: Uint8Array, timelineStart: number): void {
@@ -170,7 +174,7 @@ export class FragmentPlaylist {
     this.connections.add(connection);
     let received = '';
     let handled = false;
-    const timeout = setTimeout(() => connection.close().catch(() => {}), 8000);
+    const timeout = setTimeout(() => connection.close().catch(() => {}), this.liveSource ? 12500 : 8000);
     connection.on('close', () => {
       clearTimeout(timeout);
       this.connections.delete(connection);
@@ -216,7 +220,13 @@ export class FragmentPlaylist {
     let content: Uint8Array | undefined;
     if (match && match[2].startsWith(this.token)) {
       const path = match[2].slice(this.token.length);
-      if (path === 'stream.m3u8') {
+      if (this.liveSource) {
+        const remote = await this.liveSource.read(path, this.base);
+        if (remote) {
+          content = remote.bytes;
+          type = remote.type;
+        }
+      } else if (path === 'stream.m3u8') {
         content = this.manifest();
         type = 'application/vnd.apple.mpegurl';
       } else if (path === 'init.mp4') {

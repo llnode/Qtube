@@ -16,3 +16,13 @@ add_custom_command(TARGET qtube_player POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${QTUBE_MPV_LIBRARY}"
     "$<TARGET_FILE_DIR:qtube_player>/libqtube_mpv.so")
+
+add_library(qtube_live_solver SHARED third_party/live_solver/cipher_jsvm_napi.cpp)
+target_compile_features(qtube_live_solver PRIVATE cxx_std_17)
+find_library(QTUBE_DEVICE_SECURITY libdevice_security_mode.z.so)
+if(QTUBE_DEVICE_SECURITY)
+  target_link_libraries(qtube_live_solver PRIVATE ace_napi.z hilog_ndk.z jsvm ${QTUBE_DEVICE_SECURITY})
+else()
+  target_link_libraries(qtube_live_solver PRIVATE ace_napi.z hilog_ndk.z jsvm)
+  target_compile_definitions(qtube_live_solver PRIVATE YOURPIPE_NO_DEVICE_SECURITY_MODE=1)
+endif()

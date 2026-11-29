@@ -96,6 +96,91 @@ export const PIP_FRAME_SCRIPT = `
       }
     }
   }
+  let reportedLive = false;
+  let lastManifest = '';
+  let requestedMobileManifest = false;
+  function reportManifest(manifest) {
+    if (typeof manifest === 'string' && manifest !== lastManifest &&
+        manifest.startsWith('https://manifest.googlevideo.com/api/manifest/hls_')) {
+      lastManifest = manifest;
+      const playerScript = [...document.scripts].map(script => script.src)
+        .find(src => /^https:\\/\\/www\\.youtube\\.com\\/s\\/player\\/[A-Za-z0-9_./-]+\\/base\\.js$/.test(src));
+      if (playerScript) send('live-player-script', playerScript);
+      send('live-manifest', manifest);
+    }
+  }
+  async function requestMobileManifest() {
+    if (requestedMobileManifest || lastManifest) return;
+    const videoId = location.pathname.split('/')[2];
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) return;
+    const config = window.ytcfg;
+    const clientVersion = config?.get?.('INNERTUBE_CONTEXT_CLIENT_VERSION') ||
+      config?.get?.('INNERTUBE_CLIENT_VERSION');
+    if (!clientVersion) return;
+    requestedMobileManifest = true;
+    const context = config?.get?.('INNERTUBE_CONTEXT');
+    const client = {
+      clientName: 'MWEB', clientVersion,
+      hl: context?.client?.hl || 'en', gl: context?.client?.gl || 'US',
+      visitorData: context?.client?.visitorData || config?.get?.('VISITOR_DATA') || undefined
+    };
+    const playback = { html5Preference: 'HTML5_PREF_WANTS' };
+    const timestamp = Number(config?.get?.('STS'));
+    if (Number.isInteger(timestamp) && timestamp > 0) playback.signatureTimestamp = timestamp;
+    try {
+      const result = await fetch('/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        credentials: 'omit',
+        headers: {
+          'Content-Type': 'application/json', 'X-YouTube-Client-Name': '2',
+          'X-YouTube-Client-Version': clientVersion
+        },
+        body: JSON.stringify({ context: { client }, videoId,
+          playbackContext: { contentPlaybackContext: playback } })
+      });
+      if (!result.ok) return;
+      const response = await result.json();
+      if (response.playabilityStatus?.status === 'OK') {
+        reportManifest(response.streamingData?.hlsManifestUrl);
+      }
+    } catch (_) {
+      // Keep the existing source active for segment collection.
+    }
+  }
+  function reportLive() {
+    const player = document.getElementById('movie_player');
+    if (!player || player.classList.contains('ad-showing')) return;
+    try {
+      const response = player.getPlayerResponse?.() || window.ytInitialPlayerResponse;
+      const video = player.querySelector('video');
+      const data = player.getVideoData?.();
+      const live = data?.isLive === true || response?.videoDetails?.isLive === true ||
+        response?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow === true ||
+        video?.duration === Infinity || player.classList.contains('ytp-live');
+      const manifest = response?.streamingData?.hlsManifestUrl || window.ytInitialPlayerResponse?.streamingData?.hlsManifestUrl;
+      if (live && !reportedLive) {
+        reportedLive = true;
+        send('live');
+      }
+      if (reportedLive || data?.isLiveContent === true || response?.videoDetails?.isLiveContent === true) {
+        reportManifest(manifest);
+      }
+      if (reportedLive && !lastManifest) {
+        for (const resource of performance.getEntriesByType('resource')) {
+          reportManifest(resource.name);
+          if (lastManifest) break;
+        }
+        requestMobileManifest();
+      }
+    } catch (_) {
+      // The player can still be initializing during the first media event.
+    }
+  }
+  addEventListener('loadedmetadata', reportLive, true);
+  addEventListener('durationchange', reportLive, true);
+  addEventListener('canplay', reportLive, true);
+  addEventListener('playing', reportLive, true);
+
   addEventListener('loadedmetadata', selectQuality, true);
   addEventListener('canplay', selectQuality, true);
   addEventListener('playing', selectQuality, true);

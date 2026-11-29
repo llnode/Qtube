@@ -2,6 +2,8 @@ import { tr } from '../i18n/UiLanguage';
 import { isNativeBrowsePath } from '../feed/NativeBrowseData';
 import { qtubeVideoCard } from '../components/VideoCard';
 import { CommentCache } from '../player/CommentCache';
+import { decodeLiveChat, LiveChatMessage, readLiveChat } from '../player/LiveChat';
+import { MessageRun } from '../player/MessageRuns';
 import { webview } from '@kit.ArkWeb';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
@@ -15,9 +17,11 @@ import { FRAGMENT_FIXTURE, FRAGMENT_SOURCE, FRAGMENT_VIDEO_ID, NativeControlPlay
 import { util } from '@kit.ArkTS';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
+import { HomeCard } from '../feed/HomeSnapshot';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
+import { LiveHlsSource } from '../player/LiveHlsSource';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
 import { WatchParams } from '../catalog/Models';
@@ -97,6 +101,10 @@ export struct WatchPage {
   onClose: () => void = () => {};
   onOpenRelated: (params: WatchParams) => void = () => {};
   onNextShort: () => boolean = () => false;
+  @Prop hasPreviousVideo: boolean = false;
+  @Prop hasQueuedVideo: boolean = false;
+  onPreviousVideo: () => void = () => {};
+  onQueuedVideo: () => void = () => {};
   onShortDragStart: () => boolean = () => false;
   onShortDragMove: (offset: number) => void = () => {};
   onShortDragEnd: (offset: number, velocity: number) => void = () => {};
@@ -116,6 +124,16 @@ export struct WatchPage {
   @State requestedQuality: string = '';
   private previousQuality?: string;
   @State nativeVisible: boolean = false;
+  @State @Watch('syncFullscreenChat') isLiveStream: boolean = false;
+  @State liveDvrAvailable: boolean = false;
+  @State liveEdge: number = 0;
+  @State liveAtEdge: boolean = true;
+  private liveManifest: string = '';
+  private livePlayerScript: string = '';
+  private liveHlsSource?: LiveHlsSource;
+  private liveDvrBase: number = 0;
+  private liveHlsRelay?: FragmentPlaylist;
+  private triedLiveManifest: boolean = false;
   @State isPlaying: boolean = false;
   @State isPaused: boolean = false;
   @State isWaitingToPlay: boolean = false;
@@ -145,7 +163,15 @@ export struct WatchPage {
   @State descriptionOpen: boolean = false;
   @State subscribed: boolean = false;
   @State disliked: boolean = false;
-  @State liveChat: boolean = false;
+  @State @Watch('syncFullscreenChat') liveChat: boolean = false;
+  @State liveChatOpen: boolean = false;
+  @State liveMessages: LiveChatMessage[] = [];
+  @State followLiveChat: boolean = true;
+  private liveChatTimer: number = -1;
+  private liveChatGeneration: number = 0;
+  private liveChatScroller: Scroller = new Scroller();
+  private fullscreenChatDismissed: boolean = false;
+  private restoreInlineLiveChat: boolean = false;
   @State related: RelatedVideo[] = [];
   @State views: string = '';
   @State likes: string = '';
@@ -217,6 +243,8 @@ export struct WatchPage {
   private pipBridgeReady: boolean = false;
   private progressStore?: PlaybackProgress;
   private checkpointAt: number = 0;
+  private historyStartedAt: number = 0;
+  private historyMetadata: string = '';
   private requestedStart: number = 0;
   private requestedAutoplay: boolean = true;
   private preferAvc: boolean = AppStorage.get<string>('qtubeMseSource') !== 'audio';
@@ -351,6 +379,7 @@ export struct WatchPage {
   }
 
   aboutToDisappear(): void {
+    this.stopLiveChat();
     if (this.initialVideo.shorts && !this.standby && this.navigation.owner === this.initialVideo.id) {
       this.shortsWindowActive = false;
       if (this.fullscreen) {
@@ -495,6 +524,80 @@ export struct WatchPage {
     }
   }
 
+  private openLiveChat(): void {
+    this.closeComments();
+    this.liveChatOpen = true;
+    this.followLiveChat = true;
+    this.pollLiveChat(++this.liveChatGeneration);
+    this.scrollToLiveEdge();
+  }
+
+  private closeLiveChat(): void {
+    if (this.fullscreen) {
+      this.fullscreenChatDismissed = true;
+    }
+    this.liveChatOpen = false;
+    this.stopLiveChat();
+  }
+
+  private syncFullscreenChat(): void {
+    if (this.fullscreen && !this.fullscreenChatDismissed && !this.liveChatOpen && (this.liveChat || this.isLiveStream)) {
+      this.openLiveChat();
+    }
+  }
+
+  private fullscreenChatWidth(): number {
+    // Leave room for the next-video button and its touch target.
+    return Math.min(330, this.availableWidth * 0.30, Math.max(130, this.availableWidth / 2 - 166));
+  }
+
+  private stopLiveChat(): void {
+    this.liveChatGeneration++;
+    clearTimeout(this.liveChatTimer);
+  }
+
+  private async pollLiveChat(generation: number): Promise<void> {
+    const id = this.params?.id;
+    if (!id || !this.liveChatOpen || this.inBackground || generation !== this.liveChatGeneration) {
+      return;
+    }
+    try {
+      const messages = decodeLiveChat(await this.detailsController.runJavaScript(readLiveChat(id)));
+      if (generation !== this.liveChatGeneration) {
+        return;
+      }
+      const known = new Set(this.liveMessages.map(message => message.id));
+      const added = messages.filter(message => {
+        if (known.has(message.id)) {
+          return false;
+        }
+        known.add(message.id);
+        return true;
+      });
+      if (added.length) {
+        this.liveMessages = this.liveMessages.concat(added).slice(-160);
+        if (this.followLiveChat) {
+          this.scrollToLiveEdge();
+        }
+      }
+    } catch (_) {
+      // The chat frame can still be loading while the video is ready.
+    }
+    if (generation === this.liveChatGeneration) {
+      this.liveChatTimer = setTimeout(() => this.pollLiveChat(generation), 2400);
+    }
+  }
+
+  private scrollToLiveEdge(): void {
+    this.followLiveChat = true;
+    const generation = this.liveChatGeneration;
+    setTimeout(() => {
+      if (generation === this.liveChatGeneration && this.liveMessages.length > 0 && this.followLiveChat) {
+        this.liveChatScroller.scrollEdge(Edge.Bottom);
+      }
+    }, 70);
+  }
+
   private stopComments(): void {
     this.commentGeneration++;
     if (this.commentTimer >= 0) {
@@ -518,6 +621,10 @@ export struct WatchPage {
   }
 
   private openComments(): void {
+    if (this.liveChat || this.isLiveStream) {
+      this.openLiveChat();
+      return;
+    }
     this.commentsOpen = true;
     this.replyParent = undefined;
     this.restoreComments();
@@ -819,7 +926,8 @@ export struct WatchPage {
 
   private saveCheckpoint(force: boolean = false): void {
     const id = this.params?.id;
-    if (!id || !this.playbackStarted || this.duration <= 0 || AppStorage.get<boolean>('qtubeResumeEnabled') === false) {
+    if (!id || this.isLiveStream || !this.playbackStarted || this.duration <= 0 ||
+      AppStorage.get<boolean>('qtubeResumeEnabled') === false) {
       return;
     }
     const now = Date.now();
@@ -830,8 +938,40 @@ export struct WatchPage {
     }
   }
 
+  private recordWatch(): void {
+    const store = this.progressStore;
+    const id = this.params?.id;
+    if (this.standby || !store || !id || this.params?.kids || !this.playbackStarted) {
+      return;
+    }
+    this.historyStartedAt ||= Date.now();
+    const title = this.title || this.params?.title;
+    if (!title || title === 'YouTube') {
+      return;
+    }
+    const card: HomeCard = {
+      id, title, author: this.channel, avatar: this.channelAvatar, stats: '',
+      image: 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg',
+      duration: this.duration > 0 && !this.isLiveStream ? this.clockLabel(this.duration) : '',
+      shorts: this.initialVideo.shorts === true
+    };
+    const metadata = JSON.stringify(card);
+    if (metadata === this.historyMetadata) {
+      return;
+    }
+    this.historyMetadata = metadata;
+    store.saveHistory(card, this.historyStartedAt).then(() => {
+      AppStorage.setOrCreate('qtubeHistoryRevision', (AppStorage.get<number>('qtubeHistoryRevision') ?? 0) + 1);
+    }).catch(() => {
+      if (this.historyMetadata === metadata) {
+        this.historyMetadata = '';
+      }
+    });
+  }
+
   private usesNativePlayback(): boolean {
-    return !!this.params?.localPath || (AppStorage.get<string>('qtubeMseSource') === 'rolling' && !this.officialControls);
+    return !!this.params?.localPath ||
+      (AppStorage.get<string>('qtubeMseSource') === 'rolling' && !this.officialControls);
   }
 
   private openLocalVideo(start: number, autoplay: boolean): void {
@@ -872,6 +1012,7 @@ export struct WatchPage {
     }
     this.backgroundPlayback?.reportTimeline(this.playbackTime, this.duration, this.rate);
     if (this.isPlaying) {
+      this.recordWatch();
       this.saveCheckpoint();
     }
     this.timer = setTimeout(() => this.pollLocalVideo(generation), 350);
@@ -895,6 +1036,12 @@ export struct WatchPage {
     this.stopPlayerPolling();
     this.webRecoveryUntil = 0;
     this.playbackStarted = false;
+    this.liveManifest = '';
+    this.livePlayerScript = '';
+    this.triedLiveManifest = false;
+    if (this.isLiveStream) {
+      start = 0;
+    }
     this.requestedStart = start;
     this.requestedAutoplay = autoplay;
     this.restartingAudioForSeek = keepAudio;
@@ -1002,6 +1149,13 @@ export struct WatchPage {
   }
 
   private backgroundChanged(): void {
+    if (this.liveChatOpen) {
+      if (this.inBackground) {
+        this.stopLiveChat();
+      } else {
+        this.pollLiveChat(++this.liveChatGeneration);
+      }
+    }
     this.foregroundHandoffAt = 0;
     if (this.inBackground) {
       this.saveCheckpoint(true);
@@ -1020,7 +1174,7 @@ export struct WatchPage {
   private async startAudioHandoff(generation: number): Promise<void> {
     if (generation !== this.generation || this.usingFragments || (this.systemPip && !this.standby) ||
       (this.minimized && !this.usesNativePlayback()) || this.officialControls ||
-      !this.relay || !this.relayUrl || !this.relay.hasStartupWindow(this.standby ? 6 : 12)) {
+      !this.relay || !this.relayUrl || !this.relay.hasStartupWindow(this.isLiveStream ? 4 : this.standby ? 6 : 12)) {
       return;
     }
     if (this.usesNativePlayback()) {
@@ -1050,13 +1204,13 @@ export struct WatchPage {
     }
   }
 
-  private startSurfacePlayback(generation: number): boolean {
-    const source = this.params?.localPath || this.relayUrl;
+  private startSurfacePlayback(generation: number, manifest: string = ''): boolean {
+    const source = manifest || this.params?.localPath || this.relayUrl;
     if (!this.nativeSurfaceId || !source) {
       return false;
     }
     const native = new MpvControlPlayer(source, this.nativeSurfaceId, this.requestedAutoplay && !this.standby,
-      this.relayTimelineBase, this.requestedStart, this.nativeSurfaceWidth, this.nativeSurfaceHeight,
+      manifest ? 0 : this.relayTimelineBase, manifest || this.isLiveStream ? 0 : this.requestedStart, this.nativeSurfaceWidth, this.nativeSurfaceHeight,
       this.backgroundPlayback);
     hilog.info(0x0, 'QtubeRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000));
@@ -1066,7 +1220,7 @@ export struct WatchPage {
     this.lastNativeProgress = this.relayTimelineBase;
     native.setStartHandler(() => {
       if (generation === this.generation && this.nativeControl === native) {
-        if (this.previousQuality !== undefined && Math.abs(native.currentTime() - this.requestedStart) > 1.25) {
+        if (!this.isLiveStream && this.previousQuality !== undefined && Math.abs(native.currentTime() - this.requestedStart) > 1.25) {
           this.restorePreviousQuality();
           return;
         }
@@ -1078,13 +1232,20 @@ export struct WatchPage {
           this.onPlaybackReady(this.initialVideo.id);
         }
         this.previousQuality = undefined;
+        if (manifest) {
+          this.controlPlayer('window.qtubeCommitBackground?.(true)');
+        }
         hilog.info(0x0, 'QtubeRelay', 'libmpv output ready at %{public}d ms',
           Math.round(native.currentTime() * 1000));
       }
     });
     native.setCompletionHandler(() => {
       if (generation === this.generation && this.nativeControl === native) {
-        this.finishNativePlayback(native);
+        if (this.isLiveStream) {
+          this.resumeStalledNativePlayback(0);
+        } else {
+          this.finishNativePlayback(native);
+        }
       }
     });
     native.setFailureHandler(() => {
@@ -1094,8 +1255,14 @@ export struct WatchPage {
           this.closeRelay();
           this.backgroundPlayback?.update(false, this.title);
           this.playerError = tr('无法播放此下载', this.uiLocale);
+        } else if (manifest && !this.nativeVisible) {
+          this.nativeControl = undefined;
+          this.usingFragments = false;
+          this.liveHlsRelay?.close();
+          this.liveHlsRelay = undefined;
+          hilog.warn(0x0, 'QtubeRelay', 'Live manifest failed; trying collected live media');
         } else {
-          this.resumeStalledNativePlayback(Math.max(this.requestedStart, native.currentTime()));
+          this.resumeStalledNativePlayback(this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime()));
         }
       }
     });
@@ -1148,7 +1315,7 @@ export struct WatchPage {
       return true;
     }
     if (!this.nativeVisible || !native.shouldPlay() || time > this.lastNativeProgress + 0.1 ||
-      time < this.lastNativeProgress || this.duration <= 0) {
+      time < this.lastNativeProgress || (!this.isLiveStream && this.duration <= 0)) {
       this.lastNativeProgress = time;
       this.nativeProgressAt = now;
       return false;
@@ -1178,7 +1345,7 @@ export struct WatchPage {
       } else {
         const keepAudio = this.inBackground && this.nativeControl?.shouldPlay() === true;
         this.retriedNativePlayback = true;
-        this.openLink(this.params?.id || '', time, this.requestedAutoplay, keepAudio);
+        this.openLink(this.params?.id || '', this.isLiveStream ? 0 : time, this.requestedAutoplay, keepAudio);
       }
       return;
     }
@@ -1223,15 +1390,21 @@ export struct WatchPage {
     this.nativePip = undefined;
     pip?.stopPiP().catch(() => {});
     const relay = this.relay;
+    const liveRelay = this.liveHlsRelay;
     this.relay = undefined;
+    this.liveHlsRelay = undefined;
+    this.liveHlsSource = undefined;
+    this.liveDvrAvailable = false;
+    this.liveEdge = 0;
+    this.liveAtEdge = true;
+    this.liveDvrBase = 0;
     this.relayUrl = '';
     this.relayTimelineBase = 0;
-    if (relay || this.params?.localPath) {
-      const native = this.nativeControl;
-      this.nativeControl = undefined;
-      native?.release();
-      relay?.close();
-    }
+    const native = this.nativeControl;
+    this.nativeControl = undefined;
+    native?.release();
+    relay?.close();
+    liveRelay?.close();
   }
 
   private async readFragmentBytes(object: string, size: number, generation: number): Promise<Uint8Array> {
@@ -1250,7 +1423,7 @@ export struct WatchPage {
   }
 
   private async feedRollingPlayback(generation: number, duration: number): Promise<void> {
-    if (this.readingFragments || this.relaySuppressed || !duration) {
+    if (this.readingFragments || this.relaySuppressed || (!duration && !this.isLiveStream)) {
       return;
     }
     this.readingFragments = true;
@@ -1277,7 +1450,7 @@ export struct WatchPage {
         if (init) {
           hilog.info(0x0, 'QtubeRelay', 'Opening stream for initialization bytes=%{public}d', size);
           const context = this.getUIContext().getHostContext();
-          const relay = new FragmentPlaylist(this.usesNativePlayback() ? context?.cacheDir : undefined);
+          const relay = new FragmentPlaylist(this.usesNativePlayback() && !this.isLiveStream ? context?.cacheDir : undefined);
           this.relay = relay;
           try {
             this.relayUrl = await relay.open();
@@ -1312,7 +1485,7 @@ export struct WatchPage {
       if (generation !== this.generation || !this.relay) {
         return;
       }
-      if (this.usesNativePlayback() && this.relay.hasStartupWindow(this.standby ? 6 : 12) &&
+      if (!this.isLiveStream && this.usesNativePlayback() && this.relay.hasStartupWindow(this.standby ? 6 : 12) &&
         !this.usingFragments && this.nativeSurfaceId) {
         await this.controller.runJavaScript('window.qtubeIdleSource?.()');
         if (this.standby) {
@@ -1322,7 +1495,7 @@ export struct WatchPage {
       await this.startAudioHandoff(generation);
       const native = this.nativeControl;
       const mode = AppStorage.get<string>('qtubeMseSource');
-      if (generation === this.generation && this.usingFragments &&
+      if (generation === this.generation && !this.isLiveStream && this.usingFragments &&
         (mode === 'rolling' ? native?.shouldPlay() : native?.isPlaying()) &&
         (mode === 'rolling' ? this.nativeVisible :
           AppStorage.get<boolean>('qtubeDeferredRelay') !== true || this.inBackground)) {
@@ -1363,13 +1536,31 @@ export struct WatchPage {
     }
   }
 
+  private openNextVideo(): void {
+    if (this.initialVideo.shorts) {
+      this.onNextShort();
+    } else if (this.hasQueuedVideo) {
+      this.onQueuedVideo();
+    } else {
+      const next = this.related.find(video => video.id !== this.params?.id);
+      if (next) {
+        this.openRelated(next);
+      }
+    }
+  }
+
   private playNextRecommendation(): boolean {
-    if (this.nextStarted || !this.playbackStarted || this.params?.localPath) {
+    if (this.nextStarted || !this.playbackStarted || this.isLiveStream || this.params?.localPath) {
       return false;
     }
     if (this.initialVideo.shorts) {
       this.nextStarted = this.onNextShort();
       return this.nextStarted;
+    }
+    if (this.hasQueuedVideo) {
+      this.nextStarted = true;
+      this.onQueuedVideo();
+      return true;
     }
     const current = this.params?.id;
     const next = this.related.find(video => video.id !== current);
@@ -1380,6 +1571,54 @@ export struct WatchPage {
     hilog.info(0x0, 'QtubeRelay', 'Autoplaying next recommendation');
     this.onOpenRelated({ id: next.id, title: next.title, kids: false });
     return true;
+  }
+
+  private async openLiveHls(generation: number): Promise<void> {
+    this.triedLiveManifest = true;
+    const desired = STREAM_QUALITIES.find(option => option.value === this.activeQualityPreference());
+    const maxHeight = this.activeQualityPreference() === 'auto' ? Number.MAX_SAFE_INTEGER :
+      Number.parseInt(desired?.label || '1080');
+    const source = new LiveHlsSource(this.liveManifest, maxHeight, this.livePlayerScript);
+    this.liveHlsSource = source;
+    await this.openLiveRelay(generation, source);
+  }
+
+  private async openLiveRelay(generation: number, live: LiveHlsSource): Promise<void> {
+    const relay = new FragmentPlaylist(undefined, live);
+    this.liveHlsRelay = relay;
+    try {
+      const source = await relay.open();
+      if (generation === this.generation && this.liveHlsRelay === relay && source && !this.nativeControl?.isActive()) {
+        this.usingFragments = this.startSurfacePlayback(generation, source);
+        if (this.usingFragments) {
+          return;
+        }
+      }
+    } catch (_) {
+      hilog.warn(0x0, 'QtubeRelay', 'Could not start the live HLS relay');
+    }
+    if (this.liveHlsRelay === relay) {
+      this.liveHlsRelay = undefined;
+    }
+    relay.close();
+  }
+
+  private seekLive(value: number): void {
+    const live = this.liveHlsSource;
+    if (!this.liveHlsRelay || !live?.canSeek() || !Number.isFinite(value)) {
+      return;
+    }
+    const native = this.nativeControl;
+    this.requestedAutoplay = native?.shouldPlay() ?? this.requestedAutoplay;
+    this.nativeControl = undefined;
+    this.nativeVisible = false;
+    this.isWaitingToPlay = this.requestedAutoplay;
+    this.liveHlsRelay.close();
+    native?.release();
+    this.liveDvrBase = live.seek(value);
+    this.liveAtEdge = live.entryFile() === 'live.m3u8';
+    this.playbackTime = this.liveDvrBase;
+    this.openLiveRelay(this.generation, live);
   }
 
   private async pollPlayer(generation: number, attempt: number, start: number, autoplay: boolean): Promise<void> {
@@ -1395,10 +1634,23 @@ export struct WatchPage {
       if (generation !== this.generation) {
         return;
       }
+      if (sample?.isLive) {
+        this.isLiveStream = true;
+      }
+      if (sample?.livePlayerScript) {
+        this.livePlayerScript = sample.livePlayerScript;
+      }
+      if (sample?.liveManifest?.startsWith('https://manifest.googlevideo.com/api/manifest/hls_')) {
+        this.liveManifest = sample.liveManifest;
+      }
+      if (this.usesNativePlayback() && this.liveManifest && !this.triedLiveManifest &&
+        !this.nativeControl?.isActive() && this.nativeSurfaceId) {
+        this.openLiveHls(generation);
+      }
       const mode = AppStorage.get<string>('qtubeMseSource');
       if (mode === 'rolling' || mode === 'audio') {
-        if (!this.foregroundHandoffAt || this.inBackground) {
-          this.feedRollingPlayback(generation, sample?.duration || this.duration);
+        if ((!this.foregroundHandoffAt || this.inBackground) && !this.liveHlsRelay) {
+          this.feedRollingPlayback(generation, this.isLiveStream ? 0 : (sample?.duration || this.duration));
         }
       } else if (attempt % 4 === 0) {
         this.tryFragmentPlayback(generation);
@@ -1422,7 +1674,7 @@ export struct WatchPage {
           this.failNativePlayback();
           return;
         }
-        if (sample?.duration) {
+        if (!this.isLiveStream && sample?.duration) {
           this.duration = sample.duration;
         }
         const native = this.nativeControl;
@@ -1452,12 +1704,21 @@ export struct WatchPage {
           this.isPaused = paused;
           this.isWaitingToPlay = !this.nativeVisible && !paused;
           this.playbackStarted = this.playbackStarted || this.nativeVisible;
-          this.playbackTime = this.nativeVisible ? native.currentTime() : this.requestedStart;
-          this.backgroundPlayback?.reportTimeline(this.playbackTime, this.duration, this.rate);
-          if (native.isPlaying()) {
+          if (this.isLiveStream && this.liveHlsSource?.canSeek() && this.liveHlsRelay) {
+            this.liveDvrAvailable = true;
+            this.liveEdge = this.liveHlsSource.edge();
+            this.playbackTime = this.liveAtEdge ? this.liveEdge :
+              Math.min(this.liveEdge, this.liveDvrBase + native.currentTime());
+            this.backgroundPlayback?.reportTimeline(this.playbackTime, this.liveEdge, this.rate);
+          } else {
+            this.playbackTime = this.nativeVisible ? native.currentTime() : this.requestedStart;
+            this.backgroundPlayback?.reportTimeline(this.playbackTime, this.duration, this.rate);
+          }
+          if (this.nativeVisible && native.isPlaying()) {
+            this.recordWatch();
             this.saveCheckpoint();
           }
-        } else if (attempt >= (this.previousQuality !== undefined ? 45 : 40)) {
+        } else if (!this.liveHlsRelay && attempt >= (this.previousQuality !== undefined ? 45 : 40)) {
           this.failNativePlayback();
           return;
         }
@@ -1505,6 +1766,7 @@ export struct WatchPage {
         this.backgroundPlayback?.reportTimeline(sample.seconds, sample.duration, sample.rate);
         if (sample.state === 1 && sample.seconds > 0) {
           this.playbackStarted = true;
+          this.recordWatch();
         }
         if (sample.state === 0 && this.playNextRecommendation()) {
           return;
@@ -1565,10 +1827,11 @@ export struct WatchPage {
   }
 
   private seek(value: number, mode: SliderChangeMode): void {
-    if (!this.playerReady || !Number.isFinite(value) || this.duration <= 0) {
+    const limit = this.isLiveStream ? this.liveEdge : this.duration;
+    if (!this.playerReady || !Number.isFinite(value) || limit <= 0) {
       return;
     }
-    this.seekPreview = Math.max(0, Math.min(value, this.duration));
+    this.seekPreview = Math.max(0, Math.min(value, limit));
     if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
       this.dragging = true;
       return;
@@ -1581,6 +1844,10 @@ export struct WatchPage {
   }
 
   private seekPlayback(value: number): void {
+    if (this.isLiveStream) {
+      this.seekLive(value);
+      return;
+    }
     if (!Number.isFinite(value) || this.duration <= 0 || (!this.playerReady && !this.restartingAudioForSeek)) {
       return;
     }
@@ -1848,7 +2115,19 @@ export struct WatchPage {
   }
 
   private async setFullscreen(entered: boolean): Promise<void> {
+    if (entered !== this.fullscreen && entered) {
+      this.restoreInlineLiveChat = this.liveChatOpen;
+      this.fullscreenChatDismissed = false;
+    }
     this.fullscreen = entered;
+    if (entered) {
+      this.syncFullscreenChat();
+      this.scrollToLiveEdge();
+    } else if (this.liveChatOpen && !this.restoreInlineLiveChat) {
+      this.closeLiveChat();
+    } else if (this.liveChatOpen) {
+      this.scrollToLiveEdge();
+    }
     clearTimeout(this.controlsTimer);
     this.videoControlsVisible = false;
     this.menu = '';
@@ -1883,6 +2162,10 @@ export struct WatchPage {
   }
 
   private handleBack(): boolean {
+    if (this.liveChatOpen && !this.fullscreen) {
+      this.closeLiveChat();
+      return true;
+    }
     if (this.initialVideo.shorts && this.commentsOpen) {
       if (this.replyParent) {
         this.backToComments();
@@ -1968,7 +2251,11 @@ export struct WatchPage {
 
   @Builder
   centerPlaybackButton() {
-    Row() {
+    Row({ space: 63 }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.backward_end_fill')).fontSize(22).fontColor([SURFACE])
+      }.width(49).height(49).backgroundColor(Color.Transparent).systemMaterial(this.playGlass)
+        .enabled(this.hasPreviousVideo).accessibilityText(tr('上一条', this.uiLocale)).onClick(() => this.onPreviousVideo())
       Button({ type: ButtonType.Circle }) {
         if (this.isPlaying) {
           SymbolGlyph($r('sys.symbol.pause_fill')).fontSize(31).fontColor([SURFACE])
@@ -1977,6 +2264,11 @@ export struct WatchPage {
         }
       }.width(68).height(68).backgroundColor(Color.Transparent).systemMaterial(this.playGlass)
         .accessibilityText(this.isPlaying ? tr('暂停播放', this.uiLocale) : tr('继续播放', this.uiLocale)).onClick(() => this.togglePlayback())
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.forward_end_fill')).fontSize(22).fontColor([SURFACE])
+      }.width(49).height(49).backgroundColor(Color.Transparent).systemMaterial(this.playGlass)
+        .enabled(this.initialVideo.shorts || this.hasQueuedVideo || this.related.some(video => video.id !== this.params?.id))
+        .accessibilityText(tr('下一条', this.uiLocale)).onClick(() => this.openNextVideo())
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
 
@@ -2154,17 +2446,17 @@ export struct WatchPage {
             .width('100%').height('100%').objectFit(ImageFit.Contain).accessibilityLevel('no').zIndex(2)
             .onClick(() => this.showVideoControls())
         }
-        if (!this.initialVideo.shorts && !this.minimized && !this.officialControls && !this.usingDirectPlayer &&
-          (this.showsPauseCover() || (this.params?.localPath && this.isPaused) ||
+        if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
+          (this.showsPauseCover() || (this.playerReady && this.isPaused) ||
             (!this.usesNativePlayback() && this.isWaitingToPlay && this.playerReady) ||
-            (this.videoControlsVisible && this.isPlaying))) {
+            this.videoControlsVisible)) {
           Navigation()
             .mode(NavigationMode.Stack)
             .titleMode(NavigationTitleMode.Mini)
             .hideBackButton(true)
             .hideToolBar(true)
             .title({ builder: this.centerPlaybackButton, height: 76 }, { backgroundColor: Color.Transparent })
-            .width(80).height(76).backgroundColor(Color.Transparent).zIndex(2)
+            .width(304).height(76).backgroundColor(Color.Transparent).zIndex(2)
         }
       }.width('100%').height('100%')
       if (this.initialVideo.shorts && this.videoControlsVisible && !this.minimized && !this.systemPip && !this.commentsOpen) {
@@ -2359,6 +2651,15 @@ export struct WatchPage {
   @Builder
   playerButtonGroup() {
     Row() {
+    if (this.fullscreen && (this.isLiveStream || this.liveChat) && !this.liveChatOpen) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.message')).fontSize(18).fontColor([SURFACE])
+      }.width(40).height(40).backgroundColor(Color.Transparent)
+        .accessibilityText(tr('直播聊天', this.uiLocale)).onClick(() => {
+          this.fullscreenChatDismissed = false;
+          this.openLiveChat();
+        })
+    }
     if (!this.params?.localPath) {
     Button(tr('画质', this.uiLocale), { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13).fontColor(SURFACE)
       .backgroundColor(Color.Transparent).enabled(this.playerReady && (!this.usesNativePlayback() || this.nativeVisible))
@@ -2405,15 +2706,35 @@ export struct WatchPage {
   @Builder
   playbackProgress() {
     Row({ space: 5 }) {
-      Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
-      Slider({ value: this.dragging ? this.seekPreview : this.playbackTime, min: 0, max: Math.max(1, this.duration),
-        step: 1, style: SliderStyle.OutSet })
-        .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#99505A67')
-        .enabled(this.playerReady && this.duration > 0)
-        .sliderInteractionMode(SliderInteraction.SLIDE_AND_CLICK_UP)
-        .accessibilityText(tr('播放进度', this.uiLocale)).onChange((value, mode) => this.seek(value, mode))
-      Text(this.duration > 0 ? this.clockLabel(this.duration) : '—')
-        .fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
+      if (this.isLiveStream && this.liveDvrAvailable) {
+        Button(tr('从头看', this.uiLocale)).fontSize(12).fontColor(SURFACE).height(30)
+          .backgroundColor(Color.Transparent).systemMaterial(this.playGlass).onClick(() => this.seekLive(0))
+        Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE)
+        Slider({ value: this.dragging ? this.seekPreview : this.playbackTime, min: 0,
+          max: Math.max(1, this.liveEdge), step: 1, style: SliderStyle.OutSet })
+          .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#99505A67')
+          .sliderInteractionMode(SliderInteraction.SLIDE_AND_CLICK_UP)
+          .accessibilityText(tr('播放进度', this.uiLocale)).onChange((value, mode) => this.seek(value, mode))
+        Button(this.liveAtEdge ? '● ' + tr('直播', this.uiLocale) : tr('回到直播', this.uiLocale))
+          .fontSize(12).fontColor(SURFACE).height(30).backgroundColor(Color.Transparent)
+          .systemMaterial(this.playGlass).onClick(() => {
+            if (!this.liveAtEdge) {
+              this.seekLive(this.liveEdge);
+            }
+          })
+      } else if (this.isLiveStream) {
+        Text('●  ' + tr('直播', this.uiLocale)).fontSize(12).fontColor(SURFACE)
+      } else {
+        Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
+        Slider({ value: this.dragging ? this.seekPreview : this.playbackTime, min: 0, max: Math.max(1, this.duration),
+          step: 1, style: SliderStyle.OutSet })
+          .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#99505A67')
+          .enabled(this.playerReady && this.duration > 0)
+          .sliderInteractionMode(SliderInteraction.SLIDE_AND_CLICK_UP)
+          .accessibilityText(tr('播放进度', this.uiLocale)).onChange((value, mode) => this.seek(value, mode))
+        Text(this.duration > 0 ? this.clockLabel(this.duration) : '—')
+          .fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
+      }
     }.width('100%').height(36).padding({ left: 14, right: 14 })
   }
 
@@ -2422,7 +2743,7 @@ export struct WatchPage {
       return;
     }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-    if (!context || !this.params?.id || this.duration <= 0 || this.liveChat) {
+    if (!context || !this.params?.id || this.duration <= 0 || this.isLiveStream || this.liveChat) {
       this.showPipMessage(tr('此视频暂时无法下载', this.uiLocale));
       return;
     }
@@ -2538,21 +2859,23 @@ export struct WatchPage {
     Stack() {
       Column({ space: 8 }) {
         Row({ space: 8 }) {
-          Text(tr('评论', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.ohos_id_color_text_primary'))
-          if (this.commentCount && !['评论', '評論'].includes(this.commentCount)) {
+          Text(tr(this.liveChat || this.isLiveStream ? '直播聊天' : '评论', this.uiLocale))
+            .fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('sys.color.ohos_id_color_text_primary'))
+          if (!this.liveChat && !this.isLiveStream && this.commentCount && !['评论', '評論'].includes(this.commentCount)) {
             Text(this.commentCount).fontSize(12).fontColor($r('sys.color.ohos_id_color_text_secondary'))
           }
           Blank()
           Text(tr('展开', this.uiLocale)).fontSize(13).fontColor($r('sys.color.ohos_id_color_text_primary'))
         }.width('100%')
-        if (this.comments.length > 0) {
+        if (!this.liveChat && !this.isLiveStream && this.comments.length > 0) {
           Text(this.comments[0].message).fontSize(13).lineHeight(19).fontColor($r('sys.color.ohos_id_color_text_secondary'))
             .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }.width('100%').height('100%').padding(12).alignItems(HorizontalAlign.Start)
         .backgroundColor(Color.Transparent).borderRadius(17).systemMaterial(this.detailGlass)
     }.width('100%').height('100%').borderRadius(17).border({ width: 1, color: DETAIL_GLASS_BORDER })
-      .onClick(() => this.openComments()).accessibilityText(tr('展开评论', this.uiLocale))
+      .onClick(() => this.openComments())
+      .accessibilityText(tr(this.liveChat || this.isLiveStream ? '直播聊天' : '展开评论', this.uiLocale))
   }
 
   @Builder
@@ -2623,19 +2946,16 @@ export struct WatchPage {
                 Text(this.feedback).fontSize(13).fontColor(SECONDARY)
               }
 
-              if (this.liveChat) {
-                Button(tr('在 YouTube 查看直播聊天', this.uiLocale), { type: ButtonType.Capsule })
-                  .height(38).fontSize(13).fontColor(this.accent).backgroundColor(PALE)
-                  .onClick(() => this.openOfficialVideo())
-              }
               Navigation()
                 .mode(NavigationMode.Stack)
                 .titleMode(NavigationTitleMode.Mini)
                 .hideBackButton(true)
                 .hideToolBar(true)
-                .title({ builder: this.collapsedCommentPreview, height: this.comments.length ? 88 : 48 },
+                .title({ builder: this.collapsedCommentPreview,
+                  height: !this.liveChat && !this.isLiveStream && this.comments.length ? 88 : 48 },
                   { backgroundColor: Color.Transparent })
-                .width('100%').height(this.comments.length ? 88 : 48).margin({ top: '15px' })
+                .width('100%').height(!this.liveChat && !this.isLiveStream && this.comments.length ? 88 : 48)
+                .margin({ top: '15px' })
                 .backgroundColor(Color.Transparent)
 
               if (this.related.length > 0) {
@@ -2685,8 +3005,7 @@ export struct WatchPage {
             Text(comment.date).fontSize(11).fontColor(SECONDARY).maxLines(1)
           }
         }.width('100%')
-        Text(comment.message).width('100%').fontSize(14).lineHeight(21).fontColor(INK)
-          .copyOption(CopyOptions.LocalDevice)
+        this.messageText(comment.message, comment.runs)
         this.commentActions(comment)
         if (!nested && !this.replyParent && comment.repliesLabel) {
           Button(comment.repliesLabel, { buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -2848,6 +3167,88 @@ export struct WatchPage {
     }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
   }
 
+  @Builder
+  messageText(plain: string, runs?: MessageRun[], overlay: boolean = false) {
+    Text() {
+      if (runs && runs.length) {
+        ForEach(runs, (run: MessageRun) => {
+          if (run.image) {
+            ImageSpan(run.image).width(20).height(20).objectFit(ImageFit.Contain).verticalAlign(ImageSpanAlignment.CENTER)
+          } else {
+            Span(run.text)
+          }
+        }, (run: MessageRun, index: number) => index + ':' + (run.image || run.text))
+      } else {
+        Span(plain)
+      }
+    }.width('100%').fontColor(overlay ? SURFACE : INK).fontSize(14).lineHeight(22).copyOption(CopyOptions.LocalDevice)
+  }
+
+  @Builder
+  liveChatPanel(overlay: boolean = false) {
+    Column() {
+      Row() {
+        Text(tr('直播聊天', this.uiLocale)).fontSize(overlay ? 15 : 18).fontWeight(FontWeight.Bold)
+          .fontColor(overlay ? SURFACE : INK).layoutWeight(1)
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize(20).fontColor([overlay ? SURFACE : INK])
+        }.width(40).height(40).accessibilityText(tr('关闭', this.uiLocale)).onClick(() => this.closeLiveChat())
+      }.width('100%').padding({ left: 16, right: 9 })
+      if (this.liveMessages.length > 0) {
+        List({ scroller: this.liveChatScroller, space: 10 }) {
+          ForEach(this.liveMessages, (message: LiveChatMessage) => {
+            ListItem() {
+              Row({ space: 9 }) {
+                if (message.avatar) {
+                  Image(message.avatar).width(25).height(25).borderRadius(13).objectFit(ImageFit.Cover)
+                }
+                Column({ space: 3 }) {
+                  Row({ space: 6 }) {
+                    Row({ space: 4 }) {
+                      Text(message.author).fontColor(overlay ? '#DDFFFFFF' : SECONDARY).fontWeight(FontWeight.Medium).fontSize(12)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '70%' })
+                      ForEach(message.badges, (badge: MessageRun) => {
+                        if (badge.image) {
+                          Image(badge.image).width(15).height(15).objectFit(ImageFit.Contain).accessibilityText(badge.text)
+                        } else if (badge.text) {
+                          Text(badge.text).fontSize(10).fontColor(this.accent).maxLines(1)
+                        }
+                      }, (badge: MessageRun, index: number) => index + ':' + (badge.image || badge.text))
+                    }.layoutWeight(1)
+                    Text(message.time).fontSize(11).fontColor(overlay ? '#B3FFFFFF' : SECONDARY)
+                  }.width('100%')
+                  if (message.runs.length) {
+                    this.messageText(message.message, message.runs, overlay)
+                  }
+                  if (message.sticker) {
+                    Image(message.sticker).width(78).height(78).objectFit(ImageFit.Contain)
+                      .accessibilityText(message.stickerLabel)
+                  } else if (message.stickerLabel) {
+                    Text(message.stickerLabel).fontSize(14).fontColor(overlay ? SURFACE : INK)
+                  }
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              }.width('100%').alignItems(VerticalAlign.Top)
+            }
+          }, (message: LiveChatMessage) => message.id)
+        }.width('100%').layoutWeight(1).padding({ left: 16, right: 16, bottom: 12 })
+          .onReachEnd(() => { this.followLiveChat = true; })
+          .onScrollFrameBegin((offset: number, state: ScrollState) => {
+            if (offset < 0 && state === ScrollState.Scroll) {
+              this.followLiveChat = false;
+            }
+            return { offsetRemain: offset };
+          })
+      } else {
+        Text(tr('等待直播消息…', this.uiLocale)).fontSize(14).fontColor(overlay ? '#DDFFFFFF' : SECONDARY)
+          .width('100%').padding(20).layoutWeight(1)
+      }
+      if (!this.followLiveChat) {
+        Button(tr('最新消息', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(37).onClick(() => this.scrollToLiveEdge())
+      }
+    }.width('100%').layoutWeight(1).backgroundColor(overlay ? Color.Transparent : $r('app.color.page_surface'))
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       if (this.downloadMounted) {
@@ -2894,6 +3295,8 @@ export struct WatchPage {
               Text(this.title).fontSize(17).fontColor(INK).fontWeight(FontWeight.Bold)
               Text(this.channel).fontSize(13).fontColor(SECONDARY)
             }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+          } else if (this.liveChatOpen) {
+            this.liveChatPanel()
           } else if (this.commentsOpen) {
             this.commentsPanel()
           } else {
@@ -2906,6 +3309,13 @@ export struct WatchPage {
           this.availableWidth = Number(current.width);
           this.syncShortsWindow();
         })
+      if (this.fullscreen && this.liveChatOpen && !this.minimized && !this.systemPip && this.availableHeight > 142) {
+        Column() {
+          this.liveChatPanel(true)
+        }.width(this.fullscreenChatWidth()).height(this.availableHeight - 142)
+          .position({ x: this.availableWidth - this.fullscreenChatWidth() - 14, y: 76 })
+          .backgroundColor('#C2151515').borderRadius(16).clip(true).zIndex(5)
+      }
       if (this.initialVideo.shorts && !this.minimized && !this.systemPip && this.commentsOpen) {
         Column() {
           this.commentsPanel()

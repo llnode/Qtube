@@ -1,4 +1,5 @@
 import { HomeCard } from '../feed/HomeSnapshot';
+import { MESSAGE_RUNS_SCRIPT, MessageRun } from './MessageRuns';
 
 export interface WebComment {
   id: string;
@@ -8,6 +9,7 @@ export interface WebComment {
   disliked: boolean;
   author: string;
   message: string;
+  runs?: MessageRun[];
   date: string;
   likes: string;
 }
@@ -52,9 +54,10 @@ const WATCH_DOM = `
   const subscribed = subscribe?.hasAttribute('subscribed') || Boolean(subscribe?.querySelector('[subscribed]'));
   const avatar = image => {
     const src = image?.currentSrc || image?.src || '';
-    return ['https://yt3.googleusercontent.com/', 'https://yt3.ggpht.com/'].some(prefix => src.startsWith(prefix)) ? src : '';
+    return /^https:\\/\\/(?:yt[1-4]\\.googleusercontent\\.com|yt[1-4]\\.ggpht\\.com|lh3\\.googleusercontent\\.com)\\//.test(src) ? src : '';
   };
   const signedIn = window.ytcfg?.get?.('LOGGED_IN') === true;
+  ${MESSAGE_RUNS_SCRIPT}
   COMMENT_TOOLS
   ACTION
 })();
@@ -68,23 +71,28 @@ const COMMENT_TOOLS = `
   const rootComment = thread => thread.querySelector('#comment, ytd-comment-view-model, ytd-comment-renderer');
   const repliesFor = thread => thread.querySelector('ytd-comment-replies-renderer');
   const replyButton = replies => replies?.querySelector('#more-replies button, #more-replies-sub-thread button');
-  const readComment = (row, replies) => ({
-    id: commentId(row),
-    author: label(row?.querySelector('#author-text')),
-    avatar: avatar(row?.querySelector('#author-thumbnail img, #author-avatar img')),
-    message: label(row?.querySelector('#content-text'), 4500),
-    date: label(row?.querySelector('#published-time-text')),
-    likes: label(row?.querySelector('#vote-count-middle')),
-    liked: row?.querySelector('#like-button button')?.getAttribute('aria-pressed') === 'true',
-    disliked: row?.querySelector('#dislike-button button')?.getAttribute('aria-pressed') === 'true',
-    repliesLabel: label(replyButton(replies))
-  });
+  const readComment = (row, replies) => {
+    const content = row?.querySelector('#content-text');
+    const runs = messageRuns(content, 4500);
+    return {
+      id: commentId(row),
+      author: label(row?.querySelector('#author-text')),
+      avatar: avatar(row?.querySelector('#author-thumbnail img, #author-avatar img, yt-avatar-shape img')),
+      message: runs.map(run => run.text).join('').trim() || label(content, 4500),
+      runs,
+      date: label(row?.querySelector('#published-time-text')),
+      likes: label(row?.querySelector('#vote-count-middle')),
+      liked: row?.querySelector('#like-button button')?.getAttribute('aria-pressed') === 'true',
+      disliked: row?.querySelector('#dislike-button button')?.getAttribute('aria-pressed') === 'true',
+      repliesLabel: label(replyButton(replies))
+    };
+  };
   const readRows = (rows, threads) => {
     const seen = new Set();
     const data = [];
     for (const row of rows) {
       const comment = readComment(threads ? rootComment(row) : row, threads ? repliesFor(row) : undefined);
-      if (!comment.id || !comment.message || seen.has(comment.id)) continue;
+      if (!comment.id || (!comment.message && !comment.runs.length) || seen.has(comment.id)) continue;
       seen.add(comment.id);
       data.push(comment);
     }
