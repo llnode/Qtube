@@ -17,7 +17,7 @@ func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
 context.setFillColor(rgb(0.047, 0.047, 0.055))
 context.fill(CGRect(x: 0, y: 0, width: size, height: size))
 let backdrop = CGGradient(colorsSpace: space,
-                          colors: [rgb(0.12, 0.12, 0.143), rgb(0.047, 0.047, 0.055)] as CFArray,
+                          colors: [rgb(0.127, 0.073, 0.094), rgb(0.047, 0.047, 0.055)] as CFArray,
                           locations: [0, 1])!
 context.drawRadialGradient(backdrop, startCenter: point(481, 507), startRadius: 220,
                            endCenter: point(481, 507), endRadius: 695,
@@ -37,17 +37,18 @@ letter.addCurve(to: point(87, 541), control1: point(234, 205), control2: point(9
 letter.addCurve(to: point(454, 921.6), control1: point(81, 765), control2: point(243, 921.6))
 letter.closeSubpath()
 
-letter.move(to: point(502, 651))
-letter.addCurve(to: point(635, 563), control1: point(573, 657), control2: point(631, 624))
-letter.addCurve(to: point(511, 449), control1: point(639, 497), control2: point(583, 452))
-letter.addCurve(to: point(385, 545), control1: point(438, 446), control2: point(387, 480))
-letter.addCurve(to: point(502, 651), control1: point(382, 606), control2: point(431, 644))
-letter.closeSubpath()
+// A dark rounded rectangle forms the counter of the q.
+let bowlCenter = point(470, 566)
+let screenWidth: CGFloat = 254
+let screenHeight = screenWidth * 20 / 29
+let screen = CGRect(x: bowlCenter.x - screenWidth / 2, y: bowlCenter.y - screenHeight / 2,
+                    width: screenWidth, height: screenHeight)
+letter.addRoundedRect(in: screen, cornerWidth: 61, cornerHeight: 61)
 
 context.saveGState()
 context.setShadow(offset: CGSize(width: 21, height: -23), blur: 40,
                   color: CGColor(srgbRed: 0, green: 0, blue: 0.015, alpha: 0.86))
-context.setFillColor(rgb(0.12, 0.12, 0.143))
+context.setFillColor(rgb(0.127, 0.073, 0.094))
 context.addPath(letter)
 context.fillPath(using: .evenOdd)
 context.restoreGState()
@@ -55,8 +56,8 @@ context.restoreGState()
 context.saveGState()
 context.addPath(letter)
 context.clip(using: .evenOdd)
-let colors = [rgb(1, 0.994, 0.984), rgb(0.976, 0.975, 0.988), rgb(0.836, 0.855, 0.929)]
-let tone = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: [0, 0.50, 1])!
+let colors = [rgb(1, 0.24, 0.36), rgb(1, 0, 0.20), rgb(0.84, 0.008, 0.15)]
+let tone = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: [0, 0.55, 1])!
 context.drawLinearGradient(tone, start: point(263, 878), end: point(786, 118),
                            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
 
@@ -67,11 +68,11 @@ shade.addCurve(to: point(949, 464), control1: point(753, 333), control2: point(8
 shade.addLine(to: point(982, 67))
 shade.addLine(to: point(54, 67))
 shade.closeSubpath()
-context.setFillColor(CGColor(srgbRed: 0.23, green: 0.31, blue: 0.59, alpha: 0.075))
+context.setFillColor(CGColor(srgbRed: 0.41, green: 0, blue: 0.08, alpha: 0.13))
 context.addPath(shade)
 context.fillPath()
-let shadowColor = CGColor(srgbRed: 0.26, green: 0.31, blue: 0.53, alpha: 0.31)
-let shadowFade = CGColor(srgbRed: 0.26, green: 0.31, blue: 0.53, alpha: 0)
+let shadowColor = CGColor(srgbRed: 0.41, green: 0, blue: 0.08, alpha: 0.16)
+let shadowFade = CGColor(srgbRed: 0.41, green: 0, blue: 0.08, alpha: 0)
 let edgeShadow = CGGradient(colorsSpace: space, colors: [shadowColor, shadowFade] as CFArray,
                             locations: [0, 1])!
 context.drawLinearGradient(edgeShadow, start: point(771, 122), end: point(660, 361),
