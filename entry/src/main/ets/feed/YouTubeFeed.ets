@@ -332,21 +332,3 @@ location.pathname === '/feed/subscriptions' && !!document.querySelector('ytm-bro
   && !document.querySelector('ytm-browse :is(ytm-section-list-renderer, ytm-rich-grid-renderer), ytd-browse #contents')
   && !document.body.innerText.trim()
 `;
-
-export const HOME_BRAND = `
-(() => {
-  if (location.pathname !== '/' || !['m.youtube.com', 'www.youtube.com'].includes(location.hostname)) return '';
-  const masthead = document.querySelector('ytd-masthead ytd-topbar-logo-renderer, ytm-mobile-topbar-renderer');
-  if (!masthead) return '';
-  const logos = [...masthead.querySelectorAll('ytd-logo, svg, [class*="Logo"], [class*="logo"]')];
-  const home = masthead.querySelector('a[href="/"], a[href="/?app=m"], a#logo');
-  if (!logos.length && !home) return '';
-  const named = [home?.title, home?.getAttribute('aria-label')];
-  for (const logo of logos) {
-    named.push(logo.id, logo.getAttribute('class'), logo.getAttribute('aria-label'), logo.getAttribute('title'));
-  }
-  const premium = named.some(value => /premium/i.test(value || ''));
-  const signedIn = window.ytcfg?.get?.('LOGGED_IN') === true;
-  return premium && signedIn ? 'premium' : 'youtube';
-})();
-`;

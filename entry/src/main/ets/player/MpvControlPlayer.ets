@@ -26,7 +26,7 @@ export class MpvControlPlayer {
   private started: boolean = false;
   private base: number;
   private background?: BackgroundPlayback;
-  private title: string = 'Qtube';
+  private title: string = 'Qflick';
   private onStarted?: () => void;
   private onCompleted?: () => void;
   private onFailure?: () => void;

@@ -1,8 +1,8 @@
-# Qtube
+# Qflick
 
-<img src="AppScope/resources/base/media/qtube_icon.png" alt="Qtube 图标" width="96">
+<img src="AppScope/resources/base/media/qtube_icon.png" alt="Qflick 图标" width="96">
 
-Qtube 是为 HarmonyOS 打造的开源第三方 YouTube 客户端。用 ArkUI 浏览推荐、订阅、频道和分层评论，观看支持手势切换的 Shorts，或在鸿蒙画中画中继续播放。视频可从上次的位置继续，已下载的内容可在「我的」中找到。Qtube 支持浅色、深色和跟随系统外观，并提供 14 种界面语言。
+Qflick 是面向鸿蒙的开源视频播放器。用 ArkUI 浏览推荐、订阅、频道和分层评论，观看支持手势切换的 Shorts，或在鸿蒙画中画中继续播放。视频可从上次的位置继续，已下载的内容可在「我的」中找到。Qflick 支持浅色、深色和跟随系统外观，并提供 14 种界面语言。
 
 ## 实现
 
@@ -36,6 +36,6 @@ swift tools/render-icon.swift AppScope/resources/phone-xxxldpi/media/qtube_icon.
 
 ## 许可证与鸣谢
 
-Qtube 源代码采用 [GNU GPL v3.0](LICENSE)。播放器依赖和图标的来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。Qtube 是独立项目。YouTube 及 YouTube Premium 的商标归各自权利人所有。
+Qflick 源代码采用 [GNU GPL v3.0](LICENSE)。播放器依赖和图标的来源见 [第三方声明](THIRD_PARTY_NOTICES.md)。Qflick（原 Qtube）是独立项目。YouTube 及 YouTube Premium 的商标归各自权利人所有。
 
 [隐私政策 / Privacy Policy](docs/privacy.md)

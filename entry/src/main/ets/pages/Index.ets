@@ -20,7 +20,7 @@ import { WatchPage, WatchNavigation } from './Watch';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
 import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
-import { decodeChips, FeedChip, HOME_BRAND, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
+import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
 
 const INK = $r('app.color.page_text');
@@ -112,7 +112,6 @@ struct Index {
   @State selectedChip: string = '';
   @StorageLink('videoLinkAccent') accent: string = ACCENTS[0].value;
   @State tabHeight: number = DEFAULT_TAB_HEIGHT;
-  @State premiumBrand: boolean = false;
   @State appearanceMessage: string = '';
   @State colorMode: string = 'system';
   @State settingsMessage: string = '';
@@ -1074,10 +1073,6 @@ struct Index {
           this.homeSourceKey = key;
           this.showHome(displayed);
           this.finishHome();
-          const brand = await this.homeWeb.runJavaScript(HOME_BRAND);
-          if (generation === this.homeGeneration && brand) {
-            this.premiumBrand = brand === 'premium' || brand === '"premium"';
-          }
           return;
         }
         if (!this.homeFallback && !this.requestedChip && attempt >= 3) {
@@ -1310,9 +1305,9 @@ struct Index {
   header() {
     Row({ space: 9 }) {
       if (this.activeTab === 0) {
-        Image(this.premiumBrand ? $r('app.media.youtube_premium_wordmark') : $r('app.media.youtube_wordmark'))
-          .width(this.premiumBrand ? 135 : 105).height(25).objectFit(ImageFit.Contain)
-          .accessibilityText(this.premiumBrand ? 'YouTube Premium' : 'YouTube')
+        Image($r('app.media.qtube_icon')).width(25).height(25).objectFit(ImageFit.Contain)
+          .borderRadius(6).accessibilityLevel('no')
+        Text($r('app.string.app_name')).fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK)
       } else {
         Text([tr('首页', this.uiLocale), 'Shorts', tr('订阅', this.uiLocale), tr('我的', this.uiLocale)][this.activeTab])
           .fontSize(19).fontWeight(FontWeight.Bold).fontColor(INK)
