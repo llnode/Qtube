@@ -40,6 +40,7 @@ export class YoutubeSabrInfo {
   cpn: string;
   clientVersion: string;
   visitorData?: string;
+  userAgent?: string;
   serverAbrStreamingUrl?: string;
   videoPlaybackUstreamerConfig?: string;
   formats: YoutubeSabrFormatMeta[];

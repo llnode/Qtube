@@ -10,11 +10,11 @@ export const TV_HOME_FIRST_CARD = 'qtube-tv-home-first-card';
 
 @Builder
 export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, locale: string = '',
-  firstTvCard: boolean = false) {
+  firstTvCard: boolean = false, compactShort: boolean = false) {
   Column({ space: 4 }) {
     Stack({ alignContent: Alignment.BottomEnd }) {
       Image(card.image).width('100%').height('100%').objectFit(ImageFit.Cover).alt(card.title)
-      if (card.duration || card.shorts) {
+      if (card.duration || (card.shorts && !compactShort)) {
         Text(tr(card.duration, locale) || 'Shorts').fontSize(10).fontColor(SURFACE)
           .backgroundColor('#D9212523').padding({ left: 5, right: 5, top: 3, bottom: 3 })
           .margin({ right: 5, bottom: 5 })
@@ -25,7 +25,8 @@ export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number 
         Image(card.avatar).width(18).height(18).borderRadius(9).objectFit(ImageFit.Cover)
       }
       Text(card.title).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        .fontSize(14).lineHeight(19).fontWeight(FontWeight.Medium).fontColor(INK)
+        .fontSize(compactShort ? 12 : 14).lineHeight(compactShort ? 17 : 19)
+        .fontWeight(FontWeight.Medium).fontColor(INK)
     }.width('100%').alignItems(VerticalAlign.Top).margin({ top: 2 })
     if (card.author) {
       Text(card.author).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -39,5 +40,5 @@ export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number 
     .id(firstTvCard ? TV_HOME_FIRST_CARD : '')
     .focusable(true).defaultFocus(firstTvCard)
     .focusBox({ strokeColor: ColorMetrics.resourceColor($r('app.color.page_text')), strokeWidth: LengthMetrics.vp(3) })
-    .accessibilityText(card.title).onClick(() => open())
+    .accessibilityText(card.title).onClick(() => open(), compactShort ? 12 : 0)
 }

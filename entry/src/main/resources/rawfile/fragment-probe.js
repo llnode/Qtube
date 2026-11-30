@@ -7,15 +7,26 @@
   const isEmbed = path => rolling ? /^\/embed\/[A-Za-z0-9_-]{11}$/.test(path) : path === clipPath;
   const isClip = location.origin === 'https://www.youtube.com' && isEmbed(location.pathname) &&
     parent !== window && new URLSearchParams(location.search).get('origin') === appOrigin;
-  const isPlayer = parent === window && (location.href === testPage ||
+  const params = new URLSearchParams(location.search);
+  const firstParty = rolling && parent === window && location.origin === 'https://www.youtube.com' &&
+    location.pathname === '/watch' && /^[A-Za-z0-9_-]{11}$/.test(params.get('v') || '') &&
+    new URLSearchParams(location.hash.slice(1)).get('qtube-source') === params.get('v');
+  const isPlayer = parent === window && (firstParty || location.href === testPage ||
     (location.origin === appOrigin && location.pathname === '/watch-player'));
   if (!isClip && !isPlayer) return;
 
-  const tvMp4Relay = isClip && new URLSearchParams(location.hash.slice(1)).has('qtube-mp4');
-  const fragmentLimit = () => (tvMp4Relay || window.qtubeTvMp4Relay ? 32 : 12) * 1024 * 1024;
+  const tvMp4Relay = (isClip || firstParty) && new URLSearchParams(location.hash.slice(1)).has('qtube-mp4');
+  const webmRelay = firstParty && new URLSearchParams(location.hash.slice(1)).has('qtube-webm');
+  const webmPacketLimit = 8 * 1024 * 1024;
+  if (firstParty) {
+    window.qtubeRequestedVideoHeight = Number(new URLSearchParams(location.hash.slice(1)).get('qtube-height'));
+  }
+  const fragmentLimit = kind => (webmRelay && kind === 'video' ? 128 :
+    (tvMp4Relay || window.qtubeTvMp4Relay ? 32 : 12)) * 1024 * 1024;
   const tracks = { audio: [], video: [] };
   const sizes = { audio: 0, video: 0 };
   let stopped = false;
+  let droppedVideoBytes = 0;
 
   function stopCapture() {
     stopped = true;
@@ -26,11 +37,15 @@
   function accept(kind, bytes) {
     if (stopped || (kind !== 'audio' && kind !== 'video') || !(bytes instanceof ArrayBuffer) ||
         bytes.byteLength === 0) return;
-    if (bytes.byteLength >= 8 && ascii(new Uint8Array(bytes), 4) === 'ftyp') {
+    if (bytes.byteLength >= 8 && (ascii(new Uint8Array(bytes), 4) === 'ftyp' ||
+        (webmRelay && kind === 'video' && new DataView(bytes).getUint32(0) === 0x1a45dfa3))) {
       tracks[kind] = [];
       sizes[kind] = 0;
     }
-    if (sizes[kind] + bytes.byteLength > fragmentLimit()) return;
+    if (sizes[kind] + bytes.byteLength > fragmentLimit(kind)) {
+      if (kind === 'video') droppedVideoBytes += bytes.byteLength;
+      return;
+    }
     tracks[kind].push(new Uint8Array(bytes));
     sizes[kind] += bytes.byteLength;
   }
@@ -42,12 +57,13 @@
     const add = source.addSourceBuffer;
     const append = sourceBuffer.appendBuffer;
     const changeType = sourceBuffer.changeType;
-    const videoCodec = tvMp4Relay ? /^video\/mp4;.*(?:avc[13]|vp09|av01)/i : /^video\/mp4;.*avc[13]/i;
-    const kind = type => videoCodec.test(type) ? 'video' :
+    const videoCodec = tvMp4Relay || webmRelay ? /^video\/mp4;.*(?:avc[13]|vp09|av01)/i : /^video\/mp4;.*avc[13]/i;
+    const webmVideo = type => webmRelay && /^video\/webm;.*(?:vp0?9)/i.test(type);
+    const kind = type => videoCodec.test(type) || webmVideo(type) ? 'video' :
       /^audio\/mp4;.*mp4a/i.test(type) ? 'audio' : undefined;
 
     // Keep both test tracks in ISO BMFF. This runs only in the diagnostic clip.
-    if (isClip) {
+    if (isClip || firstParty) {
       const otherAudio = type => /^audio\/webm/i.test(type) || /^audio\/mp4;[^]*opus/i.test(type);
       const isTypeSupported = MediaSource.isTypeSupported;
       MediaSource.isTypeSupported = function(type) {
@@ -72,9 +88,9 @@
     sourceBuffer.appendBuffer = function(data) {
       append.call(this, data);
       const part = kinds.get(this);
-      if (isClip && rolling && document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
+      if ((isClip || firstParty) && rolling && document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
       if (!part || (audioRelay && part !== 'audio') || stopped ||
-          data.byteLength === 0 || data.byteLength > fragmentLimit()) return;
+          data.byteLength === 0 || data.byteLength > fragmentLimit(part)) return;
       const view = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) :
         new Uint8Array(data);
       const bytes = view.slice().buffer;
@@ -83,7 +99,7 @@
     };
   }
 
-  if (isClip || location.href === testPage) {
+  if (isClip || firstParty || location.href === testPage) {
     installCapture();
     addEventListener('encrypted', () => {
       stopCapture();
@@ -249,6 +265,215 @@
     return { stream, init, trak, trex, parts: ordered, clock, header, scale, bytes };
   }
 
+  function ebmlVint(bytes, offset, keepMarker = false) {
+    const first = bytes[offset];
+    if (!first) return;
+    let marker = 128;
+    let size = 1;
+    while (!(marker & first)) { marker >>= 1; size++; }
+    if (offset + size > bytes.length) return;
+    let value = keepMarker ? first : first & (marker - 1);
+    let unknown = !keepMarker && value === marker - 1;
+    for (let index = 1; index < size; index++) {
+      const byte = bytes[offset + index];
+      value = value * 256 + byte;
+      unknown &&= byte === 255;
+    }
+    if (unknown) return { size, value: -1 };
+    if (Number.isSafeInteger(value)) return { size, value };
+  }
+
+  function ebmlElements(bytes, start, end, root = false, rollingClusters = false) {
+    const elements = [];
+    for (let offset = start; offset < end;) {
+      const id = ebmlVint(bytes, offset, true);
+      const size = id && ebmlVint(bytes, offset + id.size);
+      if (!size) break;
+      const body = offset + id.size + size.size;
+      let tail = root && id.value === 0x18538067 ? end : body + size.value;
+      let partial = false;
+      // An MSE WebM cluster can run to the next segment-level element.
+      if (rollingClusters && id.value === 0x1f43b675 && size.value < 0) {
+        tail = body;
+        for (; tail < end;) {
+          const child = ebmlVint(bytes, tail, true);
+          if (!child || [0x1f43b675, 0x1549a966, 0x1654ae6b, 0x1c53bb6b].includes(child.value)) break;
+          const length = ebmlVint(bytes, tail + child.size);
+          if (!length || length.value < 0) break;
+          const childEnd = tail + child.size + length.size + length.value;
+          if (childEnd > end) break;
+          tail = childEnd;
+        }
+        const next = ebmlVint(bytes, tail, true)?.value;
+        partial = ![0x1f43b675, 0x1549a966, 0x1654ae6b, 0x1c53bb6b].includes(next);
+      } else if (rollingClusters && id.value === 0x1f43b675 && tail > end) {
+        tail = end;
+        partial = true;
+      }
+      if (tail > end || tail < body) break;
+      elements.push({ id: id.value, start: offset, body, end: tail, partial });
+      if (partial) break;
+      offset = tail;
+    }
+    return elements;
+  }
+
+  function ebmlNumber(bytes, element, fallback = 0) {
+    if (!element || element.end - element.body > 6) return fallback;
+    let number = 0;
+    for (let offset = element.body; offset < element.end; offset++) number = number * 256 + bytes[offset];
+    return number;
+  }
+
+  function vp9Mp4Track(width, height, color) {
+    const fields = new Uint8Array(84);
+    const tk = view(fields);
+    tk.setUint32(0, 7);
+    tk.setUint32(12, 1);
+    tk.setUint32(40, 0x10000);
+    tk.setUint32(56, 0x10000);
+    tk.setUint32(72, 0x40000000);
+    tk.setUint32(76, width * 65536);
+    tk.setUint32(80, height * 65536);
+    const header = box('tkhd', [fields]);
+    const times = new Uint8Array(24);
+    view(times).setUint32(12, 1000);
+    view(times).setUint16(20, 0x55c4);
+    const clock = box('mdhd', [times]);
+    const handler = new Uint8Array(25);
+    handler.set([118, 105, 100, 101], 8);
+    const sample = new Uint8Array(78);
+    const visual = view(sample);
+    visual.setUint16(6, 1);
+    visual.setUint16(24, width);
+    visual.setUint16(26, height);
+    visual.setUint32(28, 0x480000);
+    visual.setUint32(32, 0x480000);
+    visual.setUint16(40, 1);
+    visual.setUint16(74, 24);
+    visual.setUint16(76, 0xffff);
+    const vpcc = box('vpcC', [new Uint8Array([1, 0, 0, 0, color.depth > 8 ? 2 : 0,
+      Math.max(width, height) > 4096 ? 61 : 51, (color.depth << 4) | 2 | color.full,
+      color.primaries, color.transfer, color.matrix, 0, 0])]);
+    const colr = new Uint8Array([110, 99, 108, 120, 0, color.primaries, 0, color.transfer, 0, color.matrix, color.full << 7]);
+    const oneEntry = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]);
+    const empty = new Uint8Array(8);
+    const stbl = box('stbl', [box('stsd', [oneEntry, box('vp09', [sample, vpcc, box('colr', [colr])])]),
+      box('stts', [empty]), box('stsc', [empty]), box('stsz', [new Uint8Array(12)]), box('stco', [empty])]);
+    const dref = box('dref', [oneEntry, box('url ', [new Uint8Array([0, 0, 0, 1])])]);
+    const vmhd = new Uint8Array(12);
+    vmhd[3] = 1;
+    const minf = box('minf', [box('vmhd', [vmhd]), box('dinf', [dref]), stbl]);
+    const defaults = new Uint8Array(24);
+    view(defaults).setUint32(4, 1);
+    view(defaults).setUint32(8, 1);
+    const trak = box('trak', [header, box('mdia', [clock, box('hdlr', [handler]), minf])]);
+    const tkhd = one(children(trak), 'tkhd');
+    const mdhd = one(children(one(children(trak), 'mdia')), 'mdhd');
+    return { trak, header: tkhd, clock: mdhd, trex: box('trex', [defaults]), scale: 1000 };
+  }
+
+  function vp9Mp4Fragment(samples, end, offset) {
+    const tfhd = box('tfhd', [new Uint8Array([0, 2, 0, 0, 0, 0, 0, 1])]);
+    const decodeTime = new Uint8Array(12);
+    decodeTime[0] = 1;
+    view(decodeTime).setBigUint64(4, BigInt(samples[0].time));
+    const run = new Uint8Array(12 + 12 * samples.length);
+    const table = view(run);
+    table.setUint32(0, 0x701);
+    table.setUint32(4, samples.length);
+    let cursor = 12;
+    for (let index = 0; index < samples.length; index++) {
+      const sample = samples[index];
+      const next = samples[index + 1]?.time ?? end;
+      if (next <= sample.time) throw Error('Unordered WebM video samples');
+      table.setUint32(cursor, next - sample.time);
+      table.setUint32(cursor + 4, sample.bytes.length);
+      table.setUint32(cursor + 8, sample.key ? 0x02000000 : 0x01010000);
+      cursor += 12;
+    }
+    const moof = box('moof', [box('mfhd', [new Uint8Array(8)]),
+      box('traf', [tfhd, box('tfdt', [decodeTime]), box('trun', [run])])]);
+    view(one(children(one(children(moof), 'traf')), 'trun')).setUint32(16, moof.length + 8);
+    return { at: samples[0].time / 1000, end: end / 1000, moof,
+      mdat: box('mdat', samples.map(sample => sample.bytes)), offset, randomAccess: samples[0].key };
+  }
+
+  function readWebmVideo(bytes, audio) {
+    const childrenOf = element => element ? ebmlElements(bytes, element.body, element.end) : [];
+    const segment = ebmlElements(bytes, 0, bytes.length, true).find(element => element.id === 0x18538067);
+    const elements = segment ? ebmlElements(bytes, segment.body, segment.end, false, true) : [];
+    const info = childrenOf(elements.find(element => element.id === 0x1549a966));
+    const scale = ebmlNumber(bytes, info.find(element => element.id === 0x2ad7b1), 1000000) / 1000000;
+    const entries = childrenOf(elements.find(element => element.id === 0x1654ae6b)).filter(element => element.id === 0xae);
+    if (entries.length !== 1) throw Error('Expected one WebM video track');
+    const track = childrenOf(entries[0]);
+    const codec = track.find(element => element.id === 0x86);
+    if (!codec || codec.end - codec.body !== 5 || String.fromCharCode(...bytes.subarray(codec.body, codec.end)) !== 'V_VP9' ||
+        track.some(element => element.id === 0x6d80)) throw Error('Unsupported or encrypted WebM track');
+    const number = ebmlNumber(bytes, track.find(element => element.id === 0xd7));
+    const defaultDuration = ebmlNumber(bytes, track.find(element => element.id === 0x23e383)) / 1000000;
+    const video = childrenOf(track.find(element => element.id === 0xe0));
+    const width = ebmlNumber(bytes, video.find(element => element.id === 0xb0));
+    const height = ebmlNumber(bytes, video.find(element => element.id === 0xba));
+    if (!number || !width || !height || width > 16384 || height > 16384 || !(scale > 0)) throw Error('Invalid WebM video track');
+    const colours = childrenOf(video.find(element => element.id === 0x55b0));
+    const colour = (id, fallback) => ebmlNumber(bytes, colours.find(element => element.id === id), fallback);
+    const state = vp9Mp4Track(width, height, { depth: colour(0x55b2, 8), matrix: colour(0x55b1, 2),
+      transfer: colour(0x55ba, 2), primaries: colour(0x55bb, 2), full: Number(colour(0x55b9, 1) === 2) });
+    const clusters = elements.filter(element => element.id === 0x1f43b675);
+    const groups = [];
+    for (const cluster of clusters) {
+      const list = childrenOf(cluster);
+      const start = ebmlNumber(bytes, list.find(element => element.id === 0xe7));
+      const samples = [];
+      for (const element of list) {
+        const fields = element.id === 0xa0 ? childrenOf(element) : [];
+        const block = element.id === 0xa3 ? element : fields.find(field => field.id === 0xa1);
+        if (!block) continue;
+        const trackNumber = ebmlVint(bytes, block.body);
+        if (!trackNumber || trackNumber.value !== number) continue;
+        const timeOffset = block.body + trackNumber.size;
+        if (timeOffset + 3 >= block.end || bytes[timeOffset + 2] & 6) throw Error('Unsupported WebM video block');
+        const flags = bytes[timeOffset + 2];
+        const time = Math.round((start + view(bytes).getInt16(timeOffset)) * scale);
+        const key = element.id === 0xa3 ? Boolean(flags & 0x80) : !fields.some(field => field.id === 0xfb);
+        samples.push({ time, key, offset: element.start, bytes: bytes.subarray(timeOffset + 3, block.end) });
+      }
+      if (samples.length) groups.push({ samples, offset: cluster.start, partial: cluster.partial });
+    }
+    const parts = [];
+    for (let index = 0; index < groups.length; index++) {
+      const group = groups[index];
+      const samples = group.samples;
+      const last = samples[samples.length - 1].time;
+      const next = groups[index + 1]?.samples[0].time;
+      const estimate = Math.max(1, Math.round(defaultDuration || last - (samples[samples.length - 2]?.time ?? last - 16)));
+      const end = next > last && next - last <= 200 ? next : last + estimate;
+      let chunkStart = 0;
+      let chunkBytes = 0;
+      for (let sampleIndex = 0; sampleIndex < samples.length; sampleIndex++) {
+        const sample = samples[sampleIndex];
+        if (chunkBytes && chunkBytes + sample.bytes.length > webmPacketLimit) {
+          parts.push(vp9Mp4Fragment(samples.slice(chunkStart, sampleIndex), sample.time, group.offset));
+          chunkBytes = 0;
+          chunkStart = sampleIndex;
+        }
+        chunkBytes += sample.bytes.length;
+      }
+      if (!group.partial) {
+        parts.push(vp9Mp4Fragment(samples.slice(chunkStart), end, group.offset));
+      }
+    }
+    const lastCluster = clusters[clusters.length - 1];
+    const lastGroup = groups[groups.length - 1];
+    return { ...state, webm: true, bytes, parts, init: audio.init, stream: audio.stream,
+      initEnd: clusters[0]?.start ?? (elements[elements.length - 1]?.end ?? bytes.length),
+      parsedEnd: lastCluster?.partial ? lastCluster.start : lastCluster?.end,
+      trailingCluster: lastCluster?.partial && lastGroup?.offset === lastCluster.start ? lastCluster : undefined,
+      trailingSamples: lastGroup?.samples };
+  }
+
   window.qtubeFragmentProbe = {
     state() { return { audioBytes: sizes.audio, videoBytes: sizes.video, stopped, error: this.error || '' }; },
     prepare() {
@@ -302,7 +527,28 @@
   let audioStats;
   let audioSegments = 0;
   let qualitySeekAt = 0;
-  let qualityWait = "";
+  let qualityWait = '';
+  let captureTiming = '';
+
+  function trimWebmCluster(track, previousEnd) {
+    const cluster = track.trailingCluster;
+    if (!cluster) return;
+    const keep = track.trailingSamples.find(sample => sample.time / 1000 >= previousEnd - 0.001)?.offset;
+    const first = track.trailingSamples[0].offset;
+    if (keep === undefined || keep <= first) return;
+    const header = track.bytes.slice(cluster.start, first);
+    const id = ebmlVint(header, 0, true);
+    const size = ebmlVint(header, id.size);
+    if (size.value >= 0) {
+      let remaining = size.value - (keep - first);
+      for (let index = id.size + size.size - 1; index >= id.size; index--) {
+        header[index] = remaining % 256;
+        remaining = Math.floor(remaining / 256);
+      }
+      header[id.size] |= 1 << (8 - size.size);
+    }
+    return [header, track.bytes.subarray(keep)];
+  }
 
   if (audioRelay) {
     addEventListener('message', event => {
@@ -315,6 +561,16 @@
   function trimTrack(track, kind, previousEnd) {
     const remaining = track.parts.filter(part => part.end > previousEnd + 0.001);
     const next = remaining.reduce((offset, part) => Math.min(offset, part.offset), Infinity);
+    if (track.webm) {
+      const offset = Number.isFinite(next) ? next : track.parsedEnd ?? track.initEnd;
+      const trimmed = offset === track.trailingCluster?.start ? trimWebmCluster(track, previousEnd) : undefined;
+      const keep = [track.bytes.subarray(0, track.initEnd),
+        ...(trimmed ?? [track.bytes.subarray(offset)]),
+        ...tracks[kind].slice(track.chunkCount)];
+      tracks[kind] = keep;
+      sizes[kind] = keep.reduce((total, bytes) => total + bytes.length, 0);
+      return;
+    }
     const movie = one(track.stream, 'moov');
     const last = track.stream[track.stream.length - 1];
     const unprocessed = last.data.byteOffset - track.bytes.byteOffset + (last.type === 'moof' ? 0 : last.data.length);
@@ -356,13 +612,21 @@
       return;
     }
     if (!sizes.video) return;
-    if (!initial && duration > 0 && videoEnd >= duration - 0.65 && audioEnd >= duration - 0.65) {
+    const endTolerance = webmRelay ? 0.08 : 0.65;
+    if (!initial && duration > 0 && videoEnd >= duration - endTolerance && audioEnd >= duration - endTolerance) {
       // IFrame duration may be rounded upward relative to both encoded tracks.
       packet = { finish:true, init:false, seconds:0, end:true, bytes:new Uint8Array(0) };
       return;
     }
-    const video = readTrack(concat(tracks.video), 1, 'video');
     const audio = readTrack(concat(tracks.audio), 2, 'audio');
+    const videoBytes = concat(tracks.video);
+    const video = webmRelay && videoBytes.length >= 4 && view(videoBytes).getUint32(0) === 0x1a45dfa3 ?
+      readWebmVideo(videoBytes, audio) : readTrack(videoBytes, 1, 'video');
+    if (webmRelay) {
+      captureTiming = (video.webm ? 'webm' : 'mp4') + ' ' +
+        (video.parts[0]?.at ?? '-') + '/' + (video.parts[video.parts.length - 1]?.end ?? '-') + ' ' +
+        (audio.parts[0]?.at ?? '-') + '/' + (audio.parts[audio.parts.length - 1]?.end ?? '-');
+    }
     // The embed can append a low-resolution startup representation before the
     // quality request takes effect. Publish only the requested representation.
     const requestedHeight = window.qtubeLiveRelay ? 0 : window.qtubeRequestedVideoHeight;
@@ -395,8 +659,15 @@
         return;
       }
       qualityWait = '';
-      videoEnd = video.parts[0].at;
-      audioEnd = audio.parts[0].at;
+      // Retain a video keyframe before the first audio fragment as decoder preroll.
+      const firstVideo = webmRelay ? video.parts.find(part => part.randomAccess !== false && audio.parts.some(audioPart =>
+        audioPart.at <= part.at + 6 && audioPart.end > part.at - 0.04)) : video.parts[0];
+      if (!firstVideo) {
+        qualityWait = 'waiting for overlapping tracks';
+        return;
+      }
+      videoEnd = firstVideo.at;
+      audioEnd = (webmRelay ? audio.parts.find(part => part.end > videoEnd - 0.04) : audio.parts[0]).at;
       const mvhd = one(video.init, 'mvhd').slice();
       if (window.qtubeFileDownload && (videoEnd > 0.3 || audioEnd > 0.3)) return;
       setDuration(mvhd, 24, 32, 0);
@@ -413,17 +684,27 @@
 
     const nextVideo = video.parts.filter(part => part.at >= videoEnd - 0.035 && part.end > videoEnd + 0.02);
     const nextAudio = audio.parts.filter(part => part.at >= audioEnd - 0.045 && part.end > audioEnd + 0.02);
-    if (!nextVideo.length || nextVideo[0].at > videoEnd + 0.14) return;
+    if (!nextVideo.length || nextVideo[0].at > videoEnd + 0.14) {
+      if (webmRelay) qualityWait = 'waiting for contiguous video at ' + videoEnd;
+      return;
+    }
     const audioAvailable = Math.max(audioEnd, nextAudio[nextAudio.length - 1]?.end ?? 0);
     const videoGroup = [];
+    let videoPayload = 0;
     for (const part of nextVideo) {
       if (videoGroup.length && part.end - nextVideo[0].at > 8) break;
       if (part.end - nextVideo[0].at > 19 || part.end > audioAvailable + 0.2) break;
       if (videoGroup.length && part.at > videoGroup[videoGroup.length - 1].end + 0.14) break;
+      const partSize = part.moof.length + part.mdat.length;
+      if (webmRelay && videoGroup.length && videoPayload + partSize > webmPacketLimit) break;
       videoGroup.push(part);
+      videoPayload += partSize;
       if (part.end - nextVideo[0].at >= 4) break;
     }
-    if (!videoGroup.length) return;
+    if (!videoGroup.length) {
+      if (webmRelay) qualityWait = 'waiting for audio through ' + nextVideo[0].end;
+      return;
+    }
     const cut = videoGroup[videoGroup.length - 1].end;
     const audioGroup = [];
     let audioCursor = audioEnd;
@@ -432,14 +713,18 @@
       audioGroup.push(part);
       audioCursor = part.end;
     }
-    if (audioCursor + 0.2 < cut) return;
+    if (audioCursor + 0.2 < cut) {
+      if (webmRelay) qualityWait = 'waiting for contiguous audio at ' + audioCursor;
+      return;
+    }
+    qualityWait = '';
     const ordered = [...videoGroup, ...audioGroup].sort((a, b) => a.at - b.at);
     const bytes = [];
     for (const part of ordered) {
       view(one(children(part.moof), 'mfhd')).setUint32(12, moofSequence++);
       bytes.push(part.moof, part.mdat);
     }
-    const finished = Number.isFinite(duration) && duration > 0 && cut >= duration - 0.3;
+    const finished = Number.isFinite(duration) && duration > 0 && cut >= duration - (webmRelay ? endTolerance : 0.3);
     packet = {init:false, seconds:cut - videoEnd, end:finished, bytes:concat(bytes),
       cut, audioCursor, video, audio, videoGap:videoGroup[0].at - videoEnd,
       audioGap:audioGroup.length ? audioGroup[0].at - audioEnd : 0 };
@@ -465,7 +750,9 @@
       lastDemand = 0;
       lastDemandAt = 0;
     },
-    state() { return { videoEnd, audioEnd, lastDemand, sequence, done, audioStats, audioSegments, qualityWait, error: this.error || '' }; },
+    state() { return { videoEnd, audioEnd, lastDemand, sequence, done, audioStats, audioSegments, qualityWait, captureTiming,
+      packetBytes: packet?.bytes.length ?? 0, audioBytes: sizes.audio, videoBytes: sizes.video, droppedVideoBytes,
+      error: this.error || '' }; },
     next(duration) {
       try {
         makePacket(duration);

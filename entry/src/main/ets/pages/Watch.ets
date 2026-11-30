@@ -23,7 +23,8 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
-import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, hasSabrHdr, sabrQualities } from '../player/sabr/NativeSabrSource';
+import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
+import { HttpError } from '../player/sabr/upstream/network/HttpDownloader';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { LiveHlsSource } from '../player/LiveHlsSource';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
@@ -51,6 +52,8 @@ const COMMENT_PAGE_SIZE = 20;
 const COMMENT_LINE = $r('app.color.page_rule');
 const DETAIL_GLASS_BORDER = $r('app.color.glass_outline');
 const VIDEO_CONTROLS_TIMEOUT = 3500;
+const DETAILS_STARTUP_TIMEOUT_MS = 1800;
+const FRAGMENT_BRIDGE_FALLBACK_SIZE = 128 * 1024;
 const PREFERRED_STREAM_HEAD_START_MS = 4500;
 const FULLSCREEN_FIT = -1;
 const PINCH_THRESHOLD = 0.035;
@@ -124,6 +127,7 @@ export struct WatchPage {
   @Prop shortsCounts: ShortsCounts | undefined = undefined;
   @Prop @Watch('standbyChanged') standby: boolean = false;
   @Prop shortResume: number = 0;
+  @Prop navigationInset: number = 0;
   @Link @Watch('syncShortsWindow') minimized: boolean;
   @Link @Watch('syncShortsWindow') systemPip: boolean;
   @State @Watch('videoAspectChanged') videoAspect: number = 16 / 9;
@@ -148,12 +152,27 @@ export struct WatchPage {
   @StorageProp('qtubeInBackground') @Watch('backgroundChanged') inBackground: boolean = false;
   @StorageProp('videoLinkAccent') accent: string = '#16634F';
   @State playerError: string = '';
+  @State embeddingBlocked: boolean = false;
+  @State private firstPartySource: boolean = false;
+  @State private qualitySourceMounted: boolean = false;
+  private qualitySourceController: webview.WebviewController = new webview.WebviewController();
+  private alternateSourceAttached: boolean = false;
+  private usingAlternateSource: boolean = false;
   @State playerReady: boolean = false;
   @State nativeVideoHeight: number = 0;
   @State nativeHdrOutput: boolean = false;
   @State supportedQualities: SettingChoice[] = [];
   @State requestedQuality: string = '';
   private previousQuality?: string;
+  private initialQualityPending: boolean = false;
+  private startupBootstrap?: SabrBootstrap;
+  private preparingUpgrade?: NativeSabrSource;
+  private qualityCandidate?: MpvControlPlayer;
+  private finishQualityTransition?: () => void;
+  private qualityAttempt: number = 0;
+  private manualQualityAttempt: number = -1;
+  private officialCaptureSequence: number = 0;
+  private liveContinuityBase: number = 0;
   @State nativeVisible: boolean = false;
   @State @Watch('syncFullscreenChat') isLiveStream: boolean = false;
   @State liveDvrAvailable: boolean = false;
@@ -161,6 +180,7 @@ export struct WatchPage {
   @State liveAtEdge: boolean = true;
   private liveManifest: string = '';
   private livePlayerScript: string = '';
+  private liveScriptPrewarmed: boolean = false;
   private liveHlsSource?: LiveHlsSource;
   private liveDvrBase: number = 0;
   private liveHlsRelay?: FragmentPlaylist;
@@ -258,6 +278,8 @@ export struct WatchPage {
   private commentTimer: number = -1;
   private commentGeneration: number = 0;
   private detailGeneration: number = 0;
+  @State private detailsMounted: boolean = false;
+  private detailsMountTimer: number = -1;
   private detailsReady: boolean = false;
   private videoAspectKnown: boolean = false;
 
@@ -281,6 +303,8 @@ export struct WatchPage {
   private historyMetadata: string = '';
   private requestedStart: number = 0;
   private playerOpeningAt: number = 0;
+  private playbackOpenAt: number = 0;
+  private fragmentBridgeChunkSize: number = 512 * 1024;
   private requestedAutoplay: boolean = true;
   private preferAvc: boolean = AppStorage.get<string>('qtubeMseSource') !== 'audio';
   private videoCodec: string = '';
@@ -294,6 +318,9 @@ export struct WatchPage {
   private backgroundPlayback?: BackgroundPlayback;
   private nativeControl?: NativeControlPlayer | MpvControlPlayer;
   private nativeSurface: XComponentController = new XComponentController();
+  private alternateSurface: XComponentController = new XComponentController();
+  private alternateSurfaceId: string = '';
+  @State private alternateSurfaceActive: boolean = false;
   private nativeProgressAt: number = 0;
   private nativeStartAt: number = 0;
   private lastNativeProgress: number = 0;
@@ -343,6 +370,9 @@ export struct WatchPage {
   }
 
   private activatePlaybackContext(): void {
+    if (this.params?.id && !this.params.localPath && !this.detailsMounted) {
+      this.detailsMountTimer = setTimeout(() => this.mountDetails(), DETAILS_STARTUP_TIMEOUT_MS);
+    }
     this.navigation.owner = this.surfaceAssetId;
     this.navigation.back = () => this.handleBack();
     this.navigation.switchInPip = (video, position) => this.switchPipVideo(video, position);
@@ -384,6 +414,7 @@ export struct WatchPage {
   }
 
   private standbyChanged(): void {
+    this.hideShortControls();
     if (this.standby) {
       const native = this.nativeControl;
       const pip = this.nativePip;
@@ -432,7 +463,15 @@ export struct WatchPage {
     }
   }
 
+  private mountDetails(): void {
+    clearTimeout(this.detailsMountTimer);
+    if (!this.standby) {
+      this.detailsMounted = true;
+    }
+  }
+
   aboutToDisappear(): void {
+    clearTimeout(this.detailsMountTimer);
     this.stopLiveChat();
     this.videoDownload?.cancel();
     if (this.initialVideo.shorts && this.nativeVisible && this.nativeControl?.isActive()) {
@@ -960,6 +999,8 @@ export struct WatchPage {
   private async openInitialVideo(shortPosition: number = this.shortResume): Promise<void> {
     const id = this.params?.id || '';
     const generation = this.generation;
+    this.playbackOpenAt = Date.now();
+    this.initialQualityPending = true;
     let start = this.initialVideo.shorts ? shortPosition : 0;
     if (id && !this.initialVideo.shorts && AppStorage.get<boolean>('qtubeResumeEnabled') !== false) {
       start = await this.progressStore?.read(id).catch(() => 0) ?? 0;
@@ -1020,7 +1061,7 @@ export struct WatchPage {
   }
 
   private usesSabr(): boolean {
-    return this.usesNativePlayback() && !this.params?.localPath && !this.initialVideo.shorts && !this.params?.kids;
+    return this.usesNativePlayback() && !this.params?.localPath && !this.params?.kids;
   }
 
   private openLocalVideo(start: number, autoplay: boolean): void {
@@ -1068,7 +1109,31 @@ export struct WatchPage {
     this.timer = setTimeout(() => this.pollLocalVideo(generation), 350);
   }
 
+  private playbackSourceController(): webview.WebviewController {
+    return this.usingAlternateSource ? this.qualitySourceController : this.controller;
+  }
+
+  private firstPartyUrl(id: string, start: number, quality: string = '', captureKey: string = ''): string {
+    const height = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0');
+    const time = Math.max(0, Math.floor(start - (height > 1080 ? 0 : quality ? 6 : 3)));
+    const flags = height > 1080 ? '&qtube-webm' : '&qtube-avc';
+    const selection = quality ? '&qtube-quality=' + quality + '&qtube-height=' + height : '';
+    const capture = captureKey ? '&qtube-capture=' + captureKey : '';
+    return youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + id + '&autoplay=1' +
+      (time ? '&t=' + time.toString() : '') + (captureKey ? '&qtube_capture=' + captureKey : '')) +
+      '#qtube-source=' + id + '&qtube-sabr' + flags + selection + capture;
+  }
+
   private openLink(link: string, start: number = 0, autoplay: boolean = true, keepAudio: boolean = false): void {
+    this.embeddingBlocked = false;
+    this.usingAlternateSource = false;
+    if (this.alternateSourceAttached) {
+      try {
+        this.qualitySourceController.loadUrl('about:blank');
+      } catch (_) {
+        // The spare view may be detaching.
+      }
+    }
     if (this.params?.localPath) {
       this.openLocalVideo(start, autoplay);
       return;
@@ -1088,6 +1153,7 @@ export struct WatchPage {
     this.playbackStarted = false;
     this.liveManifest = '';
     this.livePlayerScript = '';
+    this.liveScriptPrewarmed = false;
     this.triedLiveManifest = false;
     if (this.isLiveStream) {
       start = 0;
@@ -1134,12 +1200,16 @@ export struct WatchPage {
       this.controller.setAudioMuted(this.usesNativePlayback());
       if (fragmentMode === 'fixture') {
         this.controller.loadUrl(FRAGMENT_FIXTURE);
+      } else if (this.firstPartySource) {
+        this.controller.loadUrl(this.firstPartyUrl(id, start, this.requestedQuality === 'auto' ? '' : this.requestedQuality));
       } else {
         const preroll = this.requestedQuality && this.requestedQuality !== 'auto' ? 22 : 3;
         const sourceStart = this.usesNativePlayback() ? Math.max(0, start - preroll) : start;
         this.controller.loadData(playerPage(id, this.origin, appOrigin, this.officialControls, sourceStart, autoplay,
           this.captionsRequested, this.preferAvc, this.usesNativePlayback(), youtubeLocaleParams(),
-          this.requestedQuality, start, false, TELEVISION && this.usesNativePlayback(), this.usesSabr()), 'text/html', 'UTF-8',
+          this.requestedQuality, start, false, TELEVISION && this.usesNativePlayback(), this.usesSabr(),
+          this.initialQualityPending && !this.requestedQuality && this.usesNativePlayback() ?
+            this.startupQuality() : ''), 'text/html', 'UTF-8',
           appOrigin + '/watch-player', appOrigin + '/watch-player');
       }
       this.pollPlayer(this.generation, 0, start, autoplay);
@@ -1232,7 +1302,7 @@ export struct WatchPage {
       return;
     }
     if (this.usesNativePlayback()) {
-      if (!this.relay.hasStartupNear(this.requestedStart, this.standby ? 4 : 3, this.duration)) {
+      if (!this.relay.hasStartupNear(this.requestedStart, this.standby ? 4 : 2, this.duration)) {
         return;
       }
       this.relayTimelineBase = this.relay.beginNear(this.requestedStart, true, this.previousQuality !== undefined ? 8 : 3);
@@ -1264,25 +1334,32 @@ export struct WatchPage {
     }
   }
 
-  private startSurfacePlayback(generation: number, manifest: string = '', sabr: boolean = false, useTvHardware: boolean = false): boolean {
+  private startSurfacePlayback(generation: number, manifest: string = '', sabr: boolean = false,
+    useTvHardware: boolean = false, prepared?: MpvControlPlayer): boolean {
     const source = manifest || this.params?.localPath || this.relayUrl;
-    if (!this.nativeSurfaceId || !source) {
+    const surface = this.alternateSurfaceActive ? this.alternateSurfaceId : this.nativeSurfaceId;
+    if (!surface || !source) {
       return false;
     }
     const standaloneManifest = !!manifest && !sabr;
-    const native = new MpvControlPlayer(source, this.nativeSurfaceId, this.requestedAutoplay && !this.standby,
+    const native = prepared ?? new MpvControlPlayer(source, surface, this.requestedAutoplay && !this.standby,
       standaloneManifest ? 0 : this.relayTimelineBase, standaloneManifest || this.isLiveStream ? 0 : this.requestedStart,
-      this.nativeSurfaceWidth, this.nativeSurfaceHeight, this.backgroundPlayback, useTvHardware);
+      this.nativeSurfaceWidth, this.nativeSurfaceHeight, this.backgroundPlayback, useTvHardware, false,
+      sabr ? this.sabrSource?.outputFrameRateLimit() ?? 0 : 0);
     hilog.info(0x0, 'QtubeRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000));
     this.nativeControl = native;
     this.applyVideoFraming();
     this.nativeStartAt = Date.now();
+    const sourceKind = this.params?.localPath ? 'local' : standaloneManifest ? 'live' :
+      this.initialVideo.shorts ? 'short' : sabr ? 'dash' : 'video';
     this.nativeProgressAt = this.nativeStartAt;
     this.lastNativeProgress = this.relayTimelineBase;
     native.setStartHandler(() => {
       if (generation === this.generation && this.nativeControl === native) {
-        if (!this.isLiveStream && this.previousQuality !== undefined && Math.abs(native.currentTime() - this.requestedStart) > 1.25) {
+        if (!this.isLiveStream && this.previousQuality !== undefined &&
+          (Math.abs(native.currentTime() - this.requestedStart) > 1.25 ||
+          (sabr && this.sabrSource && !this.sabrSource.matchesDecodedFrame(native.videoHeight(), native.videoAspect())))) {
           this.restorePreviousQuality();
           return;
         }
@@ -1292,6 +1369,14 @@ export struct WatchPage {
           hilog.info(0, 'QtubeShorts', 'Next media buffered');
         } else {
           this.onPlaybackReady(this.params?.id ?? this.initialVideo.id);
+          this.mountDetails();
+        }
+        if (this.playbackOpenAt > 0) {
+          const now = Date.now();
+          hilog.info(0, 'QtubeStartup',
+            '%{public}s output ready total=%{public}d ms source=%{public}d ms engine=%{public}d ms',
+            sourceKind, now - this.playbackOpenAt, this.nativeStartAt - this.playbackOpenAt, now - this.nativeStartAt);
+          this.playbackOpenAt = 0;
         }
         this.previousQuality = undefined;
         if (TELEVISION && this.videoControlsVisible) {
@@ -1338,11 +1423,28 @@ export struct WatchPage {
   }
 
   private failNativePlayback(embedError: number = 0): void {
-    if (this.restorePreviousQuality()) {
+    this.embeddingBlocked = embedError === 101 || embedError === 150;
+    if (this.embeddingBlocked && this.params?.id && !this.firstPartySource && !this.params.kids &&
+      AppStorage.get<string>('qtubeMseSource') === 'rolling') {
+      this.firstPartySource = true;
+      this.supportedQualities = [];
+      this.embeddedPlaybackFallback = false;
+      if (!this.standby && !this.detailsMounted) {
+        clearTimeout(this.detailsMountTimer);
+        this.detailsMountTimer = setTimeout(() => this.mountDetails(), DETAILS_STARTUP_TIMEOUT_MS);
+      }
+      hilog.info(0, TAG, 'Trying top-level watch source in the native player');
+      this.openLink(this.params.id, this.requestedStart, this.requestedAutoplay);
       return;
     }
-    if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.embeddedPlaybackFallback &&
-      embedError !== 100 && embedError !== 101 && embedError !== 150 && embedError !== 153) {
+    if (this.firstPartySource) {
+      this.embeddingBlocked = true;
+    }
+    if (!this.embeddingBlocked && this.restorePreviousQuality()) {
+      return;
+    }
+    if (!this.embeddingBlocked && this.params?.id && !this.params.localPath && !this.initialVideo.shorts &&
+      !this.embeddedPlaybackFallback && embedError !== 100 && embedError !== 153) {
       const position = this.nativeVisible ? this.nativeControl?.currentTime() ?? this.requestedStart : this.requestedStart;
       this.embeddedPlaybackFallback = true;
       this.preferAvc = false;
@@ -1354,7 +1456,8 @@ export struct WatchPage {
     this.stopPlayerPolling();
     this.closeRelay();
     this.backgroundPlayback?.update(false, this.title);
-    this.playerError = tr('原生播放器暂时无法播放此视频，可在 YouTube 打开。', this.uiLocale);
+    this.playerError = tr(this.embeddingBlocked ? '发布者已关闭站外播放。' :
+      '原生播放器暂时无法播放此视频，可在 YouTube 打开。', this.uiLocale);
     this.showVideoControls();
   }
 
@@ -1399,6 +1502,9 @@ export struct WatchPage {
     }
     const finished = this.relay?.isFinished() === true;
     if (now - this.nativeProgressAt < (finished ? 4500 : 12000)) {
+      return false;
+    }
+    if (this.manualQualityAttempt === this.qualityAttempt && !finished && !this.inBackground) {
       return false;
     }
     if (finished && time + 0.85 >= this.duration) {
@@ -1469,6 +1575,10 @@ export struct WatchPage {
     this.nativeVisible = false;
     this.sabrSource?.close();
     this.sabrSource = undefined;
+    this.cancelQualityStage();
+    this.alternateSurfaceActive = false;
+    this.liveContinuityBase = 0;
+    this.startupBootstrap = undefined;
     this.sabrSampleStart = -1;
     if (!keepPip) {
       const pip = this.nativePip;
@@ -1497,20 +1607,34 @@ export struct WatchPage {
     liveRelay?.close();
   }
 
-  private async readFragmentBytes(object: string, size: number, generation: number): Promise<Uint8Array> {
+  private async readFragmentBytes(object: string, size: number, generation: number,
+    controller: webview.WebviewController = this.playbackSourceController()): Promise<Uint8Array> {
     const bytes = new Uint8Array(size);
-    const chunkLimit = 128 * 1024;
-    for (let offset = 0; offset < size && generation === this.generation; offset += chunkLimit) {
-      const length = Math.min(chunkLimit, size - offset);
-      const result = await this.controller.runJavaScriptExt(object + '.read(' + offset + ',' + length + ')');
-      if (generation !== this.generation) {
-        return bytes;
+    let offset = 0;
+    while (offset < size && generation === this.generation) {
+      const length = Math.min(this.fragmentBridgeChunkSize, size - offset);
+      try {
+        const result = await controller.runJavaScriptExt(object + '.read(' + offset + ',' + length + ')');
+        if (generation !== this.generation) {
+          return bytes;
+        }
+        const part = new Uint8Array(result.getArrayBuffer());
+        if (part.length !== length) {
+          throw new Error('Incomplete fragment transfer');
+        }
+        bytes.set(part, offset);
+        offset += length;
+      } catch (error) {
+        if (generation !== this.generation) {
+          return bytes;
+        }
+        if (length <= FRAGMENT_BRIDGE_FALLBACK_SIZE) {
+          throw new Error(String(error));
+        }
+        // Some ArkWeb versions limit the size of a single JavaScript result.
+        this.fragmentBridgeChunkSize = FRAGMENT_BRIDGE_FALLBACK_SIZE;
+        hilog.info(0, 'QtubeStartup', 'Using smaller ArkWeb media transfers');
       }
-      const part = new Uint8Array(result.getArrayBuffer());
-      if (part.length !== length) {
-        throw new Error('Incomplete fragment transfer');
-      }
-      bytes.set(part, offset);
     }
     return bytes;
   }
@@ -1520,11 +1644,12 @@ export struct WatchPage {
       return;
     }
     this.readingFragments = true;
+    const sourceController = this.playbackSourceController();
     const startSurface = !this.isLiveStream && this.usesNativePlayback() && !this.usingFragments && !!this.nativeSurfaceId;
-    const startupRunway = this.standby ? 4 : 3;
+    const startupRunway = this.standby ? 4 : 2;
     try {
       for (let n = 0; n < 6 && generation === this.generation; n++) {
-        const reply = await this.controller.runJavaScript(
+        const reply = await sourceController.runJavaScript(
           'JSON.stringify(window.qtubeRollingProbe?.next(' + duration + ') ?? [])');
         if (generation !== this.generation) {
           return;
@@ -1534,7 +1659,7 @@ export struct WatchPage {
         const size = Number(packet[0]);
         if (size === 0 && packet[3] === true && this.relay) {
           this.relay.finish();
-          await this.controller.runJavaScript('window.qtubeRollingProbe?.commit()');
+          await sourceController.runJavaScript('window.qtubeRollingProbe?.commit()');
           break;
         }
         const maximumPacketSize = TELEVISION ? 32 * 1024 * 1024 : 12 * 1024 * 1024;
@@ -1579,7 +1704,7 @@ export struct WatchPage {
             hilog.info(0x0, 'QtubeRelay', 'Published audio-only fragment');
           }
         }
-        await this.controller.runJavaScript('window.qtubeRollingProbe?.commit()');
+        await sourceController.runJavaScript('window.qtubeRollingProbe?.commit()');
         if (startSurface && this.relay?.hasStartupNear(this.requestedStart, startupRunway, duration)) {
           // Start playback as soon as there is enough data. The next poll drains the remaining fragments.
           break;
@@ -1595,7 +1720,7 @@ export struct WatchPage {
           }
           this.useBufferedStartup();
         }
-        await this.controller.runJavaScript('window.qtubeIdleSource?.()');
+        await sourceController.runJavaScript('window.qtubeIdleSource?.()');
         if (this.standby) {
           hilog.info(0, 'QtubeShorts', 'Next source has startup fragments');
         }
@@ -1607,7 +1732,7 @@ export struct WatchPage {
         (mode === 'rolling' ? native?.shouldPlay() : native?.isPlaying()) &&
         (mode === 'rolling' ? this.nativeVisible :
           AppStorage.get<boolean>('qtubeDeferredRelay') !== true || this.inBackground)) {
-        await this.controller.runJavaScript('window.qtubeRollingProbe?.requestMore(' + (native?.currentTime() ?? 0) +
+        await sourceController.runJavaScript('window.qtubeRollingProbe?.requestMore(' + (native?.currentTime() ?? 0) +
           ',' + duration + ')');
       }
     } catch (error) {
@@ -1688,8 +1813,9 @@ export struct WatchPage {
   private async openLiveHls(generation: number): Promise<void> {
     this.triedLiveManifest = true;
     const desired = STREAM_QUALITIES.find(option => option.value === this.activeQualityPreference());
-    const maxHeight = this.activeQualityPreference() === 'auto' ? Number.MAX_SAFE_INTEGER :
+    const targetHeight = this.activeQualityPreference() === 'auto' ? Number.MAX_SAFE_INTEGER :
       Number.parseInt(desired?.label || '1080');
+    const maxHeight = this.initialQualityPending ? Math.min(720, targetHeight) : targetHeight;
     const source = new LiveHlsSource(this.liveManifest, maxHeight, this.livePlayerScript);
     this.liveHlsSource = source;
     await this.openLiveRelay(generation, source);
@@ -1727,6 +1853,8 @@ export struct WatchPage {
     this.isWaitingToPlay = this.requestedAutoplay;
     this.liveHlsRelay.close();
     native?.release();
+    this.cancelQualityStage();
+    this.liveContinuityBase = 0;
     this.liveDvrBase = live.seek(value);
     this.liveAtEdge = live.entryFile() === 'live.m3u8';
     this.playbackTime = this.liveDvrBase;
@@ -1742,7 +1870,12 @@ export struct WatchPage {
       if (generation !== this.generation) {
         return;
       }
-      const sample = decodePlayer(await this.controller.runJavaScript(READ_PLAYER));
+      const sourceId = JSON.stringify(this.params?.id || '');
+      const read = this.firstPartySource ?
+        '(location.origin === "https://www.youtube.com" && location.pathname === "/watch" && ' +
+        'window.videoLinkPlayer?.sourceId === ' + sourceId + ') ? ' +
+        READ_PLAYER + ' : "null"' : READ_PLAYER;
+      const sample = decodePlayer(await this.playbackSourceController().runJavaScript(read));
       if (generation !== this.generation) {
         return;
       }
@@ -1751,6 +1884,10 @@ export struct WatchPage {
       }
       if (sample?.livePlayerScript) {
         this.livePlayerScript = sample.livePlayerScript;
+      }
+      if (!this.isLiveStream && this.nativeVisible && !this.standby && !this.liveScriptPrewarmed && this.livePlayerScript) {
+        this.liveScriptPrewarmed = true;
+        LiveHlsSource.prewarm(this.livePlayerScript).catch(() => {});
       }
       if (sample?.liveManifest?.startsWith('https://manifest.googlevideo.com/api/manifest/hls_')) {
         this.liveManifest = sample.liveManifest;
@@ -1761,38 +1898,32 @@ export struct WatchPage {
       }
       const preference = this.activeQualityPreference();
       const canUseSabr = this.usesSabr() && !this.isLiveStream;
-      const highResolution = canUseSabr ?
+      const highResolution = canUseSabr && !this.initialQualityPending ?
         SABR_QUALITY_HEIGHT[preference] || 0 : 0;
       let waitForSabr = highResolution > 0;
-      const canPreferHdr = canUseSabr &&
+      const canPreferHdr = canUseSabr && !this.initialQualityPending &&
         !this.sabrHdrFallback && (preference === DEFAULT_QUALITY || preference === 'auto');
       if (canUseSabr && sample?.sabrBootstrap) {
-        const value = await this.controller.runJavaScript('JSON.stringify(window.qtubeTakeSabrBootstrap?.() || "")');
+        const bootstrap = await this.readSabrBootstrap(this.playbackSourceController(), this.params?.id || '');
         if (generation !== this.generation) {
           return;
         }
-        let payload = JSON.parse(value) as string;
-        if (payload.startsWith('"')) {
-          payload = JSON.parse(payload) as string;
-        }
-        if (payload) {
-          const bootstrap = JSON.parse(payload) as SabrBootstrap;
-          if (bootstrap.videoId === this.params?.id) {
-            this.sabrOptions = sabrQualities(bootstrap);
-            hilog.info(0x0, 'QtubeTvFormats', 'Native quality options %{public}s requested %{public}d',
-              this.sabrOptions.join(','), highResolution);
-            if (!this.sabrSource && !this.nativeControl?.isActive()) {
-              if (highResolution && this.sabrOptions.includes(preference)) {
-                this.openSabrPlayback(generation, bootstrap, highResolution);
-              } else if (highResolution) {
-                // A configured UHD preference must not reject an ordinary HD or SD capture.
-                waitForSabr = false;
-                this.requestedQuality = 'auto';
-                this.previousQuality = undefined;
-                await this.controller.runJavaScript('window.qtubeRequestedVideoHeight = 0');
-              } else if (canPreferHdr && hasSabrHdr(bootstrap, 1080)) {
-                this.openSabrPlayback(generation, bootstrap, 1080, true);
-              }
+        if (bootstrap) {
+          this.sabrOptions = sabrQualities(bootstrap);
+          this.startupBootstrap = bootstrap;
+          hilog.info(0x0, 'QtubeTvFormats', 'Native quality options %{public}s requested %{public}d',
+            this.sabrOptions.join(','), highResolution);
+          if (!this.sabrSource && !this.nativeControl?.isActive()) {
+            if (highResolution && this.sabrOptions.includes(preference)) {
+              this.openSabrPlayback(generation, bootstrap, highResolution);
+            } else if (highResolution) {
+              // A configured UHD preference must not reject an ordinary HD or SD capture.
+              waitForSabr = false;
+              this.requestedQuality = 'auto';
+              this.previousQuality = undefined;
+              await this.playbackSourceController().runJavaScript('window.qtubeRequestedVideoHeight = 0');
+            } else if (canPreferHdr && hasSabrHdr(bootstrap, 1080)) {
+              this.openSabrPlayback(generation, bootstrap, 1080, true);
             }
           }
         }
@@ -1804,8 +1935,8 @@ export struct WatchPage {
       const elapsed = Date.now() - this.playerOpeningAt;
       const waitingForPreferredStream = this.sabrSource &&
         (this.previousQuality !== undefined || this.nativeControl?.isActive() || elapsed < PREFERRED_STREAM_HEAD_START_MS);
-      if (waitingForPreferredStream || (waitForSabr && !sample?.ready && elapsed < 1600)) {
-        if (this.nativeVisible && this.nativeControl?.isActive()) {
+      if (waitingForPreferredStream && this.nativeControl?.isActive()) {
+        if (this.nativeVisible) {
           this.sabrSource?.updatePosition(this.nativeControl.currentTime());
         }
       } else if (!this.embeddedPlaybackFallback && (mode === 'rolling' || mode === 'audio')) {
@@ -1823,8 +1954,9 @@ export struct WatchPage {
         return;
       }
       if (sample?.qualities?.length || this.sabrOptions.length) {
-        const levels = (sample?.qualities ?? []).concat(this.sabrOptions);
-        const options = STREAM_QUALITIES.filter(option => levels.includes(option.value));
+        const levels = sample?.qualities ?? [];
+        const options = STREAM_QUALITIES.filter(option => this.sabrOptions.includes(option.value) ||
+          (levels.includes(option.value) && (!this.firstPartySource || !SABR_QUALITY_HEIGHT[option.value])));
         if (options.map(option => option.value).join(',') !== this.supportedQualities.map(option => option.value).join(',')) {
           this.supportedQualities = options;
         }
@@ -1854,6 +1986,9 @@ export struct WatchPage {
             }
             this.nativeVideoHeight = native.videoHeight();
             this.nativeHdrOutput = native.isHdrOutput();
+            if (this.tryInitialQualityUpgrade(native)) {
+              return;
+            }
             const aspect = native.videoAspect();
             if (aspect > 0 && Number.isFinite(aspect)) {
               this.videoAspectKnown = true;
@@ -1897,12 +2032,16 @@ export struct WatchPage {
           }
           return;
         }
-        const interval = this.playerReady ? 500 : 120;
+        const interval = this.nativeVisible ? 500 : 100;
         this.timer = setTimeout(() => this.pollPlayer(generation, attempt + 1, start, autoplay), interval);
         return;
       }
       if (sample?.error === 153) {
         this.fallbackPlayer(start, autoplay);
+        return;
+      }
+      if (sample?.error === 101 || sample?.error === 150) {
+        this.failNativePlayback(sample.error);
         return;
       }
       if (sample && sample.error && this.usingFragments && this.relay) {
@@ -1986,6 +2125,497 @@ export struct WatchPage {
     }
   }
 
+  private startupQuality(): string {
+    const desired = this.activeQualityPreference();
+    const index = STREAM_QUALITIES.findIndex(option => option.value === desired);
+    const defaultIndex = STREAM_QUALITIES.findIndex(option => option.value === DEFAULT_QUALITY);
+    return index > defaultIndex ? desired : DEFAULT_QUALITY;
+  }
+
+  private tryInitialQualityUpgrade(native: MpvControlPlayer): boolean {
+    if (!this.initialQualityPending || !this.nativeVisible || !native.isPlaying() || this.standby ||
+      this.systemPip || this.inBackground || this.nativeVideoHeight <= 0) {
+      return false;
+    }
+    const currentHeight = Math.round(this.nativeVideoHeight * Math.min(1, native.videoAspect() || 1));
+    const position = native.currentTime();
+    if (this.isLiveStream) {
+      const current = this.liveHlsSource;
+      const desired = this.activeQualityPreference();
+      const target = desired === 'auto' ? Number.MAX_SAFE_INTEGER :
+        Number.parseInt(STREAM_QUALITIES.find(option => option.value === desired)?.label || '1080');
+      if (current && this.liveAtEdge && target > this.nativeVideoHeight && position >= 1.5) {
+        this.initialQualityPending = false;
+        this.prepareLiveUpgrade(this.generation, native, target);
+      }
+      return false;
+    }
+    // Let the first stream establish a stable clock before attempting an upgrade.
+    if (position - this.requestedStart < 1.5 || this.duration - position <= 8) {
+      return false;
+    }
+    const preference = this.activeQualityPreference();
+    const option = preference === 'auto' ? this.supportedQualities[0] :
+      this.supportedQualities.find(quality => quality.value === preference) ??
+      this.supportedQualities.find(quality => Number.parseInt(quality.label) <=
+        Number.parseInt(STREAM_QUALITIES.find(target => target.value === preference)?.label || '1080'));
+    if (!option || option.value === 'auto') {
+      return false;
+    }
+    const height = Number.parseInt(option.label);
+    const bootstrap = this.startupBootstrap;
+    const hdr = bootstrap !== undefined && (preference === DEFAULT_QUALITY || preference === 'auto') &&
+      !this.nativeHdrOutput && hasSabrHdr(bootstrap, height);
+    if (this.firstPartySource && !bootstrap?.playbackNonce && position - this.requestedStart < 6) {
+      return false;
+    }
+    this.initialQualityPending = false;
+    if (this.firstPartySource && height > currentHeight && !SABR_QUALITY_HEIGHT[option.value]) {
+      this.prepareFirstPartyQuality(this.generation, native, option.value, height, false);
+    } else if (bootstrap && ((!this.firstPartySource && hdr) || (height > currentHeight && hasSabrQuality(bootstrap, height)))) {
+      this.prepareSabrUpgrade(this.generation, native, bootstrap, option.value, height, hdr);
+      return false;
+    }
+    return false;
+  }
+
+  private cancelQualityStage(): void {
+    this.qualityAttempt++;
+    this.finishQualityTransition?.();
+    this.qualityCandidate?.release();
+    this.qualityCandidate = undefined;
+    this.preparingUpgrade?.close();
+    this.preparingUpgrade = undefined;
+  }
+
+  private qualityStageValid(generation: number, attempt: number, current: MpvControlPlayer): boolean {
+    return generation === this.generation && attempt === this.qualityAttempt && this.nativeControl === current &&
+      current.isActive() && !this.inBackground && !this.systemPip && !this.openingNativePip && !this.standby;
+  }
+
+  private async stageQuality(generation: number, attempt: number, current: MpvControlPlayer, source: string,
+    base: number, hardware: boolean): Promise<MpvControlPlayer | undefined> {
+    const surface = this.alternateSurfaceActive ? this.nativeSurfaceId : this.alternateSurfaceId;
+    if (!surface || !this.qualityStageValid(generation, attempt, current)) {
+      return undefined;
+    }
+    const startedAt = Date.now();
+    const playing = current.shouldPlay();
+    const start = Math.max(base, current.currentTime() + (current.isPlaying() ? 1.4 : 0));
+    const candidate = new MpvControlPlayer(source, surface, playing, base, start,
+      this.nativeSurfaceWidth, this.nativeSurfaceHeight, undefined, hardware, true);
+    this.qualityCandidate = candidate;
+    candidate.setCover(this.fullscreen ? this.fullscreenZoom >= 0 : this.shortsFitsWindow());
+    candidate.setZoom(this.fullscreen ? Math.max(0, this.fullscreenZoom) : 0);
+    return new Promise<MpvControlPlayer | undefined>(resolve => {
+      const timer = setInterval(() => {
+        if (!this.qualityStageValid(generation, attempt, current) || !candidate.isActive() ||
+          current.shouldPlay() !== playing || Date.now() - startedAt > 12000) {
+          clearInterval(timer);
+          candidate.release();
+          if (this.qualityCandidate === candidate) {
+            this.qualityCandidate = undefined;
+          }
+          resolve(undefined);
+          return;
+        }
+        const now = Date.now();
+        const delta = candidate.estimatedTime(now) - current.estimatedTime(now);
+        if (candidate.isReady() && (!playing || candidate.isPlaying())) {
+          if (Math.abs(delta) <= 0.12) {
+            clearInterval(timer);
+            candidate.setSpeed(1);
+            hilog.info(0, 'QtubeStartup', 'New rendition decoded before handoff, position delta=%{public}d ms',
+              Math.round(delta * 1000));
+            resolve(candidate);
+          } else if (playing) {
+            candidate.setSpeed(delta < -0.5 ? 1.55 : delta < 0 ? 1.2 : 0.75);
+          }
+        }
+      }, 75);
+    });
+  }
+
+  private promoteQuality(current: MpvControlPlayer, candidate: MpvControlPlayer, closeOldSource: () => void): boolean {
+    if (!candidate.setVolume(0)) {
+      return false;
+    }
+    this.qualityCandidate = undefined;
+    this.alternateSurfaceActive = !this.alternateSurfaceActive;
+    candidate.setBackgroundPlayback(this.backgroundPlayback);
+    current.setBackgroundPlayback(undefined);
+    let step = 0;
+    const timer = setInterval(() => {
+      step++;
+      // Both renderers can have queued samples. Keep the old output while the new one ramps up.
+      if (step <= 4) {
+        candidate.setVolume(step * 25);
+        current.setVolume(100 - step * 25);
+      } else if (step >= 9) {
+        this.finishQualityTransition?.();
+      }
+    }, 75);
+    this.finishQualityTransition = () => {
+      clearInterval(timer);
+      this.finishQualityTransition = undefined;
+      candidate.setVolume(100);
+      current.release();
+      closeOldSource();
+    };
+    return true;
+  }
+
+  private async prepareLiveUpgrade(generation: number, current: MpvControlPlayer, height: number,
+    quality: string = '', interactive: boolean = false): Promise<void> {
+    const attempt = this.qualityAttempt;
+    const live = new LiveHlsSource(this.liveManifest, height, this.livePlayerScript);
+    const relay = new FragmentPlaylist(undefined, live);
+    let candidate: MpvControlPlayer | undefined;
+    try {
+      const entry = await relay.open();
+      const ready = await live.warm(entry);
+      const oldAnchor = this.liveHlsSource?.anchor();
+      const newAnchor = live.anchor();
+      if (ready && oldAnchor !== undefined && newAnchor !== undefined && this.liveAtEdge &&
+        live.height() > 0 && live.height() !== this.nativeVideoHeight &&
+        (!interactive || quality === 'auto' || live.height() === height)) {
+        const base = this.liveContinuityBase + newAnchor - oldAnchor;
+        candidate = await this.stageQuality(generation, attempt, current, entry, base, false);
+        const previousRelay = this.liveHlsRelay;
+        if (candidate && this.qualityStageValid(generation, attempt, current) &&
+          this.promoteQuality(current, candidate, () => { previousRelay?.close(); })) {
+          this.requestedAutoplay = candidate.shouldPlay();
+          this.requestedQuality = quality;
+          this.liveContinuityBase = base;
+          this.liveHlsSource = live;
+          this.liveHlsRelay = relay;
+          this.usingFragments = this.startSurfacePlayback(generation, entry, false, false, candidate);
+          hilog.info(0, 'QtubeStartup', 'Switched to live %{public}d p', live.height());
+          return;
+        }
+      }
+    } catch (_) {
+      // The active live rendition keeps playing.
+    }
+    candidate?.release();
+    if (this.qualityCandidate === candidate) {
+      this.qualityCandidate = undefined;
+    }
+    relay.close();
+    if (interactive && this.qualityStageValid(generation, attempt, current)) {
+      this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+    }
+  }
+
+  private async readSabrBootstrap(source: webview.WebviewController, videoId: string, firstParty: boolean = false): Promise<SabrBootstrap | undefined> {
+    const read = 'JSON.stringify(window.qtubeTakeSabrBootstrap?.() || "")';
+    const script = firstParty ? '(() => { if (window.videoLinkPlayer?.sourceId !== ' + JSON.stringify(videoId) +
+      ') return ""; window.videoLinkPlayer.state(); return ' + read + '; })()' : read;
+    const value = await source.runJavaScript(script);
+    let payload = JSON.parse(value) as string;
+    if (typeof payload !== 'string') {
+      return undefined;
+    }
+    if (payload.startsWith('"')) {
+      payload = JSON.parse(payload) as string;
+    }
+    if (payload) {
+      const bootstrap = JSON.parse(payload) as SabrBootstrap;
+      return bootstrap.videoId === videoId ? bootstrap : undefined;
+    }
+    return undefined;
+  }
+
+  private async refreshQualityBootstrap(generation: number, attempt: number, current: MpvControlPlayer,
+    denied: SabrBootstrap, height: number): Promise<SabrBootstrap | undefined> {
+    this.qualitySourceMounted = true;
+    const source = this.usingAlternateSource ? this.controller : this.qualitySourceController;
+    const deadline = Date.now() + 7500;
+    let opened = false;
+    while (Date.now() < deadline && this.qualityStageValid(generation, attempt, current)) {
+      if (this.alternateSourceAttached) {
+        try {
+          if (!opened) {
+            source.setAudioMuted(true);
+            source.loadUrl(this.firstPartyUrl(denied.videoId, current.currentTime()));
+            opened = true;
+          } else {
+            const refreshed = await this.readSabrBootstrap(source, denied.videoId, true);
+            if (refreshed?.playbackNonce && (refreshed.url !== denied.url || refreshed.playbackNonce !== denied.playbackNonce) &&
+              hasSabrQuality(refreshed, height) && this.qualityStageValid(generation, attempt, current)) {
+              return refreshed;
+            }
+          }
+        } catch (_) {
+          // ArkWeb can reject script evaluation while navigation is committing.
+        }
+      }
+      await new Promise<void>(resolve => { setTimeout(resolve, 200); });
+    }
+    return undefined;
+  }
+
+  private async prepareFirstPartyQuality(generation: number, current: MpvControlPlayer,
+    quality: string, height: number, interactive: boolean = true): Promise<void> {
+    const attempt = this.qualityAttempt;
+    const id = this.params?.id;
+    if (!id) {
+      return;
+    }
+    this.qualitySourceMounted = true;
+    const attachmentDeadline = Date.now() + 2000;
+    while (!this.alternateSourceAttached && Date.now() < attachmentDeadline &&
+      this.qualityStageValid(generation, attempt, current)) {
+      await new Promise<void>(resolve => { setTimeout(resolve, 100); });
+    }
+    if (!this.qualityStageValid(generation, attempt, current)) {
+      return;
+    }
+    if (!this.alternateSourceAttached) {
+      if (interactive) {
+        this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+      }
+      return;
+    }
+    const nextIsAlternate = !this.usingAlternateSource;
+    const source = nextIsAlternate ? this.qualitySourceController : this.controller;
+    const oldSource = this.playbackSourceController();
+    const relay = new FragmentPlaylist(this.getUIContext().getHostContext()?.cacheDir);
+    let candidate: MpvControlPlayer | undefined;
+    let staging: Promise<MpvControlPlayer | undefined> | undefined;
+    let stageFinished = false;
+    let abandoned = false;
+    let base = 0;
+    let committed = false;
+    let stage = 'open';
+    let failure = '';
+    const deadline = Date.now() + (height > 1080 ? 20000 : 14000);
+    try {
+      const entry = await relay.open();
+      source.setAudioMuted(true);
+      const position = current.currentTime();
+      const sourceHasRunway = !this.relay || this.relay.hasStartupNear(position, 8, this.duration);
+      const backlog = height > 1080 && current.isPlaying() && sourceHasRunway && this.duration - position > 16;
+      const preload = height > 1080 ? Math.max(0, position + (backlog ? 6 : -3)) : position;
+      const captureKey = (++this.officialCaptureSequence).toString();
+      source.loadUrl(this.firstPartyUrl(id, preload, quality, captureKey));
+      stage = 'capture';
+      while (!stageFinished && (staging !== undefined || Date.now() < deadline) &&
+        this.qualityStageValid(generation, attempt, current)) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 180); });
+        let packet: number[];
+        try {
+          const result = await source.runJavaScript('JSON.stringify((() => { if (window.videoLinkPlayer?.sourceId !== ' +
+            JSON.stringify(id) + ' || window.videoLinkPlayer.qualitySourceKey !== ' +
+            JSON.stringify(captureKey) + ') return []; window.videoLinkPlayer.state(); return window.qtubeRollingProbe?.next(' +
+            this.duration + ') ?? []; })())');
+          packet = JSON.parse(result.startsWith('"') ? JSON.parse(result) as string : result) as number[];
+        } catch (_) {
+          continue;
+        }
+        const size = Array.isArray(packet) ? Number(packet[0]) : 0;
+        if (!size || size > 32 * 1024 * 1024 || !this.qualityStageValid(generation, attempt, current)) {
+          continue;
+        }
+        const bytes = await this.readFragmentBytes('window.qtubeRollingProbe', size, generation, source);
+        if (!this.qualityStageValid(generation, attempt, current)) {
+          break;
+        }
+        if (Boolean(packet[2])) {
+          relay.setInit(bytes, Number(packet[5]) || 0);
+        } else {
+          await relay.append(bytes, Number(packet[1]), Boolean(packet[3]));
+        }
+        await source.runJavaScript('window.qtubeRollingProbe?.commit()');
+        if (!staging && relay.hasStartupNear(current.currentTime(), 3, this.duration)) {
+          base = relay.beginNear(current.currentTime(), true, height > 1080 ? 10 : 3);
+          stage = 'align';
+          // Keep feeding the candidate while libmpv starts and aligns its clock.
+          staging = this.stageQuality(generation, attempt, current, entry, base, false).then(player => {
+            stageFinished = true;
+            if (abandoned) {
+              player?.release();
+              if (this.qualityCandidate === player) {
+                this.qualityCandidate = undefined;
+              }
+              return undefined;
+            }
+            return player;
+          });
+        }
+      }
+      if (staging) {
+        candidate = await staging;
+        while (this.readingFragments && this.qualityStageValid(generation, attempt, current)) {
+          await new Promise<void>(resolve => { setTimeout(resolve, 30); });
+        }
+        const actualHeight = candidate ? Math.round(candidate.videoHeight() * Math.min(1, candidate.videoAspect() || 1)) : 0;
+        const previousRelay = this.relay;
+        const previousSabr = this.sabrSource;
+        if (candidate && actualHeight === height && this.qualityStageValid(generation, attempt, current) &&
+          this.promoteQuality(current, candidate, () => { previousRelay?.close(); previousSabr?.close(); })) {
+          committed = true;
+          this.firstPartySource = true;
+          this.usingAlternateSource = nextIsAlternate;
+          this.sabrSource = undefined;
+          this.relay = relay;
+          this.relayUrl = entry;
+          this.relayTimelineBase = base;
+          this.requestedQuality = quality;
+          this.requestedStart = candidate.currentTime();
+          this.requestedAutoplay = candidate.shouldPlay();
+          this.usingFragments = this.startSurfacePlayback(generation, '', false, false, candidate);
+          source.runJavaScript('window.qtubeIdleSource?.()').catch(() => {});
+          oldSource.loadUrl('about:blank');
+          hilog.info(0, 'QtubeStartup', 'Switched top-level watch source to %{public}d p', height);
+        }
+      }
+    } catch (error) {
+      failure = (error as Error).message?.replace(/https?:\/\/[^\s)]+/g, '[url]').slice(0, 120) ?? '';
+    } finally {
+      if (!committed) {
+        abandoned = true;
+        candidate?.release();
+        if (candidate && this.qualityCandidate === candidate) {
+          this.qualityCandidate = undefined;
+        }
+        relay.close();
+        if (this.qualityStageValid(generation, attempt, current)) {
+          try {
+            const sourceState = await source.runJavaScript(`JSON.stringify((() => {
+              const player = document.getElementById('movie_player');
+              const video = player?.querySelector('video');
+              const probe = window.qtubeRollingProbe?.state();
+              return { levels: player?.getAvailableQualityLevels?.(), current: player?.getPlaybackQuality?.(),
+                height: video?.videoHeight, audio: probe?.audioBytes, video: probe?.videoBytes, dropped: probe?.droppedVideoBytes,
+                timing: probe?.captureTiming, packet: probe?.packetBytes, videoEnd: probe?.videoEnd, audioEnd: probe?.audioEnd,
+                segments: probe?.sequence, waiting: probe?.qualityWait, captureError: probe?.error };
+            })())`);
+            hilog.info(0, 'QtubeTvFormats', 'Official player capture %{public}s', sourceState.slice(0, 600));
+          } catch (_) {
+            // The candidate page can disappear while a newer selection is loading.
+          }
+          if (!this.qualityStageValid(generation, attempt, current)) {
+            return;
+          }
+          source.runJavaScript('window.qtubeIdleSource?.()').catch(() => {});
+          hilog.warn(0, 'QtubeTvFormats', 'Top-level watch source could not prepare %{public}d p at %{public}s: %{public}s',
+            height, stage, failure);
+          if (interactive) {
+            this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+          }
+        }
+      }
+    }
+  }
+
+  private async prepareSabrUpgrade(generation: number, current: MpvControlPlayer, bootstrap: SabrBootstrap,
+    quality: string, height: number, hdrOnly: boolean, interactive: boolean = false, retried: boolean = false): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    if (!context) {
+      return;
+    }
+    const attempt = this.qualityAttempt;
+    let upgrade: NativeSabrSource | undefined;
+    let candidate: MpvControlPlayer | undefined;
+    let stage = 'select track';
+    let failure = '';
+    let rejected = false;
+    try {
+      upgrade = new NativeSabrSource(bootstrap, height, context, hdrOnly);
+      hilog.info(0, 'QtubeTvFormats', 'Selected candidate %{public}s', upgrade.renditionDescription());
+      if (!interactive && !upgrade.meetsDecoderRequirements()) {
+        throw new Error('Target rendition requires hardware decoding');
+      }
+      this.preparingUpgrade = upgrade;
+      stage = 'open';
+      const tracks = await upgrade.open(current.currentTime());
+      stage = 'buffer';
+      await upgrade.warm(current.currentTime());
+      if (interactive && !tracks.hardware && height >= 1440 && this.qualityStageValid(generation, attempt, current)) {
+        const previousSource = this.sabrSource;
+        const previousRelay = this.relay;
+        const currentHeight = Math.round(current.videoHeight() * Math.min(1, current.videoAspect() || 1));
+        this.previousQuality = STREAM_QUALITIES.find(option => Number.parseInt(option.label) === currentHeight)?.value ??
+          this.requestedQuality;
+        this.requestedStart = current.currentTime();
+        this.requestedAutoplay = current.shouldPlay();
+        this.requestedQuality = quality;
+        this.preparingUpgrade = undefined;
+        this.sabrSource = upgrade;
+        this.relay = undefined;
+        this.relayTimelineBase = 0;
+        this.nativeVisible = false;
+        current.release();
+        previousSource?.close();
+        previousRelay?.close();
+        hilog.info(0, 'QtubeStartup', 'Starting %{public}d p on a single player at %{public}d ms, play=%{public}s',
+          height, Math.round(this.requestedStart * 1000), this.requestedAutoplay ? 'yes' : 'no');
+        this.usingFragments = this.startSurfacePlayback(generation, tracks.video, true, tracks.hardware);
+        if (!this.usingFragments) {
+          this.fallBackFromSabr();
+        }
+        return;
+      }
+      stage = 'align';
+      candidate = await this.stageQuality(generation, attempt, current, tracks.video, 0, tracks.hardware);
+      if (candidate && !upgrade.matchesDecodedFrame(candidate.videoHeight(), candidate.videoAspect())) {
+        stage = 'verify decoded resolution';
+        throw new Error('Decoded rendition dimensions differ from the selected track');
+      }
+      const previousSource = this.sabrSource;
+      const previousRelay = this.relay;
+      if (candidate && this.qualityStageValid(generation, attempt, current) &&
+        this.promoteQuality(current, candidate, () => { previousSource?.close(); previousRelay?.close(); })) {
+        this.requestedStart = candidate.currentTime();
+        this.requestedAutoplay = candidate.shouldPlay();
+        this.requestedQuality = quality;
+        this.preparingUpgrade = undefined;
+        this.sabrSource = upgrade;
+        this.relay = undefined;
+        this.relayTimelineBase = 0;
+        this.usingFragments = this.startSurfacePlayback(generation, tracks.video, true, tracks.hardware, candidate);
+        hilog.info(0, 'QtubeStartup', 'Switched to %{public}d p at %{public}d ms',
+          height, Math.round(this.requestedStart * 1000));
+        return;
+      }
+    } catch (error) {
+      failure = (error as Error).message?.replace(/https?:\/\/[^\s)]+/g, '[url]').slice(0, 120) ?? '';
+      rejected = error instanceof HttpError && (error.responseCode === 403 || error.responseCode === 410);
+    }
+    candidate?.release();
+    if (this.qualityCandidate === candidate) {
+      this.qualityCandidate = undefined;
+    }
+    upgrade?.close();
+    if (this.preparingUpgrade === upgrade) {
+      this.preparingUpgrade = undefined;
+    }
+    if (this.qualityStageValid(generation, attempt, current)) {
+      hilog.warn(0, 'QtubeTvFormats', 'Rendition %{public}d p was not ready at %{public}s: %{public}s', height, stage, failure);
+      if (interactive) {
+        if (rejected && !retried) {
+          const refreshed = await this.refreshQualityBootstrap(generation, attempt, current, bootstrap, height);
+          if (!this.qualityStageValid(generation, attempt, current)) {
+            return;
+          }
+          if (refreshed) {
+            hilog.info(0, 'QtubeTvFormats', 'Retrying %{public}d p with a fresh playback session', height);
+            await this.prepareSabrUpgrade(generation, current, refreshed, quality, height, hdrOnly, true, true);
+            return;
+          }
+        }
+        if (rejected && this.alternateSourceAttached) {
+          await this.prepareFirstPartyQuality(generation, current, quality === 'auto' ?
+            (STREAM_QUALITIES.find(option => Number.parseInt(option.label) === height)?.value ?? DEFAULT_QUALITY) : quality,
+            height);
+          return;
+        }
+        this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+      }
+    }
+  }
+
   private async openSabrPlayback(generation: number, bootstrap: SabrBootstrap, height: number, hdrOnly: boolean = false): Promise<void> {
     let source: NativeSabrSource | undefined;
     try {
@@ -1994,8 +2624,7 @@ export struct WatchPage {
         return;
       }
       source = new NativeSabrSource(bootstrap, height, context, hdrOnly);
-      if (!this.requestedQuality && !source.hasHardwareDecoder() &&
-        (height >= 4320 || (height === 2160 && source.frameRate() > 30))) {
+      if (!this.requestedQuality && !source.meetsDecoderRequirements()) {
         const lower = this.sabrOptions.find(quality => SABR_QUALITY_HEIGHT[quality] < height);
         this.requestedQuality = lower ?? DEFAULT_QUALITY;
         source.close();
@@ -2006,7 +2635,7 @@ export struct WatchPage {
         height = SABR_QUALITY_HEIGHT[lower];
         source = new NativeSabrSource(bootstrap, height, context);
       }
-      hilog.info(0x0, 'QtubeTvFormats', 'Opening native track %{public}dp', height);
+      hilog.info(0x0, 'QtubeTvFormats', 'Opening native track %{public}s', source.renditionDescription());
       this.sabrSource = source;
       const tracks = await source.open(this.requestedStart);
       if (generation !== this.generation || this.sabrSource !== source) {
@@ -2044,7 +2673,7 @@ export struct WatchPage {
     if (elapsed < 3) {
       return false;
     }
-    const dropRatio = (dropped - this.sabrDropBaseline) / (elapsed * source.frameRate());
+    const dropRatio = (dropped - this.sabrDropBaseline) / (elapsed * (source.outputFrameRateLimit() || source.frameRate()));
     if (elapsed < 8 && dropRatio < 0.70) {
       return false;
     }
@@ -2105,7 +2734,7 @@ export struct WatchPage {
 
   private async controlPlayer(script: string): Promise<void> {
     try {
-      await this.controller.runJavaScript(script);
+      await this.playbackSourceController().runJavaScript(script);
     } catch (_) {
       this.feedback = tr('播放器正在加载，请稍后再试。', this.uiLocale);
     }
@@ -2165,7 +2794,19 @@ export struct WatchPage {
       Math.floor(minutes / 60).toString() + ':' + (minutes % 60).toString().padStart(2, '0') + ':' + remainder;
   }
 
-  private showVideoControls(): void {
+  private hideShortControls(): void {
+    if (this.initialVideo.shorts) {
+      clearTimeout(this.controlsTimer);
+      this.videoControlsVisible = false;
+      this.menu = '';
+    }
+  }
+
+  private showVideoControls(openShortOverlay: boolean = false): void {
+    if (this.initialVideo.shorts && (this.standby || this.followingShortDrag ||
+      (!TELEVISION && !openShortOverlay && !this.videoControlsVisible))) {
+      return;
+    }
     if (!this.videoControlsVisible) {
       this.getUIContext().animateTo({ duration: 150 }, () => { this.videoControlsVisible = true; });
     }
@@ -2302,7 +2943,8 @@ export struct WatchPage {
     this.openingNativePip = true;
     const generation = this.generation;
     try {
-      const pip = await PiPWindow.create({ context, componentController: this.nativeSurface,
+      const pip = await PiPWindow.create({ context,
+        componentController: this.alternateSurfaceActive ? this.alternateSurface : this.nativeSurface,
         contentWidth: Math.max(1, Math.round(720 * this.videoAspect)), contentHeight: 720,
         templateType: PiPWindow.PiPTemplateType.VIDEO_PLAY, defaultWindowSizeType: 1,
         controlGroups: [PiPWindow.VideoPlayControlGroup.VIDEO_PREVIOUS_NEXT] });
@@ -2438,6 +3080,9 @@ export struct WatchPage {
     this.sabrOptions = [];
     this.sabrHdrFallback = false;
     this.embeddedPlaybackFallback = false;
+    this.firstPartySource = false;
+    this.qualitySourceMounted = false;
+    this.alternateSourceAttached = false;
     this.requestedQuality = '';
     this.previousQuality = undefined;
     this.backgroundPlayback?.setAsset(video.id, video.title);
@@ -2472,11 +3117,13 @@ export struct WatchPage {
 
   private tapVideo(): void {
     if (this.initialVideo.shorts && !this.minimized) {
+      if (this.standby || this.followingShortDrag) {
+        return;
+      }
       if (this.videoControlsVisible) {
-        this.videoControlsVisible = false;
-        this.menu = '';
+        this.hideShortControls();
       } else {
-        this.showVideoControls();
+        this.showVideoControls(true);
       }
       return;
     }
@@ -2583,7 +3230,10 @@ export struct WatchPage {
       return undefined;
     }
     const naturalHeight = this.availableWidth / this.videoAspect;
-    return this.videoAspect >= 1 ? naturalHeight : Math.min(naturalHeight, this.availableHeight * 0.68);
+    if (this.videoAspect < 1) {
+      return Math.min(naturalHeight, this.availableHeight * 0.68);
+    }
+    return this.availableWidth > this.availableHeight ? Math.max(naturalHeight, this.availableHeight) : naturalHeight;
   }
 
   private watchBodyHeight(): Length {
@@ -2756,6 +3406,7 @@ export struct WatchPage {
     this.nativeSurfaceHeight = height;
     if (this.nativeControl instanceof MpvControlPlayer) {
       this.nativeControl.resize(width, height);
+      this.qualityCandidate?.resize(width, height);
       this.applyVideoFraming();
     }
   }
@@ -2788,9 +3439,6 @@ export struct WatchPage {
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ right: 12, bottom: 4 })
         .hitTestBehavior(HitTestMode.Transparent)
       Column({ space: 8 }) {
-        ShortAction({ icon: this.isPlaying ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'),
-          label: this.isPlaying ? tr('暂停', this.uiLocale) : tr('播放', this.uiLocale), spoken: this.isPlaying ? tr('暂停播放', this.uiLocale) : tr('继续播放', this.uiLocale),
-          onPress: () => this.togglePlayback() })
         ShortAction({ icon: this.liked ? $r('sys.symbol.hand_thumbsup_fill') : $r('sys.symbol.hand_thumbsup'),
           label: this.likes || this.shortsCounts?.likes || tr('点赞', this.uiLocale), spoken: this.liked ? tr('取消点赞', this.uiLocale) : tr('点赞', this.uiLocale),
           onPress: () => this.interact('like') })
@@ -2804,6 +3452,39 @@ export struct WatchPage {
       }
     }.width('100%').padding({ left: 18, right: 12 })
       .alignItems(VerticalAlign.Bottom).hitTestBehavior(HitTestMode.Transparent)
+  }
+
+  @Builder
+  nativeVideoLayer(alternate: boolean) {
+    XComponent({ id: 'qtube-native-video-' + this.surfaceAssetId + (alternate ? '-alternate' : ''),
+      type: XComponentType.SURFACE, controller: alternate ? this.alternateSurface : this.nativeSurface })
+      .onLoad(() => {
+        if (alternate) {
+          this.alternateSurfaceId = this.alternateSurface.getXComponentSurfaceId();
+        } else {
+          this.nativeSurfaceId = this.nativeSurface.getXComponentSurfaceId();
+          if (this.params?.localPath) {
+            this.openInitialVideo();
+          }
+        }
+      })
+      .width('100%').height('100%').renderFit(RenderFit.RESIZE_CONTAIN)
+      .onAreaChange((_oldArea: Area, area: Area) => { if (!alternate) { this.updateNativeSurface(area); } })
+      .zIndex(this.usesNativePlayback() ? (alternate === this.alternateSurfaceActive ? 1 : 0) : -1)
+      .hitTestBehavior(alternate === this.alternateSurfaceActive ? HitTestMode.Default : HitTestMode.None)
+      .gesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined }).onAction(() => {
+        if (alternate !== this.alternateSurfaceActive) {
+          return;
+        }
+        if (this.minimized) {
+          this.minimized = false;
+          this.showVideoControls();
+        } else if (this.initialVideo.shorts) {
+          this.tapVideo();
+        } else {
+          this.showVideoControls();
+        }
+      }))
   }
 
   @Builder
@@ -2821,6 +3502,17 @@ export struct WatchPage {
           Image('https://i.ytimg.com/vi/' + (this.params?.id ?? this.initialVideo.id) + '/hqdefault.jpg')
             .width('100%').height('100%').objectFit(this.shortsFitsWindow() ? ImageFit.Cover : ImageFit.Contain)
             .zIndex(2).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+        }
+        if (this.firstPartySource || this.qualitySourceMounted) {
+          Web({ src: '', controller: this.qualitySourceController })
+            .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no-hide-descendants').focusable(false)
+            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(false)
+            .enableWebAVSession(false).javaScriptOnDocumentStart(this.fragmentScripts())
+            .onControllerAttached(() => {
+              this.alternateSourceAttached = true;
+              this.qualitySourceController.setAudioMuted(true);
+            })
         }
         if (!this.params?.localPath) {
         Web({ src: '', controller: this.controller })
@@ -2891,47 +3583,36 @@ export struct WatchPage {
             .onAction(() => this.tapVideo()))
         }
         if (this.params?.localPath || AppStorage.get<string>('qtubeMseSource') === 'rolling') {
-          XComponent({ id: 'qtube-native-video-' + this.surfaceAssetId, type: XComponentType.SURFACE, controller: this.nativeSurface })
-            .onLoad(() => {
-              this.nativeSurfaceId = this.nativeSurface.getXComponentSurfaceId();
-              if (this.params?.localPath) {
-                this.openInitialVideo();
-              }
-            })
-            .width('100%').height('100%').renderFit(RenderFit.RESIZE_CONTAIN)
-            .onAreaChange((_oldArea: Area, area: Area) => this.updateNativeSurface(area))
-            .zIndex(this.usesNativePlayback() ? 1 : -1)
-            .gesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined }).onAction(() => {
-              if (this.minimized) {
-                this.minimized = false;
-                this.showVideoControls();
-              } else if (this.initialVideo.shorts) {
-                this.tapVideo();
-              } else {
-                this.showVideoControls();
-              }
-            }))
+          this.nativeVideoLayer(false)
+          if (!this.params?.localPath) {
+            this.nativeVideoLayer(true)
+          }
         }
         if (this.usesNativePlayback() && !this.nativeVisible && !this.playerError && !this.isPaused && !this.minimized &&
           !this.standby) {
           LoadingProgress().width(36).height(36).color(SURFACE).zIndex(3)
             .accessibilityText(tr('正在缓冲视频', this.uiLocale))
         }
-        if (this.playerError && (this.initialVideo.shorts || this.params?.localPath)) {
+        if (this.playerError && !this.minimized && !this.standby &&
+          (this.embeddingBlocked || this.initialVideo.shorts || this.params?.localPath)) {
           Column({ space: 8 }) {
             Text(this.playerError).fontSize(14).fontColor(SURFACE).textAlign(TextAlign.Center)
-            Button(tr('重试', this.uiLocale)).onClick(() => this.openLink(this.params?.id || ''))
-          }.padding(16).zIndex(2)
+            if (this.embeddingBlocked) {
+              Button(tr('在 YouTube 打开', this.uiLocale)).onClick(() => this.openOfficialVideo())
+            } else {
+              Button(tr('重试', this.uiLocale)).onClick(() => this.openLink(this.params?.id || ''))
+            }
+          }.padding(16).zIndex(3)
         }
         if (this.showsPauseCover()) {
           Image('https://i.ytimg.com/vi/' + (this.params?.id || '') + '/mqdefault.jpg')
             .width('100%').height('100%').objectFit(ImageFit.Contain).accessibilityLevel('no').zIndex(2)
             .onClick(() => this.showVideoControls())
         }
-        if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
-          (this.showsPauseCover() || (this.playerReady && this.isPaused) ||
-            (!this.usesNativePlayback() && this.isWaitingToPlay && this.playerReady) ||
-            this.videoControlsVisible)) {
+        if (!this.minimized && !this.officialControls && !this.usingDirectPlayer && !this.embeddingBlocked &&
+          (this.videoControlsVisible || (!this.initialVideo.shorts &&
+            (this.showsPauseCover() || (this.playerReady && this.isPaused) ||
+              (!this.usesNativePlayback() && this.isWaitingToPlay && this.playerReady))))) {
           Navigation()
             .mode(NavigationMode.Stack)
             .titleMode(NavigationTitleMode.Mini)
@@ -2972,7 +3653,8 @@ export struct WatchPage {
         this.videoControlsVisible) {
         Row() {
           this.playbackProgress()
-        }.height(36).width('94%').constraintSize({ maxWidth: 540 }).margin({ bottom: this.fullscreen ? 20 : 1 })
+        }.height(36).width('94%').constraintSize({ maxWidth: 540 })
+          .margin({ bottom: this.fullscreen ? 20 : Math.max(1, this.navigationInset) })
           .transition(TransitionEffect.OPACITY).zIndex(3)
           .onTouch(() => this.showVideoControls())
       }
@@ -3002,6 +3684,7 @@ export struct WatchPage {
             !this.commentsOpen && !this.menu && !this.dragging) {
             this.followingShortDrag = this.onShortDragStart();
             if (this.followingShortDrag) {
+              this.hideShortControls();
               this.onShortDragMove(event.offsetY);
             }
           }
@@ -3082,30 +3765,45 @@ export struct WatchPage {
     return this.requestedQuality || (AppStorage.get<string>('qtubePlaybackQuality') ?? DEFAULT_QUALITY);
   }
 
+  private trackManualQualityChange(job: Promise<void>): void {
+    const attempt = this.qualityAttempt;
+    this.manualQualityAttempt = attempt;
+    job.finally(() => {
+      if (this.manualQualityAttempt === attempt) {
+        this.manualQualityAttempt = -1;
+      }
+    }).catch(() => {});
+  }
+
   private choosePlaybackQuality(value: string): void {
     this.menu = '';
-    const targetHeight = SABR_QUALITY_HEIGHT[value] || 0;
-    if (!this.params?.id || (value === this.activeQualityPreference() &&
-      (!targetHeight || this.nativeVideoHeight === targetHeight))) {
-      return;
-    }
-    if (targetHeight) {
-      this.embeddedPlaybackFallback = false;
-    }
+    this.initialQualityPending = false;
     const native = this.nativeControl;
-    const position = this.nativeVisible ? native?.currentTime() ?? this.playbackTime : this.playbackTime;
-    const resolution = this.nativeVideoHeight.toString() + 'p';
-    const current = this.supportedQualities.find(option => option.label === resolution)?.value;
-    if (current === value) {
-      this.requestedQuality = value;
+    if (!this.params?.id || !(native instanceof MpvControlPlayer) || !this.nativeVisible) {
       return;
     }
-    this.previousQuality = this.requestedQuality || current || '';
-    this.requestedQuality = value;
-    hilog.info(0x0, TAG, 'Selecting quality %{public}s at %{public}d ms', value, Math.round(position * 1000));
-    this.retriedNativePlayback = false;
-    this.openLink(this.params.id, position, native?.shouldPlay() ?? !this.isPaused);
-    this.showVideoControls();
+    if (value !== 'auto' && !this.supportedQualities.some(option => option.value === value)) {
+      return;
+    }
+    const quality = value === 'auto' ? this.supportedQualities[0]?.value ?? DEFAULT_QUALITY : value;
+    const height = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '1080');
+    const currentHeight = Math.round(this.nativeVideoHeight * Math.min(1, native.videoAspect() || 1));
+    this.cancelQualityStage();
+    hilog.info(0, 'QtubeTvFormats', 'Requested %{public}d p from %{public}d p; stream options=%{public}d',
+      height, currentHeight, this.startupBootstrap?.formats.length ?? 0);
+    if (height === currentHeight) {
+      this.requestedQuality = value;
+    } else if (this.isLiveStream && this.liveAtEdge && this.liveHlsSource) {
+      this.prepareLiveUpgrade(this.generation, native, value === 'auto' ? Number.MAX_SAFE_INTEGER : height, value, true);
+    } else if (this.firstPartySource && !this.isLiveStream && !SABR_QUALITY_HEIGHT[quality]) {
+      this.trackManualQualityChange(this.prepareFirstPartyQuality(this.generation, native, quality, height));
+    } else if (!this.isLiveStream && this.startupBootstrap && hasSabrQuality(this.startupBootstrap, height)) {
+      this.trackManualQualityChange(this.prepareSabrUpgrade(this.generation, native, this.startupBootstrap, value, height, false, true));
+    } else if (!this.isLiveStream && height <= 1080) {
+      this.trackManualQualityChange(this.prepareFirstPartyQuality(this.generation, native, quality, height));
+    } else {
+      this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+    }
   }
 
   private restorePreviousQuality(): boolean {
@@ -3428,7 +4126,7 @@ export struct WatchPage {
       List({ scroller: this.infoScroller, space: 13 }) {
         ListItem() {
           Column({ space: 13 }) {
-            if (this.playerError) {
+            if (this.playerError && !this.embeddingBlocked) {
               Row({ space: 8 }) {
                 Text(this.playerError).fontSize(13).fontColor(SECONDARY).layoutWeight(1)
                 Button(tr('重试', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontColor(this.accent)
@@ -3798,7 +4496,7 @@ export struct WatchPage {
           .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None).focusable(false)
           .accessibilityLevel('no-hide-descendants')
       }
-      if (this.params?.id && !this.params.localPath && !this.standby) {
+      if (this.params?.id && !this.params.localPath && !this.standby && this.detailsMounted) {
         Web({ src: youtubeLocalizedUrl(EMBED_ORIGIN + '/watch?v=' + this.params.id), controller: this.detailsController })
           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)

@@ -18,6 +18,7 @@ import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_
   ShortsCounts } from '../feed/ShortsFeed';
 import { WatchPage, WatchNavigation } from './Watch';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
+import { PlaybackProgress } from '../player/PlaybackProgress';
 import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
@@ -29,8 +30,18 @@ const SURFACE = '#FFFFFF';
 const TAB_HEIGHTS: number[] = [48, 56, 64];
 const DEFAULT_TAB_HEIGHT = 56;
 const TAB_BOTTOM_MARGIN = 4;
+const FLOATING_TAB_WIDTH = 264;
 const HOME_DOUBLE_TAP_MS = 380;
 const MINI_PLAYER_WIDTH = 202;
+const SHORTS_INITIAL_COUNT = 24;
+const SHORTS_PAGE_SIZE = 16;
+const SHORTS_CACHE_LIMIT = 180;
+const SHORTS_LIST_REQUEST_MS = 16000;
+const SHORTS_GRID_INSET = 14;
+const SHORTS_GRID_GAP = 8;
+const SHORTS_MIN_CARD_WIDTH = 104;
+const SHORTS_MAX_CARD_WIDTH = 142;
+const SHORTS_THUMBNAIL_ASPECT = 2 / 3;
 const LIGHT = $r('app.color.page_raised');
 
 interface Accent {
@@ -124,6 +135,8 @@ struct Index {
   @State shortsError: boolean = false;
   @State shortsBusy: boolean = false;
   @State shortsRefreshing: boolean = false;
+  @State shortsListLoading: boolean = false;
+  @State shortsListError: boolean = false;
   @State shortsCounts: ShortsCounts | undefined = undefined;
   @State shortsCards: HomeCard[] = [];
   @State shortsStandby: WatchParams | undefined = undefined;
@@ -178,12 +191,18 @@ struct Index {
   private exhaustedHome: boolean = false;
   private shortsWeb: webview.WebviewController = new webview.WebviewController();
   private shortsRefreshWeb: webview.WebviewController = new webview.WebviewController();
-  private shortsRefreshRunning: boolean = false;
+  private shortsListAttached: boolean = false;
+  private shortsListSourceReady: boolean = false;
+  private shortsListRefreshActive: boolean = false;
+  private shortsScroller: Scroller = new Scroller();
   private shortsRefreshGeneration: number = 0;
   private shortsAttached: boolean = false;
   private shortsGeneration: number = 0;
   private shortsAnchor: string = '';
-  private seenShorts: Set<string> = new Set();
+  private queuedShorts: Set<string> = new Set();
+  private playedShorts: Set<string> = new Set();
+  private checkedShorts: Set<string> = new Set();
+  private shortsProgress?: PlaybackProgress;
   private shortsHistory: WatchParams[] = [];
   @State shortsIndex: number = -1;
   private shortsPrefetchGeneration: number = -1;
@@ -193,7 +212,6 @@ struct Index {
   private shortsSlideGeneration: number = 0;
   private shortsDragging: boolean = false;
   private pendingShortAutoplay: boolean = false;
-  private shortsListGoal: number = 12;
   private mainWindow?: window.Window;
   private readonly onFeedInsetsChanged = (options: window.AvoidAreaOptions): void => {
     if (options.type === window.AvoidAreaType.TYPE_SYSTEM ||
@@ -219,6 +237,7 @@ struct Index {
     interactive: true, lightEffect: { color: Color.White }
   }) : undefined;
   private floatingTab: FloatingTabBarStyle = {
+    barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
     barSideMargin: 10,
     barBottomMargin: TAB_BOTTOM_MARGIN,
     maskColor: Color.Transparent,
@@ -261,6 +280,11 @@ struct Index {
 
   private extendsFeedBottom(): boolean {
     return !this.watchParams;
+  }
+
+  private extendsLandscapeVideoBottom(): boolean {
+    return !!this.watchParams && !this.watchParams.shorts && !this.watchMinimized && !this.watchSystemPip &&
+      this.viewportWidth >= 600 && this.viewportHeight > 0 && this.viewportWidth > this.viewportHeight;
   }
 
   private feedTabInset(): number {
@@ -343,8 +367,18 @@ struct Index {
     this.homeDocumentReady = false;
     this.homeBooted = false;
     this.loadCachedHome();
+    this.shortsRefreshGeneration++;
+    this.shortsRefreshing = false;
+    this.shortsListLoading = false;
+    this.shortsListRefreshActive = false;
+    this.shortsListSourceReady = false;
+    this.shortsCards = [];
     if (this.activeTab === 1) {
-      this.loadShorts();
+      this.loadShortsCache();
+      this.loadShortsList();
+      if (this.watchParams?.shorts) {
+        this.loadShorts();
+      }
     }
   }
 
@@ -425,9 +459,16 @@ struct Index {
     this.activeTab = index;
     if (index === 1) {
       this.loadShortsCache();
-      if (this.shortsAttached && !this.shortsGeneration) {
-        this.loadShorts();
+      if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+        this.loadShortsList();
       }
+    } else {
+      this.shortsRefreshGeneration++;
+      this.shortsListAttached = false;
+      this.shortsListSourceReady = false;
+      this.shortsRefreshing = false;
+      this.shortsListLoading = false;
+      this.shortsListRefreshActive = false;
     }
   }
 
@@ -481,8 +522,31 @@ struct Index {
     return true;
   }
 
+  private nextUnplayedShortIndex(): number {
+    return this.shortsHistory.findIndex((item, index) => index > this.shortsIndex && !this.playedShorts.has(item.id));
+  }
+
+  private unplayedShortCount(): number {
+    return this.shortsHistory.slice(this.shortsIndex + 1).filter(item => !this.playedShorts.has(item.id)).length;
+  }
+
+  private async unreadOfficialShorts(feed: WatchParams[]): Promise<WatchParams[]> {
+    const ids = feed.map(item => item.id).filter(id =>
+      !this.queuedShorts.has(id) && !this.checkedShorts.has(id) && !this.playedShorts.has(id));
+    if (ids.length && this.shortsProgress) {
+      try {
+        const seen = await this.shortsProgress.watchedIds(ids);
+        seen.forEach(id => this.playedShorts.add(id));
+        ids.forEach(id => this.checkedShorts.add(id));
+      } catch (_) {
+        // In-memory tracking still prevents repeats during this session.
+      }
+    }
+    return feed.filter(item => !this.queuedShorts.has(item.id) && !this.playedShorts.has(item.id));
+  }
+
   private async readShorts(generation: number, previous: string): Promise<void> {
-    let advanced = false;
+    let lastAdvanceAt = 0;
     for (let attempt = 0; attempt < 36; attempt++) {
       await new Promise<void>(resolve => { setTimeout(resolve, 350); });
       if (generation !== this.shortsGeneration || this.watchParams?.id !== previous) {
@@ -497,16 +561,20 @@ struct Index {
         if (!this.acceptsShortsFeed(current)) {
           continue;
         }
-        const next = feed.find(item => item.id !== previous && !this.seenShorts.has(item.id));
+        const next = (await this.unreadOfficialShorts(feed)).find(item => item.id !== previous);
+        if (generation !== this.shortsGeneration || this.watchParams?.id !== previous) {
+          return;
+        }
         if (next) {
-          this.seenShorts.add(next.id);
+          this.queuedShorts.add(next.id);
           this.shortsHistory.push(next);
           this.shortsBusy = false;
           this.activateShort(next, this.shortsHistory.length - 1);
           return;
         }
-        if (!advanced) {
-          advanced = (await this.shortsWeb.runJavaScript(ADVANCE_SHORTS_FEED)) === 'true';
+        if (Date.now() - lastAdvanceAt >= 850) {
+          lastAdvanceAt = Date.now();
+          await this.shortsWeb.runJavaScript(ADVANCE_SHORTS_FEED);
         }
       } catch (_) {
         // ArkWeb briefly rejects scripts during navigation.
@@ -526,9 +594,10 @@ struct Index {
     if (!this.watchParams?.shorts || this.shortsBusy || this.shortsSliding) {
       return false;
     }
-    const queued = this.shortsHistory[this.shortsIndex + 1];
+    const index = this.nextUnplayedShortIndex();
+    const queued = this.shortsHistory[index];
     if (queued) {
-      this.activateShort(queued, this.shortsIndex + 1);
+      this.activateShort(queued, index);
       return true;
     }
     this.shortsBusy = true;
@@ -563,7 +632,8 @@ struct Index {
       return;
     }
     const direction = offset > 0 ? -1 : 1;
-    const adjacent = this.shortsHistory[this.shortsIndex + direction];
+    const index = direction > 0 ? this.nextUnplayedShortIndex() : this.shortsIndex - 1;
+    const adjacent = this.shortsHistory[index];
     if (adjacent) {
       this.stageAdjacentShort(adjacent, direction);
       this.shortsDragOffset = Math.max(-this.viewportHeight, Math.min(this.viewportHeight, offset));
@@ -577,7 +647,7 @@ struct Index {
       return;
     }
     const direction = offset > 0 ? -1 : 1;
-    const index = this.shortsIndex + direction;
+    const index = direction > 0 ? this.nextUnplayedShortIndex() : this.shortsIndex - 1;
     const adjacent = this.shortsHistory[index];
     const distance = Math.abs(offset);
     const flick = distance >= 22 && Math.abs(velocity) >= 700 && Math.sign(velocity) === Math.sign(offset);
@@ -654,7 +724,7 @@ struct Index {
     this.presentWatch(item, false, this.watchSystemPip);
     this.watchMinimized = minimized;
     this.shortsPast = goingBack ? undefined : current;
-    this.shortsStandby = goingBack ? current : undefined;
+    this.shortsStandby = undefined;
     this.shortsSliding = false;
     this.shortsDragOffset = 0;
     if (prefetch) {
@@ -665,7 +735,7 @@ struct Index {
   private queueShortWarmup(): void {
     if (!this.shortsSliding && this.watchParams?.shorts && this.watchParams.id === this.shortReadyId &&
       AppStorage.get<string>('qtubeMseSource') === 'rolling') {
-      const next = this.shortsHistory[this.shortsIndex + 1];
+      const next = this.shortsHistory[this.nextUnplayedShortIndex()];
       if (next && next.id !== this.shortsStandby?.id) {
         this.shortsStandby = next;
         hilog.info(0, 'QtubeShorts', 'Scheduled next media warmup');
@@ -674,15 +744,21 @@ struct Index {
   }
 
   private watchPlaybackReady(id: string): void {
-    if (id === this.watchParams?.id) {
+    const current = this.watchParams;
+    if (current?.shorts && id === current.id) {
+      if (!this.playedShorts.has(id)) {
+        this.playedShorts.add(id);
+        this.shortsProgress?.saveHistory(this.shortCard(current), Date.now()).catch(() => {});
+      }
       this.shortReadyId = id;
       this.queueShortWarmup();
     }
   }
 
   private loadShortsCache(): void {
+    const generation = this.shortsRefreshGeneration;
     this.homeCache?.readBrowse('shorts-feed|' + youtubeLocaleParams()).then(snapshot => {
-      if (!this.shortsCards.length && snapshot?.cards.length) {
+      if (generation === this.shortsRefreshGeneration && !this.shortsCards.length && snapshot?.cards.length) {
         this.shortsCards = snapshot.cards;
       }
     }).catch(() => {});
@@ -699,46 +775,58 @@ struct Index {
     });
   }
 
+  private shortsColumnCount(): number {
+    const usable = this.viewportWidth - 2 * SHORTS_GRID_INSET;
+    return Math.max(2, Math.min(8, Math.floor((usable + SHORTS_GRID_GAP) /
+      (SHORTS_MIN_CARD_WIDTH + SHORTS_GRID_GAP))));
+  }
+
+  private shortsCardWidth(): number {
+    const columns = this.shortsColumnCount();
+    const usable = this.viewportWidth - 2 * SHORTS_GRID_INSET - (columns - 1) * SHORTS_GRID_GAP;
+    return usable > 0 ? Math.min(SHORTS_MAX_CARD_WIDTH, usable / columns) : SHORTS_MIN_CARD_WIDTH;
+  }
+
   private shortRows(): HomeCard[][] {
     const cards = this.listShorts();
+    const columns = this.shortsColumnCount();
     const rows: HomeCard[][] = [];
-    for (let index = 0; index < cards.length; index += 2) {
-      rows.push(cards.slice(index, index + 2));
+    for (let index = 0; index < cards.length; index += columns) {
+      rows.push(cards.slice(index, index + columns));
     }
     return rows;
   }
 
   @Builder
   shortsList() {
-    Refresh({ refreshing: $$this.shortsRefreshing }) {
-      Scroll() {
+    Refresh({ refreshing: this.shortsRefreshing }) {
+      Scroll(this.shortsScroller) {
         Column({ space: 14 }) {
           if (!this.listShorts().length) {
-            if (this.shortsError) {
-              Button(tr('重试', this.uiLocale)).onClick(() => this.refreshShorts())
+            if (this.shortsListError) {
+              Button(tr('重试', this.uiLocale)).onClick(() => this.loadShortsList(true))
             } else {
               LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 18 })
             }
           }
           ForEach(this.shortRows(), (cards: HomeCard[]) => {
-            Row({ space: 10 }) {
+            Row({ space: SHORTS_GRID_GAP }) {
               ForEach(cards, (card: HomeCard) => {
-                Column() { qtubeVideoCard(card, () => this.openHomeCard(card), 9 / 16, this.uiLocale) }.layoutWeight(1)
+                Column() {
+                  qtubeVideoCard(card, () => this.openHomeCard(card), SHORTS_THUMBNAIL_ASPECT, this.uiLocale, false, true)
+                }.width(this.shortsCardWidth())
               }, (card: HomeCard) => card.id)
-              if (cards.length === 1) {
-                Blank().layoutWeight(1)
-              }
-            }.width('100%').alignItems(VerticalAlign.Top)
+            }.width(this.shortsColumnCount() * (this.shortsCardWidth() + SHORTS_GRID_GAP) - SHORTS_GRID_GAP)
+              .alignItems(VerticalAlign.Top).justifyContent(FlexAlign.Start)
           }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
-        }.width('100%').padding({ left: 14, right: 14, top: 5, bottom: this.tabHeight + 20 + this.feedTabInset() })
+          if (this.shortsListLoading && !this.shortsRefreshing && this.listShorts().length) {
+            LoadingProgress().width(24).height(24).color(this.accent)
+          }
+        }.width('100%').padding({ top: 5, bottom: this.tabHeight + 20 + this.feedTabInset() })
       }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => {
-        if (!this.shortsRefreshRunning && !this.watchParams?.shorts &&
-          this.shortsHistory.length >= this.shortsListGoal) {
-          this.shortsListGoal += 9;
-          this.prefetchShorts(this.shortsGeneration);
-        }
+        this.loadShortsList();
       })
-    }.width('100%').height('100%').onRefreshing(() => this.refreshShorts())
+    }.width('100%').height('100%').onRefreshing(() => this.loadShortsList(true))
   }
 
   private shortCard(item: WatchParams): HomeCard {
@@ -751,79 +839,129 @@ struct Index {
   private cacheShortsCards(): void {
     this.homeCache?.replaceBrowse('shorts-feed|' + youtubeLocaleParams(), {
       title: 'Shorts', subtitle: '', description: '', avatar: '', signedIn: false, ready: true,
-      cards: this.shortsCards, links: []
+      cards: this.shortsCards.slice(0, SHORTS_CACHE_LIMIT), links: []
     }).catch(() => {});
   }
 
   private rememberShort(item: WatchParams): void {
-    if (!item.title || this.shortsRefreshRunning || this.shortsCards.some(card => card.id === item.id)) {
+    if (!item.title || this.shortsListLoading || this.shortsCards.some(card => card.id === item.id)) {
       return;
     }
-    this.shortsCards = this.shortsCards.concat([this.shortCard(item)]).slice(0, 90);
+    this.shortsCards = this.shortsCards.concat([this.shortCard(item)]);
     this.cacheShortsCards();
   }
 
-  private async refreshShorts(): Promise<void> {
-    if (this.shortsRefreshRunning) {
+  private async loadShortsList(refresh: boolean = false): Promise<void> {
+    if (!this.shortsListAttached || this.activeTab !== 1 || this.watchParams?.shorts ||
+      (this.shortsListLoading && (!refresh || this.shortsListRefreshActive))) {
       return;
     }
     const generation = ++this.shortsRefreshGeneration;
-    this.shortsRefreshing = true;
-    this.shortsRefreshRunning = true;
+    this.shortsListRefreshActive = refresh;
+    this.shortsRefreshing = refresh;
+    this.shortsListLoading = true;
+    if (refresh) {
+      this.shortsScroller.scrollEdge(Edge.Top);
+      hilog.info(0, 'QtubeShorts', 'Shorts list refresh started');
+    }
+    this.shortsListError = false;
     const existing = new Set(this.listShorts().map(card => card.id));
+    const target = refresh ? SHORTS_PAGE_SIZE : Math.max(SHORTS_PAGE_SIZE, SHORTS_INITIAL_COUNT - this.shortsCards.length);
     const fresh: HomeCard[] = [];
-    let advancedFrom = '';
-    let lastNewAt = 0;
+    const deadline = Date.now() + SHORTS_LIST_REQUEST_MS;
+    let lastProgressAt = Date.now();
+    let lastActive = '';
+    let lastAdvanceAt = 0;
+    let publishedCount = 0;
+    let restarted = false;
     try {
-      this.shortsRefreshWeb.setAudioMuted(true);
-      this.shortsRefreshWeb.loadUrl(youtubeLocalizedUrl(YOUTUBE_HOME + '/shorts'),
-        [{ headerKey: 'Cache-Control', headerValue: 'no-cache' }]);
-      for (let attempt = 0; attempt < 24 && fresh.length < 4; attempt++) {
-        await new Promise<void>(resolve => { setTimeout(resolve, 450); });
-        if (generation !== this.shortsRefreshGeneration) {
+      if (!this.shortsListSourceReady) {
+        this.openShortsListSource();
+        restarted = true;
+      }
+      while (Date.now() < deadline && fresh.length < target) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 350); });
+        if (generation !== this.shortsRefreshGeneration || (!refresh && this.watchParams?.shorts)) {
           return;
         }
         try {
           const feed = decodeShortsFeed(await this.shortsRefreshWeb.runJavaScript(READ_SHORTS_FEED));
+          if (generation !== this.shortsRefreshGeneration) {
+            return;
+          }
+          const now = Date.now();
           for (const item of feed) {
-            if (item.title && !existing.has(item.id)) {
+            if (fresh.length < target && item.title && !existing.has(item.id)) {
               existing.add(item.id);
               fresh.push(this.shortCard(item));
-              lastNewAt = Date.now();
+              lastProgressAt = now;
             }
           }
-          if (lastNewAt && Date.now() - lastNewAt >= 2400) {
-            break;
+          if (fresh.length > publishedCount && (!publishedCount || fresh.length - publishedCount >= 3)) {
+            this.publishShortsBatch(fresh, refresh);
+            publishedCount = fresh.length;
           }
-          const current = feed[0];
-          if (current && current.id !== advancedFrom && (current.title || attempt % 4 === 3) &&
-            (await this.shortsRefreshWeb.runJavaScript(ADVANCE_SHORTS_FEED)) === 'true') {
-            advancedFrom = current.id;
+          const current = feed[0]?.id || '';
+          if (current && current !== lastActive) {
+            lastActive = current;
+            lastProgressAt = now;
+          }
+          if (now - lastProgressAt >= (lastActive ? 3500 : 7000)) {
+            if (refresh && !restarted && !fresh.length) {
+              this.openShortsListSource();
+              restarted = true;
+              lastActive = '';
+              lastProgressAt = now;
+            } else {
+              break;
+            }
+          }
+          if (fresh.length < target && current && now - lastAdvanceAt >= 850) {
+            await this.shortsRefreshWeb.runJavaScript(ADVANCE_SHORTS_FEED);
+            lastAdvanceAt = now;
           }
         } catch (_) {
-          // The source may briefly reject scripts between reels.
+          // ArkWeb may reject a script while the next reel is mounting.
         }
       }
     } catch (_) {
-      // Keep the visible list available if the source cannot open.
+      this.shortsListSourceReady = false;
     } finally {
       if (generation === this.shortsRefreshGeneration) {
-        this.shortsRefreshRunning = false;
-        this.shortsRefreshing = false;
         if (fresh.length) {
-          this.shortsCards = fresh.concat(this.shortsCards).slice(0, 90);
-          this.shortsError = false;
+          if (fresh.length !== publishedCount) {
+            this.publishShortsBatch(fresh, refresh);
+          }
           this.cacheShortsCards();
-          hilog.info(0, 'QtubeShorts', 'Refreshed list with %{public}d new items', fresh.length);
-        } else if (this.activeTab === 1) {
-          this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+          hilog.info(0, 'QtubeShorts', 'Shorts list %{public}s: added %{public}d, total %{public}d',
+            refresh ? 'refresh' : 'page', fresh.length, this.shortsCards.length);
+        } else {
+          this.shortsListError = !this.listShorts().length;
+          if (refresh && this.activeTab === 1 && !this.watchParams?.shorts && !this.shortsListError) {
+            this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+          }
         }
+        this.shortsListLoading = false;
+        this.shortsRefreshing = false;
+        this.shortsListRefreshActive = false;
       }
     }
   }
 
+  private publishShortsBatch(fresh: HomeCard[], refresh: boolean): void {
+    const added = new Set(fresh.map(card => card.id));
+    const retained = this.shortsCards.filter(card => !added.has(card.id));
+    this.shortsCards = refresh ? fresh.concat(retained) : retained.concat(fresh);
+  }
+
+  private openShortsListSource(): void {
+    this.shortsRefreshWeb.loadUrl(youtubeLocalizedUrl(YOUTUBE_HOME + '/shorts'),
+      [{ headerKey: 'Cache-Control', headerValue: 'no-cache' }]);
+    this.shortsListSourceReady = true;
+  }
+
   private async prefetchShorts(generation: number): Promise<void> {
-    if (this.shortsPrefetchGeneration === generation) {
+    if (!this.watchParams?.shorts || this.shortsPrefetchGeneration === generation) {
       return;
     }
     this.shortsPrefetchGeneration = generation;
@@ -850,23 +988,24 @@ struct Index {
               this.shortsCounts = metrics;
             }
           }
-          for (const item of feed) {
-            if (this.shortsHistory.length - this.shortsIndex - 1 >= (this.watchParams?.shorts ? 3 : this.shortsListGoal)) {
+          const upcoming = await this.unreadOfficialShorts(feed);
+          if (generation !== this.shortsGeneration) {
+            return;
+          }
+          for (const item of upcoming) {
+            if (this.unplayedShortCount() >= 3) {
               return;
             }
             this.rememberShort(item);
-            if (!this.seenShorts.has(item.id)) {
-              this.seenShorts.add(item.id);
-              this.shortsHistory.push(item);
-              this.queueShortWarmup();
-              const embed = 'https://www.youtube.com/embed/' + item.id;
-              hilog.info(0, 'QtubeShorts', 'Prefetched feed entries=%{public}d',
-                this.shortsHistory.length - this.shortsIndex - 1);
-              webview.WebviewController.prepareForPageLoad(embed, true, 2);
-              this.shortsWeb.prefetchPage(embed);
-            }
+            this.queuedShorts.add(item.id);
+            this.shortsHistory.push(item);
+            this.queueShortWarmup();
+            const embed = 'https://www.youtube.com/embed/' + item.id;
+            hilog.info(0, 'QtubeShorts', 'Prefetched feed entries=%{public}d', this.unplayedShortCount());
+            webview.WebviewController.prepareForPageLoad(embed, true, 2);
+            this.shortsWeb.prefetchPage(embed);
           }
-          if (this.shortsHistory.length - this.shortsIndex - 1 >= (this.watchParams?.shorts ? 3 : this.shortsListGoal)) {
+          if (this.unplayedShortCount() >= 3) {
             return;
           }
           if (advancedFrom !== feed[0].id && ((metrics?.likes && metrics.comments) || waitedForCounts >= 4)) {
@@ -1156,7 +1295,13 @@ struct Index {
       this.closeWatch();
       const short: WatchParams = { id: card.id, title: card.title, kids: false, shorts: true };
       this.shortsHistory = [short];
-      this.seenShorts = new Set([card.id]);
+      this.queuedShorts = new Set([card.id]);
+      if (!this.shortsProgress) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        if (context) {
+          this.shortsProgress = new PlaybackProgress(context);
+        }
+      }
       this.showShort(short, 0, false);
       this.loadShorts();
       return;
@@ -1192,7 +1337,7 @@ struct Index {
 
   private moveWatch(direction: number): void {
     if (this.watchParams?.shorts) {
-      const index = this.shortsIndex + direction;
+      const index = direction > 0 ? this.nextUnplayedShortIndex() : this.shortsIndex - 1;
       const short = this.shortsHistory[index];
       if (short && !this.shortsBusy && !this.shortsSliding) {
         this.activateShort(short, index);
@@ -1241,13 +1386,20 @@ struct Index {
     this.watchMinimized = false;
     this.watchNavigation.back = () => false;
     this.watchNavigation.switchInPip = () => false;
-    if (wasShort && this.activeTab === 1) {
-      this.prefetchShorts(this.shortsGeneration);
+    if (wasShort && this.activeTab === 1 && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+      this.loadShortsList();
     }
   }
 
   private playerItems(): WatchParams[] {
     if (!this.watchParams) {
+      if (this.activeTab === 1 && !this.shortsRefreshing &&
+        AppStorage.get<string>('qtubeMseSource') === 'rolling') {
+        const first = this.listShorts()[0];
+        if (first) {
+          return [{ id: first.id, title: first.title, shorts: true, kids: false }];
+        }
+      }
       return [];
     }
     const items: WatchParams[] = [this.watchParams];
@@ -1319,6 +1471,12 @@ struct Index {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(22).fontColor([INK])
         }.width(42).height(42).backgroundColor(Color.Transparent).accessibilityText(tr('搜索', this.uiLocale))
           .onClick(() => this.appearanceRoutes.pushPathByName(SEARCH_ROUTE, undefined))
+      } else if (this.activeTab === 1) {
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([INK])
+        }.width(42).height(42).backgroundColor(Color.Transparent)
+          .accessibilityText(tr('刷新', this.uiLocale)).enabled(!this.shortsRefreshing)
+          .onClick(() => this.loadShortsList(true))
       }
     }.width('100%').height(53).padding({ left: 16, right: 16 })
   }
@@ -1806,13 +1964,13 @@ struct Index {
   private tabStyle(icon: Resource, selectedIcon: Resource, label: string, height: number, accent: string): BottomTabBarStyle {
     const iconSize = height === 48 ? 19 : height === 64 ? 24 : 22;
     const symbols: TabBarSymbol = {
-      normal: new SymbolGlyphModifier(icon).fontSize(iconSize).fontColor([MUTED]),
-      selected: new SymbolGlyphModifier(selectedIcon).fontSize(iconSize).fontColor([accent])
+      normal: new SymbolGlyphModifier(icon).fontSize(iconSize).fontWeight(FontWeight.Medium).fontColor([INK]),
+      selected: new SymbolGlyphModifier(selectedIcon).fontSize(iconSize).fontWeight(FontWeight.Medium).fontColor([accent])
     };
     return BottomTabBarStyle.of(symbols, label).labelStyle({
-      font: { size: height === 48 ? 10 : 11 },
+      font: { size: height === 48 ? 10 : 11, weight: FontWeight.Medium },
       selectedColor: accent,
-      unselectedColor: MUTED
+      unselectedColor: INK
     });
   }
 
@@ -1880,10 +2038,17 @@ struct Index {
   @Builder
   contentLayer() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (this.activeTab === 1 || this.shortsRefreshing) {
+      if (this.activeTab === 1) {
         Web({ src: '', controller: this.shortsRefreshWeb })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
           .enableWebAVSession(false)
+          .onControllerAttached(() => {
+            this.shortsListAttached = true;
+            this.shortsRefreshWeb.setAudioMuted(true);
+            if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+              this.loadShortsList();
+            }
+          })
           .width('100%').height('100%').opacity(0)
           .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
       }
@@ -1894,7 +2059,9 @@ struct Index {
           .onControllerAttached(() => {
             this.shortsAttached = true;
             this.shortsWeb.setAudioMuted(true);
-            this.loadShorts();
+            if (this.watchParams?.shorts) {
+              this.loadShorts();
+            }
           })
           .width('100%').height('100%').opacity(0)
           .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
@@ -1911,6 +2078,7 @@ struct Index {
           shortsCounts: this.shortsCounts,
           minimized: this.$watchMinimized,
           systemPip: this.$watchSystemPip,
+          navigationInset: this.extendsLandscapeVideoBottom() ? this.feedBottomInset : 0,
           standby: !this.isActiveWatch(params),
           shortResume: this.shortPositions.get(params.id) ?? 0,
           onShortProgress: (id: string, seconds: number) => { this.shortPositions.set(id, seconds); },
@@ -1932,14 +2100,14 @@ struct Index {
         }).width(this.watchMinimized ? MINI_PLAYER_WIDTH : '100%')
           .height(this.watchMinimized ? Math.min(250, MINI_PLAYER_WIDTH / this.watchAspect) : '100%')
           .translate({ y: this.watchOffset(params) })
-          .zIndex(this.watchSystemPip ? -1 : (this.isActiveWatch(params) ? 1 : 2))
+          .zIndex(this.watchSystemPip || !this.watchParams ? -1 : (this.isActiveWatch(params) ? 1 : 2))
           .hitTestBehavior(this.isActiveWatch(params) && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
           .accessibilityLevel(this.watchSystemPip || !this.isActiveWatch(params) ? 'no-hide-descendants' : 'auto')
           .margin({ bottom: this.watchMinimized ? this.tabHeight + 13 : 0, right: this.watchMinimized ? 10 : 0 })
       }, (params: WatchParams) => this.isActiveWatch(params) ? this.watchSurfaceKey : this.videoKey(params))
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
-      .ignoreLayoutSafeArea(this.extendsFeedBottom() ? [LayoutSafeAreaType.SYSTEM] : [],
-        this.extendsFeedBottom() ? [LayoutSafeAreaEdge.BOTTOM] : [])
+      .ignoreLayoutSafeArea(this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaType.SYSTEM] : [],
+        this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaEdge.BOTTOM] : [])
       .onSizeChange((_oldSize, size) => {
         this.viewportWidth = Number(size.width);
         this.viewportHeight = Number(size.height);

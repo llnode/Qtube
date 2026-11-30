@@ -12,12 +12,14 @@ export class MpvControlPlayer {
   private playing: boolean = false;
   private wantsPlay: boolean;
   private clock: number;
+  private clockSampleAt: number = 0;
   private lastLog: number = -3;
   private height: number = 0;
   private dropped: number = 0;
   private hdrOutput: boolean = false;
   private aspect: number = 0;
   private cover: boolean = false;
+  private speed: number = 1;
   private zoom: number = 0;
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
@@ -32,14 +34,17 @@ export class MpvControlPlayer {
   private onFailure?: () => void;
 
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
-    start: number, width: number, height: number, background?: BackgroundPlayback, useTvHardware: boolean = false) {
+    start: number, width: number, height: number, background?: BackgroundPlayback, useTvHardware: boolean = false,
+    muted: boolean = false, outputFrameRateLimit: number = 0) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
     this.surfaceHeight = height;
     // OHCodec copy can produce corrupt frames on HarmonyOS PCs and TVs.
-    const hardwareDecode = useTvHardware || (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv');
-    this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height, hardwareDecode);
+    const hardwareDecode = !outputFrameRateLimit &&
+      (useTvHardware || (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv'));
+    this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height,
+      hardwareDecode, muted, outputFrameRateLimit);
     this.wantsPlay = autoplay;
     this.clock = base;
     this.timer = setInterval(() => this.poll(), 150);
@@ -71,6 +76,7 @@ export class MpvControlPlayer {
       return;
     }
     this.clock = this.base + sample.position;
+    this.clockSampleAt = Date.now();
     this.playing = !sample.paused && !sample.buffering;
     if (this.playing) {
       const now = Date.now();
@@ -107,7 +113,11 @@ export class MpvControlPlayer {
   }
 
   setStartHandler(handler: () => void): void {
-    this.onStarted = handler;
+    if (this.started) {
+      handler();
+    } else {
+      this.onStarted = handler;
+    }
   }
 
   setCompletionHandler(handler: () => void): void {
@@ -129,8 +139,26 @@ export class MpvControlPlayer {
     }
   }
 
+  setVolume(volume: number): boolean {
+    return this.id > 0 && bridge.setVolume(this.id, volume);
+  }
+
+  estimatedTime(now: number): number {
+    return this.clock + (this.playing && this.clockSampleAt ? Math.min(150, now - this.clockSampleAt) * this.speed / 1000 : 0);
+  }
+
+  setSpeed(speed: number): void {
+    if (this.id > 0 && this.speed !== speed && bridge.setSpeed(this.id, speed)) {
+      this.speed = speed;
+    }
+  }
+
   shouldPlay(): boolean {
     return this.wantsPlay;
+  }
+
+  isReady(): boolean {
+    return this.started;
   }
 
   isPlaying(): boolean {

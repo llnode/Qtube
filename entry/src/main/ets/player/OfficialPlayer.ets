@@ -36,7 +36,7 @@ export function decodePlayer(value: string): PlayerState | undefined {
 export function playerPage(id: string, host: string, origin: string, officialControls: boolean,
   start: number, autoplay: boolean, enableCaptions: boolean, preferAvc: boolean, sourceOnly: boolean = false, locale: string = '',
   quality: string = '', desiredPosition: number = 0, fileDownload: boolean = false,
-  tvMp4Relay: boolean = false, nativeSabr: boolean = false): string {
+  tvMp4Relay: boolean = false, nativeSabr: boolean = false, startupQuality: string = ''): string {
   const requestedHeight = Number.parseInt(STREAM_QUALITIES.find(option => option.value === quality)?.label || '0');
   const flags: string[] = [];
   if (tvMp4Relay) {
@@ -49,6 +49,9 @@ export function playerPage(id: string, host: string, origin: string, officialCon
   }
   if (quality) {
     flags.push('qtube-quality=' + encodeURIComponent(quality));
+  }
+  if (startupQuality) {
+    flags.push('qtube-start-quality=' + encodeURIComponent(startupQuality));
   }
   const src = host + '/embed/' + id + '?enablejsapi=1&amp;playsinline=1&amp;origin=' +
     encodeURIComponent(origin) + '&amp;start=' + Math.floor(start).toString() +

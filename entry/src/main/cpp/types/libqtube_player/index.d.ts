@@ -12,9 +12,11 @@ export interface MpvSnapshot {
   error: number;
 }
 export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number,
-  hardwareDecode: boolean) => number;
+  hardwareDecode: boolean, muted?: boolean, outputFrameRateLimit?: number) => number;
 export const poll: (id: number) => MpvSnapshot;
 export const setPlaying: (id: number, playing: boolean) => boolean;
+export const setVolume: (id: number, volume: number) => boolean;
+export const setSpeed: (id: number, speed: number) => boolean;
 export const resize: (id: number, width: number, height: number) => boolean;
 export const release: (id: number) => boolean;
 export const setCover: (id: number, enabled: boolean) => boolean;

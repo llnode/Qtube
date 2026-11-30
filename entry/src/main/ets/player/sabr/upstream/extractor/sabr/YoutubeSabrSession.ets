@@ -1512,9 +1512,9 @@ export class YoutubeSabrSession {
   // OHOS net.http needs Content-Type for binary POST body delivery; PipePipe omits it on
   // OkHttp (MediaType null). Keep protobuf CT so the body is actually sent.
   private buildSabrHeaders(): Record<string, string> {
-    const ua = this.info.profile === 'web'
+    const ua = this.info.userAgent || (this.info.profile === 'web'
       ? ClientsConstants.WEB_USER_AGENT
-      : ClientsConstants.MWEB_USER_AGENT;
+      : ClientsConstants.MWEB_USER_AGENT);
     const headers: Record<string, string> = {};
     headers['Content-Type'] = 'application/x-protobuf';
     headers['Accept'] = 'application/vnd.yt-ump';

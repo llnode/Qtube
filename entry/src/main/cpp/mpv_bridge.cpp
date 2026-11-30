@@ -130,8 +130,8 @@ bool IsPrivateDownload(const std::string& path)
 
 napi_value Create(napi_env env, napi_callback_info info)
 {
-    size_t count = 7;
-    napi_value args[7];
+    size_t count = 9;
+    napi_value args[9];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
     if (count < 7) {
         return Number(env, 0);
@@ -152,6 +152,11 @@ napi_value Create(napi_env env, napi_callback_info info)
     napi_get_value_bool(env, args[2], &playing);
     bool hardwareDecode = true;
     napi_get_value_bool(env, args[6], &hardwareDecode);
+    bool muted = false;
+    if (count >= 8) {
+        napi_get_value_bool(env, args[7], &muted);
+    }
+    const int32_t outputFrameRateLimit = count >= 9 ? Int(env, args[8]) : 0;
     auto* handle = mpv.create();
     if (!handle) {
         return Number(env, 0);
@@ -169,7 +174,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         {"demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
         {"config", "no"}, {"load-scripts", "no"}, {"ytdl", "no"}, {"osc", "no"},
-        {"audio-display", "no"}
+        {"audio-display", "no"}, {"volume", muted ? "0" : "100"}
     };
     for (const auto& [name, value] : options) {
         const int result = mpv.option(handle, name, value);
@@ -192,6 +197,20 @@ napi_value Create(napi_env env, napi_callback_info info)
                     name, mpv.error(result));
             }
         }
+    }
+    if (outputFrameRateLimit == 30) {
+        const int result = mpv.option(handle, "vf", "lavfi=[fps=30]");
+        OH_LOG_Print(LOG_APP, result < 0 ? LOG_WARN : LOG_INFO, kLogDomain, kLogTag,
+            "4K software output frame rate limit: %{public}s", result < 0 ? mpv.error(result) : "30 fps");
+    }
+    const bool rollingHls = url.size() >= 12 && url.compare(url.size() - 12, 12, "/stream.m3u8") == 0;
+    if (rollingHls || liveHls) {
+        // These playlists already identify the tracks. Avoid reading several segments just to probe them.
+        mpv.option(handle, "demuxer-lavf-analyzeduration", liveHls ? "2" : "1");
+    }
+    if (rollingHls) {
+        // The relay already includes the keyframe preroll for exact resume and seek.
+        mpv.option(handle, "hr-seek-demuxer-offset", "0");
     }
     double offset = 0;
     if (napi_get_value_double(env, args[3], &offset) == napi_ok && std::isfinite(offset) && offset > 0) {
@@ -223,6 +242,9 @@ napi_value Create(napi_env env, napi_callback_info info)
     mpv.observe(handle, 9, "video-params/gamma", MPV_FORMAT_STRING);
     mpv.observe(handle, 10, "video-out-params/gamma", MPV_FORMAT_STRING);
     mpv.observe(handle, 11, "decoder-frame-drop-count", MPV_FORMAT_INT64);
+    mpv.observe(handle, 12, "audio-out-params/samplerate", MPV_FORMAT_INT64);
+    mpv.observe(handle, 13, "volume", MPV_FORMAT_DOUBLE);
+    mpv.observe(handle, 14, "mute", MPV_FORMAT_FLAG);
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
@@ -260,6 +282,14 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
         player.displayHeight = *static_cast<int64_t*>(property->data);
     } else if (id == 11 && property->format == MPV_FORMAT_INT64) {
         player.decoderDroppedFrames = *static_cast<int64_t*>(property->data);
+    } else if (id == 12 && property->format == MPV_FORMAT_INT64) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Audio output %{public}lld Hz",
+            static_cast<long long>(*static_cast<int64_t*>(property->data)));
+    } else if (id == 13 && property->format == MPV_FORMAT_DOUBLE) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Audio volume %{public}.0f",
+            *static_cast<double*>(property->data));
+    } else if (id == 14 && property->format == MPV_FORMAT_FLAG) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Audio mute %{public}d", *static_cast<int*>(property->data));
     } else if ((id == 9 || id == 10) && property->format == MPV_FORMAT_STRING) {
         const char* transfer = *static_cast<char**>(property->data);
         if (id == 10) {
@@ -340,6 +370,34 @@ napi_value Playing(napi_env env, napi_callback_info info)
     }
     int pause = playing ? 0 : 1;
     return Boolean(env, mpv.property(it->second.handle, 0, "pause", MPV_FORMAT_FLAG, &pause) >= 0);
+}
+
+napi_value SetVolume(napi_env env, napi_callback_info info)
+{
+    size_t count = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    double volume = 0;
+    if (it == players.end() || napi_get_value_double(env, args[1], &volume) != napi_ok ||
+        !std::isfinite(volume) || volume < 0 || volume > 100) {
+        return Boolean(env, false);
+    }
+    return Boolean(env, mpv.property(it->second.handle, 0, "volume", MPV_FORMAT_DOUBLE, &volume) >= 0);
+}
+
+napi_value SetSpeed(napi_env env, napi_callback_info info)
+{
+    size_t count = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    double speed = 0;
+    if (it == players.end() || napi_get_value_double(env, args[1], &speed) != napi_ok ||
+        !std::isfinite(speed) || speed < 0.5 || speed > 2) {
+        return Boolean(env, false);
+    }
+    return Boolean(env, mpv.property(it->second.handle, 0, "speed", MPV_FORMAT_DOUBLE, &speed) >= 0);
 }
 
 napi_value Resize(napi_env env, napi_callback_info info)
@@ -438,6 +496,8 @@ napi_value Register(napi_env env, napi_value exports)
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"poll", nullptr, Poll, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setPlaying", nullptr, Playing, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setVolume", nullptr, SetVolume, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setSpeed", nullptr, SetSpeed, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resize", nullptr, Resize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setCover", nullptr, SetCover, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setZoom", nullptr, SetZoom, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -32,6 +32,24 @@ export class PlaybackProgress {
       'WHERE excluded.watched_at >= watch_history.watched_at', [card.id, JSON.stringify(card), watchedAt]);
   }
 
+  async watchedIds(ids: string[]): Promise<string[]> {
+    if (!ids.length) {
+      return [];
+    }
+    const db = await this.db;
+    const parameters = ids.map(() => '?').join(',');
+    const rows = await db.querySql('SELECT video_id FROM watch_history WHERE video_id IN (' + parameters + ')', ids);
+    const result: string[] = [];
+    try {
+      while (rows.goToNextRow()) {
+        result.push(rows.getString(0));
+      }
+    } finally {
+      rows.close();
+    }
+    return result;
+  }
+
   async readHistory(limit: number): Promise<HomeCard[]> {
     const db = await this.db;
     const rows = await db.querySql('SELECT card FROM watch_history ORDER BY watched_at DESC, video_id LIMIT ?', [limit]);
