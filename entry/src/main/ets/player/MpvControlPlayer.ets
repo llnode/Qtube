@@ -8,7 +8,7 @@ const TAG = 'QtubeMpv';
 
 export class MpvControlPlayer {
   private id: number;
-  private timer: number;
+  private timer: number = -1;
   private playing: boolean = false;
   private wantsPlay: boolean;
   private clock: number;
@@ -21,6 +21,7 @@ export class MpvControlPlayer {
   private cover: boolean = false;
   private speed: number = 1;
   private zoom: number = 0;
+  private videoOutputEnabled: boolean = true;
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
   private lastTickAt: number = 0;
@@ -34,23 +35,40 @@ export class MpvControlPlayer {
   private onFailure?: () => void;
 
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
-    start: number, width: number, height: number, background?: BackgroundPlayback, useTvHardware: boolean = false,
+    start: number, width: number, height: number, background?: BackgroundPlayback, _useTvHardware: boolean = false,
     muted: boolean = false, outputFrameRateLimit: number = 0) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
     this.surfaceHeight = height;
-    // OHCodec copy can produce corrupt frames on HarmonyOS PCs and TVs.
-    const hardwareDecode = !outputFrameRateLimit &&
-      (useTvHardware || (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv'));
+    // OHCodec copy can produce corrupt frames on HarmonyOS PCs and TVs, and can be toggled off in settings.
+    const userHardwareDecode = AppStorage.get<boolean>('qtubeHardwareDecode') !== false;
+    const hardwareDecode = userHardwareDecode && !outputFrameRateLimit &&
+      deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
+    const shaderCacheDir = AppStorage.get<string>('qtubeShaderCacheDir') ?? '';
     this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height,
-      hardwareDecode, muted, outputFrameRateLimit);
+      hardwareDecode, muted, outputFrameRateLimit, shaderCacheDir);
     this.wantsPlay = autoplay;
-    this.clock = base;
-    this.timer = setInterval(() => this.poll(), 150);
+    this.clock = Math.max(base, start);
+    if (this.id > 0 && autoplay && !muted) {
+      this.background?.update(true, this.title);
+    }
+    this.schedulePoll();
+  }
+
+  private schedulePoll(): void {
+    clearTimeout(this.timer);
+    if (this.id <= 0) {
+      return;
+    }
+    const delay = !this.started ? 40 : (AppStorage.get<boolean>('qtubeInBackground') === true ? 350 : 150);
+    this.timer = setTimeout(() => this.poll(), delay);
   }
 
   private poll(): void {
+    if (this.id <= 0) {
+      return;
+    }
     const sample = bridge.poll(this.id);
     if (sample.error < 0) {
       hilog.error(0, TAG, 'Native engine error %{public}d', sample.error);
@@ -67,12 +85,14 @@ export class MpvControlPlayer {
       this.aspect = sample.aspect;
     }
     if (sample.completed) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
+      this.timer = -1;
       this.playing = false;
       this.onCompleted?.();
       return;
     }
     if (!sample.started) {
+      this.schedulePoll();
       return;
     }
     this.clock = this.base + sample.position;
@@ -92,6 +112,9 @@ export class MpvControlPlayer {
     }
     if (!this.started) {
       this.started = true;
+      if (!this.videoOutputEnabled) {
+        bridge.setVideoOutput(this.id, false);
+      }
       this.background?.update(this.wantsPlay, this.title);
       this.background?.confirmPlayback();
       this.onStarted?.();
@@ -102,6 +125,7 @@ export class MpvControlPlayer {
       hilog.info(0, TAG, 'Position %{public}d ms, output drops %{public}d, decoder drops %{public}d',
         Math.round(this.clock * 1000), sample.droppedFrames, sample.decoderDroppedFrames);
     }
+    this.schedulePoll();
   }
 
   isHdrOutput(): boolean {
@@ -193,6 +217,27 @@ export class MpvControlPlayer {
     }
   }
 
+  setVideoOutput(enabled: boolean): void {
+    this.videoOutputEnabled = enabled;
+    if (this.id > 0) {
+      bridge.setVideoOutput(this.id, enabled);
+    }
+  }
+
+  seek(seconds: number): boolean {
+    if (this.id <= 0 || !Number.isFinite(seconds)) {
+      return false;
+    }
+    const target = Math.max(0, seconds - this.base);
+    if (!bridge.seek(this.id, target)) {
+      return false;
+    }
+    this.clock = this.base + target;
+    this.clockSampleAt = Date.now();
+    this.lastTickAt = 0;
+    return true;
+  }
+
   videoHeight(): number {
     return this.height;
   }
@@ -207,7 +252,8 @@ export class MpvControlPlayer {
   }
 
   release(): void {
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
+    this.timer = -1;
     if (this.id > 0) {
       bridge.release(this.id);
       this.id = 0;

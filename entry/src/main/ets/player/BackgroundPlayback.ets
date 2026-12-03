@@ -1,15 +1,50 @@
-import { common, wantAgent } from '@kit.AbilityKit';
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { audio } from '@kit.AudioKit';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
+const PAUSE_TASK_GRACE_MS = 20000;
+const CLOSE_TASK_GRACE_MS = 1500;
+const AVSESSION_PIN_KEY = '__qtube_avsession_pin';
+
 export class BackgroundPlayback {
+  private static activeTaskId?: number;
+  private static activeOwner?: BackgroundPlayback;
+  private static stopTaskTimer: number = -1;
+  private static audioSessionManager?: audio.AudioSessionManager;
+  private static audioSessionActive: boolean = false;
+  private static audioFocusOwner?: BackgroundPlayback;
+  private static readonly onAudioSessionDeactivated = (): void => {
+    BackgroundPlayback.audioSessionActive = false;
+  };
+  private static readonly onAudioSessionStateChanged = (event: audio.AudioSessionStateChangedEvent): void => {
+    const owner = BackgroundPlayback.audioFocusOwner;
+    if (!owner) {
+      return;
+    }
+    const hint = event.stateChangeHint;
+    if (hint === audio.AudioSessionStateChangeHint.AUDIO_SESSION_STATE_CHANGE_HINT_PAUSE ||
+      hint === audio.AudioSessionStateChangeHint.AUDIO_SESSION_STATE_CHANGE_HINT_STOP) {
+      if (owner.playing) {
+        owner.pausedByFocus = hint === audio.AudioSessionStateChangeHint.AUDIO_SESSION_STATE_CHANGE_HINT_PAUSE;
+        owner.control(false);
+      }
+    } else if (hint === audio.AudioSessionStateChangeHint.AUDIO_SESSION_STATE_CHANGE_HINT_RESUME) {
+      if (owner.pausedByFocus && !owner.playing) {
+        owner.pausedByFocus = false;
+        owner.control(true);
+      }
+    }
+  };
+
   private session?: avSession.AVSession;
-  private taskId?: number;
   private queue: Promise<void> = Promise.resolve();
   private playing: boolean = false;
+  private closed: boolean = false;
+  private pausedByFocus: boolean = false;
   private title: string = '';
   private artist: string = '';
   private artwork?: image.PixelMap | string;
@@ -31,6 +66,118 @@ export class BackgroundPlayback {
     this.assetId = assetId;
     this.control = control;
     this.seekTo = seekTo;
+  }
+
+  static ensureContinuousTaskOnBackground(context: common.UIAbilityContext): void {
+    if (AppStorage.get<boolean>('qtubePlaybackActive') !== true) {
+      return;
+    }
+    clearTimeout(BackgroundPlayback.stopTaskTimer);
+    BackgroundPlayback.stopTaskTimer = -1;
+    if (BackgroundPlayback.activeTaskId !== undefined) {
+      return;
+    }
+    BackgroundPlayback.startContinuousTask(context).catch((error: BusinessError) => {
+      hilog.warn(0x0, 'QtubeRelay', 'Background safety-net task failed code=%{public}d', error.code);
+    });
+  }
+
+  private static async buildLaunchAgent(context: common.UIAbilityContext): Promise<WantAgent> {
+    return wantAgent.getWantAgent({
+      wants: [{ bundleName: context.applicationInfo.name, abilityName: 'EntryAbility' }],
+      actionType: wantAgent.OperationType.START_ABILITY,
+      requestCode: 0,
+      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    });
+  }
+
+  private static async startContinuousTask(context: common.UIAbilityContext,
+    existingAgent?: WantAgent): Promise<void> {
+    clearTimeout(BackgroundPlayback.stopTaskTimer);
+    BackgroundPlayback.stopTaskTimer = -1;
+    if (BackgroundPlayback.activeTaskId !== undefined) {
+      return;
+    }
+    const agent = existingAgent ?? await BackgroundPlayback.buildLaunchAgent(context);
+    try {
+      const task = await backgroundTaskManager.startBackgroundRunning(context, ['audioPlayback'], agent);
+      BackgroundPlayback.activeTaskId = task.continuousTaskId;
+      hilog.info(0x0, 'QtubeRelay', 'Background audio task registered id=%{public}d', task.continuousTaskId);
+    } catch (error) {
+      const err = error as BusinessError;
+      if (err.code === 9800005) {
+        // 9800005 can indicate a continuous task of the same type is already active on this UIAbility.
+        BackgroundPlayback.activeTaskId = -1;
+        hilog.info(0x0, 'QtubeRelay', 'Background audio task already active');
+        return;
+      }
+      throw new Error(String(err.code ?? error));
+    }
+  }
+
+  private static scheduleStopContinuousTask(context: common.UIAbilityContext, delayMs: number): void {
+    clearTimeout(BackgroundPlayback.stopTaskTimer);
+    BackgroundPlayback.stopTaskTimer = setTimeout(() => {
+      BackgroundPlayback.stopTaskTimer = -1;
+      if (BackgroundPlayback.activeOwner?.playing || AppStorage.get<boolean>('qtubePlaybackActive') === true) {
+        return;
+      }
+      const id = BackgroundPlayback.activeTaskId;
+      if (id === undefined) {
+        return;
+      }
+      BackgroundPlayback.activeTaskId = undefined;
+      const stop = id >= 0 ?
+        backgroundTaskManager.stopBackgroundRunning(context, id) :
+        backgroundTaskManager.stopBackgroundRunning(context);
+      stop.catch(() => {});
+    }, delayMs);
+  }
+
+  private activateAudioSession(): void {
+    try {
+      const manager = BackgroundPlayback.audioSessionManager ?? audio.getAudioManager().getSessionManager();
+      BackgroundPlayback.audioSessionManager = manager;
+      BackgroundPlayback.audioFocusOwner = this;
+      try {
+        manager.off('audioSessionDeactivated', BackgroundPlayback.onAudioSessionDeactivated);
+        manager.off('audioSessionStateChanged', BackgroundPlayback.onAudioSessionStateChanged);
+      } catch (_) {}
+      manager.setAudioSessionScene(audio.AudioSessionScene.AUDIO_SESSION_SCENE_MEDIA);
+      manager.on('audioSessionDeactivated', BackgroundPlayback.onAudioSessionDeactivated);
+      manager.on('audioSessionStateChanged', BackgroundPlayback.onAudioSessionStateChanged);
+      if (BackgroundPlayback.audioSessionActive) {
+        return;
+      }
+      const strategy: audio.AudioSessionStrategy = {
+        concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_DEFAULT
+      };
+      manager.activateAudioSession(strategy).then(() => {
+        BackgroundPlayback.audioSessionActive = true;
+      }).catch((error: BusinessError) => {
+        hilog.warn(0x0, 'QtubeRelay', 'AudioSession activation failed code=%{public}d', error.code);
+      });
+    } catch (error) {
+      hilog.warn(0x0, 'QtubeRelay', 'AudioSession setup unavailable: %{public}s', String(error));
+    }
+  }
+
+  private deactivateAudioSession(releaseListeners: boolean): void {
+    const manager = BackgroundPlayback.audioSessionManager;
+    if (!manager || BackgroundPlayback.audioFocusOwner !== this) {
+      return;
+    }
+    if (releaseListeners) {
+      try {
+        manager.off('audioSessionDeactivated', BackgroundPlayback.onAudioSessionDeactivated);
+        manager.off('audioSessionStateChanged', BackgroundPlayback.onAudioSessionStateChanged);
+      } catch (_) {}
+      BackgroundPlayback.audioFocusOwner = undefined;
+    }
+    if (BackgroundPlayback.audioSessionActive) {
+      BackgroundPlayback.audioSessionActive = false;
+      manager.deactivateAudioSession().catch(() => {});
+    }
   }
 
   setAsset(assetId: string, title: string): void {
@@ -95,42 +242,77 @@ export class BackgroundPlayback {
   }
 
   update(playing: boolean, title: string): Promise<void> {
+    if (this.closed && playing) {
+      return this.queue;
+    }
     if (title && this.title !== title) {
       this.setPresentation(title, this.artist, this.artwork);
+    }
+    if (playing) {
+      this.pausedByFocus = false;
+      BackgroundPlayback.activeOwner = this;
+      AppStorage.setOrCreate('qtubePlaybackActive', true);
+      clearTimeout(BackgroundPlayback.stopTaskTimer);
+      BackgroundPlayback.stopTaskTimer = -1;
+    } else if (BackgroundPlayback.activeOwner === this) {
+      AppStorage.setOrCreate('qtubePlaybackActive', false);
     }
     if (this.playing === playing) {
       return this.queue;
     }
     this.playing = playing;
     this.queue = this.queue.then(() => this.apply(playing)).catch((error: BusinessError) => {
-      hilog.warn(0x0, 'VideoLink', 'Background audio registration error %{public}d', error.code);
+      hilog.warn(0x0, 'VideoLink', 'Background audio registration error %{public}s', String(error.code ?? error));
     });
     return this.queue;
   }
 
   confirmPlayback(): void {
-    if (!this.playing || this.taskId !== undefined || this.refreshQueued) {
+    if (this.closed || !this.playing || (this.session && BackgroundPlayback.activeTaskId !== undefined) || this.refreshQueued) {
       return;
     }
     this.refreshQueued = true;
     this.queue = this.queue.then(async () => {
       try {
-        if (this.playing && this.taskId === undefined) {
+        if (!this.closed && this.playing && (!this.session || BackgroundPlayback.activeTaskId === undefined)) {
           await this.apply(true);
         }
       } finally {
         this.refreshQueued = false;
       }
     }).catch((error: BusinessError) => {
-      hilog.warn(0x0, 'QtubeRelay', 'Background playback retry failed code=%{public}d', error.code);
+      hilog.warn(0x0, 'QtubeRelay', 'Background playback retry failed code=%{public}s', String(error.code ?? error));
     });
   }
 
   close(): void {
-    this.update(false, '');
+    this.closed = true;
+    this.playing = false;
+    this.pausedByFocus = false;
+    if (BackgroundPlayback.activeOwner === this) {
+      BackgroundPlayback.activeOwner = undefined;
+      AppStorage.setOrCreate('qtubePlaybackActive', false);
+      BackgroundPlayback.scheduleStopContinuousTask(this.context, CLOSE_TASK_GRACE_MS);
+    }
+    this.deactivateAudioSession(true);
     this.queue = this.queue.then(async () => {
-      await this.session?.destroy();
+      const session = this.session;
       this.session = undefined;
+      if (!session) {
+        return;
+      }
+      try {
+        await session.setAVPlaybackState({
+          state: avSession.PlaybackState.PLAYBACK_STATE_STOP,
+          position: { elapsedTime: this.positionMs, updateTime: Date.now() },
+          speed: 0
+        });
+      } catch (_) {}
+      await session.deactivate().catch(() => {});
+      await session.destroy().catch(() => {});
+      if (AppStorage.get<avSession.AVSession>(AVSESSION_PIN_KEY) === session) {
+        AppStorage.delete(AVSESSION_PIN_KEY);
+      }
     }).catch(() => {});
   }
 
@@ -171,17 +353,20 @@ export class BackgroundPlayback {
 
   private async apply(playing: boolean): Promise<void> {
     if (!playing) {
-      if (this.taskId !== undefined) {
-        const id = this.taskId;
-        this.taskId = undefined;
-        await backgroundTaskManager.stopBackgroundRunning(this.context, id).catch(() => {});
+      await this.publishPlaybackState(false).catch(() => {});
+      if (!this.pausedByFocus) {
+        this.deactivateAudioSession(false);
       }
-      await this.publishPlaybackState(false);
+      if (BackgroundPlayback.activeOwner === this) {
+        BackgroundPlayback.scheduleStopContinuousTask(this.context, PAUSE_TASK_GRACE_MS);
+      }
       return;
     }
-    if (!this.playing) {
+    if (!this.playing || this.closed) {
       return;
     }
+    this.activateAudioSession();
+    const agent = await BackgroundPlayback.buildLaunchAgent(this.context);
     if (!this.session) {
       const session = await avSession.createAVSession(this.context, 'Qflick', 'video');
       try {
@@ -191,9 +376,13 @@ export class BackgroundPlayback {
         if (this.seekTo) {
           session.on('seek', (milliseconds: number) => this.seekTo?.(milliseconds / 1000));
         }
-        await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY);
+        await session.setLaunchAbility(agent).catch(() => {});
+        await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY).catch((error: BusinessError) => {
+          hilog.warn(0x0, 'QtubeRelay', 'setBackgroundPlayMode skipped code=%{public}d', error.code);
+        });
         await session.activate();
         this.session = session;
+        AppStorage.setOrCreate(AVSESSION_PIN_KEY, session);
       } catch (error) {
         await session.destroy().catch(() => {});
         throw new Error(String(error));
@@ -205,17 +394,9 @@ export class BackgroundPlayback {
     await this.publishPlaybackState(true).catch((error: BusinessError) => {
       hilog.warn(0x0, 'QtubeRelay', 'Media playback state update failed code=%{public}d', error.code);
     });
-    if (!this.playing || this.taskId !== undefined) {
+    if (!this.playing || this.closed) {
       return;
     }
-    const agent = await wantAgent.getWantAgent({
-      wants: [{ bundleName: this.context.applicationInfo.name, abilityName: 'EntryAbility' }],
-      actionType: wantAgent.OperationType.START_ABILITY,
-      requestCode: 0,
-      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-    });
-    const task = await backgroundTaskManager.startBackgroundRunning(this.context, ['audioPlayback'], agent);
-    this.taskId = task.continuousTaskId;
-    hilog.info(0x0, 'QtubeRelay', 'Background audio task registered id=%{public}d', this.taskId);
+    await BackgroundPlayback.startContinuousTask(this.context, agent);
   }
 }

@@ -23,7 +23,7 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
-import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
+import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, bestSabrHeight, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
 import { HttpError } from '../player/sabr/upstream/network/HttpDownloader';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { LiveHlsSource } from '../player/LiveHlsSource';
@@ -143,7 +143,14 @@ export struct WatchPage {
   onShortDragMove: (offset: number) => void = () => {};
   onShortDragEnd: (offset: number, velocity: number) => void = () => {};
   onShortDragCancel: () => void = () => {};
+  onMiniDragStart: (globalX: number, globalY: number) => void = () => {};
+  onMiniDragMove: (globalX: number, globalY: number, offsetX: number, offsetY: number) => void = () => {};
+  onMiniDragEnd: () => void = () => {};
   private followingShortDrag: boolean = false;
+  private followingMiniDrag: boolean = false;
+  private miniDragEndedAt: number = 0;
+  private backgroundVideoOffAt: number = 0;
+  private backgroundSabrTried: boolean = false;
   onVideoAspect: (aspect: number) => void = () => {};
   onPlaybackReady: (id: string) => void = () => {};
   onShortProgress: (id: string, seconds: number) => void = () => {};
@@ -1155,6 +1162,10 @@ export struct WatchPage {
     this.livePlayerScript = '';
     this.liveScriptPrewarmed = false;
     this.triedLiveManifest = false;
+    this.backgroundVideoOffAt = 0;
+    if (!keepAudio) {
+      this.backgroundSabrTried = false;
+    }
     if (this.isLiveStream) {
       start = 0;
     }
@@ -1174,7 +1185,7 @@ export struct WatchPage {
     this.playerReady = false;
     this.nativeVideoHeight = 0;
     this.nativeHdrOutput = false;
-    if (!keepAudio && !(this.systemPip && this.nativePip)) {
+    if (!keepAudio && !(this.systemPip && this.nativePip) && !(this.inBackground && autoplay)) {
       this.backgroundPlayback?.update(false, this.title);
     }
     this.isPlaying = false;
@@ -1272,6 +1283,25 @@ export struct WatchPage {
     return scripts;
   }
 
+  private syncNativeVideoOutput(): void {
+    const native = this.nativeControl;
+    if (!(native instanceof MpvControlPlayer) || !native.isActive() || this.standby) {
+      return;
+    }
+    const wantVideo = !this.inBackground || this.systemPip;
+    if (!wantVideo && !this.backgroundVideoOffAt) {
+      this.backgroundVideoOffAt = Date.now();
+    }
+    native.setVideoOutput(wantVideo);
+    if (wantVideo && this.backgroundVideoOffAt) {
+      const offMs = Date.now() - this.backgroundVideoOffAt;
+      this.backgroundVideoOffAt = 0;
+      if (offMs > 3000 && this.isLiveStream && this.liveAtEdge && this.liveHlsSource) {
+        this.seekLive(this.liveEdge);
+      }
+    }
+  }
+
   private backgroundChanged(): void {
     if (this.liveChatOpen) {
       if (this.inBackground) {
@@ -1281,8 +1311,14 @@ export struct WatchPage {
       }
     }
     this.foregroundHandoffAt = 0;
+    this.syncNativeVideoOutput();
     if (this.inBackground) {
       this.saveCheckpoint(true);
+      const native = this.nativeControl;
+      if (native instanceof MpvControlPlayer && native.isActive() && native.shouldPlay()) {
+        this.backgroundPlayback?.update(true, this.title);
+        this.backgroundPlayback?.confirmPlayback();
+      }
     }
     if (!this.inBackground) {
       this.backgroundHandoffRequested = false;
@@ -1349,6 +1385,12 @@ export struct WatchPage {
     hilog.info(0x0, 'QtubeRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000));
     this.nativeControl = native;
+    if (this.inBackground && !this.systemPip && !this.standby) {
+      native.setVideoOutput(false);
+      if (!this.backgroundVideoOffAt) {
+        this.backgroundVideoOffAt = Date.now();
+      }
+    }
     this.applyVideoFraming();
     this.nativeStartAt = Date.now();
     const sourceKind = this.params?.localPath ? 'local' : standaloneManifest ? 'live' :
@@ -1516,6 +1558,31 @@ export struct WatchPage {
     return true;
   }
 
+  private handoffToBackgroundSabr(time: number): boolean {
+    const bootstrap = this.startupBootstrap;
+    if (!bootstrap || this.isLiveStream || this.params?.localPath) {
+      return false;
+    }
+    const targetHeight = bestSabrHeight(bootstrap, this.nativeVideoHeight || 1080);
+    if (!targetHeight) {
+      return false;
+    }
+    this.backgroundSabrTried = true;
+    const playing = this.nativeControl?.shouldPlay() ?? this.requestedAutoplay;
+    this.stopPlayerPolling();
+    this.closeRelay(this.systemPip && this.nativePip !== undefined);
+    this.startupBootstrap = bootstrap;
+    this.requestedStart = Math.max(0, time);
+    this.requestedAutoplay = playing;
+    this.playerOpeningAt = Date.now();
+    this.usingFragments = false;
+    hilog.info(0x0, 'QtubeRelay', 'Switching background playback to native SABR %{public}dp at %{public}d ms',
+      targetHeight, Math.round(this.requestedStart * 1000));
+    this.openSabrPlayback(this.generation, bootstrap, targetHeight);
+    this.pollPlayer(this.generation, 0, this.requestedStart, playing);
+    return true;
+  }
+
   private resumeStalledNativePlayback(time: number): void {
     if (this.restorePreviousQuality()) {
       return;
@@ -1523,6 +1590,9 @@ export struct WatchPage {
     hilog.warn(0x0, 'QtubeRelay', 'Native stream stalled at %{public}d of %{public}d',
       Math.floor(time), Math.floor(this.duration));
     if (this.usesNativePlayback()) {
+      if (this.inBackground && !this.sabrSource && !this.backgroundSabrTried && this.handoffToBackgroundSabr(time)) {
+        return;
+      }
       if (this.retriedNativePlayback) {
         if (this.sabrSource) {
           this.fallBackFromSabr();
@@ -1667,11 +1737,14 @@ export struct WatchPage {
           break;
         }
         const init = packet[2] === true;
+        const discontinuity = packet[8] === true;
         const bytes = await this.readFragmentBytes('window.qtubeRollingProbe', size, generation);
         if (generation !== this.generation) {
           return;
         }
-        if (init) {
+        if (init && discontinuity && this.relay) {
+          this.relay.setDiscontinuityInit(bytes);
+        } else if (init) {
           hilog.info(0x0, 'QtubeRelay', 'Opening stream for initialization bytes=%{public}d', size);
           const context = this.getUIContext().getHostContext();
           const relay = new FragmentPlaylist(this.usesNativePlayback() && !this.isLiveStream ? context?.cacheDir : undefined);
@@ -2421,7 +2494,9 @@ export struct WatchPage {
         if (!this.qualityStageValid(generation, attempt, current)) {
           break;
         }
-        if (Boolean(packet[2])) {
+        if (Boolean(packet[2]) && Boolean(packet[8])) {
+          relay.setDiscontinuityInit(bytes);
+        } else if (Boolean(packet[2])) {
           relay.setInit(bytes, Number(packet[5]) || 0);
         } else {
           await relay.append(bytes, Number(packet[1]), Boolean(packet[3]));
@@ -2767,11 +2842,29 @@ export struct WatchPage {
     }
     const target = Math.max(0, Math.min(value, Math.max(0, this.duration - 0.25)));
     if (this.params?.localPath) {
+      if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive() && !this.localCompleted &&
+        this.nativeControl.seek(target)) {
+        this.playbackTime = target;
+        this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
+        return;
+      }
       this.openLocalVideo(target, !this.isPaused);
       return;
     }
     if (this.usingDirectPlayer) {
       this.openLink(this.params?.id || '', target, !this.isPaused);
+      return;
+    }
+    if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive() &&
+      ((this.sabrSource !== undefined) || (this.relay?.containsTime(target) === true)) &&
+      this.nativeControl.seek(target)) {
+      hilog.info(0x0, TAG, 'Direct native seek to %{public}d ms', Math.round(target * 1000));
+      this.sabrSource?.updatePosition(target);
+      this.playbackTime = target;
+      this.lastNativeProgress = target;
+      this.nativeProgressAt = Date.now();
+      this.sabrSampleStart = -1;
+      this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
       return;
     }
     if (this.restartingAudioForSeek || (this.nativeControl?.isActive() && (this.relay || this.sabrSource))) {
@@ -3134,6 +3227,9 @@ export struct WatchPage {
     const wasPlaying = this.isPlaying;
     const generation = this.generation;
     if (this.minimized) {
+      if (this.followingMiniDrag || Date.now() - this.miniDragEndedAt < 250) {
+        return;
+      }
       this.minimized = false;
     } else {
       this.showVideoControls();
@@ -3156,6 +3252,7 @@ export struct WatchPage {
   }
 
   private syncShortsWindow(): void {
+    this.syncNativeVideoOutput();
     if (!this.shortsWindowActive || this.standby || this.navigation.owner !== this.surfaceAssetId || this.fullscreen) {
       return;
     }
@@ -3472,11 +3569,14 @@ export struct WatchPage {
       .onAreaChange((_oldArea: Area, area: Area) => { if (!alternate) { this.updateNativeSurface(area); } })
       .zIndex(this.usesNativePlayback() ? (alternate === this.alternateSurfaceActive ? 1 : 0) : -1)
       .hitTestBehavior(alternate === this.alternateSurfaceActive ? HitTestMode.Default : HitTestMode.None)
-      .gesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined }).onAction(() => {
+      .gesture(TapGesture({ distanceThreshold: (this.initialVideo.shorts || this.minimized) ? 6 : undefined }).onAction(() => {
         if (alternate !== this.alternateSurfaceActive) {
           return;
         }
         if (this.minimized) {
+          if (this.followingMiniDrag || Date.now() - this.miniDragEndedAt < 250) {
+            return;
+          }
           this.minimized = false;
           this.showVideoControls();
         } else if (this.initialVideo.shorts) {
@@ -3579,7 +3679,7 @@ export struct WatchPage {
           .accessibilityLevel(this.usesNativePlayback() ? 'no-hide-descendants' : 'auto')
           .focusable(!TELEVISION && !this.usesNativePlayback())
           .hitTestBehavior(this.usesNativePlayback() ? HitTestMode.None : HitTestMode.Default)
-          .parallelGesture(TapGesture({ distanceThreshold: this.initialVideo.shorts ? 6 : undefined })
+          .parallelGesture(TapGesture({ distanceThreshold: (this.initialVideo.shorts || this.minimized) ? 6 : undefined })
             .onAction(() => this.tapVideo()))
         }
         if (this.params?.localPath || AppStorage.get<string>('qtubeMseSource') === 'rolling') {
@@ -3678,6 +3778,35 @@ export struct WatchPage {
           .onActionUpdate((event: GestureEvent) => this.updateFullscreenPinch(event.scale))
           .onActionEnd(() => { this.pinchStartZoom = undefined; })
           .onActionCancel(() => { this.pinchStartZoom = undefined; }),
+        PanGesture({ direction: PanDirection.All, distance: 4 })
+          .onActionStart((event: GestureEvent) => {
+            if (event && this.minimized && !this.systemPip && !this.standby) {
+              this.followingMiniDrag = true;
+              const finger = event.fingerList?.[0];
+              this.onMiniDragStart(finger ? finger.globalX : Number.NaN, finger ? finger.globalY : Number.NaN);
+            }
+          })
+          .onActionUpdate((event: GestureEvent) => {
+            if (event && this.followingMiniDrag && this.minimized) {
+              const finger = event.fingerList?.[0];
+              this.onMiniDragMove(finger ? finger.globalX : Number.NaN, finger ? finger.globalY : Number.NaN,
+                event.offsetX, event.offsetY);
+            }
+          })
+          .onActionEnd(() => {
+            if (this.followingMiniDrag) {
+              this.followingMiniDrag = false;
+              this.miniDragEndedAt = Date.now();
+              this.onMiniDragEnd();
+            }
+          })
+          .onActionCancel(() => {
+            if (this.followingMiniDrag) {
+              this.followingMiniDrag = false;
+              this.miniDragEndedAt = Date.now();
+              this.onMiniDragEnd();
+            }
+          }),
         PanGesture({ direction: PanDirection.Vertical, distance: this.initialVideo.shorts ? 6 : 18 })
         .onActionStart(event => {
           if (event && this.pinchStartZoom === undefined && this.initialVideo.shorts && !this.standby && !this.minimized &&
@@ -3702,7 +3831,7 @@ export struct WatchPage {
             } else {
               this.onShortDragCancel();
             }
-          } else if (event && this.pinchStartZoom === undefined && !this.dragging && (!this.initialVideo.shorts || this.minimized)) {
+          } else if (event && this.pinchStartZoom === undefined && !this.dragging && !this.minimized && !this.initialVideo.shorts) {
             this.handleVideoSwipe(event.offsetY);
           }
         })

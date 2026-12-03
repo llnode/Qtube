@@ -164,5 +164,7 @@
   "高清 · 1080p": "HD · 1080p",
   "默认": "Padrão",
   "默认清晰度": "Qualidade de vídeo predefinida",
-  "，已选中": ", selecionado"
+  "，已选中": ", selecionado",
+  "硬件解码": "Descodificação por hardware",
+  "关闭后改用软件解码，可缓解部分视频花屏。": "Desative para usar descodificação por software e reduzir distorções em alguns vídeos."
 }

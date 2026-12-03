@@ -47,6 +47,18 @@ export function hasSabrQuality(source: SabrBootstrap, height: number): boolean {
     source.formats.some(format => isVideo(format) && sabrVideoHeight(format) === height);
 }
 
+export function bestSabrHeight(source: SabrBootstrap, preferredHeight: number): number {
+  if (!usable(source) || !source.formats.some(isAac)) {
+    return 0;
+  }
+  const heights = Array.from(new Set(source.formats.filter(isVideo).map(sabrVideoHeight).filter(h => h > 0)))
+    .sort((a, b) => b - a);
+  if (!heights.length) {
+    return 0;
+  }
+  return heights.find(height => height <= preferredHeight) ?? heights[heights.length - 1];
+}
+
 export function sabrQualities(source: SabrBootstrap): string[] {
   if (!usable(source) || !source.formats.some(isAac)) {
     return [];
@@ -277,9 +289,6 @@ export class NativeSabrSource implements PlaylistSource {
       const sequence = state.getSegmentStartMs(format, after) > time ? after - 1 : after;
       const current = Math.max(first, sequence);
       await session.fetchSegment(SabrSegmentRequest.media(format.itag, current));
-      if (current < last) {
-        await session.fetchSegment(SabrSegmentRequest.media(format.itag, current + 1));
-      }
     }));
   }
 

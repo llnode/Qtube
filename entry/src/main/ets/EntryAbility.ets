@@ -2,11 +2,22 @@ import { webview } from '@kit.ArkWeb';
 import { UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
+import { BackgroundPlayback } from './player/BackgroundPlayback';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
+    const shaderCacheDir = this.context.cacheDir + '/mpv-shaders';
+    try {
+      if (!fs.accessSync(shaderCacheDir)) {
+        fs.mkdirSync(shaderCacheDir);
+      }
+      AppStorage.setOrCreate('qtubeShaderCacheDir', shaderCacheDir);
+    } catch (_) {
+      AppStorage.setOrCreate('qtubeShaderCacheDir', '');
+    }
     const source = want.parameters?.qtubeMseSource;
     const explicitProbe = this.context.applicationInfo.debug &&
       (source === 'youtube' || source === 'fixture' || source === 'rolling' || source === 'audio');
@@ -33,6 +44,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    BackgroundPlayback.ensureContinuousTaskOnBackground(this.context);
     AppStorage.setOrCreate('qtubeInBackground', true);
     webview.WebCookieManager.saveCookieAsync().catch(() => {
       hilog.warn(0x0, 'VideoLink', 'ArkWeb session could not be flushed');

@@ -164,5 +164,7 @@
   "高清 · 1080p": "HD · 1080p",
   "默认": "Par défaut",
   "默认清晰度": "Qualité vidéo par défaut",
-  "，已选中": ", sélectionné"
+  "，已选中": ", sélectionné",
+  "硬件解码": "Décodage matériel",
+  "关闭后改用软件解码，可缓解部分视频花屏。": "Désactivez pour utiliser le décodage logiciel afin de corriger les images corrompues sur certaines vidéos."
 }

@@ -226,7 +226,8 @@
     const handler = one(media, 'hdlr');
     if (ascii(handler, 16) !== (kind === 'video' ? 'vide' : 'soun')) throw Error('Wrong track type');
     const table = children(one(children(one(media, 'minf')), 'stbl'));
-    const description = parse(one(table, 'stsd'), 16);
+    const stsd = one(table, 'stsd');
+    const description = parse(stsd, 16);
     if (!description.length || description.some(entry =>
         !(kind === 'video' ? ['avc1', 'avc3', 'vp09', 'av01'] : ['mp4a']).includes(entry.type))) {
       throw Error('Unsupported sample format');
@@ -262,7 +263,7 @@
     }
     if (rolling) parts.sort((left, right) => left.at - right.at);
     const ordered = rolling ? parts.filter((part, index) => !index || part.at !== parts[index - 1].at) : parts;
-    return { stream, init, trak, trex, parts: ordered, clock, header, scale, bytes };
+    return { stream, init, trak, trex, parts: ordered, clock, header, scale, bytes, stsd };
   }
 
   function ebmlVint(bytes, offset, keepMarker = false) {
@@ -358,7 +359,8 @@
     const colr = new Uint8Array([110, 99, 108, 120, 0, color.primaries, 0, color.transfer, 0, color.matrix, color.full << 7]);
     const oneEntry = new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]);
     const empty = new Uint8Array(8);
-    const stbl = box('stbl', [box('stsd', [oneEntry, box('vp09', [sample, vpcc, box('colr', [colr])])]),
+    const stsd = box('stsd', [oneEntry, box('vp09', [sample, vpcc, box('colr', [colr])])]);
+    const stbl = box('stbl', [stsd,
       box('stts', [empty]), box('stsc', [empty]), box('stsz', [new Uint8Array(12)]), box('stco', [empty])]);
     const dref = box('dref', [oneEntry, box('url ', [new Uint8Array([0, 0, 0, 1])])]);
     const vmhd = new Uint8Array(12);
@@ -370,7 +372,7 @@
     const trak = box('trak', [header, box('mdia', [clock, box('hdlr', [handler]), minf])]);
     const tkhd = one(children(trak), 'tkhd');
     const mdhd = one(children(one(children(trak), 'mdia')), 'mdhd');
-    return { trak, header: tkhd, clock: mdhd, trex: box('trex', [defaults]), scale: 1000 };
+    return { trak, header: tkhd, clock: mdhd, trex: box('trex', [defaults]), scale: 1000, stsd };
   }
 
   function vp9Mp4Fragment(samples, end, offset) {
@@ -522,6 +524,8 @@
   let lastDemand = 0;
   let lastDemandAt = 0;
   let initial = true;
+  let videoInitSig = '';
+  let audioInitSig = '';
   let packet;
   let done = false;
   let audioStats;
@@ -529,6 +533,26 @@
   let qualitySeekAt = 0;
   let qualityWait = '';
   let captureTiming = '';
+
+  function trackSignature(track) {
+    return track.scale + ':' + Array.from(track.stsd).join(',');
+  }
+
+  function buildCombinedInit(video, audio) {
+    const mvhd = one(video.init, 'mvhd').slice();
+    setDuration(mvhd, 24, 32, 0);
+    view(mvhd).setUint32(mvhd.length - 4, 3);
+    const traks = [video, audio].map(track => {
+      const trakCopy = track.trak.slice();
+      const headerCopy = one(children(trakCopy), 'tkhd');
+      const clockCopy = one(children(one(children(trakCopy), 'mdia')), 'mdhd');
+      setDuration(headerCopy, 28, 36, 0);
+      setDuration(clockCopy, 24, 32, 0);
+      return box('trak', children(trakCopy).filter(item => item.type !== 'edts').map(item => item.data));
+    });
+    return concat([one(video.stream, 'ftyp'),
+      box('moov', [mvhd, traks[0], traks[1], box('mvex', [video.trex, audio.trex])])]);
+  }
 
   function trimWebmCluster(track, previousEnd) {
     const cluster = track.trailingCluster;
@@ -668,17 +692,10 @@
       }
       videoEnd = firstVideo.at;
       audioEnd = (webmRelay ? audio.parts.find(part => part.end > videoEnd - 0.04) : audio.parts[0]).at;
-      const mvhd = one(video.init, 'mvhd').slice();
       if (window.qtubeFileDownload && (videoEnd > 0.3 || audioEnd > 0.3)) return;
-      setDuration(mvhd, 24, 32, 0);
-      view(mvhd).setUint32(mvhd.length - 4, 3);
-      for (const track of [video, audio]) {
-        setDuration(track.header, 28, 36, 0);
-        setDuration(track.clock, 24, 32, 0);
-        track.trak = box('trak', children(track.trak).filter(item => item.type !== 'edts').map(item => item.data));
-      }
-      packet = { init: true, seconds: 0, end: false, timelineStart: videoEnd, bytes: concat([one(video.stream, 'ftyp'),
-        box('moov', [mvhd, video.trak, audio.trak, box('mvex', [video.trex, audio.trex])])]) };
+      packet = { init: true, discontinuity: false, seconds: 0, end: false, timelineStart: videoEnd,
+        bytes: buildCombinedInit(video, audio),
+        videoInitSig: trackSignature(video), audioInitSig: trackSignature(audio) };
       return;
     }
 
@@ -691,6 +708,7 @@
     const audioAvailable = Math.max(audioEnd, nextAudio[nextAudio.length - 1]?.end ?? 0);
     const videoGroup = [];
     let videoPayload = 0;
+    const targetSpan = sequence === 0 ? 1.5 : 4;
     for (const part of nextVideo) {
       if (videoGroup.length && part.end - nextVideo[0].at > 8) break;
       if (part.end - nextVideo[0].at > 19 || part.end > audioAvailable + 0.2) break;
@@ -699,7 +717,7 @@
       if (webmRelay && videoGroup.length && videoPayload + partSize > webmPacketLimit) break;
       videoGroup.push(part);
       videoPayload += partSize;
-      if (part.end - nextVideo[0].at >= 4) break;
+      if (part.end - nextVideo[0].at >= targetSpan) break;
     }
     if (!videoGroup.length) {
       if (webmRelay) qualityWait = 'waiting for audio through ' + nextVideo[0].end;
@@ -718,6 +736,15 @@
       return;
     }
     qualityWait = '';
+    const nextVideoSig = trackSignature(video);
+    const nextAudioSig = trackSignature(audio);
+    if (!window.qtubeFileDownload && (nextVideoSig !== videoInitSig || nextAudioSig !== audioInitSig)) {
+      // YouTube switched representation (resolution/codec/SPS-PPS). Emit an HLS discontinuity + new init map
+      // before sending fragments from the new stream so the decoder reconfigures cleanly without corrupt frames.
+      packet = { init: true, discontinuity: true, seconds: 0, end: false, timelineStart: videoEnd,
+        bytes: buildCombinedInit(video, audio), videoInitSig: nextVideoSig, audioInitSig: nextAudioSig };
+      return;
+    }
     const ordered = [...videoGroup, ...audioGroup].sort((a, b) => a.at - b.at);
     const bytes = [];
     for (const part of ordered) {
@@ -745,6 +772,8 @@
         }
       }
       initial = true;
+      videoInitSig = '';
+      audioInitSig = '';
       done = false;
       packet = undefined;
       lastDemand = 0;
@@ -759,7 +788,7 @@
         this.error = '';
         return packet ? [packet.bytes.length, packet.seconds, packet.init, packet.end,
           !packet.init && !packet.finish && !packet.video, packet.timelineStart || 0,
-          packet.videoGap || 0, packet.audioGap || 0] : [];
+          packet.videoGap || 0, packet.audioGap || 0, Boolean(packet.discontinuity)] : [];
       } catch (error) {
         this.error = String(error.message);
         return [];
@@ -772,6 +801,8 @@
         done = true;
       } else if (packet.init) {
         initial = false;
+        if (packet.videoInitSig) videoInitSig = packet.videoInitSig;
+        if (packet.audioInitSig) audioInitSig = packet.audioInitSig;
       } else {
         videoEnd = packet.cut;
         audioEnd = packet.audioCursor;
@@ -785,7 +816,7 @@
     },
     requestMore(nativeTime, duration) {
       const backgroundAudio = audioRelay && document.hidden;
-      const lead = audioRelay && !backgroundAudio ? 13 : 46;
+      const lead = audioRelay && !backgroundAudio ? 13 : 60;
       const bufferedEnd = backgroundAudio ? Math.max(videoEnd, audioEnd) : videoEnd;
       if (stopped || done || bufferedEnd - nativeTime > lead || !duration || bufferedEnd >= duration - 0.12) return;
       if (Date.now() - lastDemandAt < (lastDemand === bufferedEnd ? 6900 : 2500)) return;
@@ -796,7 +827,7 @@
         document.querySelector('#player')?.contentWindow?.postMessage(
           { qtubeAudioOnly:true, targetMs:Math.round(target * 1000), nearEnd:duration - bufferedEnd < 25 }, 'https://www.youtube.com');
       }
-      window.qtubeRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 14);
+      window.qtubeRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 18);
     }
   };
 

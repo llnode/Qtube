@@ -164,5 +164,7 @@
   "高清 · 1080p": "HD · 1080p",
   "默认": "Standard",
   "默认清晰度": "Standardvideoqualität",
-  "，已选中": ", ausgewählt"
+  "，已选中": ", ausgewählt",
+  "硬件解码": "Hardware-Dekodierung",
+  "关闭后改用软件解码，可缓解部分视频花屏。": "Deaktivieren, um Software-Dekodierung zu nutzen und Bildfehler bei manchen Videos zu beheben."
 }

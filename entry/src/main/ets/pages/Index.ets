@@ -33,6 +33,7 @@ const TAB_BOTTOM_MARGIN = 4;
 const FLOATING_TAB_WIDTH = 264;
 const HOME_DOUBLE_TAP_MS = 380;
 const MINI_PLAYER_WIDTH = 202;
+const MINI_PLAYER_MARGIN = 10;
 const SHORTS_INITIAL_COUNT = 24;
 const SHORTS_PAGE_SIZE = 16;
 const SHORTS_CACHE_LIMIT = 180;
@@ -132,6 +133,7 @@ struct Index {
   @StorageLink('qtubeContentRegion') contentRegion: string = '';
   @StorageLink('qtubePlaybackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
+  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
   @State shortsError: boolean = false;
   @State shortsBusy: boolean = false;
   @State shortsRefreshing: boolean = false;
@@ -166,6 +168,12 @@ struct Index {
   @State watchMinimized: boolean = false;
   @State watchSystemPip: boolean = false;
   @State watchAspect: number = 16 / 9;
+  @State miniOffsetX: number = 0;
+  @State miniOffsetY: number = 0;
+  private miniDragStartX: number = 0;
+  private miniDragStartY: number = 0;
+  private miniDragAnchorX: number = Number.NaN;
+  private miniDragAnchorY: number = Number.NaN;
   @State loginRevision: number = 0;
   @State downloads: DownloadedVideo[] = [];
   @State downloadsLoading: boolean = false;
@@ -247,6 +255,12 @@ struct Index {
 
   aboutToAppear(): void {
     this.loadAppearance().then(() => this.loadCachedHome());
+    try {
+      webview.WebviewController.prepareForPageLoad('https://www.youtube.com/', true, 2);
+      webview.WebviewController.prepareForPageLoad('https://www.youtube.com/iframe_api', true, 1);
+    } catch (_) {
+      // ArkWeb engine preconnect is best-effort during startup.
+    }
     bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then(info => {
       this.appVersion = info.versionName;
     }).catch(() => {});
@@ -303,6 +317,8 @@ struct Index {
       const region = await this.appearance.get('contentRegion', '');
       const quality = await this.appearance.get('quality', DEFAULT_QUALITY);
       const resume = await this.appearance.get('resumeEnabled', true);
+      const defaultHardwareDecode = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
+      const hardwareDecode = await this.appearance.get('hardwareDecode', defaultHardwareDecode);
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
         this.contentLanguage = language;
       }
@@ -313,6 +329,7 @@ struct Index {
         this.quality = quality;
       }
       this.resumeEnabled = resume !== false;
+      this.hardwareDecode = defaultHardwareDecode && hardwareDecode !== false;
       const stored = await this.appearance.get('accent', ACCENTS[0].value);
       if (typeof stored === 'string') {
         const current = LEGACY_ACCENTS.get(stored) ?? stored;
@@ -1384,6 +1401,8 @@ struct Index {
     this.watchSurfaceKey = '';
     this.watchSystemPip = false;
     this.watchMinimized = false;
+    this.miniOffsetX = 0;
+    this.miniOffsetY = 0;
     this.watchNavigation.back = () => false;
     this.watchNavigation.switchInPip = () => false;
     if (wasShort && this.activeTab === 1 && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
@@ -1426,6 +1445,69 @@ struct Index {
       return this.shortsDragOffset;
     }
     return this.shortsDragOffset + (params.id === this.shortsPast?.id ? -1 : 1) * this.viewportHeight;
+  }
+
+  private miniPlayerWidth(): number {
+    return this.viewportWidth > 0 ?
+      Math.min(MINI_PLAYER_WIDTH, Math.max(140, this.viewportWidth - 2 * MINI_PLAYER_MARGIN)) : MINI_PLAYER_WIDTH;
+  }
+
+  private miniPlayerHeight(): number {
+    return Math.min(250, this.miniPlayerWidth() / Math.max(0.4, this.watchAspect));
+  }
+
+  private miniDefaultBottomMargin(): number {
+    return this.tabHeight + 13;
+  }
+
+  private clampMiniOffsetX(offset: number): number {
+    if (this.viewportWidth <= 0) {
+      return 0;
+    }
+    const minX = -Math.max(0, this.viewportWidth - this.miniPlayerWidth() - 2 * MINI_PLAYER_MARGIN);
+    return Math.max(minX, Math.min(0, offset));
+  }
+
+  private clampMiniOffsetY(offset: number): number {
+    if (this.viewportHeight <= 0) {
+      return 0;
+    }
+    const defaultBottom = this.miniDefaultBottomMargin();
+    const minY = -Math.max(0, this.viewportHeight - this.miniPlayerHeight() - defaultBottom - MINI_PLAYER_MARGIN);
+    const maxY = Math.max(0, defaultBottom - MINI_PLAYER_MARGIN);
+    return Math.max(minY, Math.min(maxY, offset));
+  }
+
+  private beginMiniDrag(globalX: number, globalY: number): void {
+    this.miniDragStartX = this.clampMiniOffsetX(this.miniOffsetX);
+    this.miniDragStartY = this.clampMiniOffsetY(this.miniOffsetY);
+    this.miniDragAnchorX = globalX;
+    this.miniDragAnchorY = globalY;
+  }
+
+  private moveMiniDrag(globalX: number, globalY: number, offsetX: number, offsetY: number): void {
+    const hasGlobal = Number.isFinite(globalX) && Number.isFinite(globalY) &&
+      Number.isFinite(this.miniDragAnchorX) && Number.isFinite(this.miniDragAnchorY);
+    const dx = hasGlobal ? (globalX - this.miniDragAnchorX) : offsetX;
+    const dy = hasGlobal ? (globalY - this.miniDragAnchorY) : offsetY;
+    this.miniOffsetX = this.clampMiniOffsetX(this.miniDragStartX + dx);
+    this.miniOffsetY = this.clampMiniOffsetY(this.miniDragStartY + dy);
+  }
+
+  private endMiniDrag(): void {
+    this.miniDragAnchorX = Number.NaN;
+    this.miniDragAnchorY = Number.NaN;
+    this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
+    this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
+  }
+
+  private watchTranslateX(params: WatchParams): number {
+    return this.watchMinimized && this.isActiveWatch(params) ? this.clampMiniOffsetX(this.miniOffsetX) : 0;
+  }
+
+  private watchTranslateY(params: WatchParams): number {
+    return this.watchMinimized && this.isActiveWatch(params) ?
+      this.clampMiniOffsetY(this.miniOffsetY) : this.watchOffset(params);
   }
 
   private closeWatchOnBack(): boolean {
@@ -1666,6 +1748,19 @@ struct Index {
                   this.storeSetting('resumeEnabled', enabled);
                 })
             }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15).margin({ top: 10 })
+            if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
+              Row({ space: 10 }) {
+                Column({ space: 4 }) {
+                  Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
+                  .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.hardwareDecode = enabled;
+                    this.storeSetting('hardwareDecode', enabled);
+                  })
+              }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
+            }
             if (this.settingsMessage) {
               Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
             }
@@ -2082,7 +2177,13 @@ struct Index {
           standby: !this.isActiveWatch(params),
           shortResume: this.shortPositions.get(params.id) ?? 0,
           onShortProgress: (id: string, seconds: number) => { this.shortPositions.set(id, seconds); },
-          onVideoAspect: (ratio: number) => { if (this.isActiveWatch(params)) this.watchAspect = ratio; },
+          onVideoAspect: (ratio: number) => {
+            if (this.isActiveWatch(params)) {
+              this.watchAspect = ratio;
+              this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
+              this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
+            }
+          },
           onPlaybackReady: (id: string) => this.watchPlaybackReady(id),
           navigation: this.watchNavigation,
           onClose: () => this.closeWatch(),
@@ -2096,14 +2197,21 @@ struct Index {
           onShortDragMove: (offset: number) => this.moveShortDrag(offset),
           onShortDragEnd: (offset: number, velocity: number) => this.finishShortDrag(offset, velocity),
           onShortDragCancel: () => this.resetShortDrag(),
+          onMiniDragStart: (globalX: number, globalY: number) => this.beginMiniDrag(globalX, globalY),
+          onMiniDragMove: (globalX: number, globalY: number, offsetX: number, offsetY: number) =>
+            this.moveMiniDrag(globalX, globalY, offsetX, offsetY),
+          onMiniDragEnd: () => this.endMiniDrag(),
           onOpenChannel: (path: string, title: string) => this.openBrowse(path, title)
-        }).width(this.watchMinimized ? MINI_PLAYER_WIDTH : '100%')
-          .height(this.watchMinimized ? Math.min(250, MINI_PLAYER_WIDTH / this.watchAspect) : '100%')
-          .translate({ y: this.watchOffset(params) })
+        }).width(this.watchMinimized ? this.miniPlayerWidth() : '100%')
+          .height(this.watchMinimized ? this.miniPlayerHeight() : '100%')
+          .translate({ x: this.watchTranslateX(params), y: this.watchTranslateY(params) })
+          .borderRadius(this.watchMinimized ? 12 : 0)
+          .clip(this.watchMinimized)
+          .shadow(this.watchMinimized ? { radius: 16, color: '#55000000', offsetY: 4 } : { radius: 0, color: Color.Transparent })
           .zIndex(this.watchSystemPip || !this.watchParams ? -1 : (this.isActiveWatch(params) ? 1 : 2))
           .hitTestBehavior(this.isActiveWatch(params) && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
           .accessibilityLevel(this.watchSystemPip || !this.isActiveWatch(params) ? 'no-hide-descendants' : 'auto')
-          .margin({ bottom: this.watchMinimized ? this.tabHeight + 13 : 0, right: this.watchMinimized ? 10 : 0 })
+          .margin({ bottom: this.watchMinimized ? this.miniDefaultBottomMargin() : 0, right: this.watchMinimized ? MINI_PLAYER_MARGIN : 0 })
       }, (params: WatchParams) => this.isActiveWatch(params) ? this.watchSurfaceKey : this.videoKey(params))
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
       .ignoreLayoutSafeArea(this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaType.SYSTEM] : [],
@@ -2111,6 +2219,8 @@ struct Index {
       .onSizeChange((_oldSize, size) => {
         this.viewportWidth = Number(size.width);
         this.viewportHeight = Number(size.height);
+        this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
+        this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
       })
   }
 

@@ -128,10 +128,43 @@ bool IsPrivateDownload(const std::string& path)
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
 }
 
+bool IsPrivateCachePath(const std::string& path)
+{
+    return path.rfind("/data/storage/", 0) == 0 && path.find("/../") == std::string::npos;
+}
+
+const char* HwDecCodecsWhitelist()
+{
+    static const std::string list = [] {
+        const std::pair<const char*, const char*> codecs[] = {
+            {OH_AVCODEC_MIMETYPE_VIDEO_AVC, "h264"},
+            {OH_AVCODEC_MIMETYPE_VIDEO_HEVC, "hevc"},
+            {OH_AVCODEC_MIMETYPE_VIDEO_VP8, "vp8"},
+            {OH_AVCODEC_MIMETYPE_VIDEO_VP9, "vp9"},
+            {OH_AVCODEC_MIMETYPE_VIDEO_AV1, "av1"}
+        };
+        std::string supported;
+        for (const auto& [mime, name] : codecs) {
+            if (mime && OH_AVCodec_GetCapabilityByCategory(mime, false, HARDWARE) != nullptr) {
+                if (!supported.empty()) {
+                    supported += ',';
+                }
+                supported += name;
+            }
+        }
+        if (supported.empty()) {
+            supported = "h264,hevc";
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Probed hwdec-codecs=%{public}s", supported.c_str());
+        return supported;
+    }();
+    return list.c_str();
+}
+
 napi_value Create(napi_env env, napi_callback_info info)
 {
-    size_t count = 9;
-    napi_value args[9];
+    size_t count = 10;
+    napi_value args[10];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
     if (count < 7) {
         return Number(env, 0);
@@ -157,6 +190,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         napi_get_value_bool(env, args[7], &muted);
     }
     const int32_t outputFrameRateLimit = count >= 9 ? Int(env, args[8]) : 0;
+    const std::string shaderCacheDir = count >= 10 ? String(env, args[9]) : std::string();
     auto* handle = mpv.create();
     if (!handle) {
         return Number(env, 0);
@@ -166,14 +200,21 @@ napi_value Create(napi_env env, napi_callback_info info)
         // Follow the input transfer function so SDR clips keep their SDR surface.
         {"target-colorspace-hint", "yes"}, {"target-colorspace-hint-mode", "source"},
         {"ao", "ohaudio"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
-        {"hwdec-codecs", "h264,hevc,vp8,vp9,av1"},
-        {"video-sync", "audio"}, {"framedrop", "vo"}, {"scale", "bilinear"}, {"cscale", "bilinear"},
-        {"audio-buffer", "0.4"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
-        {"cache", dash ? "yes" : "auto"}, {"hdr-compute-peak", dash ? "no" : "auto"},
-        {"vd-lavc-fast", dash ? "yes" : "no"},
+        {"hwdec-codecs", HwDecCodecsWhitelist()},
+        {"video-sync", "audio"}, {"framedrop", "vo"},
+        // Lightweight libplacebo pipeline and persistent shader cache reduce startup and GPU stalls on all streams.
+        {"scale", "bilinear"}, {"cscale", "bilinear"}, {"dscale", "bilinear"},
+        {"dither", "no"}, {"deband", "no"},
+        {"correct-downscaling", "no"}, {"linear-downscaling", "no"}, {"sigmoid-upscaling", "no"},
+        {"hdr-compute-peak", "no"}, {"gpu-shader-cache", "yes"},
+        // Only skip loop filter on non-reference frames so long-GOP reference frames do not accumulate corruption.
+        {"vd-lavc-skiploopfilter", "nonref"},
+        {"audio-buffer", "0.2"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
+        {"cache", dash ? "yes" : "auto"},
         {"demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
         {"config", "no"}, {"load-scripts", "no"}, {"ytdl", "no"}, {"osc", "no"},
+        {"input-default-bindings", "no"}, {"input-vo-keyboard", "no"},
         {"audio-display", "no"}, {"volume", muted ? "0" : "100"}
     };
     for (const auto& [name, value] : options) {
@@ -182,14 +223,14 @@ napi_value Create(napi_env env, napi_callback_info info)
             OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "MPV option %{public}s: %{public}s", name, mpv.error(result));
         }
     }
+    if (!shaderCacheDir.empty() && IsPrivateCachePath(shaderCacheDir)) {
+        mpv.option(handle, "gpu-shader-cache-dir", shaderCacheDir.c_str());
+    }
     if (dash) {
-        // Mirror YourPipe's lightweight HDR presentation path while keeping the source transfer.
         for (const auto& [name, value] : std::initializer_list<std::pair<const char*, const char*>>{
-            {"dscale", "bilinear"}, {"dither", "no"}, {"deband", "no"},
-            {"correct-downscaling", "no"}, {"linear-downscaling", "no"}, {"sigmoid-upscaling", "no"},
-            {"vd-lavc-skiploopfilter", "nonkey"}, {"gpu-shader-cache", "yes"},
             // Limit DASH read-ahead so a denied next segment does not trigger requests far ahead of the playhead.
-            {"cache-secs", "10"}, {"demuxer-max-bytes", "40MiB"}, {"demuxer-max-back-bytes", "8MiB"}
+            {"cache-secs", "10"}, {"demuxer-max-bytes", "40MiB"}, {"demuxer-max-back-bytes", "8MiB"},
+            {"demuxer-lavf-analyzeduration", "0.5"}, {"demuxer-lavf-probesize", "524288"}
         }) {
             const int result = mpv.option(handle, name, value);
             if (result < 0) {
@@ -206,9 +247,10 @@ napi_value Create(napi_env env, napi_callback_info info)
     const bool rollingHls = url.size() >= 12 && url.compare(url.size() - 12, 12, "/stream.m3u8") == 0;
     if (rollingHls || liveHls) {
         // These playlists already identify the tracks. Avoid reading several segments just to probe them.
-        mpv.option(handle, "demuxer-lavf-analyzeduration", liveHls ? "2" : "1");
+        mpv.option(handle, "demuxer-lavf-analyzeduration", liveHls ? "1.2" : "0.3");
     }
     if (rollingHls) {
+        mpv.option(handle, "demuxer-lavf-probesize", "262144");
         // The relay already includes the keyframe preroll for exact resume and seek.
         mpv.option(handle, "hr-seek-demuxer-offset", "0");
     }
@@ -451,6 +493,40 @@ napi_value SetZoom(napi_env env, napi_callback_info info)
     return Boolean(env, mpv.property(it->second.handle, 0, "video-zoom", MPV_FORMAT_DOUBLE, &zoom) >= 0);
 }
 
+napi_value SetVideoOutput(napi_env env, napi_callback_info info)
+{
+    size_t count = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    bool enabled = true;
+    if (it == players.end() || napi_get_value_bool(env, args[1], &enabled) != napi_ok) {
+        return Boolean(env, false);
+    }
+    const char* value = enabled ? "auto" : "no";
+    const int status = mpv.property(it->second.handle, 0, "vid", MPV_FORMAT_STRING, &value);
+    if (status >= 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video output vid=%{public}s", value);
+    }
+    return Boolean(env, status >= 0);
+}
+
+napi_value Seek(napi_env env, napi_callback_info info)
+{
+    size_t count = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    double seconds = 0;
+    if (it == players.end() || napi_get_value_double(env, args[1], &seconds) != napi_ok ||
+        !std::isfinite(seconds) || seconds < 0) {
+        return Boolean(env, false);
+    }
+    const auto target = std::to_string(seconds);
+    const char* command[] = {"seek", target.c_str(), "absolute", nullptr};
+    return Boolean(env, mpv.command(it->second.handle, 0, command) >= 0);
+}
+
 napi_value Release(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
@@ -501,6 +577,8 @@ napi_value Register(napi_env env, napi_value exports)
         {"resize", nullptr, Resize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setCover", nullptr, SetCover, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setZoom", nullptr, SetZoom, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setVideoOutput", nullptr, SetVideoOutput, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"seek", nullptr, Seek, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"release", nullptr, Release, nullptr, nullptr, nullptr, napi_default, nullptr}
     };
     napi_define_properties(env, exports, sizeof(bindings) / sizeof(*bindings), bindings);

@@ -164,5 +164,7 @@
   "高清 · 1080p": "HD · 1080p",
   "默认": "Standaard",
   "默认清晰度": "Standaardvideokwaliteit",
-  "，已选中": ", geselecteerd"
+  "，已选中": ", geselecteerd",
+  "硬件解码": "Hardwaredecodering",
+  "关闭后改用软件解码，可缓解部分视频花屏。": "Schakel uit voor softwaredecodering om beeldstoringen bij sommige video's te verminderen."
 }

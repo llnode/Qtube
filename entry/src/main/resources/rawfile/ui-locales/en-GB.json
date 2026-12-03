@@ -164,5 +164,7 @@
   "高清 · 1080p": "HD · 1080p",
   "默认": "Default",
   "默认清晰度": "Default video quality",
-  "，已选中": ", selected"
+  "，已选中": ", selected",
+  "硬件解码": "Hardware decoding",
+  "关闭后改用软件解码，可缓解部分视频花屏。": "Turn off to use software decoding, which can fix corrupted frames on some videos."
 }

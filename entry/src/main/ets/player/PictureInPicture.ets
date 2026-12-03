@@ -198,6 +198,7 @@ export const PIP_FRAME_SCRIPT = `
     }
   }
   let reportedLive = false;
+  let reportedDuration = 0;
   let lastManifest = '';
   let requestedMobileManifest = false;
   let playerScriptReported = false;
@@ -267,6 +268,12 @@ export const PIP_FRAME_SCRIPT = `
       const live = data?.isLive === true || response?.videoDetails?.isLive === true ||
         response?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow === true ||
         video?.duration === Infinity || player.classList.contains('ytp-live');
+      const durationSeconds = Number.isFinite(video?.duration) && video.duration > 0 ? video.duration :
+        Number(response?.videoDetails?.lengthSeconds) || 0;
+      if (!live && durationSeconds > 0 && Math.abs(durationSeconds - reportedDuration) >= 0.5) {
+        reportedDuration = durationSeconds;
+        send('duration', String(durationSeconds));
+      }
       const manifest = response?.streamingData?.hlsManifestUrl || window.ytInitialPlayerResponse?.streamingData?.hlsManifestUrl;
       if (live && !reportedLive) {
         reportedLive = true;
@@ -381,7 +388,12 @@ export const PIP_FRAME_SCRIPT = `
     }
   };
   addEventListener('message', e => {
-    if (e.origin === host && e.source === parent && e.data?.qtubePip === 'request') request();
+    if (e.origin !== host || e.source !== parent) return;
+    if (e.data?.qtubePip === 'request') request();
+    else if (e.data?.qtubePip === 'idle') {
+      document.getElementById('movie_player')?.pauseVideo?.();
+      document.querySelector('video')?.pause();
+    }
   });
   addEventListener('click', e => {
     if (!(e.isTrusted && Date.now() <= armedUntil)) return;

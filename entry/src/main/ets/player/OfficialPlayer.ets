@@ -55,7 +55,8 @@ export function playerPage(id: string, host: string, origin: string, officialCon
   }
   const src = host + '/embed/' + id + '?enablejsapi=1&amp;playsinline=1&amp;origin=' +
     encodeURIComponent(origin) + '&amp;start=' + Math.floor(start).toString() +
-    '&amp;autoplay=' + (autoplay && !sourceOnly ? '1' : '0') + '&amp;controls=' + (officialControls ? '1' : '0') +
+    '&amp;autoplay=' + (sourceOnly || autoplay ? '1' : '0') + (sourceOnly ? '&amp;mute=1' : '') +
+    '&amp;controls=' + (officialControls ? '1' : '0') +
     '&amp;fs=' + (officialControls ? '1' : '0') + (enableCaptions ? '&amp;cc_load_policy=1' : '') +
     (locale ? '&amp;' + locale.replace(/&/g, '&amp;') : '') + (flags.length ? '#' + flags.join('&amp;') : '');
   return `<!doctype html>
@@ -79,7 +80,7 @@ window.qtubeTakeSabrBootstrap = () => {
   sabrBootstrap = '';
   return value;
 };
-let isLive = false, liveManifest = '', livePlayerScript = '';
+let isLive = false, liveManifest = '', livePlayerScript = '', iframeDuration = 0;
 let videoCodec = '', pipReady = false, pipStatus = '', pipDetail = '', pipSequence = 0;
 window.addEventListener('message', event => {
   if (event.source !== iframe.contentWindow || event.origin !== embedHost) return;
@@ -87,6 +88,9 @@ window.addEventListener('message', event => {
   if (status === 'live') {
     isLive = true;
     window.qtubeLiveRelay = true;
+  } else if (status === 'duration') {
+    const parsed = Number(event.data.detail);
+    if (Number.isFinite(parsed) && parsed > 0) iframeDuration = parsed;
   } else if (status === 'live-manifest' && typeof event.data.detail === 'string') {
     liveManifest = event.data.detail;
   } else if (status === 'live-player-script' && typeof event.data.detail === 'string') {
@@ -110,9 +114,10 @@ window.addEventListener('message', event => {
 const sourceOnly = ${sourceOnly};
 let sourceViewportLocked = false;
 window.qtubeIdleSource = () => {
-  if (sourceOnly && ready && !sourceViewportLocked) {
+  if (sourceOnly && !sourceViewportLocked) {
     sourceViewportLocked = true;
-    player.pauseVideo();
+    if (ready) player.pauseVideo();
+    iframe.contentWindow?.postMessage({ qtubePip: 'idle' }, embedHost);
   }
 };
 const fitPlayer = () => {
@@ -138,12 +143,12 @@ window.qtubeSeekSourceForQuality = seconds => {
 };
 window.qtubeRequestMore = (seconds, refill = false) => {
   if (!ready || (!sourceViewportLocked && !document.getElementById('qtubeNativeRelay'))) return;
-  if (sourceOnly) {
+  player.mute();
+  if (sourceOnly && !refill) {
     player.pauseVideo();
     player.seekTo(seconds, true);
     return;
   }
-  player.mute();
   player.seekTo(seconds, true);
   if (refill && sourceViewportLocked) {
     player.playVideo();
@@ -225,7 +230,8 @@ const supportsCaptionSize = () => ready && Boolean(player.getOptions?.('captions
 window.videoLinkPlayer = {
   state() {
     return { ready, isLive, liveManifest, livePlayerScript, state: ready ? player.getPlayerState() : -1,
-      seconds: ready ? player.getCurrentTime() || 0 : 0, duration: ready ? player.getDuration() || 0 : 0, error,
+      seconds: ready ? player.getCurrentTime() || 0 : 0,
+      duration: (ready ? player.getDuration() || 0 : 0) || iframeDuration, error,
       rate: ready ? player.getPlaybackRate() || 1 : 1, rates: ready ? player.getAvailablePlaybackRates() : [1],
       captionSize: supportsCaptionSize() ? player.getOption('captions', 'fontSize') ?? 0 : -9,
       videoCodec, qualities, formatSummary, sabrBootstrap: sabrBootstrap ? 'ready' : '',
@@ -270,7 +276,8 @@ window.onYouTubeIframeAPIReady = () => {
       ready = true;
       if (sourceOnly) {
         player.mute();
-        player.playVideo();
+        if (sourceViewportLocked) player.pauseVideo();
+        else player.playVideo();
       }
     },
     onError: event => { error = event.data; }

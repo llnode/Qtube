@@ -8,6 +8,8 @@ interface PlaylistItem {
   sequence: number;
   start: number;
   seconds: number;
+  initIndex: number;
+  discontinuity: boolean;
   bytes?: Uint8Array;
   cachedPath?: string;
 }
@@ -28,7 +30,8 @@ export class FragmentPlaylist {
   private encoder = new util.TextEncoder();
   private connections = new Set<socket.TCPSocketConnection>();
   private token = '/' + util.generateRandomUUID() + '/';
-  private init?: Uint8Array;
+  private inits: Uint8Array[] = [];
+  private pendingDiscontinuity: boolean = false;
   private items: PlaylistItem[] = [];
   private alongside: number = 0;
   private next: number = 0;
@@ -72,12 +75,23 @@ export class FragmentPlaylist {
   }
 
   setInit(bytes: Uint8Array, timelineStart: number): void {
-    this.init = bytes;
+    this.inits = [bytes];
+    this.pendingDiscontinuity = false;
     this.sourceEnd = timelineStart;
   }
 
+  setDiscontinuityInit(bytes: Uint8Array): void {
+    if (this.closed || this.ended || !this.inits.length) {
+      return;
+    }
+    this.inits.push(bytes);
+    this.pendingDiscontinuity = true;
+    hilog.info(0x0, 'QtubeRelay', 'Published discontinuity init %{public}d bytes=%{public}d',
+      this.inits.length - 1, bytes.length);
+  }
+
   async append(bytes: Uint8Array, seconds: number, end: boolean): Promise<void> {
-    if (this.closed || this.ended || !this.init || seconds <= 0 || seconds > 20) {
+    if (this.closed || this.ended || !this.inits.length || seconds <= 0 || seconds > 20) {
       return;
     }
     while (this.alongside + bytes.byteLength > 52 * 1024 * 1024 &&
@@ -92,7 +106,12 @@ export class FragmentPlaylist {
         this.alongside -= this.items.shift()?.bytes?.length ?? 0;
       }
     }
-    this.items.push({ sequence: this.next++, start: this.sourceEnd, seconds, bytes });
+    const discontinuity = this.pendingDiscontinuity;
+    this.pendingDiscontinuity = false;
+    this.items.push({
+      sequence: this.next++, start: this.sourceEnd, seconds,
+      initIndex: this.inits.length - 1, discontinuity, bytes
+    });
     this.sourceEnd += seconds;
     this.alongside += bytes.byteLength;
     this.ended = end;
@@ -161,6 +180,15 @@ export class FragmentPlaylist {
     return this.sourceEnd >= needed || (this.ended && this.sourceEnd > start);
   }
 
+  containsTime(seconds: number): boolean {
+    const first = this.items[0];
+    if (!first || !Number.isFinite(seconds)) {
+      return false;
+    }
+    const upper = this.ended ? this.sourceEnd : Math.max(first.start, this.sourceEnd - 0.5);
+    return seconds >= first.start && seconds <= upper;
+  }
+
   beginNear(seconds: number, nativePlayback: boolean = false, preroll: number = 3): number {
     if (nativePlayback) {
       this.targetDuration = Math.max(8, ...this.items.map(item => Math.ceil(item.seconds)));
@@ -184,7 +212,8 @@ export class FragmentPlaylist {
     }
     this.connections.clear();
     this.items = [];
-    this.init = undefined;
+    this.inits = [];
+    this.pendingDiscontinuity = false;
     this.server.close().catch(() => {});
     if (this.cachePath) {
       fs.rmdir(this.cachePath).catch(() => {});
@@ -224,13 +253,22 @@ export class FragmentPlaylist {
   }
 
   private manifest(): Uint8Array {
+    const firstInit = this.items[0]?.initIndex ?? 0;
     const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:' + this.targetDuration,
       '#EXT-X-MEDIA-SEQUENCE:' + (this.items[0]?.sequence ?? 0),
-      '#EXT-X-START:TIME-OFFSET=' + this.startOffset.toFixed(3) + ',PRECISE=YES', '#EXT-X-MAP:URI="' + this.base + 'init.mp4"'];
+      '#EXT-X-START:TIME-OFFSET=' + this.startOffset.toFixed(3) + ',PRECISE=YES',
+      '#EXT-X-MAP:URI="' + this.base + 'init-' + firstInit + '.mp4"'];
     if (this.keepTimeline) {
       lines.push('#EXT-X-PLAYLIST-TYPE:EVENT');
     }
-    for (const item of this.items) {
+    let activeInit = firstInit;
+    for (let index = 0; index < this.items.length; index++) {
+      const item = this.items[index];
+      if (index > 0 && (item.discontinuity || item.initIndex !== activeInit)) {
+        lines.push('#EXT-X-DISCONTINUITY');
+        lines.push('#EXT-X-MAP:URI="' + this.base + 'init-' + item.initIndex + '.mp4"');
+        activeInit = item.initIndex;
+      }
       lines.push('#EXTINF:' + item.seconds.toFixed(3) + ',', this.base + item.sequence + '.m4s');
     }
     if (this.ended) {
@@ -266,7 +304,10 @@ export class FragmentPlaylist {
         content = this.manifest();
         type = 'application/vnd.apple.mpegurl';
       } else if (path === 'init.mp4') {
-        content = this.init;
+        content = this.inits[0];
+      } else if (/^init-(\d+)\.mp4$/.test(path)) {
+        const initIndex = Number.parseInt(path.slice(5));
+        content = this.inits[initIndex];
       } else if (/^\d+\.m4s$/.test(path)) {
         const number = Number.parseInt(path);
         const first = this.items[0]?.sequence ?? 0;

@@ -164,5 +164,7 @@
   "高清 · 1080p": "HD · 1080p",
   "默认": "Domyślne",
   "默认清晰度": "Domyślna jakość filmu",
-  "，已选中": ", wybrane"
+  "，已选中": ", wybrane",
+  "硬件解码": "Dekodowanie sprzętowe",
+  "关闭后改用软件解码，可缓解部分视频花屏。": "Wyłącz, aby użyć dekodowania programowego i ograniczyć zniekształcenia obrazu w części filmów."
 }

@@ -12,7 +12,7 @@ export interface MpvSnapshot {
   error: number;
 }
 export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number,
-  hardwareDecode: boolean, muted?: boolean, outputFrameRateLimit?: number) => number;
+  hardwareDecode: boolean, muted?: boolean, outputFrameRateLimit?: number, shaderCacheDir?: string) => number;
 export const poll: (id: number) => MpvSnapshot;
 export const setPlaying: (id: number, playing: boolean) => boolean;
 export const setVolume: (id: number, volume: number) => boolean;
@@ -21,5 +21,7 @@ export const resize: (id: number, width: number, height: number) => boolean;
 export const release: (id: number) => boolean;
 export const setCover: (id: number, enabled: boolean) => boolean;
 export const setZoom: (id: number, zoom: number) => boolean;
+export const setVideoOutput: (id: number, enabled: boolean) => boolean;
+export const seek: (id: number, seconds: number) => boolean;
 
 export function supportsVideoHardware(codec: string, width: number, height: number, fps: number): boolean;
