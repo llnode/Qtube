@@ -527,6 +527,7 @@ export struct NativeBrowsePage {
   build() {
     Stack({ alignContent: Alignment.Top }) {
       Web({ src: '', controller: this.web })
+        .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
         .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
         .enableWebAVSession(false)
         .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])

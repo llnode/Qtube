@@ -12,6 +12,7 @@ export interface WatchParams {
   title: string;
   kids: boolean;
   shorts?: boolean;
+  startPosition?: number;
   localPath?: string;
   localDuration?: number;
   localChannel?: string;

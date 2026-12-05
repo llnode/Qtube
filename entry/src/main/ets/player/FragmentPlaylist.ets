@@ -4,6 +4,8 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LiveHlsSource } from './LiveHlsSource';
 import {
+  alignSegmentAudioWindow,
+  CarriedAudioFragment,
   ensureResumeSegmentAudio,
   ensureResumeSegmentAudioSync,
   parseInitTrackInfo,
@@ -49,6 +51,7 @@ export class FragmentPlaylist {
   private token = '/' + util.generateRandomUUID() + '/';
   private inits: Uint8Array[] = [];
   private initInfos: Array<TrackInitInfo | undefined> = [];
+  private carryAudio: CarriedAudioFragment[] = [];
   private cachedResumeSegment?: CachedResumeSegment;
   private pendingDiscontinuity: boolean = false;
   private items: PlaylistItem[] = [];
@@ -96,6 +99,7 @@ export class FragmentPlaylist {
   setInit(bytes: Uint8Array, timelineStart: number): void {
     this.inits = [bytes];
     this.initInfos = [parseInitTrackInfo(bytes)];
+    this.carryAudio = [];
     this.cachedResumeSegment = undefined;
     this.pendingDiscontinuity = false;
     this.sourceEnd = timelineStart;
@@ -120,7 +124,7 @@ export class FragmentPlaylist {
       this.items.length - this.inMemoryStart >= 8) {
       if (this.cachePath) {
         await this.spillSegment(this.items[this.inMemoryStart], this.cachePath);
-        if (this.closed) {
+        if (this.closed || this.ended) {
           return;
         }
         this.inMemoryStart++;
@@ -128,17 +132,39 @@ export class FragmentPlaylist {
         this.alongside -= this.items.shift()?.bytes?.length ?? 0;
       }
     }
+    const initIndex = this.inits.length - 1;
+    const initInfo = this.initInfos[initIndex];
     const discontinuity = this.pendingDiscontinuity;
     this.pendingDiscontinuity = false;
+    let segmentBytes = bytes;
+    let alignInfo = '';
+    if (initInfo) {
+      const aligned = alignSegmentAudioWindow(
+        bytes,
+        initInfo,
+        this.carryAudio,
+        this.items.length === 0 || discontinuity,
+        end
+      );
+      segmentBytes = aligned.bytes;
+      this.carryAudio = aligned.carry;
+      if (aligned.audioStart >= 0) {
+        alignInfo = ' audio=' + Math.round(aligned.audioStart * 1000) + '..' +
+          Math.round(aligned.audioEnd * 1000) + 'ms carry=' + aligned.carry.length +
+          ' split=' + aligned.splitCount + ' in=' + aligned.carriedInCount;
+      } else {
+        alignInfo = ' audio=NONE carry=' + aligned.carry.length;
+      }
+    }
     this.items.push({
       sequence: this.next++, start: this.sourceEnd, seconds,
-      initIndex: this.inits.length - 1, discontinuity, bytes
+      initIndex, discontinuity, bytes: segmentBytes
     });
     this.sourceEnd += seconds;
-    this.alongside += bytes.byteLength;
+    this.alongside += segmentBytes.byteLength;
     this.ended = end;
-    hilog.info(0x0, 'QtubeRelay', 'Published media segment %{public}d through %{public}d ms, end=%{public}d',
-      this.next - 1, Math.round(this.sourceEnd * 1000), end ? 1 : 0);
+    hilog.info(0x0, 'QtubeRelay', 'Published media segment %{public}d through %{public}d ms, end=%{public}d%{public}s',
+      this.next - 1, Math.round(this.sourceEnd * 1000), end ? 1 : 0, alignInfo);
   }
 
   private async spillSegment(item: PlaylistItem, cachePath: string): Promise<void> {
@@ -180,6 +206,7 @@ export class FragmentPlaylist {
   finish(): void {
     if (!this.closed && !this.ended) {
       this.ended = true;
+      this.carryAudio = [];
       hilog.info(0x0, 'QtubeRelay', 'Final playlist published');
     }
   }
@@ -276,6 +303,7 @@ export class FragmentPlaylist {
     this.items = [];
     this.inits = [];
     this.initInfos = [];
+    this.carryAudio = [];
     this.cachedResumeSegment = undefined;
     this.pendingDiscontinuity = false;
     this.server.close().catch(() => {});

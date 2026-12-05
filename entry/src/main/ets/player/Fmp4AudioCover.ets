@@ -22,6 +22,33 @@ export interface AudioCoverResult {
   videoStart: number;
 }
 
+export interface CarriedAudioFragment {
+  moof: Uint8Array;
+  mdat: Uint8Array;
+  trackId: number;
+  baseTicks: number;
+  endTicks: number;
+  at: number;
+  end: number;
+  tfhd: Uint8Array;
+  truns: Uint8Array[];
+  audioTrackId: number;
+  audioScale: number;
+  audioSignature: string;
+}
+
+export interface SegmentAudioAlignResult {
+  bytes: Uint8Array;
+  carry: CarriedAudioFragment[];
+  videoStart: number;
+  videoEnd: number;
+  audioStart: number;
+  audioEnd: number;
+  carriedInCount: number;
+  splitCount: number;
+  trimmedLeading: boolean;
+}
+
 interface BoxSlice {
   type: string;
   start: number;
@@ -34,6 +61,7 @@ interface ParsedMoof {
   mdat: Uint8Array;
   trackId: number;
   baseTicks: number;
+  endTicks: number;
   at: number;
   end: number;
   tfhd: Uint8Array;
@@ -71,6 +99,22 @@ interface BuiltFragment {
   baseTicks: number;
   moof: Uint8Array;
   mdat: Uint8Array;
+}
+
+interface BuiltAudioFragment {
+  at: number;
+  end: number;
+  baseTicks: number;
+  endTicks: number;
+  moof: Uint8Array;
+  mdat: Uint8Array;
+  tfhd: Uint8Array;
+  truns: Uint8Array[];
+}
+
+interface AudioSplitPair {
+  head?: ParsedMoof;
+  tail?: ParsedMoof;
 }
 
 function readAscii(bytes: Uint8Array, offset: number): string {
@@ -389,7 +433,7 @@ function parseFragmentSamples(frag: ParsedMoof, info: TrackInitInfo): ParsedSamp
     const hasSize = (flags & 0x000200) !== 0;
     const hasSampleFlags = (flags & 0x000400) !== 0;
     const hasCto = (flags & 0x000800) !== 0;
-    if (hasSampleFlags) {
+    if (hasSampleFlags || (hasFirstFlags && firstSampleFlags !== defaults.defaultFlags)) {
       anyFlags = true;
     }
     if (hasCto) {
@@ -456,8 +500,15 @@ function parseSegmentFragments(bytes: Uint8Array, info: TrackInitInfo): ParsedMo
     const moof = boxes[i].data;
     const mdat = boxes[i + 1].data;
     const moofChildren = childBoxes(moof);
-    const traf = findBox(moofChildren, 'traf');
-    if (!traf) {
+    let traf: Uint8Array | undefined = undefined;
+    let trafCount = 0;
+    for (let j = 0; j < moofChildren.length; j++) {
+      if (moofChildren[j].type === 'traf') {
+        traf = moofChildren[j].data;
+        trafCount++;
+      }
+    }
+    if (!traf || trafCount !== 1) {
       return undefined;
     }
     const trafChildren = childBoxes(traf);
@@ -516,13 +567,15 @@ function parseSegmentFragments(bytes: Uint8Array, info: TrackInitInfo): ParsedMo
         }
       }
     }
+    const endTicks = baseTicks + durationTicks;
     result.push({
       moof,
       mdat,
       trackId,
       baseTicks,
+      endTicks,
       at: baseTicks / scale,
-      end: (baseTicks + durationTicks) / scale,
+      end: endTicks / scale,
       tfhd,
       truns
     });
@@ -531,23 +584,12 @@ function parseSegmentFragments(bytes: Uint8Array, info: TrackInitInfo): ParsedMo
   return result;
 }
 
-function buildTrimmedAudioFragment(frag: ParsedMoof, info: TrackInitInfo,
-  minTimeTicks: number, maxTimeTicks?: number): BuiltFragment | undefined {
-  const parsed = parseFragmentSamples(frag, info);
-  if (!parsed || parsed.samples.length === 0) {
-    return undefined;
-  }
-  const kept: ParsedSample[] = [];
-  for (let i = 0; i < parsed.samples.length; i++) {
-    const sample = parsed.samples[i];
-    if (sample.timeTicks < minTimeTicks) {
-      continue;
-    }
-    if (maxTimeTicks !== undefined && sample.timeTicks + Math.floor(sample.duration / 2) > maxTimeTicks) {
-      break;
-    }
-    kept.push(sample);
-  }
+function buildAudioFragmentFromSamples(
+  frag: ParsedMoof,
+  info: TrackInitInfo,
+  parsed: ParsedSampleRun,
+  kept: ParsedSample[]
+): BuiltAudioFragment | undefined {
   if (kept.length === 0) {
     return undefined;
   }
@@ -618,8 +660,9 @@ function buildTrimmedAudioFragment(frag: ParsedMoof, info: TrackInitInfo,
   const newTraf = makeBox('traf', [newTfhd, newTfdt, newTrun]);
   const newMoof = makeBox('moof', [newMfhd, newTraf]);
 
-  const dataOffsetPos = 8 + newMfhd.length + 8 + newTfhd.length + newTfdt.length + 16;
-  new DataView(newMoof.buffer).setInt32(dataOffsetPos, newMoof.length + 8);
+  const trunStart = 8 + newMfhd.length + 8 + newTfhd.length + newTfdt.length;
+  new DataView(newMoof.buffer).setInt32(trunStart + 16, newMoof.length + 8);
+  const patchedTrun = newMoof.subarray(trunStart, trunStart + newTrun.length);
 
   const payload = new Uint8Array(totalPayloadBytes);
   let payloadOffset = 0;
@@ -629,13 +672,329 @@ function buildTrimmedAudioFragment(frag: ParsedMoof, info: TrackInitInfo,
     payloadOffset += sample.size;
   }
   const newMdat = makeBox('mdat', [payload]);
+  const endTicks = newBaseTicks + totalDurationTicks;
 
   return {
     at: newBaseTicks / info.audioScale,
-    end: (newBaseTicks + totalDurationTicks) / info.audioScale,
+    end: endTicks / info.audioScale,
     baseTicks: newBaseTicks,
+    endTicks,
     moof: newMoof,
-    mdat: newMdat
+    mdat: newMdat,
+    tfhd: newTfhd,
+    truns: [patchedTrun]
+  };
+}
+
+function buildTrimmedAudioFragment(frag: ParsedMoof, info: TrackInitInfo,
+  minTimeTicks: number, maxTimeTicks?: number): BuiltFragment | undefined {
+  const parsed = parseFragmentSamples(frag, info);
+  if (!parsed || parsed.samples.length === 0) {
+    return undefined;
+  }
+  const kept: ParsedSample[] = [];
+  for (let i = 0; i < parsed.samples.length; i++) {
+    const sample = parsed.samples[i];
+    if (sample.timeTicks < minTimeTicks) {
+      continue;
+    }
+    if (maxTimeTicks !== undefined && sample.timeTicks + Math.floor(sample.duration / 2) > maxTimeTicks) {
+      break;
+    }
+    kept.push(sample);
+  }
+  const built = buildAudioFragmentFromSamples(frag, info, parsed, kept);
+  if (!built) {
+    return undefined;
+  }
+  return {
+    at: built.at,
+    end: built.end,
+    baseTicks: built.baseTicks,
+    moof: built.moof,
+    mdat: built.mdat
+  };
+}
+
+function toParsedMoofFromBuilt(built: BuiltAudioFragment, trackId: number): ParsedMoof {
+  return {
+    moof: built.moof,
+    mdat: built.mdat,
+    trackId,
+    baseTicks: built.baseTicks,
+    endTicks: built.endTicks,
+    at: built.at,
+    end: built.end,
+    tfhd: built.tfhd,
+    truns: built.truns
+  };
+}
+
+function toCarriedAudio(frag: ParsedMoof, info: TrackInitInfo): CarriedAudioFragment {
+  return {
+    moof: frag.moof,
+    mdat: frag.mdat,
+    trackId: frag.trackId,
+    baseTicks: frag.baseTicks,
+    endTicks: frag.endTicks,
+    at: frag.at,
+    end: frag.end,
+    tfhd: frag.tfhd,
+    truns: frag.truns,
+    audioTrackId: info.audioTrackId,
+    audioScale: info.audioScale,
+    audioSignature: info.audioSignature
+  };
+}
+
+function fromCarriedAudio(frag: CarriedAudioFragment): ParsedMoof {
+  return {
+    moof: frag.moof,
+    mdat: frag.mdat,
+    trackId: frag.trackId,
+    baseTicks: frag.baseTicks,
+    endTicks: frag.endTicks,
+    at: frag.at,
+    end: frag.end,
+    tfhd: frag.tfhd,
+    truns: frag.truns
+  };
+}
+
+function splitAudioFragmentAtTicks(
+  frag: ParsedMoof,
+  info: TrackInitInfo,
+  splitTicks: number
+): AudioSplitPair | undefined {
+  const parsed = parseFragmentSamples(frag, info);
+  if (!parsed || parsed.samples.length === 0) {
+    return undefined;
+  }
+  let splitIdx = parsed.samples.length;
+  for (let i = 0; i < parsed.samples.length; i++) {
+    if (parsed.samples[i].timeTicks >= splitTicks) {
+      splitIdx = i;
+      break;
+    }
+  }
+  if (splitIdx === 0) {
+    return { head: undefined, tail: frag };
+  }
+  if (splitIdx >= parsed.samples.length) {
+    return { head: frag, tail: undefined };
+  }
+  const headBuilt = buildAudioFragmentFromSamples(frag, info, parsed, parsed.samples.slice(0, splitIdx));
+  const tailBuilt = buildAudioFragmentFromSamples(frag, info, parsed, parsed.samples.slice(splitIdx));
+  if (!headBuilt || !tailBuilt) {
+    return undefined;
+  }
+  return {
+    head: toParsedMoofFromBuilt(headBuilt, info.audioTrackId),
+    tail: toParsedMoofFromBuilt(tailBuilt, info.audioTrackId)
+  };
+}
+
+export function alignSegmentAudioWindow(
+  segmentBytes: Uint8Array,
+  info: TrackInitInfo,
+  incomingCarry: CarriedAudioFragment[],
+  trimLeading: boolean,
+  keepTrailingAll: boolean
+): SegmentAudioAlignResult {
+  const parsed = parseSegmentFragments(segmentBytes, info);
+  if (!parsed || parsed.length === 0) {
+    return {
+      bytes: segmentBytes,
+      carry: [],
+      videoStart: -1,
+      videoEnd: -1,
+      audioStart: -1,
+      audioEnd: -1,
+      carriedInCount: 0,
+      splitCount: 0,
+      trimmedLeading: false
+    };
+  }
+  const videoFrags: ParsedMoof[] = [];
+  const rawAudioFrags: ParsedMoof[] = [];
+  let videoStart = Infinity;
+  let videoEnd = -Infinity;
+  for (let i = 0; i < parsed.length; i++) {
+    const frag = parsed[i];
+    if (frag.trackId === info.videoTrackId) {
+      videoFrags.push(frag);
+      if (frag.at < videoStart) {
+        videoStart = frag.at;
+      }
+      if (frag.end > videoEnd) {
+        videoEnd = frag.end;
+      }
+    } else if (frag.trackId === info.audioTrackId) {
+      rawAudioFrags.push(frag);
+    }
+  }
+  if (videoFrags.length === 0 || !Number.isFinite(videoStart) || !Number.isFinite(videoEnd)) {
+    return {
+      bytes: segmentBytes,
+      carry: [],
+      videoStart: -1,
+      videoEnd: -1,
+      audioStart: -1,
+      audioEnd: -1,
+      carriedInCount: 0,
+      splitCount: 0,
+      trimmedLeading: false
+    };
+  }
+
+  const candidates: ParsedMoof[] = [];
+  let carriedInCount = 0;
+  for (let i = 0; i < incomingCarry.length; i++) {
+    const item = incomingCarry[i];
+    const sigMatch = !info.audioSignature || !item.audioSignature || item.audioSignature === info.audioSignature;
+    if (item.audioTrackId === info.audioTrackId && item.audioScale === info.audioScale && sigMatch &&
+      item.end > videoStart - 1.0 && item.at < videoEnd + 60.0) {
+      candidates.push(fromCarriedAudio(item));
+      carriedInCount++;
+    }
+  }
+  for (let i = 0; i < rawAudioFrags.length; i++) {
+    candidates.push(rawAudioFrags[i]);
+  }
+  candidates.sort((left: ParsedMoof, right: ParsedMoof) => left.baseTicks - right.baseTicks);
+
+  // Deduplicate overlapping candidates while keeping exact sample contiguity.
+  const deduped: ParsedMoof[] = [];
+  const overlapTolTicks = Math.round(0.01 * info.audioScale);
+  let maxEndTicks = -1;
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    if (maxEndTicks < 0 || cand.baseTicks >= maxEndTicks - overlapTolTicks) {
+      deduped.push(cand);
+      if (cand.endTicks > maxEndTicks) {
+        maxEndTicks = cand.endTicks;
+      }
+    } else if (cand.endTicks > maxEndTicks + overlapTolTicks) {
+      const split = splitAudioFragmentAtTicks(cand, info, maxEndTicks);
+      if (split && split.tail) {
+        deduped.push(split.tail);
+        if (split.tail.endTicks > maxEndTicks) {
+          maxEndTicks = split.tail.endTicks;
+        }
+      }
+    }
+  }
+
+  // Optional leading trim on the first segment or discontinuity so audio doesn't pull HLS start_time far before video.
+  const leadingProcessed: ParsedMoof[] = [];
+  let trimmedLeading = false;
+  const leadCutTicks = Math.floor(videoStart * info.audioScale);
+  for (let i = 0; i < deduped.length; i++) {
+    const frag = deduped[i];
+    if (trimLeading) {
+      if (frag.end <= videoStart + 0.02) {
+        trimmedLeading = true;
+        continue;
+      }
+      if (frag.at < videoStart - 0.1) {
+        const split = splitAudioFragmentAtTicks(frag, info, leadCutTicks);
+        if (split && split.tail) {
+          leadingProcessed.push(split.tail);
+          trimmedLeading = true;
+          continue;
+        }
+      }
+    }
+    leadingProcessed.push(frag);
+  }
+
+  // Partition audio against current segment's videoEnd: keep [..videoEnd] and carry [videoEnd..] to next segment.
+  const keptAudio: ParsedMoof[] = [];
+  const nextCarry: CarriedAudioFragment[] = [];
+  let splitCount = 0;
+  const endCutTicks = Math.round(videoEnd * info.audioScale);
+  for (let i = 0; i < leadingProcessed.length; i++) {
+    const frag = leadingProcessed[i];
+    if (keepTrailingAll || frag.end <= videoEnd + 0.05) {
+      keptAudio.push(frag);
+    } else if (frag.at >= videoEnd - 0.02) {
+      nextCarry.push(toCarriedAudio(frag, info));
+    } else {
+      const split = splitAudioFragmentAtTicks(frag, info, endCutTicks);
+      if (split) {
+        if (split.head) {
+          keptAudio.push(split.head);
+        }
+        if (split.tail) {
+          nextCarry.push(toCarriedAudio(split.tail, info));
+        }
+        if (split.head && split.tail) {
+          splitCount++;
+        }
+      } else {
+        // Fallback: if fragment cannot be sample-split, keep it intact rather than dropping audio.
+        keptAudio.push(frag);
+      }
+    }
+  }
+
+  let audioStart = Infinity;
+  let audioEnd = -Infinity;
+  for (let i = 0; i < keptAudio.length; i++) {
+    if (keptAudio[i].at < audioStart) {
+      audioStart = keptAudio[i].at;
+    }
+    if (keptAudio[i].end > audioEnd) {
+      audioEnd = keptAudio[i].end;
+    }
+  }
+
+  // Place audio before video for matching timestamps so FFmpeg's non-seekable HLS mov demuxer
+  // discovers the small (~40-80 KB) audio moof+mdat before multi-megabyte video mdat within probesize.
+  const needsAudioFirstReorder = keptAudio.length > 0 && parsed[0].trackId !== info.audioTrackId;
+  const changed = carriedInCount > 0 || splitCount > 0 || trimmedLeading || nextCarry.length > 0 ||
+    keptAudio.length !== rawAudioFrags.length || needsAudioFirstReorder;
+  if (!changed) {
+    return {
+      bytes: segmentBytes,
+      carry: [],
+      videoStart,
+      videoEnd,
+      audioStart: Number.isFinite(audioStart) ? audioStart : -1,
+      audioEnd: Number.isFinite(audioEnd) ? audioEnd : -1,
+      carriedInCount: 0,
+      splitCount: 0,
+      trimmedLeading: false
+    };
+  }
+
+  const combined: ParsedMoof[] = [];
+  for (let i = 0; i < keptAudio.length; i++) {
+    combined.push(keptAudio[i]);
+  }
+  for (let i = 0; i < videoFrags.length; i++) {
+    combined.push(videoFrags[i]);
+  }
+  combined.sort((left: ParsedMoof, right: ParsedMoof) => {
+    const leftKey = left.trackId === info.audioTrackId ? left.at - 0.1 : left.at;
+    const rightKey = right.trackId === info.audioTrackId ? right.at - 0.1 : right.at;
+    return leftKey - rightKey;
+  });
+
+  const outputParts: Uint8Array[] = [];
+  for (let i = 0; i < combined.length; i++) {
+    outputParts.push(setMfhdSequence(combined[i].moof, i + 1), combined[i].mdat);
+  }
+  return {
+    bytes: concatBytes(outputParts),
+    carry: nextCarry,
+    videoStart,
+    videoEnd,
+    audioStart: Number.isFinite(audioStart) ? audioStart : -1,
+    audioEnd: Number.isFinite(audioEnd) ? audioEnd : -1,
+    carriedInCount,
+    splitCount,
+    trimmedLeading
   };
 }
 

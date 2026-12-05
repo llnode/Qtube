@@ -531,6 +531,7 @@
   let audioStats;
   let audioSegments = 0;
   let qualitySeekAt = 0;
+  let initialOverlapWaitAt = 0;
   let qualityWait = '';
   let captureTiming = '';
 
@@ -683,15 +684,33 @@
         return;
       }
       qualityWait = '';
-      // Retain a video keyframe before the first audio fragment as decoder preroll.
-      const firstVideo = webmRelay ? video.parts.find(part => part.randomAccess !== false && audio.parts.some(audioPart =>
-        audioPart.at <= part.at + 6 && audioPart.end > part.at - 0.04)) : video.parts[0];
+      const now = Date.now();
+      const waitedMs = initialOverlapWaitAt ? now - initialOverlapWaitAt : 0;
+      const strictLead = (!window.qtubeLiveRelay && !(target > 1) && video.parts[0].at <= 0.35) ? 0.5 : 0.35;
+      const maxLead = waitedMs >= 2500 ? 2.0 : strictLead;
+      const findCoveringAudio = part => audio.parts.find(audioPart =>
+        audioPart.at <= part.at + maxLead && audioPart.end > part.at + 0.04);
+      const videoCandidates = webmRelay ? video.parts.filter(part => part.randomAccess !== false) : video.parts;
+      const firstVideo = videoCandidates.find(part => !!findCoveringAudio(part));
       if (!firstVideo) {
+        if (!initialOverlapWaitAt) initialOverlapWaitAt = now;
         qualityWait = 'waiting for overlapping tracks';
         return;
       }
+      if (!window.qtubeLiveRelay && !(target > 1) && video.parts[0].at <= 0.35 && firstVideo.at > 0.5 && waitedMs < 2500) {
+        if (!initialOverlapWaitAt) initialOverlapWaitAt = now;
+        qualityWait = 'waiting for initial audio at 0';
+        return;
+      }
+      const firstAudio = findCoveringAudio(firstVideo);
+      if (!firstAudio) {
+        if (!initialOverlapWaitAt) initialOverlapWaitAt = now;
+        qualityWait = 'waiting for overlapping audio';
+        return;
+      }
+      initialOverlapWaitAt = 0;
       videoEnd = firstVideo.at;
-      audioEnd = (webmRelay ? audio.parts.find(part => part.end > videoEnd - 0.04) : audio.parts[0]).at;
+      audioEnd = firstAudio.at;
       if (window.qtubeFileDownload && (videoEnd > 0.3 || audioEnd > 0.3)) return;
       packet = { init: true, discontinuity: false, seconds: 0, end: false, timelineStart: videoEnd,
         bytes: buildCombinedInit(video, audio),
@@ -735,6 +754,10 @@
       if (webmRelay) qualityWait = 'waiting for contiguous audio at ' + audioCursor;
       return;
     }
+    if (sequence === 0 && audioGroup.length === 0) {
+      qualityWait = 'waiting for initial audio coverage';
+      return;
+    }
     qualityWait = '';
     const nextVideoSig = trackSignature(video);
     const nextAudioSig = trackSignature(audio);
@@ -772,6 +795,7 @@
         }
       }
       initial = true;
+      initialOverlapWaitAt = 0;
       videoInitSig = '';
       audioInitSig = '';
       done = false;

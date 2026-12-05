@@ -47,6 +47,9 @@ export class MpvControlPlayer {
     const hardwareDecode = userHardwareDecode && !outputFrameRateLimit &&
       deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
     const shaderCacheDir = AppStorage.get<string>('qtubeShaderCacheDir') ?? '';
+    if (autoplay && !muted) {
+      this.background?.prepareAudioFocus();
+    }
     this.id = bridge.create(url, surfaceId, autoplay, Math.max(0, start - base), width, height,
       hardwareDecode, muted, outputFrameRateLimit, shaderCacheDir);
     this.wantsPlay = autoplay;

@@ -111,6 +111,13 @@ int32_t Int(napi_env env, napi_value value)
 
 void Retire(mpv_handle* handle)
 {
+    int flag = 1;
+    double zero = 0.0;
+    mpv.property(handle, 0, "pause", MPV_FORMAT_FLAG, &flag);
+    mpv.property(handle, 0, "mute", MPV_FORMAT_FLAG, &flag);
+    mpv.property(handle, 0, "volume", MPV_FORMAT_DOUBLE, &zero);
+    const char* stopCmd[] = {"stop", nullptr};
+    mpv.command(handle, 0, stopCmd);
     std::thread([handle] { mpv.terminate(handle); }).detach();
 }
 
@@ -271,9 +278,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         Retire(handle);
         return Number(env, 0);
     }
-    if (dash) {
-        mpv.requestLogs(handle, "warn");
-    }
+    mpv.requestLogs(handle, "warn");
     mpv.observe(handle, 1, "time-pos", MPV_FORMAT_DOUBLE);
     mpv.observe(handle, 2, "pause", MPV_FORMAT_FLAG);
     mpv.observe(handle, 3, "paused-for-cache", MPV_FORMAT_FLAG);
@@ -356,9 +361,14 @@ void Drain(Player& player)
             ReadProperty(player, static_cast<mpv_event_property*>(event->data), event->reply_userdata);
         } else if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
             const auto* log = static_cast<mpv_event_log_message*>(event->data);
-            if (log && log->prefix && log->text && std::string(log->prefix) == "vd" &&
-                std::string(log->text).find("://") == std::string::npos) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder detail %{public}s", log->text);
+            if (log && log->prefix && log->text && std::string(log->text).find("://") == std::string::npos) {
+                const std::string prefix(log->prefix);
+                if (prefix == "vd") {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder detail %{public}s", log->text);
+                } else if (prefix == "ao" || prefix.rfind("ao/", 0) == 0 || prefix == "ad") {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "Audio detail [%{public}s] %{public}s",
+                        log->prefix, log->text);
+                }
             }
         } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
             player.started = true;

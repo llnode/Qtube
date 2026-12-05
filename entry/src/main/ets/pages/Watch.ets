@@ -29,6 +29,7 @@ import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { LiveHlsSource } from '../player/LiveHlsSource';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
+import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
 import { WatchParams } from '../catalog/Models';
 import { ShortsCounts } from '../feed/ShortsFeed';
@@ -71,13 +72,15 @@ export class WatchNavigation {
   private windowTransition: Promise<void> = Promise.resolve();
 
   applyWindowMode(context: common.Context, immersive: boolean,
-    orientation: window.Orientation = window.Orientation.AUTO_ROTATION_RESTRICTED): void {
+    orientation?: window.Orientation): void {
+    AppStorage.setOrCreate('qtubeWatchFullscreen', immersive);
     this.windowTransition = this.windowTransition.then(async () => {
       const mainWindow = await window.getLastWindow(context);
       await mainWindow.setWindowLayoutFullScreen(immersive);
       await mainWindow.setWindowSystemBarEnable(immersive ? [] : ['status', 'navigation']);
       if (!TELEVISION) {
-        await mainWindow.setPreferredOrientation(orientation);
+        const targetOrientation = orientation ?? WindowDisplayAdapter.preferredBrowseOrientation();
+        await mainWindow.setPreferredOrientation(targetOrientation);
       }
     }).catch(() => {
       hilog.warn(0x0, TAG, 'Fullscreen window transition unavailable');
@@ -442,6 +445,7 @@ export struct WatchPage {
           this.syncSourceWebPower();
         }
       }, seconds => this.seekPlayback(seconds));
+      this.backgroundPlayback.claimHandoff();
     }
   }
 
@@ -1227,8 +1231,18 @@ export struct WatchPage {
     this.playbackOpenAt = Date.now();
     this.initialQualityPending = true;
     let start = this.initialVideo.shorts ? shortPosition : 0;
-    if (id && !this.initialVideo.shorts && AppStorage.get<boolean>('qtubeResumeEnabled') !== false) {
+    const continuedStart = this.initialVideo.startPosition;
+    if (typeof continuedStart === 'number' && Number.isFinite(continuedStart) && continuedStart > 0) {
+      start = continuedStart;
+    } else if (id && !this.initialVideo.shorts && AppStorage.get<boolean>('qtubeResumeEnabled') !== false) {
       start = await this.progressStore?.read(id).catch(() => 0) ?? 0;
+    }
+    if (id && !this.standby && !this.params?.localPath) {
+      AppStorage.setOrCreate('qtubeContinueVideoId', id);
+      AppStorage.setOrCreate('qtubeContinueTitle', this.title || this.params?.title || 'YouTube');
+      AppStorage.setOrCreate('qtubeContinueKids', this.params?.kids === true);
+      AppStorage.setOrCreate('qtubeContinueShorts', this.initialVideo.shorts === true);
+      AppStorage.setOrCreate('qtubeContinuePosition', Math.max(0, Math.floor(start)));
     }
     if (generation === this.generation) {
       this.openLink(id, start);
@@ -1246,6 +1260,11 @@ export struct WatchPage {
       this.checkpointAt = now;
       const position = this.nativeVisible ? this.nativeControl?.currentTime() ?? this.playbackTime : this.playbackTime;
       this.progressStore?.save(id, position, this.duration).catch(() => {});
+      if (!this.standby && !this.params?.localPath) {
+        AppStorage.setOrCreate('qtubeContinueVideoId', id);
+        AppStorage.setOrCreate('qtubeContinueTitle', this.title || this.params?.title || 'YouTube');
+        AppStorage.setOrCreate('qtubeContinuePosition', Math.max(0, Math.floor(position)));
+      }
     }
   }
 
@@ -1410,7 +1429,7 @@ export struct WatchPage {
     this.nativeVideoHeight = 0;
     this.nativeHdrOutput = false;
     if (!keepAudio && !(this.systemPip && this.nativePip) && !(this.inBackground && autoplay)) {
-      this.backgroundPlayback?.update(false, this.title);
+      this.backgroundPlayback?.update(false, this.title, autoplay);
     }
     this.isPlaying = false;
     this.isPaused = false;
@@ -3783,7 +3802,7 @@ export struct WatchPage {
     this.shortsImmersive = immerseShort;
     const orientation = entered ?
       (this.initialVideo.shorts && this.videoAspect < 1 ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE) :
-      window.Orientation.AUTO_ROTATION_RESTRICTED;
+      WindowDisplayAdapter.preferredBrowseOrientation();
     this.navigation.applyWindowMode(context, entered || immerseShort, orientation);
   }
 
@@ -4084,6 +4103,7 @@ export struct WatchPage {
         }
         if (this.firstPartySource || this.qualitySourceMounted) {
           Web({ src: '', controller: this.qualitySourceController })
+            .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
             .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
             .accessibilityLevel('no-hide-descendants').focusable(false)
             .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(false)
