@@ -244,7 +244,8 @@ napi_value Create(napi_env env, napi_callback_info info)
         OH_LOG_Print(LOG_APP, result < 0 ? LOG_WARN : LOG_INFO, kLogDomain, kLogTag,
             "4K software output frame rate limit: %{public}s", result < 0 ? mpv.error(result) : "30 fps");
     }
-    const bool rollingHls = url.size() >= 12 && url.compare(url.size() - 12, 12, "/stream.m3u8") == 0;
+    const bool rollingHls = (url.size() >= 12 && url.compare(url.size() - 12, 12, "/stream.m3u8") == 0) ||
+        (url.find("/resume-") != std::string::npos && url.size() >= 5 && url.compare(url.size() - 5, 5, ".m3u8") == 0);
     if (rollingHls || liveHls) {
         // These playlists already identify the tracks. Avoid reading several segments just to probe them.
         mpv.option(handle, "demuxer-lavf-analyzeduration", liveHls ? "1.2" : "0.3");
@@ -346,7 +347,7 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
 
 void Drain(Player& player)
 {
-    for (int count = 0; count < 128; ++count) {
+    for (int count = 0; count < 1024; ++count) {
         const auto* event = mpv.wait(player.handle, 0);
         if (event->event_id == MPV_EVENT_NONE) {
             break;

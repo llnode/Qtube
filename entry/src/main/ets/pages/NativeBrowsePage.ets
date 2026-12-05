@@ -9,6 +9,7 @@ import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADV
   from '../feed/NativeBrowseData';
 import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { PlaybackProgress } from '../player/PlaybackProgress';
+import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 
 const BROWSE_ORIGIN = 'https://www.youtube.com';
 const TEXT = $r('app.color.page_text');
@@ -19,10 +20,12 @@ const SEARCH_CARD_MIN_WIDTH = 110;
 const SEARCH_CARD_MAX_WIDTH = 420;
 const SEARCH_CARD_DEFAULT_WIDTH = 278;
 const SEARCH_CARD_WIDE_WIDTH = 320;
+let nextBrowseOwnerSeq = 0;
 
 @Component
 export struct NativeBrowsePage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeInBackground') @Watch('onBackgroundChanged') inBackground: boolean = false;
   @Prop path: string;
   @Prop section: string;
   @Prop bottomPadding: number = 16;
@@ -46,6 +49,8 @@ export struct NativeBrowsePage {
   @Builder emptySettings() {}
   @BuilderParam mineSettings: () => void = this.emptySettings;
   private web: webview.WebviewController = new webview.WebviewController();
+  private readonly webOwner: string = 'browse:' + (++nextBrowseOwnerSeq).toString();
+  private webAttached: boolean = false;
   private cache?: HomeCache;
   private timer: number = -1;
   private generation: number = 0;
@@ -78,6 +83,31 @@ export struct NativeBrowsePage {
     this.generation++;
     this.historyRead++;
     clearTimeout(this.timer);
+    this.timer = -1;
+    if (this.webAttached) {
+      WebPowerCoordinator.disposeController(this.web, this.webOwner);
+    } else {
+      WebPowerCoordinator.release(this.webOwner);
+    }
+    this.webAttached = false;
+  }
+
+  private onBackgroundChanged(): void {
+    if (this.inBackground) {
+      this.generation++;
+      clearTimeout(this.timer);
+      this.timer = -1;
+      this.busy = false;
+      this.refreshing = false;
+      this.paging = false;
+      if (this.webAttached) {
+        WebPowerCoordinator.sleepController(this.web, this.webOwner, false, true);
+      } else {
+        WebPowerCoordinator.release(this.webOwner, true);
+      }
+    } else if (this.webAttached && !this.snapshot && !this.localHistory.length && !this.busy) {
+      this.refresh();
+    }
   }
 
   private sourcePath(): string {
@@ -102,8 +132,13 @@ export struct NativeBrowsePage {
   }
 
   private refresh(forceNetwork: boolean = false): void {
+    if (this.inBackground) {
+      this.finish();
+      return;
+    }
     const generation = ++this.generation;
     clearTimeout(this.timer);
+    this.timer = -1;
     this.busy = true;
     this.noMore = false;
     this.message = '';
@@ -116,6 +151,7 @@ export struct NativeBrowsePage {
       }).catch(() => {});
     }
     try {
+      WebPowerCoordinator.wakeController(this.web, this.webOwner);
       const url = youtubeLocalizedUrl(BROWSE_ORIGIN + this.sourcePath());
       if (forceNetwork) {
         this.web.loadUrl(url, [{ headerKey: 'Cache-Control', headerValue: 'no-cache' }]);
@@ -132,6 +168,13 @@ export struct NativeBrowsePage {
     this.busy = false;
     this.refreshing = false;
     this.message = message;
+    if (!this.paging) {
+      if (this.webAttached) {
+        WebPowerCoordinator.sleepController(this.web, this.webOwner, false);
+      } else {
+        WebPowerCoordinator.release(this.webOwner);
+      }
+    }
   }
 
   private schedule(generation: number, attempt: number): void {
@@ -180,19 +223,20 @@ export struct NativeBrowsePage {
       return;
     }
     const before = this.snapshot;
-    if (!before || this.busy || this.paging || this.noMore || !before.cards.length) {
+    if (!before || this.inBackground || this.busy || this.paging || this.noMore || !before.cards.length) {
       return;
     }
     const generation = this.generation;
     this.paging = true;
+    WebPowerCoordinator.wakeController(this.web, this.webOwner);
     try {
       let withoutContinuation = 0;
       const known = new Set(before.cards.map(card => card.id));
-      for (let attempt = 0; attempt < 8 && this.generation === generation; attempt++) {
+      for (let attempt = 0; attempt < 8 && this.generation === generation && !this.inBackground; attempt++) {
         const signal = await this.web.runJavaScript(ADVANCE_NATIVE_BROWSE);
         withoutContinuation = signal.includes('no-continuation') ? withoutContinuation + 1 : 0;
         await new Promise<void>(resolve => { setTimeout(resolve, 550); });
-        if (this.generation !== generation) return;
+        if (this.generation !== generation || this.inBackground) return;
         const next = decodeNativeBrowse(await this.web.runJavaScript(this.browseScript()));
         const additional = next?.cards.filter(card => !known.has(card.id)) || [];
         if (additional.length) {
@@ -215,6 +259,13 @@ export struct NativeBrowsePage {
       // The next scroll to the end can retry.
     } finally {
       this.paging = false;
+      if (!this.busy) {
+        if (this.webAttached) {
+          WebPowerCoordinator.sleepController(this.web, this.webOwner, false);
+        } else {
+          WebPowerCoordinator.release(this.webOwner);
+        }
+      }
     }
   }
 
@@ -478,12 +529,19 @@ export struct NativeBrowsePage {
       Web({ src: '', controller: this.web })
         .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
         .enableWebAVSession(false)
+        .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
         .onControllerAttached(() => {
+          this.webAttached = true;
+          WebPowerCoordinator.markWebReady();
           this.web.setAudioMuted(true);
-          this.refresh();
+          if (!this.inBackground) {
+            this.refresh();
+          } else {
+            WebPowerCoordinator.sleepController(this.web, this.webOwner, true, true);
+          }
         })
         .onPageEnd(() => {
-          if (this.busy) {
+          if (this.busy && !this.inBackground) {
             this.schedule(this.generation, 0);
           }
         })
@@ -503,7 +561,7 @@ export struct NativeBrowsePage {
                   .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
               }.width('100%')
             }
-            if (this.busy && !this.snapshot && !this.localHistory.length) {
+            if (this.busy && !this.snapshot && !this.localHistory.length && !this.inBackground) {
               LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
             } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
               !this.snapshot?.signedIn && (this.section === 'mine' || this.section === 'subscriptions') && !this.message) {

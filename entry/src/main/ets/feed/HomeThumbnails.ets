@@ -42,8 +42,18 @@ export class HomeThumbnails {
     this.pump();
   }
 
+  resume(): void {
+    this.pump();
+  }
+
   private pump(): void {
+    if (AppStorage.get<boolean>('qtubeInBackground') === true) {
+      return;
+    }
     while (this.active < 3 && this.queue.length > 0) {
+      if (AppStorage.get<boolean>('qtubeInBackground') === true) {
+        return;
+      }
       const card = this.queue.shift();
       if (card) {
         this.active++;

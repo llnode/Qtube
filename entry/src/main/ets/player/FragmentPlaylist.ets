@@ -3,6 +3,13 @@ import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LiveHlsSource } from './LiveHlsSource';
+import {
+  ensureResumeSegmentAudio,
+  ensureResumeSegmentAudioSync,
+  parseInitTrackInfo,
+  PreviousSegmentData,
+  TrackInitInfo
+} from './Fmp4AudioCover';
 
 interface PlaylistItem {
   sequence: number;
@@ -24,6 +31,16 @@ export interface PlaylistSource {
   read(path: string): Promise<PlaylistResponse | undefined>;
 }
 
+export interface ResumeManifest {
+  url: string;
+  base: number;
+}
+
+interface CachedResumeSegment {
+  sequence: number;
+  bytes: Uint8Array;
+}
+
 export class FragmentPlaylist {
   private server = socket.constructTCPSocketServerInstance();
   private decoder = new util.TextDecoder();
@@ -31,6 +48,8 @@ export class FragmentPlaylist {
   private connections = new Set<socket.TCPSocketConnection>();
   private token = '/' + util.generateRandomUUID() + '/';
   private inits: Uint8Array[] = [];
+  private initInfos: Array<TrackInitInfo | undefined> = [];
+  private cachedResumeSegment?: CachedResumeSegment;
   private pendingDiscontinuity: boolean = false;
   private items: PlaylistItem[] = [];
   private alongside: number = 0;
@@ -76,6 +95,8 @@ export class FragmentPlaylist {
 
   setInit(bytes: Uint8Array, timelineStart: number): void {
     this.inits = [bytes];
+    this.initInfos = [parseInitTrackInfo(bytes)];
+    this.cachedResumeSegment = undefined;
     this.pendingDiscontinuity = false;
     this.sourceEnd = timelineStart;
   }
@@ -85,6 +106,7 @@ export class FragmentPlaylist {
       return;
     }
     this.inits.push(bytes);
+    this.initInfos.push(parseInitTrackInfo(bytes));
     this.pendingDiscontinuity = true;
     hilog.info(0x0, 'QtubeRelay', 'Published discontinuity init %{public}d bytes=%{public}d',
       this.inits.length - 1, bytes.length);
@@ -191,18 +213,58 @@ export class FragmentPlaylist {
 
   beginNear(seconds: number, nativePlayback: boolean = false, preroll: number = 3): number {
     if (nativePlayback) {
-      this.targetDuration = Math.max(8, ...this.items.map(item => Math.ceil(item.seconds)));
+      this.targetDuration = Math.max(4, ...this.items.map(item => Math.ceil(item.seconds)));
     }
     const earliest = nativePlayback ? Math.max(0, seconds - preroll) : seconds;
     let index = 0;
     while (index + 1 < this.items.length && this.items[index + 1].start <= earliest) {
       index++;
     }
+    if (index > 0) {
+      const target = this.items[index];
+      const targetInfo = this.initInfos[target.initIndex];
+      if (target.bytes && targetInfo) {
+        const covered = ensureResumeSegmentAudioSync(target.bytes, targetInfo, (backSteps: number): PreviousSegmentData | undefined => {
+          const prevIndex = index - backSteps;
+          if (prevIndex < 0) {
+            return undefined;
+          }
+          const prevItem = this.items[prevIndex];
+          const prevInfo = this.initInfos[prevItem.initIndex];
+          if (!prevItem.bytes || !prevInfo) {
+            return undefined;
+          }
+          return { bytes: prevItem.bytes, info: prevInfo };
+        });
+        if (covered.addedFragments > 0) {
+          this.alongside += covered.bytes.length - target.bytes.length;
+          target.bytes = covered.bytes;
+          hilog.info(0x0, 'QtubeRelay', 'Covered initial segment %{public}d audio at %{public}d ms (+%{public}d frags)',
+            target.sequence, Math.round(covered.audioStart * 1000), covered.addedFragments);
+        }
+      }
+    }
     this.items.splice(0, index).forEach(item => { this.alongside -= item.bytes?.length ?? 0; });
     this.inMemoryStart = Math.max(0, this.inMemoryStart - index);
+    this.cachedResumeSegment = undefined;
     const begin = this.items[0]?.start ?? 0;
     this.startOffset = nativePlayback ? 0 : Math.max(0, Math.min(seconds, this.sourceEnd) - begin);
     return begin;
+  }
+
+  resumeManifestAt(seconds: number): ResumeManifest | undefined {
+    if (this.closed || !this.items.length || !this.inits.length || !this.base || !Number.isFinite(seconds)) {
+      return undefined;
+    }
+    let index = 0;
+    while (index + 1 < this.items.length && this.items[index + 1].start <= seconds) {
+      index++;
+    }
+    const item = this.items[index];
+    return {
+      url: this.base + 'resume-' + item.sequence.toString() + '.m3u8',
+      base: item.start
+    };
   }
 
   close(): void {
@@ -213,6 +275,8 @@ export class FragmentPlaylist {
     this.connections.clear();
     this.items = [];
     this.inits = [];
+    this.initInfos = [];
+    this.cachedResumeSegment = undefined;
     this.pendingDiscontinuity = false;
     this.server.close().catch(() => {});
     if (this.cachePath) {
@@ -253,28 +317,89 @@ export class FragmentPlaylist {
   }
 
   private manifest(): Uint8Array {
-    const firstInit = this.items[0]?.initIndex ?? 0;
-    const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:' + this.targetDuration,
-      '#EXT-X-MEDIA-SEQUENCE:' + (this.items[0]?.sequence ?? 0),
-      '#EXT-X-START:TIME-OFFSET=' + this.startOffset.toFixed(3) + ',PRECISE=YES',
+    return this.manifestFrom(0, this.startOffset, this.targetDuration, false);
+  }
+
+  private manifestFrom(startIndex: number, startOffset: number = 0, targetOverride?: number,
+    coverFirstSegmentAudio: boolean = false): Uint8Array {
+    const clamped = Math.max(0, Math.min(startIndex, Math.max(0, this.items.length - 1)));
+    const first = this.items[clamped];
+    const firstInit = first?.initIndex ?? 0;
+    let target = targetOverride ?? 2;
+    if (targetOverride === undefined) {
+      for (let i = clamped; i < this.items.length; i++) {
+        target = Math.max(target, Math.ceil(this.items[i].seconds));
+      }
+    }
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:' + target,
+      '#EXT-X-MEDIA-SEQUENCE:' + (first?.sequence ?? 0),
+      '#EXT-X-START:TIME-OFFSET=' + startOffset.toFixed(3) + ',PRECISE=YES',
       '#EXT-X-MAP:URI="' + this.base + 'init-' + firstInit + '.mp4"'];
     if (this.keepTimeline) {
       lines.push('#EXT-X-PLAYLIST-TYPE:EVENT');
     }
     let activeInit = firstInit;
-    for (let index = 0; index < this.items.length; index++) {
+    for (let index = clamped; index < this.items.length; index++) {
       const item = this.items[index];
-      if (index > 0 && (item.discontinuity || item.initIndex !== activeInit)) {
+      if (index > clamped && (item.discontinuity || item.initIndex !== activeInit)) {
         lines.push('#EXT-X-DISCONTINUITY');
         lines.push('#EXT-X-MAP:URI="' + this.base + 'init-' + item.initIndex + '.mp4"');
         activeInit = item.initIndex;
       }
-      lines.push('#EXTINF:' + item.seconds.toFixed(3) + ',', this.base + item.sequence + '.m4s');
+      const segmentFile = coverFirstSegmentAudio && index === clamped && clamped > 0 ?
+        'resume-seg-' + item.sequence + '.m4s' : item.sequence + '.m4s';
+      lines.push('#EXTINF:' + item.seconds.toFixed(3) + ',', this.base + segmentFile);
     }
     if (this.ended) {
       lines.push('#EXT-X-ENDLIST');
     }
     return this.encoder.encodeInto(lines.join('\n') + '\n');
+  }
+
+  private async buildResumeFirstSegment(sequence: number): Promise<Uint8Array | undefined> {
+    if (this.cachedResumeSegment && this.cachedResumeSegment.sequence === sequence) {
+      return this.cachedResumeSegment.bytes;
+    }
+    const first = this.items[0]?.sequence ?? 0;
+    const index = sequence - first;
+    const segment = this.items[index];
+    if (!segment) {
+      return undefined;
+    }
+    const targetBytes = await this.readSegment(segment);
+    if (!targetBytes || index <= 0) {
+      return targetBytes;
+    }
+    const targetInfo = this.initInfos[segment.initIndex];
+    if (!targetInfo) {
+      return targetBytes;
+    }
+    const covered = await ensureResumeSegmentAudio(targetBytes, targetInfo,
+      async (backSteps: number): Promise<PreviousSegmentData | undefined> => {
+        const prevIndex = index - backSteps;
+        if (prevIndex < 0) {
+          return undefined;
+        }
+        const prevItem = this.items[prevIndex];
+        const prevInfo = this.initInfos[prevItem.initIndex];
+        if (!prevInfo) {
+          return undefined;
+        }
+        const prevBytes = await this.readSegment(prevItem);
+        if (!prevBytes) {
+          return undefined;
+        }
+        return { bytes: prevBytes, info: prevInfo };
+      });
+    if (covered.addedFragments > 0) {
+      hilog.info(0x0, 'QtubeRelay',
+        'Resume segment %{public}d audio covered at %{public}d ms (video %{public}d ms, +%{public}d frags)',
+        sequence, Math.round(covered.audioStart * 1000), Math.round(covered.videoStart * 1000),
+        covered.addedFragments);
+      this.cachedResumeSegment = { sequence, bytes: covered.bytes };
+      return covered.bytes;
+    }
+    return targetBytes;
   }
 
   private async reply(connection: socket.TCPSocketConnection, request: string): Promise<void> {
@@ -303,6 +428,18 @@ export class FragmentPlaylist {
       } else if (path === 'stream.m3u8') {
         content = this.manifest();
         type = 'application/vnd.apple.mpegurl';
+      } else if (/^resume-(\d+)\.m3u8$/.test(path)) {
+        const sequence = Number.parseInt(path.slice(7));
+        const first = this.items[0]?.sequence ?? 0;
+        if (this.items.length > 0 && Number.isFinite(sequence)) {
+          content = this.manifestFrom(sequence - first, 0, undefined, true);
+          type = 'application/vnd.apple.mpegurl';
+        }
+      } else if (/^resume-seg-(\d+)\.m4s$/.test(path)) {
+        const sequence = Number.parseInt(path.slice(11));
+        if (Number.isFinite(sequence)) {
+          content = await this.buildResumeFirstSegment(sequence);
+        }
       } else if (path === 'init.mp4') {
         content = this.inits[0];
       } else if (/^init-(\d+)\.mp4$/.test(path)) {
@@ -336,7 +473,9 @@ export class FragmentPlaylist {
       (content?.length ?? 0) + '\r\nConnection: close\r\nCache-Control: no-store\r\n' + range + '\r\n';
     await connection.send({ data: header });
     if (content && match?.[1] === 'GET') {
-      await connection.send({ data: content.buffer });
+      const payload = content.byteOffset === 0 && content.byteLength === content.buffer.byteLength ?
+        content.buffer : content.slice().buffer;
+      await connection.send({ data: payload });
     }
   }
 }

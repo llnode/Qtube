@@ -1,5 +1,6 @@
 import { qtubeVideoCard, TV_HOME_FIRST_CARD } from '../components/VideoCard';
-import { HAS_SYSTEM_GLASS, SystemGlassModifier } from '../components/SystemGlass';
+import { HAS_SYSTEM_GLASS } from '../components/SystemGlass';
+import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
@@ -130,6 +131,7 @@ struct Index {
   @StorageLink('qtubeContentLanguage') contentLanguage: string = '';
   @StorageProp('qtubeUiLanguage') interfaceLanguage: string = 'system';
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeInBackground') @Watch('onBackgroundStateChanged') inBackground: boolean = false;
   @StorageLink('qtubeContentRegion') contentRegion: string = '';
   @StorageLink('qtubePlaybackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
@@ -182,6 +184,8 @@ struct Index {
   @State appVersion: string = '';
   private browseTitles: Map<string, string> = new Map();
   private loginWeb: webview.WebviewController = new webview.WebviewController();
+  private loginVisible: boolean = false;
+  private loginAttached: boolean = false;
 
   private watchNavigation: WatchNavigation = new WatchNavigation();
 
@@ -233,16 +237,14 @@ struct Index {
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
+  // Disable continuous touch/sensor lightEffect and per-frame backdrop colorInvert readbacks (Qmart pattern).
   private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
     materialColor: Color.Transparent,
+    colorInvert: false,
     applyShadow: false,
-    interactive: true,
-    lightEffect: { color: Color.White }
-  }) : undefined;
-  private retryMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.THIN, materialColor: Color.Transparent, applyShadow: false,
-    interactive: true, lightEffect: { color: Color.White }
+    interactive: false,
+    lightEffect: null
   }) : undefined;
   private floatingTab: FloatingTabBarStyle = {
     barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
@@ -281,6 +283,87 @@ struct Index {
     this.shortsRefreshGeneration++;
     this.stopChipTimer();
     this.mainWindow?.off('avoidAreaChange', this.onFeedInsetsChanged);
+    if (this.homeReady) {
+      WebPowerCoordinator.disposeController(this.homeWeb, 'home-feed');
+    } else {
+      WebPowerCoordinator.release('home-feed');
+    }
+    if (this.shortsListAttached) {
+      WebPowerCoordinator.disposeController(this.shortsRefreshWeb, 'shorts-list');
+    } else {
+      WebPowerCoordinator.release('shorts-list');
+    }
+    if (this.shortsAttached) {
+      WebPowerCoordinator.disposeController(this.shortsWeb, 'shorts-feed');
+    } else {
+      WebPowerCoordinator.release('shorts-feed');
+    }
+    if (this.loginAttached) {
+      WebPowerCoordinator.disposeController(this.loginWeb, 'login-web');
+    } else {
+      WebPowerCoordinator.release('login-web');
+    }
+  }
+
+  private onBackgroundStateChanged(): void {
+    if (this.inBackground) {
+      this.stopChipTimer();
+      if (this.homeLoading || this.homeRefreshing || this.homePaging) {
+        this.homeGeneration++;
+        this.homeLoading = false;
+        this.homeRefreshing = false;
+        this.homePaging = false;
+      }
+      this.sleepHomeWeb(true);
+      this.shortsRefreshGeneration++;
+      this.shortsRefreshing = false;
+      this.shortsListLoading = false;
+      this.shortsListRefreshActive = false;
+      if (this.shortsListAttached) {
+        WebPowerCoordinator.sleepController(this.shortsRefreshWeb, 'shorts-list', false, true);
+      } else {
+        WebPowerCoordinator.release('shorts-list', true);
+      }
+      this.shortsGeneration++;
+      this.shortsBusy = false;
+      if (this.shortsAttached) {
+        WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false, true);
+      } else {
+        WebPowerCoordinator.release('shorts-feed', true);
+      }
+      // Drop offscreen Shorts standby players in background while preserving the active WatchPage.
+      this.shortsStandby = undefined;
+      this.shortsPast = undefined;
+      if (this.loginAttached) {
+        WebPowerCoordinator.sleepController(this.loginWeb, 'login-web', false, true);
+      } else {
+        WebPowerCoordinator.release('login-web', true);
+      }
+    } else {
+      this.thumbnails?.resume();
+      if (this.loginVisible && this.loginAttached) {
+        WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+      }
+      if (!this.homeCards.length && !this.homeLoading && this.activeTab === 0 && !this.watchParams) {
+        this.refreshNativeHome();
+      }
+    }
+  }
+
+  private wakeHomeWeb(): void {
+    if (this.homeReady) {
+      WebPowerCoordinator.wakeController(this.homeWeb, 'home-feed');
+    } else {
+      WebPowerCoordinator.acquire('home-feed');
+    }
+  }
+
+  private sleepHomeWeb(immediate: boolean = false): void {
+    if (this.homeReady) {
+      WebPowerCoordinator.sleepController(this.homeWeb, 'home-feed', false, immediate);
+    } else {
+      WebPowerCoordinator.release('home-feed', immediate);
+    }
   }
 
   private updateFeedBottomInset(): void {
@@ -481,11 +564,19 @@ struct Index {
       }
     } else {
       this.shortsRefreshGeneration++;
+      if (this.shortsListAttached) {
+        WebPowerCoordinator.disposeController(this.shortsRefreshWeb, 'shorts-list');
+      } else {
+        WebPowerCoordinator.release('shorts-list');
+      }
       this.shortsListAttached = false;
       this.shortsListSourceReady = false;
       this.shortsRefreshing = false;
       this.shortsListLoading = false;
       this.shortsListRefreshActive = false;
+    }
+    if (index !== 0 && !this.homeLoading && !this.homeRefreshing && !this.homePaging) {
+      this.sleepHomeWeb();
     }
   }
 
@@ -510,7 +601,7 @@ struct Index {
   }
 
   private loadShorts(): void {
-    if (!this.shortsAttached) {
+    if (!this.watchParams?.shorts || !this.shortsAttached || this.inBackground) {
       return;
     }
     const current = this.watchParams?.shorts ? this.watchParams.id : '';
@@ -520,11 +611,13 @@ struct Index {
     const target = YOUTUBE_HOME + '/shorts' + (current ? '/' + current : '');
     this.shortsBusy = false;
     try {
+      WebPowerCoordinator.wakeController(this.shortsWeb, 'shorts-feed');
       this.shortsWeb.loadUrl(youtubeLocalizedUrl(target));
       this.prefetchShorts(generation);
     } catch (_) {
       this.shortsBusy = false;
       this.shortsError = true;
+      WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false);
     }
   }
 
@@ -563,43 +656,56 @@ struct Index {
   }
 
   private async readShorts(generation: number, previous: string): Promise<void> {
-    let lastAdvanceAt = 0;
-    for (let attempt = 0; attempt < 36; attempt++) {
-      await new Promise<void>(resolve => { setTimeout(resolve, 350); });
-      if (generation !== this.shortsGeneration || this.watchParams?.id !== previous) {
-        return;
+    if (!this.shortsAttached || this.inBackground) {
+      if (generation === this.shortsGeneration) {
+        this.shortsBusy = false;
       }
-      try {
-        const feed = decodeShortsFeed(await this.shortsWeb.runJavaScript(READ_SHORTS_FEED));
-        if (generation !== this.shortsGeneration) {
-          return;
-        }
-        const current = feed[0];
-        if (!this.acceptsShortsFeed(current)) {
-          continue;
-        }
-        const next = (await this.unreadOfficialShorts(feed)).find(item => item.id !== previous);
-        if (generation !== this.shortsGeneration || this.watchParams?.id !== previous) {
-          return;
-        }
-        if (next) {
-          this.queuedShorts.add(next.id);
-          this.shortsHistory.push(next);
-          this.shortsBusy = false;
-          this.activateShort(next, this.shortsHistory.length - 1);
-          return;
-        }
-        if (Date.now() - lastAdvanceAt >= 850) {
-          lastAdvanceAt = Date.now();
-          await this.shortsWeb.runJavaScript(ADVANCE_SHORTS_FEED);
-        }
-      } catch (_) {
-        // ArkWeb briefly rejects scripts during navigation.
-      }
+      return;
     }
-    if (generation === this.shortsGeneration) {
-      this.shortsBusy = false;
-      this.shortsError = true;
+    WebPowerCoordinator.wakeController(this.shortsWeb, 'shorts-feed');
+    let lastAdvanceAt = 0;
+    try {
+      for (let attempt = 0; attempt < 36; attempt++) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 350); });
+        if (generation !== this.shortsGeneration || this.watchParams?.id !== previous || this.inBackground) {
+          return;
+        }
+        try {
+          const feed = decodeShortsFeed(await this.shortsWeb.runJavaScript(READ_SHORTS_FEED));
+          if (generation !== this.shortsGeneration) {
+            return;
+          }
+          const current = feed[0];
+          if (!this.acceptsShortsFeed(current)) {
+            continue;
+          }
+          const next = (await this.unreadOfficialShorts(feed)).find(item => item.id !== previous);
+          if (generation !== this.shortsGeneration || this.watchParams?.id !== previous) {
+            return;
+          }
+          if (next) {
+            this.queuedShorts.add(next.id);
+            this.shortsHistory.push(next);
+            this.shortsBusy = false;
+            this.activateShort(next, this.shortsHistory.length - 1);
+            return;
+          }
+          if (Date.now() - lastAdvanceAt >= 850) {
+            lastAdvanceAt = Date.now();
+            await this.shortsWeb.runJavaScript(ADVANCE_SHORTS_FEED);
+          }
+        } catch (_) {
+          // ArkWeb briefly rejects scripts during navigation.
+        }
+      }
+      if (generation === this.shortsGeneration) {
+        this.shortsBusy = false;
+        this.shortsError = true;
+      }
+    } finally {
+      if (this.shortsPrefetchGeneration !== this.shortsGeneration) {
+        WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false);
+      }
     }
   }
 
@@ -822,7 +928,7 @@ struct Index {
           if (!this.listShorts().length) {
             if (this.shortsListError) {
               Button(tr('重试', this.uiLocale)).onClick(() => this.loadShortsList(true))
-            } else {
+            } else if (!this.inBackground) {
               LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 18 })
             }
           }
@@ -836,7 +942,7 @@ struct Index {
             }.width(this.shortsColumnCount() * (this.shortsCardWidth() + SHORTS_GRID_GAP) - SHORTS_GRID_GAP)
               .alignItems(VerticalAlign.Top).justifyContent(FlexAlign.Start)
           }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
-          if (this.shortsListLoading && !this.shortsRefreshing && this.listShorts().length) {
+          if (this.shortsListLoading && !this.shortsRefreshing && this.listShorts().length && !this.inBackground) {
             LoadingProgress().width(24).height(24).color(this.accent)
           }
         }.width('100%').padding({ top: 5, bottom: this.tabHeight + 20 + this.feedTabInset() })
@@ -869,7 +975,7 @@ struct Index {
   }
 
   private async loadShortsList(refresh: boolean = false): Promise<void> {
-    if (!this.shortsListAttached || this.activeTab !== 1 || this.watchParams?.shorts ||
+    if (!this.shortsListAttached || this.inBackground || this.activeTab !== 1 || this.watchParams?.shorts ||
       (this.shortsListLoading && (!refresh || this.shortsListRefreshActive))) {
       return;
     }
@@ -877,6 +983,7 @@ struct Index {
     this.shortsListRefreshActive = refresh;
     this.shortsRefreshing = refresh;
     this.shortsListLoading = true;
+    WebPowerCoordinator.wakeController(this.shortsRefreshWeb, 'shorts-list');
     if (refresh) {
       this.shortsScroller.scrollEdge(Edge.Top);
       hilog.info(0, 'QtubeShorts', 'Shorts list refresh started');
@@ -896,9 +1003,9 @@ struct Index {
         this.openShortsListSource();
         restarted = true;
       }
-      while (Date.now() < deadline && fresh.length < target) {
+      while (Date.now() < deadline && fresh.length < target && !this.inBackground) {
         await new Promise<void>(resolve => { setTimeout(resolve, 350); });
-        if (generation !== this.shortsRefreshGeneration || (!refresh && this.watchParams?.shorts)) {
+        if (generation !== this.shortsRefreshGeneration || this.inBackground || (!refresh && this.watchParams?.shorts)) {
           return;
         }
         try {
@@ -961,6 +1068,11 @@ struct Index {
         this.shortsListLoading = false;
         this.shortsRefreshing = false;
         this.shortsListRefreshActive = false;
+        if (this.shortsListAttached) {
+          WebPowerCoordinator.sleepController(this.shortsRefreshWeb, 'shorts-list', false);
+        } else {
+          WebPowerCoordinator.release('shorts-list');
+        }
       }
     }
   }
@@ -978,16 +1090,17 @@ struct Index {
   }
 
   private async prefetchShorts(generation: number): Promise<void> {
-    if (!this.watchParams?.shorts || this.shortsPrefetchGeneration === generation) {
+    if (!this.watchParams?.shorts || !this.shortsAttached || this.inBackground || this.shortsPrefetchGeneration === generation) {
       return;
     }
     this.shortsPrefetchGeneration = generation;
+    WebPowerCoordinator.wakeController(this.shortsWeb, 'shorts-feed');
     let advancedFrom = '';
     let waitedForCounts = 0;
     try {
-      for (let attempt = 0; attempt < 28 && generation === this.shortsGeneration; attempt++) {
+      for (let attempt = 0; attempt < 28 && generation === this.shortsGeneration && !this.inBackground; attempt++) {
         await new Promise<void>(resolve => { setTimeout(resolve, 500); });
-        if (generation !== this.shortsGeneration || this.shortsBusy) {
+        if (generation !== this.shortsGeneration || this.shortsBusy || this.inBackground) {
           return;
         }
         try {
@@ -1043,6 +1156,13 @@ struct Index {
     } finally {
       if (this.shortsPrefetchGeneration === generation) {
         this.shortsPrefetchGeneration = -1;
+        if (!this.shortsBusy) {
+          if (this.shortsAttached) {
+            WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false);
+          } else {
+            WebPowerCoordinator.release('shorts-feed');
+          }
+        }
       }
     }
   }
@@ -1123,7 +1243,8 @@ struct Index {
     } catch (_) {
       // Keep the last displayed recommendations if the category has no readable cache.
     }
-    if (generation === this.homeGeneration) {
+    if (generation === this.homeGeneration && !this.inBackground) {
+      this.wakeHomeWeb();
       this.scheduleHome(generation, 0, 0);
     }
   }
@@ -1136,14 +1257,22 @@ struct Index {
   }
 
   private recreateHomeWeb(): void {
+    if (this.homeReady) {
+      WebPowerCoordinator.disposeController(this.homeWeb, 'home-feed');
+    }
     this.homeReady = false;
     this.homeDocumentReady = false;
+    WebPowerCoordinator.acquire('home-feed');
     this.homeWeb = new webview.WebviewController();
     this.homeWebRevision++;
     this.homeBooted = true;
   }
 
   private refreshNativeHome(): void {
+    if (this.inBackground) {
+      this.finishHome();
+      return;
+    }
     const generation = ++this.homeGeneration;
     this.stopChipTimer();
     this.homeRefreshing = true;
@@ -1157,6 +1286,9 @@ struct Index {
 
   private scheduleHome(generation: number, attempt: number, delay: number): void {
     this.stopChipTimer();
+    if (this.inBackground) {
+      return;
+    }
     this.chipTimer = setTimeout(() => this.fetchHome(generation, attempt), delay);
   }
 
@@ -1164,10 +1296,17 @@ struct Index {
     this.homeRefreshing = false;
     this.homeLoading = false;
     this.homeNotice = message;
+    if (!this.homePaging) {
+      this.sleepHomeWeb();
+    }
   }
 
   private async fetchHome(generation: number, attempt: number): Promise<void> {
     if (generation !== this.homeGeneration) {
+      return;
+    }
+    if (this.inBackground) {
+      this.finishHome();
       return;
     }
     if (attempt > 20) {
@@ -1249,7 +1388,7 @@ struct Index {
   }
 
   private async moreHome(): Promise<void> {
-    if (this.activeTab !== 0 || this.homePaging || this.homeRefreshing || this.homeLoading || this.exhaustedHome ||
+    if (this.inBackground || this.activeTab !== 0 || this.homePaging || this.homeRefreshing || this.homeLoading || this.exhaustedHome ||
       this.homeSourceKey !== this.homeKey || !this.homeCache) {
       return;
     }
@@ -1257,20 +1396,21 @@ struct Index {
     const category = this.homeKey;
     this.homePaging = true;
     this.retryMore = false;
+    this.wakeHomeWeb();
     try {
       const previous = await this.homeCache.read(this.localizedCacheKey(category));
-      if (!previous || generation !== this.homeGeneration) {
+      if (!previous || generation !== this.homeGeneration || this.inBackground) {
         return;
       }
       const seen = new Set(previous.cards.map(card => card.id));
       let continuation = false;
-      for (let attempt = 0; attempt < 10 && generation === this.homeGeneration; attempt++) {
+      for (let attempt = 0; attempt < 10 && generation === this.homeGeneration && !this.inBackground; attempt++) {
         if (attempt % 3 === 0) {
           const advanced = await this.homeWeb.runJavaScript(ADVANCE_HOME_FEED);
           continuation = continuation || advanced === 'true';
         }
         await new Promise<void>(resolve => { setTimeout(resolve, 650); });
-        if (generation !== this.homeGeneration) {
+        if (generation !== this.homeGeneration || this.inBackground) {
           return;
         }
         const loaded = decodeHomeCards(await this.homeWeb.runJavaScript(READ_HOME_CARDS));
@@ -1303,6 +1443,9 @@ struct Index {
     } finally {
       if (generation === this.homeGeneration) {
         this.homePaging = false;
+        if (!this.homeLoading && !this.homeRefreshing) {
+          this.sleepHomeWeb();
+        }
       }
     }
   }
@@ -1388,6 +1531,12 @@ struct Index {
       this.shortsAnchor = '';
       this.shortsIndex = -1;
       this.shortsBusy = false;
+      if (this.shortsAttached) {
+        WebPowerCoordinator.disposeController(this.shortsWeb, 'shorts-feed');
+      } else {
+        WebPowerCoordinator.release('shorts-feed');
+      }
+      this.shortsAttached = false;
     }
     this.shortsSlideGeneration++;
     this.shortsSliding = false;
@@ -1412,20 +1561,14 @@ struct Index {
 
   private playerItems(): WatchParams[] {
     if (!this.watchParams) {
-      if (this.activeTab === 1 && !this.shortsRefreshing &&
-        AppStorage.get<string>('qtubeMseSource') === 'rolling') {
-        const first = this.listShorts()[0];
-        if (first) {
-          return [{ id: first.id, title: first.title, shorts: true, kids: false }];
-        }
-      }
+      // Never mount an idle standby WatchPage/libmpv/Vulkan/WebView while sitting on the Shorts grid.
       return [];
     }
     const items: WatchParams[] = [this.watchParams];
-    if (this.shortsPast && !this.isActiveWatch(this.shortsPast)) {
+    if (!this.inBackground && this.shortsPast && !this.isActiveWatch(this.shortsPast)) {
       items.push(this.shortsPast);
     }
-    if (this.shortsStandby && !this.isActiveWatch(this.shortsStandby) &&
+    if (!this.inBackground && this.shortsStandby && !this.isActiveWatch(this.shortsStandby) &&
       this.shortsStandby.id !== this.shortsPast?.id) {
       items.push(this.shortsStandby);
     }
@@ -1576,6 +1719,12 @@ struct Index {
   }
 
   private openNativeSignIn(): void {
+    if (this.loginAttached) {
+      WebPowerCoordinator.disposeController(this.loginWeb, 'login-web');
+      this.loginAttached = false;
+    } else {
+      WebPowerCoordinator.release('login-web');
+    }
     this.loginWeb = new webview.WebviewController();
     this.appearanceRoutes.pushPathByName(LOGIN_ROUTE, undefined);
   }
@@ -1600,7 +1749,7 @@ struct Index {
   downloadList() {
     Scroll() {
       Column({ space: 10 }) {
-        if (this.downloadsLoading) {
+        if (this.downloadsLoading && !this.inBackground) {
           LoadingProgress().width(28).height(28).color(this.accent)
         } else if (this.downloadsError) {
           Button(tr('下载列表加载失败，重试', this.uiLocale)).onClick(() => this.readDownloads())
@@ -1673,9 +1822,43 @@ struct Index {
         Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
           controller: this.loginWeb })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
+          .onControllerAttached(() => {
+            this.loginAttached = true;
+            WebPowerCoordinator.markWebReady();
+            if (this.loginVisible && !this.inBackground) {
+              WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+            }
+          })
           .onPageEnd(() => this.checkNativeSignIn())
           .width('100%').height('100%')
       }.title(tr('登录 YouTube', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => {
+          this.loginVisible = true;
+          if (!this.inBackground) {
+            if (this.loginAttached) {
+              WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+            } else {
+              WebPowerCoordinator.acquire('login-web');
+            }
+          }
+        })
+        .onHidden(() => {
+          this.loginVisible = false;
+          if (this.loginAttached) {
+            WebPowerCoordinator.sleepController(this.loginWeb, 'login-web', false);
+          } else {
+            WebPowerCoordinator.release('login-web');
+          }
+        })
+        .onDisAppear(() => {
+          this.loginVisible = false;
+          if (this.loginAttached) {
+            WebPowerCoordinator.disposeController(this.loginWeb, 'login-web');
+          } else {
+            WebPowerCoordinator.release('login-web');
+          }
+          this.loginAttached = false;
+        })
     } else if (name === PROFILE_ROUTE) {
       NavDestination() {
         Column({ space: 12 }) {
@@ -1898,21 +2081,10 @@ struct Index {
 
   @Builder
   homeRetryButton() {
-    Navigation()
-      .mode(NavigationMode.Stack)
-      .titleMode(NavigationTitleMode.Mini)
-      .hideBackButton(true)
-      .hideToolBar(true)
-      .title({ builder: this.homeRetryGlassButton, height: 40 }, { backgroundColor: Color.Transparent })
-      .width(76).height(40).backgroundColor(Color.Transparent)
-  }
-
-  @Builder
-  homeRetryGlassButton() {
     Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-      .width('100%').height(40).fontColor(this.accent)
-      .backgroundColor(Color.Transparent).border({ width: 1, color: $r('app.color.glass_outline') })
-      .attributeModifier(new SystemGlassModifier(this.retryMaterial)).onClick(() => this.refreshNativeHome())
+      .width(76).height(40).fontColor(this.accent)
+      .backgroundColor(LIGHT).border({ width: 0.7, color: $r('app.color.glass_outline') })
+      .onClick(() => this.refreshNativeHome())
   }
 
   private minimumHomeColumns(): number {
@@ -1973,8 +2145,19 @@ struct Index {
         ForEach([this.homeWebRevision], (revision: number) => {
           Web({ src: youtubeLocalizedUrl(YOUTUBE_HOME + '/'), controller: this.homeWeb })
             .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+            .enableWebAVSession(false)
+            .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
             .onControllerAttached(() => {
-              if (revision === this.homeWebRevision) this.homeReady = true;
+              if (revision === this.homeWebRevision) {
+                this.homeReady = true;
+                WebPowerCoordinator.markWebReady();
+                this.homeWeb.setAudioMuted(true);
+                if (this.inBackground || (!this.homeLoading && !this.homeRefreshing && !this.homePaging)) {
+                  this.sleepHomeWeb(this.inBackground);
+                } else {
+                  this.wakeHomeWeb();
+                }
+              }
             })
             .onPageBegin(() => {
               if (revision === this.homeWebRevision) this.homeDocumentReady = false;
@@ -2032,7 +2215,9 @@ struct Index {
         } else {
           Column({ space: 13 }) {
             if (this.homeLoading || this.homeRefreshing) {
-              LoadingProgress().width(27).height(27).color(this.accent)
+              if (!this.inBackground && this.activeTab === 0 && (!this.watchParams || this.watchMinimized || this.watchSystemPip)) {
+                LoadingProgress().width(27).height(27).color(this.accent)
+              }
               Text(tr('正在加载首页', this.uiLocale)).fontSize(14).fontColor(MUTED)
             } else {
               Text(this.homeNotice || tr('暂无视频', this.uiLocale)).fontSize(15).fontColor(INK)
@@ -2045,7 +2230,9 @@ struct Index {
         Column() {
           Blank()
           if (this.homePaging) {
-            LoadingProgress().width(23).height(23).color(this.accent)
+            if (!this.inBackground && this.activeTab === 0) {
+              LoadingProgress().width(23).height(23).color(this.accent)
+            }
           } else {
             Button(tr('继续加载', this.uiLocale)).height(34).fontColor(this.accent).backgroundColor(LIGHT)
               .onClick(() => this.moreHome())
@@ -2137,26 +2324,50 @@ struct Index {
         Web({ src: '', controller: this.shortsRefreshWeb })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
           .enableWebAVSession(false)
+          .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
           .onControllerAttached(() => {
             this.shortsListAttached = true;
+            WebPowerCoordinator.markWebReady();
             this.shortsRefreshWeb.setAudioMuted(true);
-            if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+            if (!this.inBackground && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
               this.loadShortsList();
+            } else {
+              WebPowerCoordinator.sleepController(this.shortsRefreshWeb, 'shorts-list', true);
             }
+          })
+          .onDisAppear(() => {
+            if (this.shortsListAttached) {
+              WebPowerCoordinator.disposeController(this.shortsRefreshWeb, 'shorts-list');
+            } else {
+              WebPowerCoordinator.release('shorts-list');
+            }
+            this.shortsListAttached = false;
           })
           .width('100%').height('100%').opacity(0)
           .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
       }
-      if (this.activeTab === 1 || this.watchParams?.shorts || this.homeCards.length > 0) {
+      if (this.watchParams?.shorts) {
         Web({ src: '', controller: this.shortsWeb })
           .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
           .enableWebAVSession(false)
+          .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
           .onControllerAttached(() => {
             this.shortsAttached = true;
+            WebPowerCoordinator.markWebReady();
             this.shortsWeb.setAudioMuted(true);
-            if (this.watchParams?.shorts) {
+            if (this.watchParams?.shorts && !this.inBackground) {
               this.loadShorts();
+            } else {
+              WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', true);
             }
+          })
+          .onDisAppear(() => {
+            if (this.shortsAttached) {
+              WebPowerCoordinator.disposeController(this.shortsWeb, 'shorts-feed');
+            } else {
+              WebPowerCoordinator.release('shorts-feed');
+            }
+            this.shortsAttached = false;
           })
           .width('100%').height('100%').opacity(0)
           .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')

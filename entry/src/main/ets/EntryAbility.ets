@@ -6,9 +6,11 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 import { BackgroundPlayback } from './player/BackgroundPlayback';
+import { WebPowerCoordinator } from './player/WebPowerCoordinator';
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
+    AppStorage.setOrCreate('qtubeInBackground', false);
     const shaderCacheDir = this.context.cacheDir + '/mpv-shaders';
     try {
       if (!fs.accessSync(shaderCacheDir)) {
@@ -44,11 +46,20 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    BackgroundPlayback.ensureContinuousTaskOnBackground(this.context);
+    if (AppStorage.get<boolean>('qtubePlaybackActive') === true) {
+      BackgroundPlayback.ensureContinuousTaskOnBackground(this.context);
+    } else {
+      BackgroundPlayback.stopContinuousTaskIfIdle(this.context);
+    }
     AppStorage.setOrCreate('qtubeInBackground', true);
+    WebPowerCoordinator.flushIfIdle();
     webview.WebCookieManager.saveCookieAsync().catch(() => {
       hilog.warn(0x0, 'VideoLink', 'ArkWeb session could not be flushed');
     });
+  }
+
+  onDestroy(): void {
+    BackgroundPlayback.stopContinuousTaskIfIdle(this.context);
   }
 
   onWindowStageCreate(stage: window.WindowStage): void {

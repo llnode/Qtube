@@ -133,6 +133,15 @@ export function readWatchDetails(id: string): string {
       if (related.length >= 12) break;
     }
     const video = document.querySelector('ytd-watch-flexy #movie_player video');
+    let fallbackAspect = 0;
+    if (!(video?.videoWidth && video?.videoHeight)) {
+      const formats = (window.ytInitialPlayerResponse?.streamingData?.adaptiveFormats || [])
+        .concat(window.ytInitialPlayerResponse?.streamingData?.formats || []);
+      const sized = formats.find(f => f && f.width > 0 && f.height > 0);
+      if (sized) {
+        fallbackAspect = sized.width / sized.height;
+      }
+    }
     const count = text => text?.match(/[0-9]+(?:[.,，][0-9]+)*(?:\\s*[万萬亿億KMB])?/i)?.[0] || '';
     const commentCount = label(comments?.querySelector('ytd-comments-header-renderer #count')) ||
       label(document.querySelector('ytd-comments-entry-point-header-renderer #comment-count, ' +
@@ -152,7 +161,7 @@ export function readWatchDetails(id: string): string {
     const ownerImage = [...(owner?.querySelectorAll('img') || [])].map(avatar).find(Boolean) || publishedAvatar;
     return JSON.stringify({
       title,
-      videoAspect: video?.videoWidth && video?.videoHeight ? video.videoWidth / video.videoHeight : 0,
+      videoAspect: video?.videoWidth && video?.videoHeight ? video.videoWidth / video.videoHeight : fallbackAspect,
       related,
       channelAvatar: ownerImage,
       channelPath: ownerPath,

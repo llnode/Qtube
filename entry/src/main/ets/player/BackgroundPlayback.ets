@@ -6,7 +6,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 
-const PAUSE_TASK_GRACE_MS = 20000;
+const PAUSE_TASK_GRACE_MS = 5000;
 const CLOSE_TASK_GRACE_MS = 1500;
 const AVSESSION_PIN_KEY = '__qtube_avsession_pin';
 
@@ -80,6 +80,27 @@ export class BackgroundPlayback {
     BackgroundPlayback.startContinuousTask(context).catch((error: BusinessError) => {
       hilog.warn(0x0, 'QtubeRelay', 'Background safety-net task failed code=%{public}d', error.code);
     });
+  }
+
+  static stopContinuousTaskIfIdle(context: common.UIAbilityContext): void {
+    if (BackgroundPlayback.activeOwner?.playing || AppStorage.get<boolean>('qtubePlaybackActive') === true) {
+      return;
+    }
+    clearTimeout(BackgroundPlayback.stopTaskTimer);
+    BackgroundPlayback.stopTaskTimer = -1;
+    const id = BackgroundPlayback.activeTaskId;
+    if (id === undefined) {
+      return;
+    }
+    BackgroundPlayback.activeTaskId = undefined;
+    try {
+      const stop = id >= 0 ?
+        backgroundTaskManager.stopBackgroundRunning(context, id) :
+        backgroundTaskManager.stopBackgroundRunning(context);
+      stop.catch(() => {});
+    } catch (_) {
+      // Ignore if the system already cleared the continuous task.
+    }
   }
 
   private static async buildLaunchAgent(context: common.UIAbilityContext): Promise<WantAgent> {
@@ -224,8 +245,11 @@ export class BackgroundPlayback {
     }
     this.positionMs = durationMs > 0 ? Math.min(positionMs, durationMs) : positionMs;
     this.speed = Number.isFinite(speed) && speed > 0 ? speed : 1;
-    if (!this.session || this.timelineQueued ||
-      (!changed && !jump && Date.now() - this.lastTimelineUpdate < 1000)) {
+    if (!this.session || !this.playing || this.timelineQueued) {
+      return;
+    }
+    const minIntervalMs = AppStorage.get<boolean>('qtubeInBackground') === true ? 5000 : 1000;
+    if (!changed && !jump && Date.now() - this.lastTimelineUpdate < minIntervalMs) {
       return;
     }
     this.timelineQueued = true;

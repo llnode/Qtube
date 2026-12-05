@@ -26,6 +26,7 @@ const RAISED = $r('app.color.page_raised');
 @Component
 export struct SearchPage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeInBackground') @Watch('onBackgroundChanged') inBackground: boolean = false;
   @Prop viewportWidth: number = 0;
   @State input: string = '';
   @State submitted: string = '';
@@ -49,6 +50,12 @@ export struct SearchPage {
 
   aboutToDisappear(): void {
     this.cancelSuggestions();
+  }
+
+  private onBackgroundChanged(): void {
+    if (this.inBackground) {
+      this.cancelSuggestions();
+    }
   }
 
   private async readHistory(context: common.UIAbilityContext): Promise<void> {

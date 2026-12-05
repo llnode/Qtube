@@ -27,6 +27,7 @@ export class MpvControlPlayer {
   private lastTickAt: number = 0;
   private lastTickPosition: number = 0;
   private started: boolean = false;
+  private pausedSettlePolls: number = 0;
   private base: number;
   private background?: BackgroundPlayback;
   private title: string = 'Qflick';
@@ -56,16 +57,24 @@ export class MpvControlPlayer {
     this.schedulePoll();
   }
 
-  private schedulePoll(): void {
+  private schedulePoll(delayOverride?: number): void {
     clearTimeout(this.timer);
+    this.timer = -1;
     if (this.id <= 0) {
       return;
     }
-    const delay = !this.started ? 40 : (AppStorage.get<boolean>('qtubeInBackground') === true ? 350 : 150);
+    if (this.started && !this.wantsPlay && !this.playing && this.pausedSettlePolls <= 0) {
+      return;
+    }
+    const inBackground = AppStorage.get<boolean>('qtubeInBackground') === true;
+    const defaultDelay = !this.started ? 40 :
+      (inBackground ? (this.videoOutputEnabled ? 250 : 1000) : 150);
+    const delay = delayOverride !== undefined ? delayOverride : defaultDelay;
     this.timer = setTimeout(() => this.poll(), delay);
   }
 
   private poll(): void {
+    this.timer = -1;
     if (this.id <= 0) {
       return;
     }
@@ -99,6 +108,7 @@ export class MpvControlPlayer {
     this.clockSampleAt = Date.now();
     this.playing = !sample.paused && !sample.buffering;
     if (this.playing) {
+      this.pausedSettlePolls = 0;
       const now = Date.now();
       const mediaDelta = (sample.position - this.lastTickPosition) * 1000;
       if (this.lastTickAt && mediaDelta - (now - this.lastTickAt) > 500) {
@@ -109,6 +119,9 @@ export class MpvControlPlayer {
       this.lastTickPosition = sample.position;
     } else {
       this.lastTickAt = 0;
+      if (this.started && !this.wantsPlay && sample.paused && !sample.buffering && this.pausedSettlePolls > 0) {
+        this.pausedSettlePolls--;
+      }
     }
     if (!this.started) {
       this.started = true;
@@ -119,8 +132,11 @@ export class MpvControlPlayer {
       this.background?.confirmPlayback();
       this.onStarted?.();
     }
-    this.background?.reportTimeline(this.clock);
-    if (this.clock - this.lastLog >= 3) {
+    if (this.playing) {
+      this.background?.reportTimeline(this.clock);
+    }
+    const logGap = AppStorage.get<boolean>('qtubeInBackground') === true ? 30 : 3;
+    if (this.playing && this.clock - this.lastLog >= logGap) {
       this.lastLog = this.clock;
       hilog.info(0, TAG, 'Position %{public}d ms, output drops %{public}d, decoder drops %{public}d',
         Math.round(this.clock * 1000), sample.droppedFrames, sample.decoderDroppedFrames);
@@ -160,6 +176,13 @@ export class MpvControlPlayer {
     if (this.id > 0 && bridge.setPlaying(this.id, playing)) {
       this.wantsPlay = playing;
       this.background?.update(playing, this.title);
+      if (playing) {
+        this.pausedSettlePolls = 0;
+        this.schedulePoll(40);
+      } else {
+        this.pausedSettlePolls = 2;
+        this.schedulePoll(120);
+      }
     }
   }
 
@@ -168,7 +191,7 @@ export class MpvControlPlayer {
   }
 
   estimatedTime(now: number): number {
-    return this.clock + (this.playing && this.clockSampleAt ? Math.min(150, now - this.clockSampleAt) * this.speed / 1000 : 0);
+    return this.clock + (this.playing && this.clockSampleAt ? Math.min(1200, now - this.clockSampleAt) * this.speed / 1000 : 0);
   }
 
   setSpeed(speed: number): void {
@@ -217,10 +240,25 @@ export class MpvControlPlayer {
     }
   }
 
+  isVideoOutputEnabled(): boolean {
+    return this.videoOutputEnabled;
+  }
+
+  syncNow(): number {
+    if (this.id > 0) {
+      this.poll();
+    }
+    return this.clock;
+  }
+
   setVideoOutput(enabled: boolean): void {
+    const changed = this.videoOutputEnabled !== enabled;
     this.videoOutputEnabled = enabled;
     if (this.id > 0) {
       bridge.setVideoOutput(this.id, enabled);
+      if (changed && this.wantsPlay) {
+        this.schedulePoll(enabled ? 80 : undefined);
+      }
     }
   }
 
@@ -235,6 +273,10 @@ export class MpvControlPlayer {
     this.clock = this.base + target;
     this.clockSampleAt = Date.now();
     this.lastTickAt = 0;
+    if (!this.wantsPlay) {
+      this.pausedSettlePolls = 3;
+    }
+    this.schedulePoll(60);
     return true;
   }
 
