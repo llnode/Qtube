@@ -14,7 +14,7 @@
       "srcEntry": "./ets/EntryAbility.ets",
       "icon": "$media:qtube_icon",
       "label": "$string:app_name",
-      "startWindowIcon": "$media:qtube_icon",
+      "startWindowIcon": "$media:start_window_icon",
       "startWindowBackground": "$color:launch_background",
       "orientation": "follow_desktop",
       "supportWindowMode": ["fullscreen", "split", "floating"],

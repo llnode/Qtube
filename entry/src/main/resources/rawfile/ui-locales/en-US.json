@@ -203,8 +203,8 @@
   "双色": "Duotone",
   "三色": "Tri-tone",
   "已更新桌面与应用内图标": "Home screen and in-app icons updated",
-  "已更新应用内与任务栏图标（桌面图标切换需通过华为应用市场动态图标生效）": "In-app and taskbar icons updated (home screen icon switching requires AppGallery dynamic icons)",
-  "已更新应用内图标（桌面图标切换需通过华为应用市场动态图标生效）": "In-app icon updated (home screen icon switching requires AppGallery dynamic icons)",
+  "已更新应用内与任务栏图标（当前系统暂不支持桌面图标切换）": "In-app and taskbar icons updated (home screen icon switching is not supported on this system)",
+  "已更新应用内图标（当前系统暂不支持桌面图标切换）": "In-app icon updated (home screen icon switching is not supported on this system)",
   "应用图标本次有效，暂时无法保存": "Icon applied for this session, could not be saved",
-  "选择你喜欢的 3D 液态玻璃图标，立即同步更新应用内与任务栏图标；上架华为应用市场后支持同步切换系统桌面图标。": "Pick a 3D liquid glass icon to immediately update in-app and taskbar icons; home screen icon switching activates once published with AppGallery dynamic icons."
+  "选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。": "Choose a 3D liquid glass icon to update your home screen, taskbar, and in-app icons together."
 }

@@ -203,8 +203,8 @@
   "双色": "Zweifarbig",
   "三色": "Dreifarbig",
   "已更新桌面与应用内图标": "Startbildschirm- und App-Symbol aktualisiert",
-  "已更新应用内与任务栏图标（桌面图标切换需通过华为应用市场动态图标生效）": "App- und Taskleistensymbol aktualisiert (Startbildschirm-Wechsel erfordert dynamische AppGallery-Symbole)",
-  "已更新应用内图标（桌面图标切换需通过华为应用市场动态图标生效）": "App-Symbol aktualisiert (Startbildschirm-Wechsel erfordert dynamische AppGallery-Symbole)",
+  "已更新应用内与任务栏图标（当前系统暂不支持桌面图标切换）": "In-App- und Taskleistensymbole aktualisiert (Wechsel des Startbildschirmsymbols wird auf diesem System nicht unterstützt)",
+  "已更新应用内图标（当前系统暂不支持桌面图标切换）": "In-App-Symbol aktualisiert (Wechsel des Startbildschirmsymbols wird auf diesem System nicht unterstützt)",
   "应用图标本次有效，暂时无法保存": "Symbol für diese Sitzung aktiv, Speichern fehlgeschlagen",
-  "选择你喜欢的 3D 液态玻璃图标，立即同步更新应用内与任务栏图标；上架华为应用市场后支持同步切换系统桌面图标。": "Wähle ein 3D-Flüssigglas-Symbol für App und Taskleiste; der Wechsel des Startbildschirm-Symbols ist über dynamische AppGallery-Symbole verfügbar."
+  "选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。": "Wähle ein 3D-Flüssigglas-Symbol, um Startbildschirm-, Taskleisten- und In-App-Symbole gemeinsam zu wechseln."
 }

@@ -2,9 +2,34 @@
   "app": {
     "bundleName": "com.cex.qtube",
     "vendor": "CEX LIMITED",
-    "versionCode": 202,
-    "versionName": "1.0.6",
+    "versionCode": 203,
+    "versionName": "1.0.7",
     "icon": "$media:qtube_icon",
-    "label": "$string:app_name"
+    "label": "$string:app_name",
+    "alternateIcons": [
+      { "name": "core_mercury", "icon": "$media:app_icon_02" },
+      { "name": "core_gold", "icon": "$media:app_icon_03" },
+      { "name": "core_cobalt", "icon": "$media:app_icon_04" },
+      { "name": "core_amber_rose", "icon": "$media:app_icon_05" },
+      { "name": "core_mint_teal", "icon": "$media:app_icon_06" },
+      { "name": "core_nebula", "icon": "$media:app_icon_07" },
+      { "name": "core_prism", "icon": "$media:app_icon_08" },
+      { "name": "pearl_classic", "icon": "$media:app_icon_09" },
+      { "name": "pearl_scarlet", "icon": "$media:app_icon_10" },
+      { "name": "pearl_tangerine", "icon": "$media:app_icon_11" },
+      { "name": "pearl_cyber_blue", "icon": "$media:app_icon_12" },
+      { "name": "pearl_emerald_cyan", "icon": "$media:app_icon_13" },
+      { "name": "pearl_sakura_gold", "icon": "$media:app_icon_14" },
+      { "name": "pearl_aurora", "icon": "$media:app_icon_15" },
+      { "name": "pearl_sunset", "icon": "$media:app_icon_16" },
+      { "name": "layer_crimson", "icon": "$media:app_icon_17" },
+      { "name": "layer_obsidian", "icon": "$media:app_icon_18" },
+      { "name": "layer_amber", "icon": "$media:app_icon_19" },
+      { "name": "layer_sapphire", "icon": "$media:app_icon_20" },
+      { "name": "layer_emerald_teal", "icon": "$media:app_icon_21" },
+      { "name": "layer_magenta_violet", "icon": "$media:app_icon_22" },
+      { "name": "layer_aurora_tri", "icon": "$media:app_icon_23" },
+      { "name": "layer_harmony_tri", "icon": "$media:app_icon_24" }
+    ]
   }
 }

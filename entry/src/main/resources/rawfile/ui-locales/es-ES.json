@@ -203,8 +203,8 @@
   "双色": "Bicolor",
   "三色": "Tricolor",
   "已更新桌面与应用内图标": "Icono de inicio y de la app actualizado",
-  "已更新应用内与任务栏图标（桌面图标切换需通过华为应用市场动态图标生效）": "Icono de la app y barra de tareas actualizado (el cambio en el escritorio requiere iconos dinámicos de AppGallery)",
-  "已更新应用内图标（桌面图标切换需通过华为应用市场动态图标生效）": "Icono de la app actualizado (el cambio en el escritorio requiere iconos dinámicos de AppGallery)",
+  "已更新应用内与任务栏图标（当前系统暂不支持桌面图标切换）": "Iconos de la app y la barra de tareas actualizados (este sistema no admite cambiar el icono de la pantalla de inicio)",
+  "已更新应用内图标（当前系统暂不支持桌面图标切换）": "Icono de la app actualizado (este sistema no admite cambiar el icono de la pantalla de inicio)",
   "应用图标本次有效，暂时无法保存": "Icono aplicado en esta sesión, no se pudo guardar",
-  "选择你喜欢的 3D 液态玻璃图标，立即同步更新应用内与任务栏图标；上架华为应用市场后支持同步切换系统桌面图标。": "Elige un icono de cristal líquido 3D para actualizar al instante los iconos de la app y la barra de tareas; el icono del escritorio se activa mediante AppGallery."
+  "选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。": "Elige un icono de cristal líquido 3D para cambiar a la vez el icono de la pantalla de inicio, la barra de tareas y la app."
 }

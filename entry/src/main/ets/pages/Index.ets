@@ -27,8 +27,8 @@ import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUA
 import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
 import { APP_ICON_GROUPS, AppIconGroupMeta, AppIconOption, appIconDisplayName,
-  appIconResource, applyAppIconSelection, applyMissionWindowIcon, DEFAULT_APP_ICON_ID, findAppIconById,
-  getAppIconRows, normalizeAppIconId } from '../theme/AppIconCatalog';
+  appIconResource, applyAppIconSelection, DEFAULT_APP_ICON_ID, findAppIconById,
+  getAppIconRows, normalizeAppIconId, syncSavedAppIconOnLaunch } from '../theme/AppIconCatalog';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -689,11 +689,9 @@ struct Index {
       if (this.appIconApplySeq === 0 && typeof storedIcon === 'string') {
         const normalizedIcon = normalizeAppIconId(storedIcon);
         this.appIconId = normalizedIcon;
-        if (normalizedIcon !== DEFAULT_APP_ICON_ID) {
-          const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-          if (context) {
-            applyMissionWindowIcon(context, normalizedIcon, () => this.appIconApplySeq !== 0).catch(() => {});
-          }
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        if (context) {
+          syncSavedAppIconOnLaunch(context, normalizedIcon, () => this.appIconApplySeq !== 0).catch(() => {});
         }
       }
     } catch (_) {
@@ -865,9 +863,9 @@ struct Index {
     } else if (result.desktopUpdated) {
       this.appIconNoticeKey = '已更新桌面与应用内图标';
     } else if (result.missionUpdated) {
-      this.appIconNoticeKey = '已更新应用内与任务栏图标（桌面图标切换需通过华为应用市场动态图标生效）';
+      this.appIconNoticeKey = '已更新应用内与任务栏图标（当前系统暂不支持桌面图标切换）';
     } else {
-      this.appIconNoticeKey = '已更新应用内图标（桌面图标切换需通过华为应用市场动态图标生效）';
+      this.appIconNoticeKey = '已更新应用内图标（当前系统暂不支持桌面图标切换）';
     }
   }
 
@@ -2696,7 +2694,7 @@ struct Index {
               Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
                 .padding({ left: 4, right: 4 })
             }
-            Text(tr('选择你喜欢的 3D 液态玻璃图标，立即同步更新应用内与任务栏图标；上架华为应用市场后支持同步切换系统桌面图标。', this.uiLocale))
+            Text(tr('选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
               .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
           }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
             .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
