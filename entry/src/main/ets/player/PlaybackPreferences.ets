@@ -1,3 +1,5 @@
+import { url as arkUrl } from '@kit.ArkTS';
+
 export interface SettingChoice {
   value: string;
   label: string;
@@ -58,7 +60,26 @@ export function youtubeLocaleParams(): string {
   return query.join('&');
 }
 
-export function youtubeLocalizedUrl(url: string): string {
-  const query = youtubeLocaleParams();
-  return query ? url + (url.includes('?') ? '&' : '?') + query : url;
+export function youtubeLocalizedUrl(rawUrl: string): string {
+  const language = AppStorage.get<string>('qtubeContentLanguage') || '';
+  const region = AppStorage.get<string>('qtubeContentRegion') || '';
+  if (!language && !region) {
+    return rawUrl;
+  }
+  try {
+    const parsed = arkUrl.URL.parseURL(rawUrl);
+    if (language) {
+      parsed.params.set('hl', language);
+    }
+    if (region) {
+      parsed.params.set('gl', region);
+    }
+    return parsed.toString();
+  } catch (_) {
+    const hashIndex = rawUrl.indexOf('#');
+    const base = hashIndex >= 0 ? rawUrl.slice(0, hashIndex) : rawUrl;
+    const hash = hashIndex >= 0 ? rawUrl.slice(hashIndex) : '';
+    const query = youtubeLocaleParams();
+    return query ? base + (base.includes('?') ? '&' : '?') + query + hash : rawUrl;
+  }
 }

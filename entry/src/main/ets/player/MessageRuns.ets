@@ -39,7 +39,7 @@ export const MESSAGE_RUNS_SCRIPT = `
         const image = images < 48 ? chatImage(node.currentSrc || node.getAttribute('src') || '') : '';
         if (image) images++;
         append(fallback, image);
-      } else if (node.nodeType === 1 && !node.hidden && node.nodeName !== 'SVG') {
+      } else if (node.nodeType === 1 && !node.hidden && !/^(?:SVG|STYLE|SCRIPT|NOSCRIPT|TEMPLATE)$/i.test(node.nodeName)) {
         for (const child of node.childNodes) walk(child);
       }
     };

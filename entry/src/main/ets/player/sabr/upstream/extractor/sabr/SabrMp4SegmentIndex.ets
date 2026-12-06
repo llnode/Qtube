@@ -107,6 +107,7 @@ function parseAt(data: Uint8Array, sidxOffset: number, rangeEnd: number): SabrSe
   cursor += 2;
   const entries: SabrSegmentIndexEntry[] = [];
   let unscaledStart = earliestPresentationTime;
+  let prevEndMs = scaleToMs(unscaledStart, timescale);
   for (let i = 0; i < referenceCount; i++) {
     requireBytes(data, cursor, 12);
     const reference = readUint32(data, cursor);
@@ -116,9 +117,11 @@ function parseAt(data: Uint8Array, sidxOffset: number, rangeEnd: number): SabrSe
     }
     const duration = readUint32(data, cursor);
     cursor += 8; // duration + SAP flags
-    entries.push(new SabrSegmentIndexEntry(i + 1,
-      scaleToMs(unscaledStart, timescale), Math.max(1, scaleToMs(duration, timescale))));
     unscaledStart += duration;
+    const nextEndMs = scaleToMs(unscaledStart, timescale);
+    const segDurMs = Math.max(1, nextEndMs - prevEndMs);
+    entries.push(new SabrSegmentIndexEntry(i + 1, prevEndMs, segDurMs));
+    prevEndMs = prevEndMs + segDurMs;
   }
   return new SabrSegmentIndex(entries);
 }

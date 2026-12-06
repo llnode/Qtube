@@ -66,6 +66,10 @@ export class BuiltinSabrSessionPolicy implements SabrSessionPolicy {
       actions.push(SabrControlAction.continue());
       return actions;
     }
+    if (decoded.redirectUrl && decoded.redirectUrl.length > 0) {
+      // Routine host redirect without media: follow the new URL immediately without artificial backoff.
+      return actions;
+    }
     // Empty response without a PoToken usually means "come back with a PoToken"
     // (authenticated sessions hit this on rn=1 with a multi-second backoff).
     // Mint immediately instead of waiting out the backoff empty-handed; if the

@@ -8,37 +8,99 @@ const SURFACE = '#FFFFFF';
 const LIGHT = $r('app.color.page_raised');
 export const TV_HOME_FIRST_CARD = 'qtube-tv-home-first-card';
 
+export class HomeCardDataSource implements IDataSource {
+  private items: HomeCard[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): HomeCard {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (!this.listeners.includes(listener)) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const pos = this.listeners.indexOf(listener);
+    if (pos >= 0) {
+      this.listeners.splice(pos, 1);
+    }
+  }
+
+  replaceAll(next: HomeCard[]): void {
+    this.items = next.slice();
+    for (const listener of this.listeners) {
+      listener.onDataReloaded();
+    }
+  }
+}
+
+@Component
+export struct VideoCardView {
+  @Prop card: HomeCard = { id: '', title: '', author: '', avatar: '', stats: '', image: '', duration: '', shorts: false };
+  @Prop aspect: number = 16 / 9;
+  @Prop firstTvCard: boolean = false;
+  @Prop compactShort: boolean = false;
+  @StorageProp('qtubeUiLocale') locale: string = 'zh-Hans';
+  @StorageProp('qtubeColorMode') colorMode: string = 'system';
+  onOpen: () => void = () => {};
+
+  build() {
+    Column({ space: 4 }) {
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        Image(this.card.image).width('100%').height('100%').objectFit(ImageFit.Cover)
+          .sourceSize(this.compactShort ? { width: 240, height: 360 } : { width: 320, height: 180 })
+          .draggable(false)
+        if (this.card.duration || (this.card.shorts && !this.compactShort)) {
+          Text(tr(this.card.duration, this.locale) || 'Shorts').fontSize(10).fontColor(SURFACE)
+            .backgroundColor('#D9212523').padding({ left: 5, right: 5, top: 3, bottom: 3 })
+            .margin({ right: 5, bottom: 5 })
+        }
+      }.width('100%').aspectRatio(this.aspect).backgroundColor(LIGHT)
+      Row({ space: 6 }) {
+        if (this.card.avatar) {
+          Image(this.card.avatar).width(18).height(18).borderRadius(9).objectFit(ImageFit.Cover)
+            .sourceSize({ width: 36, height: 36 }).draggable(false)
+        }
+        Text(this.card.title).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          .fontSize(this.compactShort ? 12 : 14).lineHeight(this.compactShort ? 17 : 19)
+          .fontWeight(FontWeight.Medium).fontColor(INK)
+      }.width('100%').alignItems(VerticalAlign.Top).margin({ top: 2 })
+      if (this.card.author) {
+        Text(this.card.author).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(12).fontColor(MUTED)
+      }
+      if (this.card.stats) {
+        Text(this.card.stats).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(12).fontColor(MUTED)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+      .id(this.firstTvCard ? TV_HOME_FIRST_CARD : '')
+      .focusable(true).defaultFocus(this.firstTvCard)
+      .focusBox({
+        strokeColor: this.colorMode === 'dark'
+          ? ColorMetrics.rgba(255, 255, 255, 0.92)
+          : ColorMetrics.resourceColor($r('app.color.page_text')),
+        strokeWidth: LengthMetrics.vp(3)
+      })
+      .accessibilityText(this.card.title).onClick(() => this.onOpen(), this.compactShort ? 12 : 0)
+  }
+}
+
 @Builder
-export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, locale: string = '',
+export function qtubeVideoCard(card: HomeCard, open: () => void, aspect: number = 16 / 9, _locale: string = '',
   firstTvCard: boolean = false, compactShort: boolean = false) {
-  Column({ space: 4 }) {
-    Stack({ alignContent: Alignment.BottomEnd }) {
-      Image(card.image).width('100%').height('100%').objectFit(ImageFit.Cover).alt(card.title)
-      if (card.duration || (card.shorts && !compactShort)) {
-        Text(tr(card.duration, locale) || 'Shorts').fontSize(10).fontColor(SURFACE)
-          .backgroundColor('#D9212523').padding({ left: 5, right: 5, top: 3, bottom: 3 })
-          .margin({ right: 5, bottom: 5 })
-      }
-    }.width('100%').aspectRatio(aspect).backgroundColor(LIGHT)
-    Row({ space: 6 }) {
-      if (card.avatar) {
-        Image(card.avatar).width(18).height(18).borderRadius(9).objectFit(ImageFit.Cover)
-      }
-      Text(card.title).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-        .fontSize(compactShort ? 12 : 14).lineHeight(compactShort ? 17 : 19)
-        .fontWeight(FontWeight.Medium).fontColor(INK)
-    }.width('100%').alignItems(VerticalAlign.Top).margin({ top: 2 })
-    if (card.author) {
-      Text(card.author).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .fontSize(12).fontColor(MUTED)
-    }
-    if (card.stats) {
-      Text(card.stats).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .fontSize(12).fontColor(MUTED)
-    }
-  }.width('100%').alignItems(HorizontalAlign.Start)
-    .id(firstTvCard ? TV_HOME_FIRST_CARD : '')
-    .focusable(true).defaultFocus(firstTvCard)
-    .focusBox({ strokeColor: ColorMetrics.resourceColor($r('app.color.page_text')), strokeWidth: LengthMetrics.vp(3) })
-    .accessibilityText(card.title).onClick(() => open(), compactShort ? 12 : 0)
+  VideoCardView({
+    card: card,
+    aspect: aspect,
+    firstTvCard: firstTvCard,
+    compactShort: compactShort,
+    onOpen: open
+  })
 }

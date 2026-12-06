@@ -1,4 +1,4 @@
-export const PIP_ORIGINS: string[] = ['https://www.youtube.com', 'https://www.youtube-nocookie.com'];
+export const PIP_ORIGINS: string[] = ['https://www.youtube.com', 'https://m.youtube.com', 'https://www.youtube-nocookie.com'];
 
 export const PIP_FRAME_SCRIPT = `
 (() => {
@@ -6,9 +6,13 @@ export const PIP_FRAME_SCRIPT = `
   const params = new URLSearchParams(location.search);
   const flags = new URLSearchParams(location.hash.slice(1));
   const clipId = params.get('v');
-  const firstParty = window.parent === window && location.host === 'www.youtube.com' && location.pathname === '/watch' &&
+  const firstParty = window.parent === window &&
+    (location.host === 'www.youtube.com' || location.host === 'm.youtube.com') &&
+    location.pathname === '/watch' &&
     /^[A-Za-z0-9_-]{11}$/.test(clipId || '') && flags.get('qtube-source') === clipId;
   if (!firstParty && (window.parent === window || !location.pathname.startsWith('/embed/') || params.get('origin') !== host)) return;
+  let sourceLocked = false;
+  let refillPauseTimer = 0;
   const local = { live: false, manifest: '', script: '', codec: '', qualities: [], summary: '', sabr: '' };
   const send = (status, detail = '') => {
     if (!firstParty) {
@@ -114,20 +118,27 @@ export const PIP_FRAME_SCRIPT = `
     const clientVersion = configClient?.clientVersion || window.ytcfg?.get?.('INNERTUBE_CLIENT_VERSION');
     let playbackNonce = player.getStatsForNerds?.()?.cpn || '';
     if (firstParty && !playbackNonce && sabrUrl) {
-      const allowed = new URL(sabrUrl);
-      const mediaRequests = performance.getEntriesByType('resource');
-      for (let index = mediaRequests.length - 1; index >= 0; index--) {
-        const request = new URL(mediaRequests[index].name);
-        if (request.protocol !== 'https:' || !request.hostname.endsWith('.googlevideo.com') ||
-            request.pathname !== '/videoplayback') continue;
-        const resourceId = request.searchParams.get('id');
-        if (resourceId && allowed.searchParams.get('id') !== resourceId) continue;
-        const nonce = request.searchParams.get('cpn');
-        if (/^[A-Za-z0-9_-]{16}$/.test(nonce || '')) {
-          playbackNonce = nonce;
-          break;
+      try {
+        const allowed = new URL(sabrUrl);
+        const mediaRequests = performance.getEntriesByType('resource');
+        for (let index = mediaRequests.length - 1; index >= 0; index--) {
+          let request;
+          try {
+            request = new URL(mediaRequests[index].name);
+          } catch (_) {
+            continue;
+          }
+          if (request.protocol !== 'https:' || !request.hostname.endsWith('.googlevideo.com') ||
+              request.pathname !== '/videoplayback') continue;
+          const resourceId = request.searchParams.get('id');
+          if (resourceId && allowed.searchParams.get('id') !== resourceId) continue;
+          const nonce = request.searchParams.get('cpn');
+          if (/^[A-Za-z0-9_-]{16}$/.test(nonce || '')) {
+            playbackNonce = nonce;
+            break;
+          }
         }
-      }
+      } catch (_) {}
     }
     const sabrIdentity = sabrUrl && Array.isArray(formats) ? JSON.stringify([sabrUrl, playbackNonce,
       formats.map(format => [format.itag, format.width, format.height, format.fps, format.mimeType])]) : '';
@@ -135,7 +146,8 @@ export const PIP_FRAME_SCRIPT = `
         response?.playabilityStatus?.status === 'OK' && response?.videoDetails?.isLiveContent !== true &&
         !player.classList.contains('ad-showing') && Array.isArray(formats)) {
       const playerScript = [...document.scripts].map(script => script.src)
-        .find(src => /^https:\\/\\/www\\.youtube\\.com\\/s\\/player\\/[A-Za-z0-9_./-]+\\/base\\.js$/.test(src)) || '';
+        .find(src => /^https:\\/\\/(?:www\\.youtube\\.com|m\\.youtube\\.com|www\\.youtube-nocookie\\.com)\\/s\\/player\\/[A-Za-z0-9_./-]+\\/base\\.js$/.test(src)) || '';
+      const hasOriginalAudioTag = formats.some(f => f.audioTrack?.id && /\\.4$/i.test(f.audioTrack.id));
       reportedSabr = sabrIdentity;
       send('sabr-source', JSON.stringify({
         videoId: response.videoDetails?.videoId || '',
@@ -146,10 +158,14 @@ export const PIP_FRAME_SCRIPT = `
         formats: formats.map(format => ({
           itag: format.itag, mimeType: format.mimeType, width: format.width, height: format.height, fps: format.fps,
           bitrate: format.bitrate, lastModified: format.lastModified, xtags: format.xtags,
+          drc: format.isDrc === true || (typeof format.xtags === 'string' && format.xtags.includes('drc=1')),
           qualityLabel: format.qualityLabel, colorTransfer: format.colorInfo?.transferCharacteristics, contentLength: Number(format.contentLength) || undefined,
           approxDurationMs: Number(format.approxDurationMs) || undefined,
           targetDurationSec: format.targetDurationSec,
-          audioTrackId: format.audioTrack?.id, isOriginalAudio: format.audioTrack?.audioIsDefault,
+          audioTrackId: format.audioTrack?.id,
+          isOriginalAudio: format.audioTrack?.id
+            ? (hasOriginalAudioTag ? /\\.4$/i.test(format.audioTrack.id) : format.audioTrack?.audioIsDefault)
+            : format.audioTrack?.audioIsDefault,
           isAudio: /^audio\\//i.test(format.mimeType || ''), isVideo: /^video\\//i.test(format.mimeType || '')
         }))
       }));
@@ -188,8 +204,9 @@ export const PIP_FRAME_SCRIPT = `
       try {
         player.setPlaybackQualityRange(selected, selected);
         selectedQuality = selected;
-        const start = Number(new URLSearchParams(location.search).get('start'));
-        if (explicitQuality && start > 0) {
+        const searchParams = new URLSearchParams(location.search);
+        const start = Number(searchParams.get('start') || searchParams.get('t'));
+        if (explicitQuality && !sourceLocked && Number.isFinite(start) && start > 0) {
           player.seekTo?.(start, true);
         }
       } catch (_) {
@@ -198,6 +215,7 @@ export const PIP_FRAME_SCRIPT = `
     }
   }
   let reportedLive = false;
+  let reportedAd = false;
   let reportedDuration = 0;
   let lastManifest = '';
   let requestedMobileManifest = false;
@@ -205,7 +223,7 @@ export const PIP_FRAME_SCRIPT = `
   function reportPlayerScript() {
     if (playerScriptReported) return;
     const playerScript = [...document.scripts].map(script => script.src)
-      .find(src => /^https:\\/\\/www\\.youtube\\.com\\/s\\/player\\/[A-Za-z0-9_./-]+\\/base\\.js$/.test(src));
+      .find(src => /^https:\\/\\/(?:www\\.youtube\\.com|m\\.youtube\\.com|www\\.youtube-nocookie\\.com)\\/s\\/player\\/[A-Za-z0-9_./-]+\\/base\\.js$/.test(src));
     if (playerScript) {
       playerScriptReported = true;
       send('live-player-script', playerScript);
@@ -260,7 +278,13 @@ export const PIP_FRAME_SCRIPT = `
   function reportLive() {
     reportPlayerScript();
     const player = document.getElementById('movie_player');
-    if (!player || player.classList.contains('ad-showing')) return;
+    if (!player) return;
+    const isAd = player.classList.contains('ad-showing');
+    if (isAd !== reportedAd) {
+      reportedAd = isAd;
+      send('ad', isAd ? '1' : '0');
+    }
+    if (isAd) return;
     try {
       const response = player.getPlayerResponse?.() || window.ytInitialPlayerResponse;
       const video = player.querySelector('video');
@@ -308,7 +332,6 @@ export const PIP_FRAME_SCRIPT = `
     const sourceActive = () => new URLSearchParams(location.search).get('v') === clipId &&
       !playerNode()?.classList.contains('ad-showing');
     let started = false;
-    let sourceLocked = false;
     window.qtubeTakeSabrBootstrap = () => {
       const value = local.sabr;
       local.sabr = '';
@@ -316,16 +339,30 @@ export const PIP_FRAME_SCRIPT = `
     };
     window.qtubeIdleSource = () => {
       sourceLocked = true;
+      clearTimeout(refillPauseTimer);
       playerNode()?.pauseVideo?.();
       media()?.pause();
     };
     window.qtubeCommitBackground = window.qtubeIdleSource;
-    window.qtubeRequestMore = seconds => {
+    window.qtubeRequestMore = (seconds, refill = false) => {
       if (!sourceLocked || !sourceActive() || !Number.isFinite(seconds)) return;
       const video = media();
       if (video && Number.isFinite(video.duration)) {
-        video.pause();
-        video.currentTime = seconds;
+        video.muted = true;
+        if (!refill) {
+          video.pause();
+          video.currentTime = seconds;
+        } else {
+          video.currentTime = seconds;
+          video.play().catch(() => {});
+          clearTimeout(refillPauseTimer);
+          refillPauseTimer = setTimeout(() => {
+            if (sourceLocked) {
+              playerNode()?.pauseVideo?.();
+              media()?.pause();
+            }
+          }, 1800);
+        }
       }
     };
     window.videoLinkPlayer = {
@@ -334,6 +371,7 @@ export const PIP_FRAME_SCRIPT = `
       state() {
         const node = playerNode();
         const video = media();
+        const isAd = node?.classList?.contains('ad-showing') === true;
         if (sourceActive()) {
           selectQuality();
           reportLive();
@@ -344,9 +382,12 @@ export const PIP_FRAME_SCRIPT = `
           }
         }
         const ready = !!video?.readyState;
-        return { ready, isLive: local.live, liveManifest: local.manifest, livePlayerScript: local.script,
+        const response = node?.getPlayerResponse?.() || window.ytInitialPlayerResponse;
+        const fallbackDur = response?.videoDetails?.videoId === clipId ? Number(response?.videoDetails?.lengthSeconds) || 0 : 0;
+        const duration = !isAd && Number.isFinite(video?.duration) && video.duration > 0 ? video.duration : fallbackDur;
+        return { ready, isLive: local.live, adShowing: isAd, liveManifest: local.manifest, livePlayerScript: local.script,
           state: video?.ended ? 0 : !ready ? 3 : video.paused ? 2 : 1,
-          seconds: video?.currentTime || 0, duration: Number.isFinite(video?.duration) ? video.duration : 0,
+          seconds: video?.currentTime || 0, duration,
           error: sourceActive() ? video?.error?.code || 0 : 0, rate: video?.playbackRate || 1,
           rates: node?.getAvailablePlaybackRates?.() || [1], captionSize: -9, videoCodec: local.codec,
           qualities: local.qualities, formatSummary: local.summary, sabrBootstrap: local.sabr ? 'ready' : '',
@@ -391,8 +432,28 @@ export const PIP_FRAME_SCRIPT = `
     if (e.origin !== host || e.source !== parent) return;
     if (e.data?.qtubePip === 'request') request();
     else if (e.data?.qtubePip === 'idle') {
+      sourceLocked = true;
+      clearTimeout(refillPauseTimer);
       document.getElementById('movie_player')?.pauseVideo?.();
       document.querySelector('video')?.pause();
+    } else if (e.data?.qtubePip === 'seek' && Number.isFinite(e.data.seconds)) {
+      const video = document.querySelector('video');
+      if (video && Number.isFinite(video.duration)) {
+        video.muted = true;
+        video.currentTime = e.data.seconds;
+        if (e.data.refill) {
+          video.play().catch(() => {});
+          clearTimeout(refillPauseTimer);
+          refillPauseTimer = setTimeout(() => {
+            if (sourceLocked) {
+              document.getElementById('movie_player')?.pauseVideo?.();
+              document.querySelector('video')?.pause();
+            }
+          }, 1800);
+        } else {
+          video.pause();
+        }
+      }
     }
   });
   addEventListener('click', e => {

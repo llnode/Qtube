@@ -4,6 +4,7 @@ import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
 import { decodePlayer, READ_PLAYER } from './OfficialPlayer';
 import { DownloadLibrary } from './DownloadLibrary';
+import { WebPowerCoordinator } from './WebPowerCoordinator';
 
 function decodedArray(reply: string): Array<number | boolean> {
   return JSON.parse(reply.startsWith('"') ? JSON.parse(reply) as string : reply) as Array<number | boolean>;
@@ -32,15 +33,15 @@ export class VideoDownload {
     let started = false;
     try {
       while (!this.cancelled) {
-        const sample = decodePlayer(await controller.runJavaScript(READ_PLAYER).catch(() => ''));
+        const sample = decodePlayer(await WebPowerCoordinator.runJs(controller, READ_PLAYER, 3500).catch(() => ''));
         if (sample?.error) {
           throw new Error('Video source unavailable');
         }
         duration = sample?.duration || duration;
         if (duration > 0 && Number.isFinite(duration)) {
           for (let index = 0; index < 5 && !this.cancelled; index++) {
-            const packet = decodedArray(await controller.runJavaScript(
-              'JSON.stringify(window.qtubeRollingProbe?.next(' + duration.toString() + ') ?? [])'));
+            const packet = decodedArray(await WebPowerCoordinator.runJs(controller,
+              'JSON.stringify(window.qtubeRollingProbe?.next(' + duration.toString() + ') ?? [])', 4000));
             const size = Number(packet[0]);
             if (size === 0 && packet[3] === true && started) {
               return duration;
@@ -53,8 +54,8 @@ export class VideoDownload {
             }
             for (let start = 0; start < size && !this.cancelled; start += 128 * 1024) {
               const length = Math.min(128 * 1024, size - start);
-              const bytes = (await controller.runJavaScriptExt('window.qtubeRollingProbe.read(' +
-                start.toString() + ',' + length.toString() + ')')).getArrayBuffer();
+              const bytes = (await WebPowerCoordinator.runJsExt(controller, 'window.qtubeRollingProbe.read(' +
+                start.toString() + ',' + length.toString() + ')', 5000)).getArrayBuffer();
               if (bytes.byteLength !== length || await fs.write(file.fd, bytes, { offset }) !== length) {
                 throw new Error('Incomplete video write');
               }
@@ -63,7 +64,7 @@ export class VideoDownload {
             if (this.cancelled) {
               return 0;
             }
-            await controller.runJavaScript('window.qtubeRollingProbe.commit()');
+            await WebPowerCoordinator.runJs(controller, 'window.qtubeRollingProbe.commit()', 3500);
             started = true;
             updatedAt = Date.now();
             collected += Number(packet[1]);
@@ -73,8 +74,8 @@ export class VideoDownload {
             }
           }
           if (started) {
-            await controller.runJavaScript('window.qtubeIdleSource?.();window.qtubeRollingProbe?.requestMore(' +
-              collected.toString() + ',' + duration.toString() + ')');
+            await WebPowerCoordinator.runJs(controller, 'window.qtubeIdleSource?.();window.qtubeRollingProbe?.requestMore(' +
+              collected.toString() + ',' + duration.toString() + ')', 3500);
           }
         }
         if (Date.now() - updatedAt >= 30000) {
@@ -90,6 +91,7 @@ export class VideoDownload {
 
   async save(controller: webview.WebviewController, id: string, title: string, channel: string,
     progress: (percent: number) => void): Promise<boolean> {
+    DownloadLibrary.markPartActive(this.tempPath);
     try {
       if (!await fs.access(this.library.folder).catch(() => false)) {
         await fs.mkdir(this.library.folder, true).catch(async (error: Error) => {
@@ -106,6 +108,7 @@ export class VideoDownload {
       await this.library.save(this.tempPath, id, title || 'YouTube 视频', channel, duration);
       return true;
     } finally {
+      DownloadLibrary.markPartDone(this.tempPath);
       await fs.unlink(this.tempPath).catch(() => {});
     }
   }

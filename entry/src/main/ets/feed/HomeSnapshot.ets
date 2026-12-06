@@ -38,7 +38,12 @@ export const READ_HOME_CARDS = `
     const links = [...node.querySelectorAll('a[href^="/watch?"], a[href^="/shorts/"]')];
     const link = links.find(a => a.querySelector('img')) || links[0];
     if (!link) continue;
-    const href = new URL(link.href, location.href);
+    let href;
+    try {
+      href = new URL(link.href, location.href);
+    } catch (_) {
+      continue;
+    }
     const shorts = href.pathname.startsWith('/shorts/');
     const id = shorts ? href.pathname.split('/')[2] : href.searchParams.get('v');
     if (!/^[A-Za-z0-9_-]{11}$/.test(id || '') || seen.has(id)) continue;
@@ -46,19 +51,22 @@ export const READ_HOME_CARDS = `
       + '.media-item-headline, .shortsLockupViewModelHostOutsideMetadataTitle, h3, h4');
     const title = text(heading) || text(link);
     if (!title) continue;
-    const meta = node.querySelector('.ytContentMetadataViewModelMetadataRow');
-    const field = [...(meta?.querySelectorAll(':scope > .ytContentMetadataViewModelMetadataText') || [])];
-    const authorField = field.find(item => item.querySelector('a[href^="/@"], a[href^="/channel/"], a[href^="/user/"]'));
+    const metaRows = [...node.querySelectorAll('.ytContentMetadataViewModelMetadataRow')];
+    const field = metaRows.flatMap(row => [...row.querySelectorAll(':scope > .ytContentMetadataViewModelMetadataText')]);
+    const authorField = field.find(item => item.querySelector('a[href^="/@"], a[href^="/channel/"], a[href^="/user/"]'))
+      || (metaRows.length > 1 ? field[0] : null);
     const author = text(authorField || node.querySelector('.YtmCompactMediaItemByline, .media-item-byline, #channel-name'));
-    const count = field.find(item => item !== authorField);
-    const stats = count?.getAttribute('aria-label') || text(count)
+    const countFields = field.filter(item => item !== authorField);
+    const stats = countFields.map(item => item.getAttribute('aria-label') || text(item)).filter(Boolean).join(' · ')
       || text(node.querySelector('.shortsLockupViewModelHostOutsideMetadataSubhead, #metadata-line, .YtmCompactMediaItemStats'));
     const avatarUrl = node.querySelector('yt-avatar-shape img, .media-channel img, #avatar img')?.src || '';
     const avatar = ['https://yt3.googleusercontent.com/', 'https://yt3.ggpht.com/']
       .some(origin => avatarUrl.startsWith(origin)) ? avatarUrl : '';
     const poster = (link.querySelector('img') || node.querySelector('img[src*="ytimg.com/vi"]'));
     const url = poster?.currentSrc || poster?.src || '';
-    const image = url.startsWith('https://i.ytimg.com/') ? url : 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg';
+    const safePoster = shorts && url.startsWith('https://i.ytimg.com/vi/') && !url.includes('hq720') && !url.includes('maxres') && !url.includes('vi_webp')
+      ? url : '';
+    const image = safePoster || ('https://i.ytimg.com/vi/' + id + (shorts ? '/hqdefault.jpg' : '/mqdefault.jpg'));
     const duration = text(node.querySelector('yt-thumbnail-overlay-time-status-renderer, '
       + 'ytm-thumbnail-overlay-time-status-renderer, .ytThumbnailOverlayBadgeViewModelHost, .ytThumbnailOverlayBadgeViewModelBadge'));
     seen.add(id);
@@ -85,7 +93,7 @@ export const ADVANCE_HOME_FEED = `
     || document.querySelector('ytd-browse:not([hidden])');
   if (!root) return false;
   const continuations = [...root.querySelectorAll('ytd-continuation-item-renderer, ytm-continuation-item-renderer')]
-    .filter(item => !item.closest('ytd-rich-shelf-renderer, ytm-rich-shelf-renderer, ytm-horizontal-list-renderer'));
+    .filter(item => !item.closest('[hidden], ytd-rich-shelf-renderer, ytm-rich-shelf-renderer, ytm-horizontal-list-renderer'));
   const continuation = continuations.at(-1);
   if (continuation) {
     continuation.scrollIntoView({ block: 'center' });

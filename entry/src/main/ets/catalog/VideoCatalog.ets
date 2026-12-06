@@ -7,24 +7,50 @@ import { YouTubeApi } from './YouTubeApi';
 const SEARCH_TTL = 6 * 60 * 60 * 1000;
 
 export class VideoCatalog {
-  private store: Promise<CatalogStore>;
+  private context: common.UIAbilityContext;
+  private store?: Promise<CatalogStore>;
   private api: YouTubeApi;
   private fixture: boolean;
   private refreshTask?: Promise<void>;
+  private inFlightSearches: Map<string, Promise<SearchResults>> = new Map();
 
   constructor(context: common.UIAbilityContext, fixture: boolean) {
-    this.store = CatalogStore.open(context, fixture);
+    this.context = context;
     this.api = new YouTubeApi(fixture);
     this.fixture = fixture;
   }
 
-  async search(input: string): Promise<SearchResults> {
+  private getStore(): Promise<CatalogStore> {
+    if (!this.store) {
+      this.store = CatalogStore.open(this.context, this.fixture).catch((err: Error) => {
+        this.store = undefined;
+        throw err;
+      });
+    }
+    return this.store;
+  }
+
+  search(input: string): Promise<SearchResults> {
     const query = input.trim().replace(/\s+/g, ' ');
     if (!query) {
-      return { videos: [], stale: false };
+      return Promise.resolve({ videos: [], stale: false });
     }
     const term = query.toLowerCase();
-    const store = await this.store;
+    const existing = this.inFlightSearches.get(term);
+    if (existing) {
+      return existing;
+    }
+    const task = this.searchInner(query, term).finally(() => {
+      if (this.inFlightSearches.get(term) === task) {
+        this.inFlightSearches.delete(term);
+      }
+    });
+    this.inFlightSearches.set(term, task);
+    return task;
+  }
+
+  private async searchInner(query: string, term: string): Promise<SearchResults> {
+    const store = await this.getStore();
     const age = await store.searchAge(term);
     if (age !== undefined && age < SEARCH_TTL) {
       return { videos: await store.searchResults(term), stale: false };
@@ -32,8 +58,12 @@ export class VideoCatalog {
     try {
       const key = await this.api.key();
       const videos = await this.api.search(query, key);
-      await store.updateSearch(term, videos);
-      return { videos: await store.searchResults(term), stale: false };
+      try {
+        await store.updateSearch(term, videos);
+        return { videos: await store.searchResults(term), stale: false };
+      } catch (_) {
+        return { videos, stale: false };
+      }
     } catch (error) {
       if (age !== undefined) {
         return { videos: await store.searchResults(term), stale: true };
@@ -43,11 +73,11 @@ export class VideoCatalog {
   }
 
   async favorites(): Promise<Video[]> {
-    return (await this.store).favorites();
+    return (await this.getStore()).favorites();
   }
 
   async setFavorite(id: string, add: boolean): Promise<Video[]> {
-    const store = await this.store;
+    const store = await this.getStore();
     await store.favorite(id, add);
     return store.favorites();
   }
@@ -60,13 +90,16 @@ export class VideoCatalog {
   }
 
   private async refreshSavedVideos(): Promise<void> {
-    const store = await this.store;
+    const store = await this.getStore();
     const ids = await store.favoritesToRefresh();
     if (ids.length === 0) {
       return;
     }
     const key = await this.api.key();
-    await store.updateVideos(await this.api.videos(ids, key));
+    const fetched = await this.api.videos(ids, key);
+    const found = new Set(fetched.map(video => video.id));
+    const missing = ids.filter(id => !found.has(id));
+    await store.updateVideos(fetched, missing);
   }
 
   async hasKey(): Promise<boolean> {

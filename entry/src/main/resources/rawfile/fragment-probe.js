@@ -1,14 +1,16 @@
 (() => {
   const appOrigin = 'https://com.cex.qtube';
+  const isYoutubeOrigin = origin => origin === 'https://www.youtube.com' ||
+    origin === 'https://m.youtube.com' || origin === 'https://www.youtube-nocookie.com';
   const rolling = globalThis.qtubeRolling === true;
   const audioRelay = globalThis.qtubeAudioRelay === true;
   const clipPath = '/embed/aqz-KE-bpKQ';
   const testPage = 'http://127.0.0.1:39334/qtube-mse-control.html';
   const isEmbed = path => rolling ? /^\/embed\/[A-Za-z0-9_-]{11}$/.test(path) : path === clipPath;
-  const isClip = location.origin === 'https://www.youtube.com' && isEmbed(location.pathname) &&
+  const isClip = isYoutubeOrigin(location.origin) && isEmbed(location.pathname) &&
     parent !== window && new URLSearchParams(location.search).get('origin') === appOrigin;
   const params = new URLSearchParams(location.search);
-  const firstParty = rolling && parent === window && location.origin === 'https://www.youtube.com' &&
+  const firstParty = rolling && parent === window && isYoutubeOrigin(location.origin) &&
     location.pathname === '/watch' && /^[A-Za-z0-9_-]{11}$/.test(params.get('v') || '') &&
     new URLSearchParams(location.hash.slice(1)).get('qtube-source') === params.get('v');
   const isPlayer = parent === window && (firstParty || location.href === testPage ||
@@ -22,32 +24,159 @@
     window.qtubeRequestedVideoHeight = Number(new URLSearchParams(location.hash.slice(1)).get('qtube-height'));
   }
   const fragmentLimit = kind => (webmRelay && kind === 'video' ? 128 :
-    (tvMp4Relay || window.qtubeTvMp4Relay ? 32 : 12)) * 1024 * 1024;
+    (tvMp4Relay || window.qtubeTvMp4Relay ? 32 : 24)) * 1024 * 1024;
   const tracks = { audio: [], video: [] };
   const sizes = { audio: 0, video: 0 };
+  const trackEpoch = { audio: 0, video: 0 };
+  const stripEpoch = { audio: 0, video: 0 };
+  const overflowed = { audio: false, video: false };
+  const awaitingBoundary = { audio: false, video: false };
+  let lastAudioAcceptSig = '';
+  let captureVersion = 0;
+  let lastEmptyKey = '';
   let stopped = false;
   let droppedVideoBytes = 0;
+
+  function isWebmTrack(kind) {
+    const first = tracks[kind][0];
+    return Boolean(first && first.byteLength >= 4 &&
+      new DataView(first.buffer, first.byteOffset, first.byteLength).getUint32(0) === 0x1a45dfa3);
+  }
+
+  function isTopLevelBoundary(kind, bytes) {
+    if (bytes.byteLength < 8) return false;
+    const u8 = new Uint8Array(bytes);
+    const magic = new DataView(bytes).getUint32(0);
+    if (isWebmTrack(kind)) {
+      return magic === 0x1a45dfa3 || magic === 0x1f43b675;
+    }
+    if (webmRelay && kind === 'video' && (magic === 0x1a45dfa3 || magic === 0x1f43b675)) {
+      return true;
+    }
+    const type = ascii(u8, 4);
+    return type === 'ftyp' || type === 'styp' || type === 'sidx' || type === 'moof' ||
+      type === 'moov' || type === 'prft' || type === 'emsg' || type === 'free';
+  }
+
+  function stripIncompleteTail(kind) {
+    if (!tracks[kind].length) return;
+    try {
+      const raw = concat(tracks[kind]);
+      if (isWebmTrack(kind)) {
+        const seg = ebmlElements(raw, 0, raw.length, true).find(el => el.id === 0x18538067);
+        const els = seg ? ebmlElements(raw, seg.body, seg.end, false, true) : [];
+        const clusters = els.filter(el => el.id === 0x1f43b675);
+        const lastCluster = clusters[clusters.length - 1];
+        const parsedEnd = lastCluster ? (lastCluster.partial ? lastCluster.start : lastCluster.end) :
+          (els[els.length - 1]?.end ?? raw.length);
+        if (parsedEnd > 0 && parsedEnd < raw.length) {
+          tracks[kind] = [raw.subarray(0, parsedEnd)];
+          sizes[kind] = parsedEnd;
+          stripEpoch[kind]++;
+        }
+      } else {
+        const boxes = parse(raw, 0, true);
+        const last = boxes[boxes.length - 1];
+        const parsedEnd = last ? (last.data.byteOffset - raw.byteOffset + (last.type === 'moof' ? 0 : last.data.length)) : 0;
+        if (parsedEnd > 0 && parsedEnd < raw.length) {
+          tracks[kind] = [raw.subarray(0, parsedEnd)];
+          sizes[kind] = parsedEnd;
+          stripEpoch[kind]++;
+        }
+      }
+    } catch (_) {}
+  }
+
+  function audioInitInfo(u8) {
+    try {
+      const boxes = parse(u8, 0, true);
+      const moovBox = boxes.find(item => item.type === 'moov');
+      if (!moovBox) return undefined;
+      const init = children(moovBox.data);
+      const trak = one(init, 'trak');
+      const media = children(one(children(trak), 'mdia'));
+      const clock = one(media, 'mdhd');
+      const scale = view(clock).getUint32(clock[8] === 1 ? 28 : 20);
+      const table = children(one(children(one(media, 'minf')), 'stbl'));
+      const stsd = one(table, 'stsd');
+      const firstMoof = boxes.find(item => item.type === 'moof');
+      const lastBox = boxes[boxes.length - 1];
+      const parsedEnd = lastBox ? (lastBox.data.byteOffset - u8.byteOffset + lastBox.data.length) : u8.length;
+      const mediaOffset = firstMoof ? (firstMoof.data.byteOffset - u8.byteOffset) : parsedEnd;
+      return { sig: scale + ':' + Array.from(stsd).join(','), mediaOffset };
+    } catch (_) {
+      return undefined;
+    }
+  }
 
   function stopCapture() {
     stopped = true;
     tracks.audio = [];
     tracks.video = [];
+    sizes.audio = 0;
+    sizes.video = 0;
+    overflowed.audio = false;
+    overflowed.video = false;
+    awaitingBoundary.audio = false;
+    awaitingBoundary.video = false;
+    lastAudioAcceptSig = '';
+    lastEmptyKey = '';
+    captureVersion++;
   }
 
   function accept(kind, bytes) {
     if (stopped || (kind !== 'audio' && kind !== 'video') || !(bytes instanceof ArrayBuffer) ||
         bytes.byteLength === 0) return;
-    if (bytes.byteLength >= 8 && (ascii(new Uint8Array(bytes), 4) === 'ftyp' ||
-        (webmRelay && kind === 'video' && new DataView(bytes).getUint32(0) === 0x1a45dfa3))) {
-      tracks[kind] = [];
-      sizes[kind] = 0;
+    const incomingU8 = new Uint8Array(bytes);
+    const isInitStart = bytes.byteLength >= 8 && (ascii(incomingU8, 4) === 'ftyp' ||
+      (webmRelay && kind === 'video' && new DataView(bytes).getUint32(0) === 0x1a45dfa3));
+    if (isInitStart) {
+      if (kind === 'audio' && ascii(incomingU8, 4) === 'ftyp') {
+        const info = audioInitInfo(incomingU8);
+        if (info && tracks.audio.length > 0 && lastAudioAcceptSig && info.sig === lastAudioAcceptSig) {
+          // Identical audio init re-appended (e.g., on ABR video switch): strip any aborted partial tail
+          // and keep existing complete audio fragments intact.
+          stripIncompleteTail('audio');
+          if (info.mediaOffset >= incomingU8.length) {
+            return;
+          }
+          bytes = incomingU8.slice(info.mediaOffset).buffer;
+        } else {
+          tracks.audio = [];
+          sizes.audio = 0;
+          trackEpoch.audio++;
+          overflowed.audio = false;
+          awaitingBoundary.audio = false;
+          lastAudioAcceptSig = info ? info.sig : '';
+        }
+      } else {
+        tracks[kind] = [];
+        sizes[kind] = 0;
+        trackEpoch[kind]++;
+        overflowed[kind] = false;
+        awaitingBoundary[kind] = false;
+      }
+    }
+    if (overflowed[kind] || awaitingBoundary[kind]) {
+      if (sizes[kind] + bytes.byteLength <= fragmentLimit(kind) && isTopLevelBoundary(kind, bytes)) {
+        if (overflowed[kind]) stripIncompleteTail(kind);
+        overflowed[kind] = false;
+        awaitingBoundary[kind] = false;
+      } else {
+        if (kind === 'video') droppedVideoBytes += bytes.byteLength;
+        return;
+      }
     }
     if (sizes[kind] + bytes.byteLength > fragmentLimit(kind)) {
+      overflowed[kind] = true;
+      awaitingBoundary[kind] = true;
       if (kind === 'video') droppedVideoBytes += bytes.byteLength;
       return;
     }
     tracks[kind].push(new Uint8Array(bytes));
     sizes[kind] += bytes.byteLength;
+    lastEmptyKey = '';
+    captureVersion++;
   }
 
   function installCapture() {
@@ -57,14 +186,15 @@
     const add = source.addSourceBuffer;
     const append = sourceBuffer.appendBuffer;
     const changeType = sourceBuffer.changeType;
-    const videoCodec = tvMp4Relay || webmRelay ? /^video\/mp4;.*(?:avc[13]|vp09|av01)/i : /^video\/mp4;.*avc[13]/i;
+    const videoCodec = /^video\/mp4;.*(?:avc[13]|vp09|av01)/i;
     const webmVideo = type => webmRelay && /^video\/webm;.*(?:vp0?9)/i.test(type);
     const kind = type => videoCodec.test(type) || webmVideo(type) ? 'video' :
       /^audio\/mp4;.*mp4a/i.test(type) ? 'audio' : undefined;
 
-    // Keep both test tracks in ISO BMFF. This runs only in the diagnostic clip.
+    // Keep audio in AAC-in-MP4 (mp4a) while still allowing bare 'audio/mp4' capability probes.
     if (isClip || firstParty) {
-      const otherAudio = type => /^audio\/webm/i.test(type) || /^audio\/mp4;[^]*opus/i.test(type);
+      const otherAudio = type => typeof type === 'string' && /^audio\//i.test(type) &&
+        !/^audio\/mp4(?:\s*$|;[^]*mp4a)/i.test(type);
       const isTypeSupported = MediaSource.isTypeSupported;
       MediaSource.isTypeSupported = function(type) {
         return !otherAudio(type) && isTypeSupported.call(this, type);
@@ -73,6 +203,16 @@
       HTMLMediaElement.prototype.canPlayType = function(type) {
         return otherAudio(type) ? '' : canPlayType.call(this, type);
       };
+      const capabilities = navigator.mediaCapabilities;
+      if (capabilities && typeof capabilities.decodingInfo === 'function') {
+        const decodingInfo = capabilities.decodingInfo.bind(capabilities);
+        capabilities.decodingInfo = function(config) {
+          if (otherAudio(config?.audio?.contentType)) {
+            return Promise.resolve({ supported: false, smooth: false, powerEfficient: false });
+          }
+          return decodingInfo(config);
+        };
+      }
     }
     source.addSourceBuffer = function(type) {
       const track = add.call(this, type);
@@ -89,8 +229,15 @@
       append.call(this, data);
       const part = kinds.get(this);
       if ((isClip || firstParty) && rolling && document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
-      if (!part || (audioRelay && part !== 'audio') || stopped ||
-          data.byteLength === 0 || data.byteLength > fragmentLimit(part)) return;
+      if (!part || (audioRelay && part !== 'audio') || stopped || data.byteLength === 0) return;
+      if (data.byteLength > fragmentLimit(part)) {
+        if (isClip) parent.postMessage({ qtubeOverflow: part }, appOrigin);
+        else {
+          if (!awaitingBoundary[part]) overflowed[part] = true;
+          awaitingBoundary[part] = true;
+        }
+        return;
+      }
       const view = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) :
         new Uint8Array(data);
       const bytes = view.slice().buffer;
@@ -102,6 +249,7 @@
   if (isClip || firstParty || location.href === testPage) {
     installCapture();
     addEventListener('encrypted', () => {
+      if (document.getElementById('movie_player')?.classList.contains('ad-showing')) return;
       stopCapture();
       if (isClip) parent.postMessage({ qtubeEncryptedProbe: true }, appOrigin);
     }, true);
@@ -109,9 +257,13 @@
   if (!isPlayer) return;
   addEventListener('message', event => {
     const frame = document.querySelector('#player');
-    if (event.origin !== 'https://www.youtube.com' || !frame || event.source !== frame.contentWindow ||
+    if (!isYoutubeOrigin(event.origin) || !frame || event.source !== frame.contentWindow ||
         !isEmbed(new URL(frame.src).pathname)) return;
     if (event.data?.qtubeEncryptedProbe) stopCapture();
+    if (event.data?.qtubeOverflow === 'audio' || event.data?.qtubeOverflow === 'video') {
+      if (!awaitingBoundary[event.data.qtubeOverflow]) overflowed[event.data.qtubeOverflow] = true;
+      awaitingBoundary[event.data.qtubeOverflow] = true;
+    }
     if (event.data?.qtubeTestTrack) accept(event.data.qtubeTestTrack, event.data.bytes);
   });
 
@@ -385,11 +537,16 @@
     table.setUint32(0, 0x701);
     table.setUint32(4, samples.length);
     let cursor = 12;
+    let prevTime = -1;
+    let lastNext = end;
     for (let index = 0; index < samples.length; index++) {
       const sample = samples[index];
-      const next = samples[index + 1]?.time ?? end;
-      if (next <= sample.time) throw Error('Unordered WebM video samples');
-      table.setUint32(cursor, next - sample.time);
+      const curTime = prevTime >= 0 && sample.time <= prevTime ? prevTime + 1 : sample.time;
+      const rawNext = samples[index + 1]?.time ?? end;
+      const next = rawNext <= curTime ? curTime + 1 : rawNext;
+      prevTime = curTime;
+      if (next > lastNext) lastNext = next;
+      table.setUint32(cursor, next - curTime);
       table.setUint32(cursor + 4, sample.bytes.length);
       table.setUint32(cursor + 8, sample.key ? 0x02000000 : 0x01010000);
       cursor += 12;
@@ -397,7 +554,7 @@
     const moof = box('moof', [box('mfhd', [new Uint8Array(8)]),
       box('traf', [tfhd, box('tfdt', [decodeTime]), box('trun', [run])])]);
     view(one(children(one(children(moof), 'traf')), 'trun')).setUint32(16, moof.length + 8);
-    return { at: samples[0].time / 1000, end: end / 1000, moof,
+    return { at: samples[0].time / 1000, end: Math.max(end, lastNext) / 1000, moof,
       mdat: box('mdat', samples.map(sample => sample.bytes)), offset, randomAccess: samples[0].key };
   }
 
@@ -438,7 +595,7 @@
         const timeOffset = block.body + trackNumber.size;
         if (timeOffset + 3 >= block.end || bytes[timeOffset + 2] & 6) throw Error('Unsupported WebM video block');
         const flags = bytes[timeOffset + 2];
-        const time = Math.round((start + view(bytes).getInt16(timeOffset)) * scale);
+        const time = Math.max(0, Math.round((start + view(bytes).getInt16(timeOffset)) * scale));
         const key = element.id === 0xa3 ? Boolean(flags & 0x80) : !fields.some(field => field.id === 0xfb);
         samples.push({ time, key, offset: element.start, bytes: bytes.subarray(timeOffset + 3, block.end) });
       }
@@ -566,6 +723,7 @@
     const size = ebmlVint(header, id.size);
     if (size.value >= 0) {
       let remaining = size.value - (keep - first);
+      if (remaining < 0) return;
       for (let index = id.size + size.size - 1; index >= id.size; index--) {
         header[index] = remaining % 256;
         remaining = Math.floor(remaining / 256);
@@ -578,39 +736,70 @@
   if (audioRelay) {
     addEventListener('message', event => {
       const frame = document.querySelector('#player');
-      if (frame && event.source === frame.contentWindow && event.origin === 'https://www.youtube.com' &&
+      if (frame && event.source === frame.contentWindow && isYoutubeOrigin(event.origin) &&
           event.data?.qtubeAudioOnlyStats) audioStats = event.data.qtubeAudioOnlyStats;
     });
   }
 
   function trimTrack(track, kind, previousEnd) {
+    if ((track.epoch !== undefined && track.epoch !== trackEpoch[kind]) ||
+        (track.stripEpoch !== undefined && track.stripEpoch !== stripEpoch[kind])) {
+      return;
+    }
+    const wasOverflowed = overflowed[kind];
+    const hasNewChunks = tracks[kind].length > track.chunkCount;
+    const truncateTrack = wasOverflowed && !hasNewChunks;
+    overflowed[kind] = false;
+    if (wasOverflowed) {
+      awaitingBoundary[kind] = true;
+    }
     const remaining = track.parts.filter(part => part.end > previousEnd + 0.001);
     const next = remaining.reduce((offset, part) => Math.min(offset, part.offset), Infinity);
     if (track.webm) {
       const offset = Number.isFinite(next) ? next : track.parsedEnd ?? track.initEnd;
-      const trimmed = offset === track.trailingCluster?.start ? trimWebmCluster(track, previousEnd) : undefined;
+      const trimmed = !wasOverflowed && offset === track.trailingCluster?.start ?
+        trimWebmCluster(track, previousEnd) : undefined;
+      const tail = trimmed ?? [truncateTrack && track.parsedEnd !== undefined ?
+        track.bytes.subarray(offset, Math.max(offset, track.parsedEnd)) : track.bytes.subarray(offset)];
       const keep = [track.bytes.subarray(0, track.initEnd),
-        ...(trimmed ?? [track.bytes.subarray(offset)]),
+        ...tail,
         ...tracks[kind].slice(track.chunkCount)];
       tracks[kind] = keep;
       sizes[kind] = keep.reduce((total, bytes) => total + bytes.length, 0);
+      if (wasOverflowed && hasNewChunks) stripIncompleteTail(kind);
+      lastEmptyKey = '';
+      captureVersion++;
       return;
     }
     const movie = one(track.stream, 'moov');
     const last = track.stream[track.stream.length - 1];
     const unprocessed = last.data.byteOffset - track.bytes.byteOffset + (last.type === 'moof' ? 0 : last.data.length);
+    const parsedEnd = unprocessed;
     const offset = Number.isFinite(next) ? next : unprocessed;
-    const keep = [one(track.stream, 'ftyp'), movie, track.bytes.subarray(offset),
+    const tail = truncateTrack ? track.bytes.subarray(offset, Math.max(offset, parsedEnd)) : track.bytes.subarray(offset);
+    const keep = [one(track.stream, 'ftyp'), movie, tail,
       ...tracks[kind].slice(track.chunkCount)];
     tracks[kind] = keep;
     sizes[kind] = keep.reduce((total, bytes) => total + bytes.length, 0);
+    if (wasOverflowed && hasNewChunks) stripIncompleteTail(kind);
+    lastEmptyKey = '';
+    captureVersion++;
   }
 
+  let lastAudioEpoch = 0;
+
   function makeAudioPacket(duration) {
+    if (!initial && duration > 0 && audioEnd >= duration - 0.65) {
+      packet = { finish:true, init:false, seconds:0, end:true, bytes:new Uint8Array(0) };
+      return;
+    }
     const audio = readTrack(concat(tracks.audio), 2, 'audio');
     audio.chunkCount = tracks.audio.length;
+    audio.epoch = trackEpoch.audio;
+    audio.stripEpoch = stripEpoch.audio;
     if (initial) {
       if (!audio.parts.length) return;
+      lastAudioEpoch = trackEpoch.audio;
       audioEnd = audio.parts[0].at;
       const mvhd = one(audio.init, 'mvhd').slice();
       setDuration(mvhd, 24, 32, 0);
@@ -624,11 +813,30 @@
     }
     const parts = audio.parts.filter(part => part.at >= audioEnd - 0.045 && part.end > audioEnd + 0.02);
     const first = parts[0];
-    if (!first || first.at > audioEnd + 0.18 || first.end - audioEnd > 20) return;
+    if (!first || first.at > audioEnd + 0.18 || first.end - audioEnd > 20) {
+      if (sequence === 0 && audio.parts.length > 0 && trackEpoch.audio !== lastAudioEpoch) {
+        initial = true;
+        lastEmptyKey = '';
+        return;
+      }
+      if (sequence > 0 && parts.length > 0 && (trackEpoch.audio !== lastAudioEpoch || audioRelay) &&
+          parts[0].at > audioEnd + 0.18 && parts[0].at <= audioEnd + 6.0) {
+        lastAudioEpoch = trackEpoch.audio;
+        audioEnd = parts[0].at;
+        lastEmptyKey = '';
+        return;
+      }
+      return;
+    }
+    lastAudioEpoch = trackEpoch.audio;
     view(one(children(first.moof), 'mfhd')).setUint32(12, moofSequence++);
-    packet = {init:false, seconds:first.end - audioEnd, end:first.end >= duration - 0.25,
+    packet = {init:false, seconds:first.end - audioEnd,
+      end:Number.isFinite(duration) && duration > 0 && first.end >= duration - 0.25,
       bytes:concat([first.moof, first.mdat]), cut:first.end, audioCursor:first.end, audio };
   }
+
+  let qualityWaitSince = 0;
+  let lastVideoEpoch = 0;
 
   function makePacket(duration) {
     if (packet || stopped || done || !sizes.audio) return;
@@ -637,10 +845,17 @@
       return;
     }
     if (!sizes.video) return;
-    const endTolerance = webmRelay ? 0.08 : 0.65;
+    const endTolerance = webmRelay ? 0.08 :
+      (duration > 0 && duration < 30 ? Math.min(0.35, duration * 0.03) : 0.65);
     if (!initial && duration > 0 && videoEnd >= duration - endTolerance && audioEnd >= duration - endTolerance) {
       // IFrame duration may be rounded upward relative to both encoded tracks.
       packet = { finish:true, init:false, seconds:0, end:true, bytes:new Uint8Array(0) };
+      return;
+    }
+    const requestedHeight = window.qtubeLiveRelay ? 0 : (window.qtubeRequestedVideoHeight || 0);
+    const emptyKey = captureVersion + ':' + requestedHeight + ':' + Math.round((duration || 0) * 10) + ':' +
+      (window.qtubeLiveRelay ? 1 : 0) + ':' + (window.qtubeFileDownload ? 1 : 0);
+    if (!initial && emptyKey === lastEmptyKey) {
       return;
     }
     const audio = readTrack(concat(tracks.audio), 2, 'audio');
@@ -652,27 +867,41 @@
         (video.parts[0]?.at ?? '-') + '/' + (video.parts[video.parts.length - 1]?.end ?? '-') + ' ' +
         (audio.parts[0]?.at ?? '-') + '/' + (audio.parts[audio.parts.length - 1]?.end ?? '-');
     }
-    // The embed can append a low-resolution startup representation before the
-    // quality request takes effect. Publish only the requested representation.
-    const requestedHeight = window.qtubeLiveRelay ? 0 : window.qtubeRequestedVideoHeight;
-    if (requestedHeight > 0) {
+    // Only enforce requestedHeight during initial startup (never stall mid-playback on ABR step-downs),
+    // and fall back after 3.5s if the video's maximum resolution is lower than requested.
+    if (initial && requestedHeight > 0) {
       const header = view(video.header);
       const width = header.getUint32(header.byteLength - 8) / 65536;
       const height = header.getUint32(header.byteLength - 4) / 65536;
-      const shortSide = Math.min(width, height);
-      const longSide = Math.max(width, height);
-      const nominalHeight = Math.max(shortSide, longSide * 9 / 16);
-      const quality = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144]
-        .find(level => nominalHeight >= level * 0.96);
-      if (quality !== requestedHeight) {
-        qualityWait = 'capture=' + (quality || 0);
-        return;
+      if (width > 0 && height > 0) {
+        const shortSide = Math.min(width, height);
+        const longSide = Math.max(width, height);
+        const isPortrait = height > width;
+        const nominalHeight = isPortrait ? shortSide : Math.max(shortSide, longSide * 9 / 16);
+        const quality = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144]
+          .find(level => nominalHeight >= level * 0.94);
+        if (quality && quality !== requestedHeight) {
+          const now = Date.now();
+          if (!qualityWaitSince) qualityWaitSince = now;
+          if (now - qualityWaitSince < 3500) {
+            qualityWait = 'capture=' + quality;
+            return;
+          }
+        } else if (quality === requestedHeight) {
+          qualityWaitSince = 0;
+        }
       }
     }
     video.chunkCount = tracks.video.length;
     audio.chunkCount = tracks.audio.length;
+    video.epoch = trackEpoch.video;
+    audio.epoch = trackEpoch.audio;
+    video.stripEpoch = stripEpoch.video;
+    audio.stripEpoch = stripEpoch.audio;
     if (initial) {
-      if (!video.parts.length || !audio.parts.length) return;
+      if (!video.parts.length || !audio.parts.length) {
+        return;
+      }
       const target = window.qtubeRequestedVideoStart;
       if (requestedHeight > 0 && target >= 0 &&
           (video.parts[0].at > target + 0.35 || audio.parts[0].at > target + 0.35)) {
@@ -688,8 +917,9 @@
       const waitedMs = initialOverlapWaitAt ? now - initialOverlapWaitAt : 0;
       const strictLead = (!window.qtubeLiveRelay && !(target > 1) && video.parts[0].at <= 0.35) ? 0.5 : 0.35;
       const maxLead = waitedMs >= 2500 ? 2.0 : strictLead;
-      const findCoveringAudio = part => audio.parts.find(audioPart =>
-        audioPart.at <= part.at + maxLead && audioPart.end > part.at + 0.04);
+      const findCoveringAudio = part =>
+        audio.parts.find(audioPart => audioPart.at <= Math.min(part.at + strictLead, part.end - 0.04) && audioPart.end > part.at + 0.04) ||
+        audio.parts.find(audioPart => audioPart.at <= Math.min(part.at + maxLead, part.end - 0.04) && audioPart.end > part.at + 0.04);
       const videoCandidates = webmRelay ? video.parts.filter(part => part.randomAccess !== false) : video.parts;
       const firstVideo = videoCandidates.find(part => !!findCoveringAudio(part));
       if (!firstVideo) {
@@ -709,9 +939,13 @@
         return;
       }
       initialOverlapWaitAt = 0;
+      qualityWaitSince = 0;
+      lastVideoEpoch = trackEpoch.video;
       videoEnd = firstVideo.at;
       audioEnd = firstAudio.at;
-      if (window.qtubeFileDownload && (videoEnd > 0.3 || audioEnd > 0.3)) return;
+      if (window.qtubeFileDownload && (videoEnd > 0.3 || audioEnd > 0.3)) {
+        return;
+      }
       packet = { init: true, discontinuity: false, seconds: 0, end: false, timelineStart: videoEnd,
         bytes: buildCombinedInit(video, audio),
         videoInitSig: trackSignature(video), audioInitSig: trackSignature(audio) };
@@ -721,7 +955,22 @@
     const nextVideo = video.parts.filter(part => part.at >= videoEnd - 0.035 && part.end > videoEnd + 0.02);
     const nextAudio = audio.parts.filter(part => part.at >= audioEnd - 0.045 && part.end > audioEnd + 0.02);
     if (!nextVideo.length || nextVideo[0].at > videoEnd + 0.14) {
+      // Recover from ftyp reset wiping earlier fragments during startup or mid-video ABR switch.
+      if (sequence === 0 && video.parts.length > 0 && audio.parts.length > 0 && trackEpoch.video !== lastVideoEpoch) {
+        initial = true;
+        initialOverlapWaitAt = 0;
+        lastEmptyKey = '';
+        return;
+      }
+      if (sequence > 0 && nextVideo.length > 0 && trackEpoch.video !== lastVideoEpoch &&
+          nextVideo[0].at > videoEnd + 0.14 && nextVideo[0].at <= videoEnd + 4.0) {
+        lastVideoEpoch = trackEpoch.video;
+        videoEnd = nextVideo[0].at;
+        lastEmptyKey = '';
+        return;
+      }
       if (webmRelay) qualityWait = 'waiting for contiguous video at ' + videoEnd;
+      lastEmptyKey = emptyKey;
       return;
     }
     const audioAvailable = Math.max(audioEnd, nextAudio[nextAudio.length - 1]?.end ?? 0);
@@ -730,16 +979,21 @@
     const targetSpan = sequence === 0 ? 1.5 : 4;
     for (const part of nextVideo) {
       if (videoGroup.length && part.end - nextVideo[0].at > 8) break;
-      if (part.end - nextVideo[0].at > 19 || part.end > audioAvailable + 0.2) break;
+      if (videoGroup.length && part.end - nextVideo[0].at > 19) break;
+      const nearEndShortAudio = Number.isFinite(duration) && duration > 0 &&
+        part.end >= duration - 1.5 && audioAvailable > videoEnd + 0.05;
+      if (part.end > audioAvailable + 0.2 && !nearEndShortAudio) break;
       if (videoGroup.length && part.at > videoGroup[videoGroup.length - 1].end + 0.14) break;
       const partSize = part.moof.length + part.mdat.length;
       if (webmRelay && videoGroup.length && videoPayload + partSize > webmPacketLimit) break;
       videoGroup.push(part);
       videoPayload += partSize;
-      if (part.end - nextVideo[0].at >= targetSpan) break;
+      // On sequence 0, ensure cut extends past audioEnd so first audio fragment is included instead of deadlocking.
+      if (part.end - nextVideo[0].at >= targetSpan && (sequence > 0 || part.end > audioEnd + 0.04)) break;
     }
     if (!videoGroup.length) {
       if (webmRelay) qualityWait = 'waiting for audio through ' + nextVideo[0].end;
+      lastEmptyKey = emptyKey;
       return;
     }
     const cut = videoGroup[videoGroup.length - 1].end;
@@ -750,15 +1004,21 @@
       audioGroup.push(part);
       audioCursor = part.end;
     }
-    if (audioCursor + 0.2 < cut) {
+    const allowShortEndAudio = Number.isFinite(duration) && duration > 0 &&
+      cut >= duration - 1.5 && (audioGroup.length > 0 || (sequence > 0 && audioCursor > videoEnd));
+    if (audioCursor + 0.2 < cut && !allowShortEndAudio) {
       if (webmRelay) qualityWait = 'waiting for contiguous audio at ' + audioCursor;
+      lastEmptyKey = emptyKey;
       return;
     }
     if (sequence === 0 && audioGroup.length === 0) {
       qualityWait = 'waiting for initial audio coverage';
+      lastEmptyKey = emptyKey;
       return;
     }
+    lastEmptyKey = '';
     qualityWait = '';
+    lastVideoEpoch = trackEpoch.video;
     const nextVideoSig = trackSignature(video);
     const nextAudioSig = trackSignature(audio);
     if (!window.qtubeFileDownload && (nextVideoSig !== videoInitSig || nextAudioSig !== audioInitSig)) {
@@ -774,7 +1034,7 @@
       view(one(children(part.moof), 'mfhd')).setUint32(12, moofSequence++);
       bytes.push(part.moof, part.mdat);
     }
-    const finished = Number.isFinite(duration) && duration > 0 && cut >= duration - (webmRelay ? endTolerance : 0.3);
+    const finished = Number.isFinite(duration) && duration > 0 && cut >= duration - Math.min(0.3, endTolerance);
     packet = {init:false, seconds:cut - videoEnd, end:finished, bytes:concat(bytes),
       cut, audioCursor, video, audio, videoGap:videoGroup[0].at - videoEnd,
       audioGap:audioGroup.length ? audioGroup[0].at - audioEnd : 0 };
@@ -785,23 +1045,37 @@
       if (stopped) return;
       // Keep the initialization boxes and the data collected around the resumed playhead.
       for (const kind of ['video', 'audio']) {
-        if (!sizes[kind]) continue;
+        if (!sizes[kind]) {
+          overflowed[kind] = false;
+          awaitingBoundary[kind] = false;
+          continue;
+        }
         try {
-          const track = readTrack(concat(tracks[kind]), kind === 'video' ? 1 : 2, kind);
+          const raw = concat(tracks[kind]);
+          if (webmRelay && kind === 'video' && raw.length >= 4 && view(raw).getUint32(0) === 0x1a45dfa3) {
+            continue;
+          }
+          const track = readTrack(raw, kind === 'video' ? 1 : 2, kind);
           track.chunkCount = tracks[kind].length;
+          track.stripEpoch = stripEpoch[kind];
           trimTrack(track, kind, Math.max(0, seconds - 3));
         } catch (_) {
           // A new initialization segment can still arrive from the embed.
         }
       }
       initial = true;
+      sequence = 0;
       initialOverlapWaitAt = 0;
+      qualityWaitSince = 0;
+      lastAudioAcceptSig = '';
+      lastEmptyKey = '';
       videoInitSig = '';
       audioInitSig = '';
       done = false;
       packet = undefined;
       lastDemand = 0;
       lastDemandAt = 0;
+      captureVersion++;
     },
     state() { return { videoEnd, audioEnd, lastDemand, sequence, done, audioStats, audioSegments, qualityWait, captureTiming,
       packetBytes: packet?.bytes.length ?? 0, audioBytes: sizes.audio, videoBytes: sizes.video, droppedVideoBytes,
@@ -837,6 +1111,8 @@
         done = packet.end;
       }
       packet = undefined;
+      lastEmptyKey = '';
+      captureVersion++;
     },
     requestMore(nativeTime, duration) {
       const backgroundAudio = audioRelay && document.hidden;
@@ -848,8 +1124,11 @@
       lastDemandAt = Date.now();
       const target = Math.min(duration - 0.12, bufferedEnd + 0.16);
       if (backgroundAudio) {
-        document.querySelector('#player')?.contentWindow?.postMessage(
-          { qtubeAudioOnly:true, targetMs:Math.round(target * 1000), nearEnd:duration - bufferedEnd < 25 }, 'https://www.youtube.com');
+        const frame = document.querySelector('#player');
+        let frameOrigin = 'https://www.youtube.com';
+        try { if (frame?.src) frameOrigin = new URL(frame.src).origin; } catch (_) {}
+        frame?.contentWindow?.postMessage(
+          { qtubeAudioOnly:true, targetMs:Math.round(target * 1000), nearEnd:duration - bufferedEnd < 25 }, frameOrigin);
       }
       window.qtubeRequestMore?.(target, !audioRelay && bufferedEnd - nativeTime <= 18);
     }

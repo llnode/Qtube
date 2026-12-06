@@ -32,8 +32,15 @@ function resolveLocale(tag: string): string {
   return UI_LANGUAGES.find(option => option.value.startsWith(parts[0] + '-'))?.value ?? 'en-US';
 }
 
+const ZH_HANS_DISPLAY: Record<string, string> = {
+  '订阅频道': '订阅',
+  '下载视频': '下载',
+  '频道卡片': '频道',
+  '播放列表卡片': '播放列表'
+};
+
 export function tr(source: string, _locale: string = ''): string {
-  return dictionary[source] || source;
+  return dictionary[source] || ZH_HANS_DISPLAY[source] || source;
 }
 
 export async function setUiLanguage(context: common.UIAbilityContext, language: string,

@@ -1,7 +1,9 @@
 // Clear-audio transport experiment. Request fields match the googlevideo project's
 // VideoPlaybackAbrRequest and ClientAbrState schemas (LuanRT/googlevideo, MIT).
 (() => {
-  if (location.origin !== 'https://www.youtube.com' || parent === window ||
+  if ((location.origin !== 'https://www.youtube.com' && location.origin !== 'https://m.youtube.com' &&
+      location.origin !== 'https://www.youtube-nocookie.com') ||
+      parent === window ||
       !/^\/embed\/[A-Za-z0-9_-]{11}$/.test(location.pathname) ||
       new URLSearchParams(location.search).get('origin') !== 'https://com.cex.qtube') return;
 
@@ -114,6 +116,7 @@
     return [value, offset + width];
   }
 
+  let lastInitFormat = 0;
   async function readAudio(response, wanted) {
     const reader = response.body?.getReader();
     if (!reader) return;
@@ -124,7 +127,7 @@
         const part = await reader.read();
         if (part.done) break;
         total += part.value.length;
-        if (total > 3 * 1024 * 1024) {
+        if (total > 6 * 1024 * 1024) {
           reader.cancel().catch(() => {});
           return;
         }
@@ -151,23 +154,30 @@
         if (number !== undefined) media.delete(number);
         const source = value(2)?.data;
         const format = value(3)?.value ?? itag(value(13)?.data);
-        const segment = value(9)?.value;
-        const key = format + ':' + segment;
+        const isInit = Boolean(value(8)?.value);
+        const segment = isInit ? 0 : value(9)?.value;
+        const key = format + ':' + (isInit ? 'init' : segment);
         if (number === undefined || !source || decoder.decode(source) !== id || !wanted.has(format) ||
-            value(8)?.value || value(17)?.value || !Number.isInteger(segment) || seen.has(key)) continue;
-        media.set(number, { key, chunks: [], size: 0, expected: value(14)?.value });
+            value(17)?.value || (!isInit && !Number.isInteger(segment)) ||
+            (isInit && lastInitFormat === format) || (!isInit && seen.has(key))) continue;
+        media.set(number, { key, format, isInit, chunks: [], size: 0, expected: value(14)?.value });
       } else if ((tag === 21 || tag === 22) && part.length) {
-        const item = media.get(part[0]);
+        const [headerId, payloadAt] = umpInteger(part, 0);
+        const item = media.get(headerId);
         if (!item) continue;
         if (tag === 21) {
-          item.chunks.push(part.subarray(1));
-          item.size += part.length - 1;
+          item.chunks.push(part.subarray(payloadAt));
+          item.size += part.length - payloadAt;
         } else {
-          media.delete(part[0]);
+          media.delete(headerId);
           if (!item.size || (item.expected && item.expected !== item.size) || !document.hidden) continue;
           const data = combine(item.chunks).buffer;
-          seen.add(item.key);
-          if (seen.size > 120) seen.delete(seen.values().next().value);
+          if (item.isInit) {
+            lastInitFormat = item.format;
+          } else {
+            seen.add(item.key);
+            if (seen.size > 120) seen.delete(seen.values().next().value);
+          }
           transferred++;
           parent.postMessage({ qtubeTestTrack: 'audio', bytes: data }, app, [data]);
         }
@@ -235,6 +245,7 @@
       return fetchMedia(input, options);
     }
     return (async () => {
+      const retryInput = input instanceof Request ? input.clone() : input;
       try {
         diagnostics = 'body:' + (options?.body?.constructor?.name || 'Request');
         const bytes = await sourceBody(input, options);
@@ -258,7 +269,7 @@
         const reason = ['Incomplete protobuf varint', 'Unsupported protobuf wire type', 'Invalid protobuf field',
           'Audio selection unavailable'].includes(error.message) ? error.message : error.name;
         publishStats(reason);
-        throw new TypeError('Audio-only request unavailable');
+        return fetchMedia(retryInput, options);
       }
     })();
   };

@@ -63,11 +63,47 @@ export class WindowDisplayAdapter {
   private static lastOrientationDisplayId: number = -1;
   private static manualOverride: BigScreenOverride = 'auto';
   private static lastExternalOrMirrorActive: boolean = false;
+  private static lastExternalDisplayActive: boolean = false;
   private static lastTopologyLog: string = '';
   private static autoMaximizedDisplayIds: Set<number> = new Set();
   private static cacheBustedDisplayIds: Set<number> = new Set();
   private static retryTimer: number = -1;
   private static refreshChain: Promise<void> = Promise.resolve();
+  private static continuePositionOwner: string = '';
+  private static continuePositionReader?: () => number;
+
+  static setContinuePositionReader(owner: string, reader?: () => number): void {
+    if (reader) {
+      WindowDisplayAdapter.continuePositionOwner = owner;
+      WindowDisplayAdapter.continuePositionReader = reader;
+    } else if (WindowDisplayAdapter.continuePositionOwner === owner) {
+      WindowDisplayAdapter.continuePositionOwner = '';
+      WindowDisplayAdapter.continuePositionReader = undefined;
+    }
+  }
+
+  static readLiveContinuePosition(): number | undefined {
+    const reader = WindowDisplayAdapter.continuePositionReader;
+    if (!reader) {
+      return undefined;
+    }
+    try {
+      const value = reader();
+      return Number.isFinite(value) && value >= 0 ? value : undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  static runWindowTransition(task: () => Promise<void>): void {
+    WindowDisplayAdapter.refreshChain = WindowDisplayAdapter.refreshChain
+      .then(() => task())
+      .catch(() => {});
+  }
+
+  static isExternalProjectedDisplay(): boolean {
+    return WindowDisplayAdapter.lastExternalDisplayActive;
+  }
 
   private static clearRetryTimer(): void {
     if (WindowDisplayAdapter.retryTimer >= 0) {
@@ -84,14 +120,26 @@ export class WindowDisplayAdapter {
     }, 350);
   }
 
-  private static readonly onDisplayIdChanged = (_displayId: number): void => {
+  private static readonly onDisplayIdChanged = (displayId: number): void => {
     WindowDisplayAdapter.lastOrientationDisplayId = -1;
     WindowDisplayAdapter.cacheBustedDisplayIds.clear();
+    // Prune other display IDs so re-entering SuperDesktop later can auto-maximize again.
+    for (const id of Array.from(WindowDisplayAdapter.autoMaximizedDisplayIds)) {
+      if (id !== displayId) {
+        WindowDisplayAdapter.autoMaximizedDisplayIds.delete(id);
+      }
+    }
     WindowDisplayAdapter.scheduleRefresh(true);
     WindowDisplayAdapter.scheduleExternalRetry();
   };
 
   private static readonly onSystemDisplayChanged = (_displayId: number): void => {
+    WindowDisplayAdapter.scheduleRefresh(true);
+  };
+
+  private static readonly onSystemDisplayRemoved = (displayId: number): void => {
+    WindowDisplayAdapter.autoMaximizedDisplayIds.delete(displayId);
+    WindowDisplayAdapter.cacheBustedDisplayIds.delete(displayId);
     WindowDisplayAdapter.scheduleRefresh(true);
   };
 
@@ -104,17 +152,27 @@ export class WindowDisplayAdapter {
     WindowDisplayAdapter.scheduleRefresh(status === window.WindowStatusType.FLOATING);
   };
 
-  private static readonly onAvoidAreaChanged = (_options: window.AvoidAreaOptions): void => {
+  private static readonly onAvoidAreaChanged = (options: window.AvoidAreaOptions): void => {
+    if (options.type !== window.AvoidAreaType.TYPE_SYSTEM &&
+      options.type !== window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
+      return;
+    }
     const rev = (AppStorage.get<number>('qtubeAvoidRevision') ?? 0) + 1;
     AppStorage.setOrCreate('qtubeAvoidRevision', rev);
   };
 
   static async attach(mainWindow: window.Window): Promise<void> {
     if (WindowDisplayAdapter.attached && WindowDisplayAdapter.mainWindow === mainWindow) {
-      await WindowDisplayAdapter.refresh(true);
+      const pending = WindowDisplayAdapter.refreshChain
+        .then(() => WindowDisplayAdapter.refresh(true))
+        .catch(() => {});
+      WindowDisplayAdapter.refreshChain = pending;
+      await pending;
       return;
     }
-    WindowDisplayAdapter.detach();
+    if (WindowDisplayAdapter.attached) {
+      WindowDisplayAdapter.detach(false);
+    }
     WindowDisplayAdapter.mainWindow = mainWindow;
     WindowDisplayAdapter.attached = true;
     WindowDisplayAdapter.landscapeMultiWindowEnabled = undefined;
@@ -143,16 +201,20 @@ export class WindowDisplayAdapter {
     }
     try {
       display.on('add', WindowDisplayAdapter.onSystemDisplayChanged);
-      display.on('remove', WindowDisplayAdapter.onSystemDisplayChanged);
+      display.on('remove', WindowDisplayAdapter.onSystemDisplayRemoved);
       display.on('change', WindowDisplayAdapter.onSystemDisplayChanged);
     } catch (_) {
       hilog.warn(0x0, TAG, 'system display listener unavailable');
     }
 
-    await WindowDisplayAdapter.refresh(true);
+    const initial = WindowDisplayAdapter.refreshChain
+      .then(() => WindowDisplayAdapter.refresh(true))
+      .catch(() => {});
+    WindowDisplayAdapter.refreshChain = initial;
+    await initial;
   }
 
-  static detach(): void {
+  static detach(clearContinueReader: boolean = true): void {
     const win = WindowDisplayAdapter.mainWindow;
     if (win && WindowDisplayAdapter.attached) {
       try { win.off('displayIdChange', WindowDisplayAdapter.onDisplayIdChanged); } catch (_) {}
@@ -162,7 +224,7 @@ export class WindowDisplayAdapter {
     }
     if (WindowDisplayAdapter.attached) {
       try { display.off('add', WindowDisplayAdapter.onSystemDisplayChanged); } catch (_) {}
-      try { display.off('remove', WindowDisplayAdapter.onSystemDisplayChanged); } catch (_) {}
+      try { display.off('remove', WindowDisplayAdapter.onSystemDisplayRemoved); } catch (_) {}
       try { display.off('change', WindowDisplayAdapter.onSystemDisplayChanged); } catch (_) {}
     }
     WindowDisplayAdapter.clearRetryTimer();
@@ -171,9 +233,21 @@ export class WindowDisplayAdapter {
     WindowDisplayAdapter.landscapeMultiWindowEnabled = undefined;
     WindowDisplayAdapter.lastBrowseOrientation = undefined;
     WindowDisplayAdapter.lastOrientationDisplayId = -1;
+    WindowDisplayAdapter.manualOverride = 'auto';
+    WindowDisplayAdapter.lastExternalOrMirrorActive = false;
+    WindowDisplayAdapter.lastExternalDisplayActive = false;
     WindowDisplayAdapter.lastTopologyLog = '';
     WindowDisplayAdapter.autoMaximizedDisplayIds.clear();
     WindowDisplayAdapter.cacheBustedDisplayIds.clear();
+    if (clearContinueReader) {
+      WindowDisplayAdapter.continuePositionOwner = '';
+      WindowDisplayAdapter.continuePositionReader = undefined;
+    }
+  }
+
+  static syncAppliedOrientation(orientation: window.Orientation): void {
+    WindowDisplayAdapter.lastBrowseOrientation =
+      orientation === window.Orientation.FOLLOW_DESKTOP ? undefined : orientation;
   }
 
   static toggleBigScreenLandscape(): void {
@@ -191,7 +265,7 @@ export class WindowDisplayAdapter {
 
   static preferredBrowseOrientation(): window.Orientation {
     if (WindowDisplayAdapter.currentDecision.browseOrientation === 'unchanged') {
-      return window.Orientation.AUTO_ROTATION_UNSPECIFIED;
+      return window.Orientation.FOLLOW_DESKTOP;
     }
     return toWindowOrientation(WindowDisplayAdapter.currentDecision.browseOrientation);
   }
@@ -208,7 +282,7 @@ export class WindowDisplayAdapter {
 
   static async refresh(allowAutoMaximize: boolean = false): Promise<void> {
     const win = WindowDisplayAdapter.mainWindow;
-    if (!win) {
+    if (!WindowDisplayAdapter.attached || !win) {
       return;
     }
 
@@ -247,13 +321,26 @@ export class WindowDisplayAdapter {
         allSnapshots = [toDisplaySnapshot(defaultDisplay)];
       }
     }
+    if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+      return;
+    }
 
     const activeDisplayName = activeDisplay?.name ?? '';
-    // On HarmonyOS SuperLauncher, the virtual display lives in its own DisplayGroup (e.g. screenId=1009,
-    // MainDisplayIdOfGroup=1009), so defaultDisplay.id may equal activeDisplayId. Check id !== 0 and name too.
-    const isExternalDisplay = activeDisplayId !== 0 ||
-      (defaultDisplay !== undefined && activeDisplayId !== defaultDisplay.id) ||
-      isProjectedDisplayName(activeDisplayName);
+    const activeSnapshot = allSnapshots.find(d => d.id === activeDisplayId);
+    const activeSourceMode = activeSnapshot?.sourceMode ??
+      (typeof activeDisplay?.sourceMode === 'number' ? activeDisplay.sourceMode : undefined);
+    // Avoid falsely treating a built-in foldable primary/cover/secondary display (low ID, local sourceMode <= 1)
+    // as an external projected monitor, while preserving SuperLauncher (id=1009, sm=4, name=SuperLauncher)
+    // and wireless/wired external displays (sm=2/3/4 or non-builtin external ID).
+    const isBuiltInSecondary = activeDisplayId >= 0 && activeDisplayId < 100 &&
+      !isProjectedDisplayName(activeDisplayName) &&
+      (activeSourceMode === 1 ||
+        ((activeSourceMode === undefined || activeSourceMode === 0) &&
+          (activeDisplayName === '' || /builtin|inner|outer|sub|fold|main|cover|unknown/i.test(activeDisplayName))));
+    const isExternalDisplay = isProjectedDisplayName(activeDisplayName) ||
+      activeSourceMode === 2 || activeSourceMode === 3 || activeSourceMode === 4 ||
+      (!isBuiltInSecondary && (activeDisplayId !== 0 ||
+        (defaultDisplay !== undefined && activeDisplayId !== defaultDisplay.id)));
     const hasMirrorOrExternal = hasActiveMirrorOrExternalDisplay(allSnapshots, defaultDisplayId);
     const externalOrMirrorNow = isExternalDisplay || hasMirrorOrExternal;
     if (WindowDisplayAdapter.lastExternalOrMirrorActive && !externalOrMirrorNow &&
@@ -261,6 +348,7 @@ export class WindowDisplayAdapter {
       WindowDisplayAdapter.manualOverride = 'auto';
     }
     WindowDisplayAdapter.lastExternalOrMirrorActive = externalOrMirrorNow;
+    WindowDisplayAdapter.lastExternalDisplayActive = isExternalDisplay;
 
     const density = activeDisplay && activeDisplay.densityPixels > 0 ? activeDisplay.densityPixels : 3;
     const displayWidthVp = activeDisplay ? activeDisplay.width / density : 0;
@@ -316,19 +404,43 @@ export class WindowDisplayAdapter {
         } else {
           await win.disableLandscapeMultiWindow();
         }
+        if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+          return;
+        }
         WindowDisplayAdapter.landscapeMultiWindowEnabled = decision.enableLandscapeMultiWindow;
       } catch (_) {
         // Not all devices/window states support toggling landscape multi-window.
       }
     }
+    if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+      return;
+    }
 
     // 2. Apply browse orientation unless Watch fullscreen is explicitly locking video orientation.
+    //    If Watch IS fullscreen and reparented onto an external projected display while stuck portrait,
+    //    nudge explicit LANDSCAPE once per display entry so SuperLauncher resizes the virtual screen.
     const watchFullscreen = AppStorage.get<boolean>('qtubeWatchFullscreen') === true;
-    if (!watchFullscreen) {
+    const stillPortraitFull = (windowStatus === window.WindowStatusType.FULL_SCREEN ||
+      windowStatus === window.WindowStatusType.UNDEFINED) &&
+      windowWidthVp > 0 && windowHeightVp > windowWidthVp;
+    if (watchFullscreen) {
+      if (isExternalDisplay && stillPortraitFull &&
+        !WindowDisplayAdapter.cacheBustedDisplayIds.has(activeDisplayId)) {
+        WindowDisplayAdapter.cacheBustedDisplayIds.add(activeDisplayId);
+        try {
+          await win.setPreferredOrientation(window.Orientation.AUTO_ROTATION_LANDSCAPE);
+          if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+            return;
+          }
+          await win.setPreferredOrientation(window.Orientation.LANDSCAPE);
+        } catch (_) {
+          // Best-effort reparenting nudge for fullscreen external projection.
+        }
+      }
+    } else {
       if (decision.browseOrientation !== 'unchanged') {
         const targetOrientation = toWindowOrientation(decision.browseOrientation);
-        const stillPortraitWhenLandscapeWanted = decision.forcedLandscapeActive &&
-          windowWidthVp > 0 && windowHeightVp > windowWidthVp;
+        const stillPortraitWhenLandscapeWanted = decision.forcedLandscapeActive && stillPortraitFull;
         const displaySwitched = WindowDisplayAdapter.lastOrientationDisplayId !== activeDisplayId;
         if (WindowDisplayAdapter.lastBrowseOrientation !== targetOrientation ||
           displaySwitched ||
@@ -350,8 +462,14 @@ export class WindowDisplayAdapter {
               const bounce = targetOrientation === window.Orientation.LANDSCAPE ?
                 window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.LANDSCAPE;
               await win.setPreferredOrientation(bounce);
+              if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+                return;
+              }
             }
             await win.setPreferredOrientation(targetOrientation);
+            if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+              return;
+            }
             let afterPreferred = -1;
             try {
               afterPreferred = win.getPreferredOrientation();
@@ -364,7 +482,7 @@ export class WindowDisplayAdapter {
               Math.round(windowWidthVp), Math.round(windowHeightVp));
             WindowDisplayAdapter.lastBrowseOrientation = targetOrientation;
             WindowDisplayAdapter.lastOrientationDisplayId = activeDisplayId;
-            if (isExternalDisplay && stillPortraitWhenLandscapeWanted &&
+            if (displaySwitched && isExternalDisplay && stillPortraitWhenLandscapeWanted &&
               !WindowDisplayAdapter.cacheBustedDisplayIds.has(activeDisplayId)) {
               WindowDisplayAdapter.scheduleExternalRetry();
             }
@@ -376,6 +494,9 @@ export class WindowDisplayAdapter {
         // Restore module.json5 follow_desktop after exiting forced big-screen landscape.
         try {
           await win.setPreferredOrientation(window.Orientation.FOLLOW_DESKTOP);
+          if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+            return;
+          }
           WindowDisplayAdapter.lastBrowseOrientation = undefined;
           WindowDisplayAdapter.lastOrientationDisplayId = activeDisplayId;
           WindowDisplayAdapter.cacheBustedDisplayIds.clear();
@@ -389,6 +510,9 @@ export class WindowDisplayAdapter {
 
     // 3. When projected onto HarmonySpace / car / external wide display in a narrow floating window,
     //    request maximize once per display entry (never fights manual user resizing afterward).
+    if (!WindowDisplayAdapter.attached || WindowDisplayAdapter.mainWindow !== win) {
+      return;
+    }
     if (allowAutoMaximize && decision.shouldAutoMaximize &&
       !WindowDisplayAdapter.autoMaximizedDisplayIds.has(activeDisplayId)) {
       WindowDisplayAdapter.autoMaximizedDisplayIds.add(activeDisplayId);

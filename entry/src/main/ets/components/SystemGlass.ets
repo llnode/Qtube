@@ -1,7 +1,18 @@
 import { uiMaterial } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 
-export const HAS_SYSTEM_GLASS = deviceInfo.sdkApiVersion >= 26 && uiMaterial.isImmersiveMaterialSupported();
+function detectSystemGlass(): boolean {
+  if (deviceInfo.sdkApiVersion < 26) {
+    return false;
+  }
+  try {
+    return uiMaterial.isImmersiveMaterialSupported();
+  } catch (_) {
+    return false;
+  }
+}
+
+export const HAS_SYSTEM_GLASS = detectSystemGlass();
 
 export class SystemGlassModifier implements AttributeModifier<CommonAttribute> {
   private material?: SystemUiMaterial;

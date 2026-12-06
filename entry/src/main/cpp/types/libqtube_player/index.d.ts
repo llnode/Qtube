@@ -3,16 +3,19 @@ export interface MpvSnapshot {
   started: boolean;
   paused: boolean;
   buffering: boolean;
+  seeking?: boolean;
   completed: boolean;
   droppedFrames: number;
   decoderDroppedFrames: number;
   height: number;
+  displayHeight?: number;
   hdrOutput: boolean;
   aspect: number;
   error: number;
 }
 export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number,
-  hardwareDecode: boolean, muted?: boolean, outputFrameRateLimit?: number, shaderCacheDir?: string) => number;
+  hardwareDecode: boolean, muted?: boolean, outputFrameRateLimit?: number, shaderCacheDir?: string,
+  videoOutputEnabled?: boolean) => number;
 export const poll: (id: number) => MpvSnapshot;
 export const setPlaying: (id: number, playing: boolean) => boolean;
 export const setVolume: (id: number, volume: number) => boolean;

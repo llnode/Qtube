@@ -286,7 +286,7 @@ export const FEED_GRID = `
 
 export const NO_HOME_RECOMMENDATIONS = `
 location.pathname === '/' && !!document.querySelector('ytm-feed-nudge-renderer, ytd-feed-nudge-renderer')
-  && !document.querySelector('ytm-rich-item-renderer, ytd-rich-item-renderer')
+  && !document.querySelector('ytm-rich-item-renderer, ytd-rich-item-renderer, ytm-video-with-context-renderer, ytm-compact-video-renderer')
 `;
 
 const CHIPS_SCRIPT = `
@@ -312,9 +312,9 @@ export const READ_CHIPS = CHIPS_SCRIPT.replace('ACTION',
   'return JSON.stringify(unique.map(({ label, selected }) => ({ label, selected })));');
 
 export function selectChipScript(label: string): string {
-  return CHIPS_SCRIPT.replace('ACTION',
-    'const match = unique.find(chip => chip.label === ' + JSON.stringify(label) + ');' +
-    'if (match) match.button.click(); return !!match;');
+  const body = 'const match = unique.find(chip => chip.label === ' + JSON.stringify(label) + ');' +
+    'if (match) match.button.click(); return !!match;';
+  return CHIPS_SCRIPT.replace('ACTION', () => body);
 }
 
 export function decodeChips(result: string): FeedChip[] {

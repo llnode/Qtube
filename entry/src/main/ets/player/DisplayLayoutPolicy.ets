@@ -48,7 +48,8 @@ export interface ContinueWatchPayload {
 const BIG_LANDSCAPE_MIN_WIDTH_VP = 720;
 const SIDE_RAIL_MIN_WIDTH_VP = 720;
 const AUTO_MAXIMIZE_COVERAGE_RATIO = 0.8;
-const DISPLAY_STATE_OFF = 1;
+const AUTO_MAXIMIZE_HEIGHT_COVERAGE_RATIO = 0.85;
+const DISPLAY_STATE_ON = 2;
 const DISPLAY_SOURCE_MIRROR = 2;
 const PROJECTED_DISPLAY_NAME_PATTERN = /superlauncher|hicar|carlink|smartscreen|cast|mirror|projection/i;
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
@@ -67,13 +68,13 @@ export function hasActiveMirrorOrExternalDisplay(
   displays: DisplaySnapshotInfo[],
   _defaultDisplayId: number
 ): boolean {
-  // Only return true when another active display is MIRRORING the current phone screen (e.g. TV wireless mirror,
-  // sourceMode === 2). Independent virtual/extended displays (e.g. SuperLauncher with sourceMode === 4) must NOT
-  // force the built-in phone screen (display 0) to rotate before the window actually moves onto that display;
-  // once the window is on that display, isExternalDisplay === true handles it directly.
+  // Only return true when another ON display is MIRRORING the current phone screen (e.g. TV wireless mirror,
+  // sourceMode === 2). Ignore OFF/DOZE/UNKNOWN/SUSPENDED displays and independent virtual/extended displays
+  // (e.g. SuperLauncher with sourceMode === 4) so the built-in phone screen is not forced to rotate before
+  // the window actually moves onto that display.
   for (let i = 0; i < displays.length; i++) {
     const item = displays[i];
-    if (item.state === DISPLAY_STATE_OFF) {
+    if (item.state !== DISPLAY_STATE_ON) {
       continue;
     }
     if (item.sourceMode === DISPLAY_SOURCE_MIRROR) {
@@ -128,8 +129,11 @@ export function evaluateDisplayPolicy(input: DisplayPolicyInput): DisplayPolicyD
   }
 
   const enableLandscapeMultiWindow = bigLandscapeDisplay || isLargeDevice;
-  const windowSmallerThanDisplay = input.windowWidthVp > 0 && input.displayWidthVp > 0 &&
+  const widthUnderutilized = input.windowWidthVp > 0 && input.displayWidthVp > 0 &&
     input.windowWidthVp < input.displayWidthVp * AUTO_MAXIMIZE_COVERAGE_RATIO;
+  const heightUnderutilized = input.windowHeightVp > 0 && input.displayHeightVp > 0 &&
+    input.windowHeightVp < input.displayHeightVp * AUTO_MAXIMIZE_HEIGHT_COVERAGE_RATIO;
+  const windowSmallerThanDisplay = widthUnderutilized || heightUnderutilized;
   const shouldAutoMaximize = input.isFloatingWindow && (isCar || input.isExternalDisplay) && windowSmallerThanDisplay;
 
   return {

@@ -1,4 +1,5 @@
 import { preferences } from '@kit.ArkData';
+import { url as arkUrl } from '@kit.ArkTS';
 import { YTCoreLogger } from '../common/YTCoreLogger';
 import { AuthAccountStatus, AuthStage, AuthTokenResponse } from './AuthModels';
 import { SmartTubeAuthProbe } from './SmartTubeAuthProbe';
@@ -203,14 +204,18 @@ export class AuthSessionManager {
       }
       const name = pair.substring(0, eq).trim();
       const value = pair.substring(eq + 1).trim();
-      const isDelete = value.length === 0
-        || attrs.toLowerCase().indexOf('max-age=0') >= 0
-        || AuthSessionManager.hasPastExpiresAttr(attrs);
+      const maxAgeMatch = /;\s*max-age\s*=\s*(-?\d+)/i.exec(';' + attrs);
+      const isDelete = value.length === 0 || (maxAgeMatch
+        ? Number(maxAgeMatch[1]) <= 0
+        : AuthSessionManager.hasPastExpiresAttr(attrs));
       if (isDelete) {
-        if (AuthSessionManager.AUTH_CLEAR_COOKIE_NAMES.indexOf(name) >= 0) {
+        if (isAccountCookieName(name)) {
           this.cookieCredential.cookies =
             AuthSessionManager.removeCookiePair(this.cookieCredential.cookies, name);
-          cleared = true;
+          touched = true;
+          if (AuthSessionManager.AUTH_CLEAR_COOKIE_NAMES.indexOf(name) >= 0) {
+            cleared = true;
+          }
           appliedNames.push(name);
         }
         continue;
@@ -242,22 +247,16 @@ export class AuthSessionManager {
     if (!requestUrl) {
       return false;
     }
-    let rest = requestUrl.toLowerCase();
-    const schemeIdx = rest.indexOf('://');
-    if (schemeIdx >= 0) {
-      rest = rest.substring(schemeIdx + 3);
+    try {
+      const parsed = arkUrl.URL.parseURL(requestUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return false;
+      }
+      const host = parsed.hostname.toLowerCase();
+      return host === 'youtube.com' || host.endsWith('.youtube.com');
+    } catch (_e) {
+      return false;
     }
-    let end = rest.length;
-    const slashIdx = rest.indexOf('/');
-    if (slashIdx >= 0 && slashIdx < end) {
-      end = slashIdx;
-    }
-    const portIdx = rest.indexOf(':');
-    if (portIdx >= 0 && portIdx < end) {
-      end = portIdx;
-    }
-    const host = rest.substring(0, end);
-    return host === 'youtube.com' || host.endsWith('.youtube.com');
   }
 
   private static hasPastExpiresAttr(attrs: string): boolean {
@@ -455,27 +454,38 @@ export class AuthSessionManager {
       if (token.accessToken.length > 0 || token.refreshToken.length > 0) {
         // Persist matched client credentials + Brand Account pageIdToken (X-Goog-Pageid).
         const creds = this.probe.getResolvedClientCredentials();
-        this.oauthClientId = creds.clientId;
-        this.oauthClientSecret = creds.clientSecret;
+        let nextVisitorData = this.tvVisitorData;
         const scrapedVisitor = this.probe.getCachedTvVisitorData();
         if (scrapedVisitor.length > 0) {
-          this.tvVisitorData = scrapedVisitor;
+          nextVisitorData = scrapedVisitor;
         }
-        this.tvPageId = '';
-        this.tvAccountChecked = false;
+        let nextPageId = '';
+        let nextAccountChecked = false;
         if (token.accessToken.length > 0) {
-          const accountInfo = await this.probe.fetchSelectedAccountPageId(token.accessToken, this.tvVisitorData);
-          if (generation !== this.devicePollGeneration || !this.deviceFlowActive) {
-            return;
-          }
-          if (accountInfo.checked) {
-            this.tvAccountChecked = true;
-            this.tvPageId = accountInfo.pageId;
-            if (accountInfo.visitorData.length > 0) {
-              this.tvVisitorData = accountInfo.visitorData;
+          try {
+            const accountInfo = await this.probe.fetchSelectedAccountPageId(token.accessToken, nextVisitorData);
+            if (generation !== this.devicePollGeneration || !this.deviceFlowActive) {
+              return;
             }
+            if (accountInfo.checked) {
+              nextAccountChecked = true;
+              nextPageId = accountInfo.pageId;
+              if (accountInfo.visitorData.length > 0) {
+                nextVisitorData = accountInfo.visitorData;
+              }
+            }
+          } catch (e) {
+            if (generation !== this.devicePollGeneration || !this.deviceFlowActive) {
+              return;
+            }
+            logger.warn(`fetchSelectedAccountPageId failed after device login: ${e instanceof Error ? e.message : String(e)}`);
           }
         }
+        this.oauthClientId = creds.clientId;
+        this.oauthClientSecret = creds.clientSecret;
+        this.tvVisitorData = nextVisitorData;
+        this.tvPageId = nextPageId;
+        this.tvAccountChecked = nextAccountChecked;
         // Dual-rail: keep Cookie if present; OAuth coexists (web + tv rails).
         this.authEnabled = true;
         this.persistAuthEnabled();
@@ -702,7 +712,10 @@ export class AuthSessionManager {
     if (!this.accessToken || Date.now() + AuthSessionManager.REFRESH_MARGIN_MS >= this.accessTokenExpiresAt) {
       await this.refreshAccessTokenShared();
     }
-    return this.accessToken ? `Bearer ${this.accessToken}` : undefined;
+    if (!this.accessToken || (this.accessTokenExpiresAt > 0 && Date.now() >= this.accessTokenExpiresAt)) {
+      return undefined;
+    }
+    return `Bearer ${this.accessToken}`;
   }
 
   /** SmartTube X-Goog-Pageid header for TV OAuth Brand Accounts (restricted videos). */
@@ -746,6 +759,7 @@ export class AuthSessionManager {
         if (token.error === 'invalid_grant') {
           // 服务端判定 refresh token 失效：清空 OAuth 凭据并标记登录态失效。
           logger.warn('Refresh token rejected (invalid_grant) — clearing OAuth credential');
+          this.credentialRevision++;
           this.refreshToken = '';
           this.accessToken = '';
           this.accessTokenExpiresAt = 0;
@@ -763,8 +777,15 @@ export class AuthSessionManager {
         return status;
       }
       this.applyToken(token);
+      if (token.refreshToken.length > 0) {
+        this.persistRefreshToken();
+      }
+      const activeRefreshToken = this.refreshToken;
       if (!this.tvAccountChecked && this.tvPageId.length === 0 && this.accessToken.length > 0) {
         const accountInfo = await this.probe.fetchSelectedAccountPageId(this.accessToken, this.tvVisitorData);
+        if (revision !== this.credentialRevision || activeRefreshToken !== this.refreshToken) {
+          return this.getStatus();
+        }
         if (accountInfo.checked) {
           this.tvAccountChecked = true;
           this.tvPageId = accountInfo.pageId;
@@ -926,7 +947,7 @@ export class AuthSessionManager {
       if (this.deviceId.length === 0) {
         this.deviceId = SmartTubeAuthProbe.newDeviceId();
         storage.putSync(AuthSessionManager.DEVICE_ID_KEY, this.deviceId);
-        storage.flush();
+        storage.flush().catch(() => {});
       }
       this.probe.setDeviceId(this.deviceId);
       this.tvPageId = (storage.getSync(AuthSessionManager.TV_PAGE_ID_KEY, '') as string).trim();
@@ -964,7 +985,7 @@ export class AuthSessionManager {
       storage.putSync(AuthSessionManager.TV_VISITOR_DATA_KEY, this.tvVisitorData);
       storage.putSync(AuthSessionManager.OAUTH_CLIENT_ID_KEY, this.oauthClientId);
       storage.putSync(AuthSessionManager.OAUTH_CLIENT_SECRET_KEY, this.oauthClientSecret);
-      storage.flush();
+      storage.flush().catch(() => {});
     } catch (e) {
       logger.error('Failed to persist TV metadata');
     }
@@ -974,7 +995,7 @@ export class AuthSessionManager {
     try {
       const storage = preferences.getPreferencesSync(this.context, { name: AuthSessionManager.STORAGE_NAME });
       storage.putSync(AuthSessionManager.REFRESH_TOKEN_KEY, this.refreshToken);
-      storage.flush();
+      storage.flush().catch(() => {});
     } catch (e) {
       logger.error('Failed to persist auth state');
     }
@@ -985,7 +1006,7 @@ export class AuthSessionManager {
       const storage = preferences.getPreferencesSync(this.context, { name: AuthSessionManager.STORAGE_NAME });
       const json = this.cookieCredential ? this.cookieCredential.toJson() : '';
       storage.putSync(AuthSessionManager.COOKIE_CREDENTIAL_KEY, json);
-      storage.flush();
+      storage.flush().catch(() => {});
     } catch (e) {
       logger.error('Failed to persist cookie credential');
     }
@@ -995,7 +1016,7 @@ export class AuthSessionManager {
     try {
       const storage = preferences.getPreferencesSync(this.context, { name: AuthSessionManager.STORAGE_NAME });
       storage.putSync(AuthSessionManager.AUTH_ENABLED_KEY, this.authEnabled ? 'true' : 'false');
-      storage.flush();
+      storage.flush().catch(() => {});
     } catch (e) {
       logger.error('Failed to persist auth enabled');
     }
@@ -1005,7 +1026,7 @@ export class AuthSessionManager {
     try {
       const storage = preferences.getPreferencesSync(this.context, { name: AuthSessionManager.STORAGE_NAME });
       storage.putSync(AuthSessionManager.USE_AUTH_FOR_USER_DATA_KEY, this.useAuthForUserData ? 'true' : 'false');
-      storage.flush();
+      storage.flush().catch(() => {});
     } catch (e) {
       logger.error('Failed to persist useAuthForUserData');
     }
@@ -1015,7 +1036,7 @@ export class AuthSessionManager {
     try {
       const storage = preferences.getPreferencesSync(this.context, { name: AuthSessionManager.STORAGE_NAME });
       storage.putSync(AuthSessionManager.USE_AUTH_FOR_PLAYBACK_KEY, this.useAuthForPlayback ? 'true' : 'false');
-      storage.flush();
+      storage.flush().catch(() => {});
     } catch (e) {
       logger.error('Failed to persist useAuthForPlayback');
     }

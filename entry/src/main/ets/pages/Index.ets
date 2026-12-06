@@ -1,11 +1,11 @@
-import { qtubeVideoCard, TV_HOME_FIRST_CARD } from '../components/VideoCard';
+import { HomeCardDataSource, TV_HOME_FIRST_CARD, VideoCardView } from '../components/VideoCard';
 import { HAS_SYSTEM_GLASS } from '../components/SystemGlass';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayoutPolicy';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
-import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
+import { AbilityConstant, bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -26,6 +26,9 @@ import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUA
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
+import { APP_ICON_GROUPS, AppIconGroupMeta, AppIconOption, appIconDisplayName,
+  appIconResource, applyAppIconSelection, applyMissionWindowIcon, DEFAULT_APP_ICON_ID, findAppIconById,
+  getAppIconRows, normalizeAppIconId } from '../theme/AppIconCatalog';
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -81,6 +84,7 @@ const LEGACY_ACCENTS = new Map<string, string>([
 ]);
 const PROFILE_ROUTE = 'profile';
 const APPEARANCE_ROUTE = 'appearance';
+const APP_ICON_ROUTE = 'app-icon';
 const LOCALE_ROUTE = 'locale';
 const PLAYBACK_ROUTE = 'playback';
 const BROWSE_PREFIX = 'browse:';
@@ -88,6 +92,9 @@ const LOGIN_ROUTE = 'youtube-login';
 const HOME_GRID_INSET = 14;
 const HOME_GRID_GAP = 10;
 const TELEVISION = deviceInfo.deviceType === 'tv';
+const HIDE_BIG_SCREEN_TOGGLE = deviceInfo.deviceType === 'tv' || deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'car';
+const MAX_WATCH_HISTORY = 50;
+const MAX_SHORT_TRACKING = 500;
 const TV_DEFAULT_HOME_COLUMNS = 4;
 const MIN_HOME_CARD_WIDTH = 128;
 const MAX_HOME_CARD_WIDTH = 292;
@@ -121,6 +128,89 @@ struct SettingChoiceButton {
   }
 }
 
+@Component
+struct MineSettingRow {
+  @Prop titleKey: string = '';
+  @Prop detailKey: string = '';
+  @Prop detailText: string = '';
+  @Prop icon: Resource;
+  @Prop badgeColor: ResourceColor = Color.Transparent;
+  @Prop fullBleedIcon: boolean = false;
+  @StorageProp('qtubeUiLocale') locale: string = 'zh-Hans';
+  onPress: () => void = () => {};
+
+  build() {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Row({ space: 10 }) {
+        Stack() {
+          if (this.fullBleedIcon) {
+            Image(this.icon).width(31).height(31).objectFit(ImageFit.Cover).borderRadius(8).clip(true)
+              .draggable(false)
+          } else {
+            Image(this.icon).width(18).height(18).objectFit(ImageFit.Contain)
+          }
+        }.width(31).height(31).backgroundColor(this.fullBleedIcon ? Color.Transparent : this.badgeColor)
+          .borderRadius(this.fullBleedIcon ? 8 : 16).accessibilityLevel('no-hide-descendants')
+        Text(tr(this.titleKey, this.locale)).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(1)
+        if (this.detailText || this.detailKey) {
+          Text(this.detailText || tr(this.detailKey, this.locale)).fontSize(13).fontColor(MUTED).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '42%' })
+        }
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.settings_chevron')])
+      }.width('100%').padding({ left: 12, right: 14 })
+    }.width('100%').height(49).padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(tr(this.titleKey, this.locale)).onClick(() => this.onPress())
+  }
+}
+
+@Component
+struct SideRailItem {
+  @Prop index: number = 0;
+  @Prop activeTab: number = 0;
+  @Prop compact: boolean = false;
+  @Prop icon: Resource;
+  @Prop selectedIcon: Resource;
+  @Prop labelKey: string = '';
+  @Prop localizeLabel: boolean = true;
+  @StorageProp('qtubeUiLocale') locale: string = 'zh-Hans';
+  @StorageProp('videoLinkAccent') accent: string = ACCENTS[0].value;
+  onPress: () => void = () => {};
+
+  build() {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+      Column({ space: 5 }) {
+        SymbolGlyph(this.activeTab === this.index ? this.selectedIcon : this.icon)
+          .fontSize(22).fontWeight(FontWeight.Medium)
+          .fontColor([this.activeTab === this.index ? this.accent : INK])
+        Text(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
+          .fontSize(11).fontWeight(this.activeTab === this.index ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.activeTab === this.index ? this.accent : INK).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+    }.width(76).height(this.compact ? 50 : 60).padding(0).borderRadius(14)
+      .backgroundColor(this.activeTab === this.index ? LIGHT : Color.Transparent)
+      .accessibilityText(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
+      .accessibilitySelected(this.activeTab === this.index)
+      .onClick(() => this.onPress())
+  }
+}
+
+class TabsBarModifier implements AttributeModifier<TabsAttribute> {
+  private floatingTab: FloatingTabBarStyle;
+
+  constructor(floatingTab: FloatingTabBarStyle) {
+    this.floatingTab = floatingTab;
+  }
+
+  applyNormalAttribute(instance: TabsAttribute): void {
+    if (HAS_SYSTEM_GLASS) {
+      instance.barFloatingStyle(this.floatingTab);
+    } else {
+      instance.barBackgroundColor($r('app.color.page_surface'));
+    }
+  }
+}
+
 @Entry
 @Component
 struct Index {
@@ -131,6 +221,10 @@ struct Index {
   @State tabHeight: number = DEFAULT_TAB_HEIGHT;
   @State appearanceMessage: string = '';
   @State colorMode: string = 'system';
+  @State appIconId: string = DEFAULT_APP_ICON_ID;
+  @State appIconNoticeKey: string = '';
+  private appIconApplySeq: number = 0;
+  private appIconSaveQueue: Promise<void> = Promise.resolve();
   @State settingsMessage: string = '';
   @StorageLink('qtubeContentLanguage') contentLanguage: string = '';
   @StorageProp('qtubeUiLanguage') interfaceLanguage: string = 'system';
@@ -161,8 +255,12 @@ struct Index {
   private homePinchScale: number = 1;
   private homeLastPinchAt: number = 0;
   @State feedBottomInset: number = 0;
+  @State feedCutoutLeft: number = 0;
+  @State feedCutoutRight: number = 0;
   @State publicFallback: boolean = false;
   @State homeCards: HomeCard[] = [];
+  private homeDataSource: HomeCardDataSource = new HomeCardDataSource();
+  private shortsDataSource: HomeCardDataSource = new HomeCardDataSource();
   @State homeBooted: boolean = false;
   @State homeWebRevision: number = 0;
   @State homeLoading: boolean = true;
@@ -171,7 +269,13 @@ struct Index {
   @State homePaging: boolean = false;
   @State retryMore: boolean = false;
   @State watchParams: WatchParams | undefined = undefined;
-  private watchSurfaceKey: string = '';
+  @State watchSurfaceKey: string = '';
+  private watchSurfaceSeq: number = 0;
+  private shortsSessionSeq: number = 0;
+  @State navDepth: number = 0;
+  @State shortsWebRevision: number = 0;
+  @State shortsRefreshWebRevision: number = 0;
+  @State loginWebRevision: number = 0;
   @State watchHistory: WatchParams[] = [];
   @State watchHistoryIndex: number = -1;
   @State watchMinimized: boolean = false;
@@ -187,12 +291,20 @@ struct Index {
   @State downloads: DownloadedVideo[] = [];
   @State downloadsLoading: boolean = false;
   @State downloadsError: boolean = false;
+  private downloadsDirty: boolean = false;
   @State profileDetails: BrowseSnapshot | undefined = undefined;
   @State appVersion: string = '';
   private browseTitles: Map<string, string> = new Map();
   private loginWeb: webview.WebviewController = new webview.WebviewController();
   private loginVisible: boolean = false;
   private loginAttached: boolean = false;
+  private signingInFinish: boolean = false;
+  private preconnectedWeb: boolean = false;
+  private pendingNextShort: boolean = false;
+  private pendingShortsListRefresh: boolean = false;
+  private shortsSlideTimer: number = -1;
+  private tvFocusTimer: number = -1;
+  private appearancePromise?: Promise<preferences.Preferences>;
 
   private watchNavigation: WatchNavigation = new WatchNavigation();
 
@@ -203,12 +315,14 @@ struct Index {
   private homeKey: string = HOME_DEFAULT;
   private homeReady: boolean = false;
   private homeDocumentReady: boolean = false;
+  private homeFetching: boolean = false;
   private requestedChip: string = '';
   private chipAppliedAt: number = 0;
   private homeFallback: boolean = false;
   private homeSourceKey: string = '';
   private exhaustedHome: boolean = false;
   private shortsWeb: webview.WebviewController = new webview.WebviewController();
+  private shortsSourceReady: boolean = false;
   private shortsRefreshWeb: webview.WebviewController = new webview.WebviewController();
   private shortsListAttached: boolean = false;
   private shortsListSourceReady: boolean = false;
@@ -232,12 +346,6 @@ struct Index {
   private shortsDragging: boolean = false;
   private pendingShortAutoplay: boolean = false;
   private mainWindow?: window.Window;
-  private readonly onFeedInsetsChanged = (options: window.AvoidAreaOptions): void => {
-    if (options.type === window.AvoidAreaType.TYPE_SYSTEM ||
-      options.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
-      this.updateFeedBottomInset();
-    }
-  };
   private tabs: TabsController = new TabsController();
   private homeScroller: Scroller = new Scroller();
   private lastHomeTap: number = 0;
@@ -250,8 +358,7 @@ struct Index {
     materialColor: Color.Transparent,
     colorInvert: false,
     applyShadow: false,
-    interactive: false,
-    lightEffect: null
+    interactive: false
   }) : undefined;
   private floatingTab: FloatingTabBarStyle = {
     barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
@@ -261,15 +368,13 @@ struct Index {
     maskHeight: 0,
     systemMaterial: this.tabMaterial
   };
+  private readonly tabBarModifier: TabsBarModifier = new TabsBarModifier(this.floatingTab);
 
   aboutToAppear(): void {
-    this.loadAppearance().then(() => this.loadCachedHome());
-    try {
-      webview.WebviewController.prepareForPageLoad('https://www.youtube.com/', true, 2);
-      webview.WebviewController.prepareForPageLoad('https://www.youtube.com/iframe_api', true, 1);
-    } catch (_) {
-      // ArkWeb engine preconnect is best-effort during startup.
-    }
+    this.loadAppearance().finally(() => {
+      this.loadCachedHome();
+      this.consumePendingContinue();
+    });
     bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then(info => {
       this.appVersion = info.versionName;
     }).catch(() => {});
@@ -279,10 +384,8 @@ struct Index {
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
         this.updateFeedBottomInset();
-        mainWindow.on('avoidAreaChange', this.onFeedInsetsChanged);
       }).catch(() => {});
     }
-    this.consumePendingContinue();
   }
 
   aboutToDisappear(): void {
@@ -290,7 +393,11 @@ struct Index {
     this.shortsGeneration++;
     this.shortsRefreshGeneration++;
     this.stopChipTimer();
-    this.mainWindow?.off('avoidAreaChange', this.onFeedInsetsChanged);
+    this.clearShortsSlideTimer();
+    if (this.tvFocusTimer >= 0) {
+      clearTimeout(this.tvFocusTimer);
+      this.tvFocusTimer = -1;
+    }
     if (this.homeReady) {
       WebPowerCoordinator.disposeController(this.homeWeb, 'home-feed');
     } else {
@@ -313,14 +420,50 @@ struct Index {
     }
   }
 
+  private clearShortsSlideTimer(): void {
+    if (this.shortsSlideTimer >= 0) {
+      clearTimeout(this.shortsSlideTimer);
+      this.shortsSlideTimer = -1;
+    }
+  }
+
+  private preconnectWebOnce(): void {
+    if (this.preconnectedWeb) {
+      return;
+    }
+    this.preconnectedWeb = true;
+    try {
+      webview.WebviewController.prepareForPageLoad('https://www.youtube.com/', true, 2);
+      webview.WebviewController.prepareForPageLoad('https://www.youtube.com/iframe_api', true, 1);
+    } catch (_) {
+      // ArkWeb engine preconnect is best-effort.
+    }
+  }
+
+  private syncContinueAvailability(active: boolean): void {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      return;
+    }
+    context.setMissionContinueState(active ? AbilityConstant.ContinueState.ACTIVE :
+      AbilityConstant.ContinueState.INACTIVE).catch(() => {});
+  }
+
   private onBackgroundStateChanged(): void {
     if (this.inBackground) {
       this.stopChipTimer();
-      if (this.homeLoading || this.homeRefreshing || this.homePaging) {
+      this.clearShortsSlideTimer();
+      this.shortsSlideGeneration++;
+      this.shortsSliding = false;
+      this.shortsDragging = false;
+      this.shortsDragOffset = 0;
+      this.pendingShortAutoplay = false;
+      if (this.homeLoading || this.homeRefreshing || this.homePaging || this.homeFetching) {
         this.homeGeneration++;
         this.homeLoading = false;
         this.homeRefreshing = false;
         this.homePaging = false;
+        this.homeFetching = false;
       }
       this.sleepHomeWeb(true);
       this.shortsRefreshGeneration++;
@@ -349,11 +492,35 @@ struct Index {
       }
     } else {
       this.thumbnails?.resume();
-      if (this.loginVisible && this.loginAttached) {
-        WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+      if (this.loginVisible) {
+        if (this.loginAttached) {
+          WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+        } else {
+          this.loginWeb = new webview.WebviewController();
+          this.loginWebRevision++;
+        }
       }
-      if (!this.homeCards.length && !this.homeLoading && this.activeTab === 0 && !this.watchParams) {
+      if ((!this.homeCards.length || (!this.homeSourceKey && AppStorage.get<boolean>('videoLinkCacheOnly') !== true)) &&
+        !this.homeLoading && !this.homeFetching && !this.homeRefreshing && this.activeTab === 0 && !this.watchParams) {
         this.refreshNativeHome();
+      }
+      if (this.watchParams?.shorts) {
+        this.queueShortWarmup();
+        if (!this.shortsAttached) {
+          this.shortsWeb = new webview.WebviewController();
+          this.shortsWebRevision++;
+        } else if (!this.shortsSourceReady) {
+          this.loadShorts();
+        } else if (this.unplayedShortCount() < 3) {
+          this.prefetchShorts(++this.shortsGeneration);
+        }
+      } else if (this.activeTab === 1 && !this.shortsListLoading) {
+        if (!this.shortsListAttached) {
+          this.shortsRefreshWeb = new webview.WebviewController();
+          this.shortsRefreshWebRevision++;
+        } else if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+          this.loadShortsList();
+        }
       }
     }
   }
@@ -404,14 +571,23 @@ struct Index {
       title: payload.title || 'YouTube',
       kids: payload.kids === true,
       shorts: payload.shorts === true,
-      startPosition: payload.startPosition > 0 ? payload.startPosition : undefined
+      startPosition: typeof payload.startPosition === 'number' && Number.isFinite(payload.startPosition) &&
+        payload.startPosition >= 0 ? payload.startPosition : 0
     };
     if (params.shorts) {
-      this.closeWatch();
+      this.closeWatch(false);
       this.shortsHistory = [params];
       this.queuedShorts = new Set([params.id]);
+      if (!this.shortsProgress) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        if (context) {
+          this.shortsProgress = new PlaybackProgress(context);
+        }
+      }
       this.showShort(params, 0, false);
-      this.loadShorts();
+      if (this.shortsAttached) {
+        this.loadShorts();
+      }
       return;
     }
     this.presentWatch(params);
@@ -426,7 +602,7 @@ struct Index {
   }
 
   private contentViewportWidth(): number {
-    return Math.max(0, this.viewportWidth - (this.usesSideRail() ? SIDE_RAIL_WIDTH : 0));
+    return Math.max(0, this.viewportWidth - (this.usesSideRail() ? (SIDE_RAIL_WIDTH + this.feedCutoutLeft) : 0));
   }
 
   private feedBottomReserve(extra: number = 16): number {
@@ -439,11 +615,14 @@ struct Index {
     }
     const system = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).bottomRect.height;
     const gesture = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
+    const cutout = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
     this.feedBottomInset = this.getUIContext().px2vp(Math.max(system, gesture));
+    this.feedCutoutLeft = this.getUIContext().px2vp(cutout.leftRect.width);
+    this.feedCutoutRight = this.getUIContext().px2vp(cutout.rightRect.width);
   }
 
   private extendsFeedBottom(): boolean {
-    return !this.watchParams;
+    return this.navDepth === 0 && (!this.watchParams || this.watchMinimized || this.watchSystemPip);
   }
 
   private extendsLandscapeVideoBottom(): boolean {
@@ -455,20 +634,35 @@ struct Index {
     return this.extendsFeedBottom() ? this.feedBottomInset : 0;
   }
 
+  private ensureAppearance(): Promise<preferences.Preferences> {
+    if (!this.appearancePromise) {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.appearancePromise = preferences.getPreferences(context, { name: 'appearance' }).then(store => {
+        this.appearance = store;
+        return store;
+      }).catch((err: Error) => {
+        this.appearancePromise = undefined;
+        throw err;
+      });
+    }
+    return this.appearancePromise;
+  }
+
   private async loadAppearance(): Promise<void> {
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      this.appearance = await preferences.getPreferences(context, { name: 'appearance' });
-      const mode = await this.appearance.get('colorMode', 'system');
+      const store = await this.ensureAppearance();
+      const mode = await store.get('colorMode', 'system');
       if (typeof mode === 'string' && COLOR_MODES.some(choice => choice.value === mode) && mode !== 'system') {
         this.applyColorMode(mode);
+      } else {
+        AppStorage.setOrCreate('qtubeColorMode', 'system');
       }
-      const language = await this.appearance.get('contentLanguage', '');
-      const region = await this.appearance.get('contentRegion', '');
-      const quality = await this.appearance.get('quality', DEFAULT_QUALITY);
-      const resume = await this.appearance.get('resumeEnabled', true);
+      const language = await store.get('contentLanguage', '');
+      const region = await store.get('contentRegion', '');
+      const quality = await store.get('quality', DEFAULT_QUALITY);
+      const resume = await store.get('resumeEnabled', true);
       const defaultHardwareDecode = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
-      const hardwareDecode = await this.appearance.get('hardwareDecode', defaultHardwareDecode);
+      const hardwareDecode = await store.get('hardwareDecode', defaultHardwareDecode);
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
         this.contentLanguage = language;
       }
@@ -480,16 +674,27 @@ struct Index {
       }
       this.resumeEnabled = resume !== false;
       this.hardwareDecode = defaultHardwareDecode && hardwareDecode !== false;
-      const stored = await this.appearance.get('accent', ACCENTS[0].value);
+      const stored = await store.get('accent', ACCENTS[0].value);
       if (typeof stored === 'string') {
         const current = LEGACY_ACCENTS.get(stored) ?? stored;
         if (ACCENTS.some(option => option.value === current)) {
           this.accent = current;
         }
       }
-      const height = await this.appearance.get('tabHeight', DEFAULT_TAB_HEIGHT);
+      const height = await store.get('tabHeight', DEFAULT_TAB_HEIGHT);
       if (typeof height === 'number' && TAB_HEIGHTS.includes(height)) {
         this.tabHeight = height;
+      }
+      const storedIcon = await store.get('appIcon', DEFAULT_APP_ICON_ID);
+      if (this.appIconApplySeq === 0 && typeof storedIcon === 'string') {
+        const normalizedIcon = normalizeAppIconId(storedIcon);
+        this.appIconId = normalizedIcon;
+        if (normalizedIcon !== DEFAULT_APP_ICON_ID) {
+          const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+          if (context) {
+            applyMissionWindowIcon(context, normalizedIcon, () => this.appIconApplySeq !== 0).catch(() => {});
+          }
+        }
       }
     } catch (_) {
       // An unavailable preferences store leaves the default palette in place.
@@ -499,11 +704,9 @@ struct Index {
   private async storeSetting(key: string, value: string | boolean): Promise<void> {
     this.settingsMessage = '';
     try {
-      if (!this.appearance) {
-        throw new Error('Preferences unavailable');
-      }
-      await this.appearance.put(key, value);
-      await this.appearance.flush();
+      const store = await this.ensureAppearance();
+      await store.put(key, value);
+      await store.flush();
     } catch (_) {
       this.settingsMessage = tr('本次设置已生效，暂时无法保存', this.uiLocale);
     }
@@ -523,6 +726,7 @@ struct Index {
     this.stopChipTimer();
     this.resetHomeSource();
     this.homeCards = [];
+    this.homeDataSource.replaceAll([]);
     this.chips = [];
     this.selectedChip = '';
     this.requestedChip = '';
@@ -530,9 +734,6 @@ struct Index {
     this.publicFallback = false;
     this.homeLoading = true;
     this.homeKey = HOME_DEFAULT;
-    this.homeReady = false;
-    this.homeDocumentReady = false;
-    this.homeBooted = false;
     this.loadCachedHome();
     this.shortsRefreshGeneration++;
     this.shortsRefreshing = false;
@@ -540,6 +741,7 @@ struct Index {
     this.shortsListRefreshActive = false;
     this.shortsListSourceReady = false;
     this.shortsCards = [];
+    this.syncShortsDataSource();
     if (this.activeTab === 1) {
       this.loadShortsCache();
       this.loadShortsList();
@@ -561,11 +763,9 @@ struct Index {
     this.accent = color;
     this.appearanceMessage = '';
     try {
-      if (!this.appearance) {
-        throw new Error('Preferences unavailable');
-      }
-      await this.appearance.put('accent', color);
-      await this.appearance.flush();
+      const store = await this.ensureAppearance();
+      await store.put('accent', color);
+      await store.flush();
     } catch (_) {
       this.appearanceMessage = tr('强调色本次有效，暂时无法保存', this.uiLocale);
     }
@@ -579,6 +779,7 @@ struct Index {
         ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET;
       context.getApplicationContext().setColorMode(color);
       this.colorMode = choice;
+      AppStorage.setOrCreate('qtubeColorMode', choice);
     }
   }
 
@@ -586,8 +787,9 @@ struct Index {
     this.appearanceMessage = '';
     try {
       this.applyColorMode(choice);
-      await this.appearance?.put('colorMode', choice);
-      await this.appearance?.flush();
+      const store = await this.ensureAppearance();
+      await store.put('colorMode', choice);
+      await store.flush();
     } catch (_) {
       this.appearanceMessage = tr('暂时无法保存外观模式', this.uiLocale);
     }
@@ -609,14 +811,80 @@ struct Index {
     this.tabHeight = height;
     this.appearanceMessage = '';
     try {
-      if (!this.appearance) {
-        throw new Error('Preferences unavailable');
-      }
-      await this.appearance.put('tabHeight', height);
-      await this.appearance.flush();
+      const store = await this.ensureAppearance();
+      await store.put('tabHeight', height);
+      await store.flush();
     } catch (_) {
       this.appearanceMessage = tr('底栏高度本次有效，暂时无法保存', this.uiLocale);
     }
+  }
+
+  private async chooseAppIcon(iconId: string): Promise<void> {
+    const safe = normalizeAppIconId(iconId);
+    const seq = ++this.appIconApplySeq;
+    this.appIconId = safe;
+    this.appIconNoticeKey = '';
+    const isStale = (): boolean => seq !== this.appIconApplySeq;
+    let saveFailed = false;
+    const saveOp = this.appIconSaveQueue.then(async () => {
+      if (isStale()) {
+        return;
+      }
+      try {
+        const store = await this.ensureAppearance();
+        if (isStale()) {
+          return;
+        }
+        await store.put('appIcon', safe);
+        if (isStale()) {
+          return;
+        }
+        await store.flush();
+      } catch (_) {
+        saveFailed = true;
+      }
+    });
+    this.appIconSaveQueue = saveOp.catch(() => {});
+    await saveOp;
+    if (isStale()) {
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      if (!isStale() && saveFailed) {
+        this.appIconNoticeKey = '应用图标本次有效，暂时无法保存';
+      }
+      return;
+    }
+    const result = await applyAppIconSelection(context, safe, isStale);
+    if (isStale()) {
+      return;
+    }
+    if (saveFailed) {
+      this.appIconNoticeKey = '应用图标本次有效，暂时无法保存';
+    } else if (result.desktopUpdated) {
+      this.appIconNoticeKey = '已更新桌面与应用内图标';
+    } else if (result.missionUpdated) {
+      this.appIconNoticeKey = '已更新应用内与任务栏图标（桌面图标切换需通过华为应用市场动态图标生效）';
+    } else {
+      this.appIconNoticeKey = '已更新应用内图标（桌面图标切换需通过华为应用市场动态图标生效）';
+    }
+  }
+
+  private resetShortsRefreshWeb(): void {
+    this.shortsRefreshGeneration++;
+    if (this.shortsListAttached) {
+      WebPowerCoordinator.disposeController(this.shortsRefreshWeb, 'shorts-list');
+    } else {
+      WebPowerCoordinator.release('shorts-list');
+    }
+    this.shortsListAttached = false;
+    this.shortsListSourceReady = false;
+    this.shortsRefreshing = false;
+    this.shortsListLoading = false;
+    this.shortsListRefreshActive = false;
+    this.shortsRefreshWeb = new webview.WebviewController();
+    this.shortsRefreshWebRevision++;
   }
 
   private switchTab(index: number): void {
@@ -630,19 +898,9 @@ struct Index {
         this.loadShortsList();
       }
     } else {
-      this.shortsRefreshGeneration++;
-      if (this.shortsListAttached) {
-        WebPowerCoordinator.disposeController(this.shortsRefreshWeb, 'shorts-list');
-      } else {
-        WebPowerCoordinator.release('shorts-list');
-      }
-      this.shortsListAttached = false;
-      this.shortsListSourceReady = false;
-      this.shortsRefreshing = false;
-      this.shortsListLoading = false;
-      this.shortsListRefreshActive = false;
+      this.resetShortsRefreshWeb();
     }
-    if (index !== 0 && !this.homeLoading && !this.homeRefreshing && !this.homePaging) {
+    if (index !== 0 && !this.homeLoading && !this.homeRefreshing && !this.homePaging && !this.homeFetching) {
       this.sleepHomeWeb();
     }
   }
@@ -662,8 +920,14 @@ struct Index {
   }
 
   private scrollHomeToTop(): void {
-    if (this.activeTab === 0 && this.homeCards.length > 0) {
-      this.homeScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    try {
+      if (this.activeTab === 0 && this.homeCards.length > 0) {
+        this.homeScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+      } else if (this.activeTab === 1 && this.listShorts().length > 0) {
+        this.shortsScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+      }
+    } catch (_) {
+      // Scroller may not yet be attached to a Grid.
     }
   }
 
@@ -680,16 +944,26 @@ struct Index {
     try {
       WebPowerCoordinator.wakeController(this.shortsWeb, 'shorts-feed');
       this.shortsWeb.loadUrl(youtubeLocalizedUrl(target));
+      this.shortsSourceReady = true;
       this.prefetchShorts(generation);
     } catch (_) {
+      this.shortsSourceReady = false;
       this.shortsBusy = false;
       this.shortsError = true;
       WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false);
     }
   }
 
-  private acceptsShortsFeed(current?: WatchParams): boolean {
-    if (!current || (this.shortsAnchor && current.id !== this.shortsAnchor)) {
+  private acceptsShortsFeed(current?: WatchParams, attempt: number = 0): boolean {
+    if (!current) {
+      return false;
+    }
+    if (this.shortsAnchor && current.id !== this.shortsAnchor) {
+      if (attempt >= 6 && /^[A-Za-z0-9_-]{11}$/.test(current.id)) {
+        hilog.warn(0, 'QtubeShorts', 'Shorts feed redirected away from anchor; accepting current Short');
+        this.shortsAnchor = '';
+        return true;
+      }
       return false;
     }
     if (this.shortsAnchor) {
@@ -703,8 +977,35 @@ struct Index {
     return this.shortsHistory.findIndex((item, index) => index > this.shortsIndex && !this.playedShorts.has(item.id));
   }
 
+  private nextShortForwardIndex(): number {
+    if (this.shortsIndex >= 0 && this.shortsIndex + 1 < this.shortsHistory.length) {
+      return this.shortsIndex + 1;
+    }
+    return this.nextUnplayedShortIndex();
+  }
+
   private unplayedShortCount(): number {
     return this.shortsHistory.slice(this.shortsIndex + 1).filter(item => !this.playedShorts.has(item.id)).length;
+  }
+
+  private trimSetCap(set: Set<string>, limit: number): void {
+    while (set.size > limit) {
+      const oldest = set.values().next();
+      if (oldest.done) {
+        break;
+      }
+      set.delete(oldest.value);
+    }
+  }
+
+  private trimMapCap<V>(map: Map<string, V>, limit: number): void {
+    while (map.size > limit) {
+      const oldest = map.keys().next();
+      if (oldest.done) {
+        break;
+      }
+      map.delete(oldest.value);
+    }
   }
 
   private async unreadOfficialShorts(feed: WatchParams[]): Promise<WatchParams[]> {
@@ -715,6 +1016,8 @@ struct Index {
         const seen = await this.shortsProgress.watchedIds(ids);
         seen.forEach(id => this.playedShorts.add(id));
         ids.forEach(id => this.checkedShorts.add(id));
+        this.trimSetCap(this.playedShorts, MAX_SHORT_TRACKING);
+        this.trimSetCap(this.checkedShorts, MAX_SHORT_TRACKING);
       } catch (_) {
         // In-memory tracking still prevents repeats during this session.
       }
@@ -726,6 +1029,9 @@ struct Index {
     if (!this.shortsAttached || this.inBackground) {
       if (generation === this.shortsGeneration) {
         this.shortsBusy = false;
+        if (!this.shortsAttached && !this.inBackground) {
+          this.pendingNextShort = true;
+        }
       }
       return;
     }
@@ -738,12 +1044,12 @@ struct Index {
           return;
         }
         try {
-          const feed = decodeShortsFeed(await this.shortsWeb.runJavaScript(READ_SHORTS_FEED));
+          const feed = decodeShortsFeed(await WebPowerCoordinator.runJs(this.shortsWeb, READ_SHORTS_FEED, 3000));
           if (generation !== this.shortsGeneration) {
             return;
           }
           const current = feed[0];
-          if (!this.acceptsShortsFeed(current)) {
+          if (!this.acceptsShortsFeed(current, attempt)) {
             continue;
           }
           const next = (await this.unreadOfficialShorts(feed)).find(item => item.id !== previous);
@@ -759,7 +1065,7 @@ struct Index {
           }
           if (Date.now() - lastAdvanceAt >= 850) {
             lastAdvanceAt = Date.now();
-            await this.shortsWeb.runJavaScript(ADVANCE_SHORTS_FEED);
+            await WebPowerCoordinator.runJs(this.shortsWeb, ADVANCE_SHORTS_FEED, 3000);
           }
         } catch (_) {
           // ArkWeb briefly rejects scripts during navigation.
@@ -768,10 +1074,17 @@ struct Index {
       if (generation === this.shortsGeneration) {
         this.shortsBusy = false;
         this.shortsError = true;
+        if (!this.inBackground) {
+          this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+        }
       }
     } finally {
-      if (this.shortsPrefetchGeneration !== this.shortsGeneration) {
-        WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false);
+      if (generation === this.shortsGeneration && this.shortsPrefetchGeneration !== generation) {
+        if (this.shortsAttached) {
+          WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false);
+        } else {
+          WebPowerCoordinator.release('shorts-feed');
+        }
       }
     }
   }
@@ -784,11 +1097,18 @@ struct Index {
     if (!this.watchParams?.shorts || this.shortsBusy || this.shortsSliding) {
       return false;
     }
-    const index = this.nextUnplayedShortIndex();
+    const index = this.nextShortForwardIndex();
     const queued = this.shortsHistory[index];
     if (queued) {
       this.activateShort(queued, index);
       return true;
+    }
+    if (!this.shortsAttached) {
+      this.pendingNextShort = true;
+      return true;
+    }
+    if (!this.shortsSourceReady) {
+      this.loadShorts();
     }
     this.shortsBusy = true;
     this.shortsError = false;
@@ -796,8 +1116,8 @@ struct Index {
     return true;
   }
 
-  private beginShortDrag(id: string): boolean {
-    if (this.watchParams?.id !== id || !this.viewportHeight || this.shortsSliding || this.shortsBusy ||
+  private beginShortDragByKey(slotKey: string): boolean {
+    if (!this.isActiveSlot(slotKey) || !this.viewportHeight || this.shortsSliding || this.shortsBusy ||
       this.watchMinimized || this.watchSystemPip) {
       return false;
     }
@@ -822,7 +1142,7 @@ struct Index {
       return;
     }
     const direction = offset > 0 ? -1 : 1;
-    const index = direction > 0 ? this.nextUnplayedShortIndex() : this.shortsIndex - 1;
+    const index = direction > 0 ? this.nextShortForwardIndex() : this.shortsIndex - 1;
     const adjacent = this.shortsHistory[index];
     if (adjacent) {
       this.stageAdjacentShort(adjacent, direction);
@@ -837,7 +1157,7 @@ struct Index {
       return;
     }
     const direction = offset > 0 ? -1 : 1;
-    const index = direction > 0 ? this.nextUnplayedShortIndex() : this.shortsIndex - 1;
+    const index = direction > 0 ? this.nextShortForwardIndex() : this.shortsIndex - 1;
     const adjacent = this.shortsHistory[index];
     const distance = Math.abs(offset);
     const flick = distance >= 22 && Math.abs(velocity) >= 700 && Math.sign(velocity) === Math.sign(offset);
@@ -856,21 +1176,31 @@ struct Index {
       return;
     }
     const generation = ++this.shortsSlideGeneration;
+    const finish = () => {
+      if (generation !== this.shortsSlideGeneration) {
+        return;
+      }
+      this.shortsSlideGeneration++;
+      this.clearShortsSlideTimer();
+      this.shortsSliding = false;
+      this.shortsDragging = false;
+      this.shortsDragOffset = 0;
+      const advance = loadNext || this.pendingShortAutoplay;
+      this.pendingShortAutoplay = false;
+      if (advance) {
+        this.nextShort();
+      }
+    };
+    if (Math.abs(this.shortsDragOffset) < 1) {
+      finish();
+      return;
+    }
     this.shortsSliding = true;
+    this.clearShortsSlideTimer();
+    this.shortsSlideTimer = setTimeout(finish, 340);
     this.getUIContext().animateTo({
       duration: 200, curve: Curve.EaseOut,
-      onFinish: () => {
-        if (generation !== this.shortsSlideGeneration) {
-          return;
-        }
-        this.shortsSliding = false;
-        this.shortsDragging = false;
-        const advance = loadNext || this.pendingShortAutoplay;
-        this.pendingShortAutoplay = false;
-        if (advance) {
-          this.nextShort();
-        }
-      }
+      onFinish: finish
     }, () => { this.shortsDragOffset = 0; });
   }
 
@@ -879,24 +1209,35 @@ struct Index {
     const direction = index < this.shortsIndex ? -1 : 1;
     if (current?.shorts && current.id !== item.id && this.viewportHeight && !this.watchMinimized &&
       !this.watchSystemPip && AppStorage.get<boolean>('qtubeInBackground') !== true) {
+      const target = direction > 0 ? -this.viewportHeight : this.viewportHeight;
+      if (Math.abs(this.shortsDragOffset - target) < 1) {
+        this.showShort(item, index, prefetch);
+        return;
+      }
       this.shortsSliding = true;
       const needsLayout = this.stageAdjacentShort(item, direction);
       const generation = ++this.shortsSlideGeneration;
+      const complete = () => {
+        if (generation === this.shortsSlideGeneration) {
+          this.shortsSlideGeneration++;
+          this.clearShortsSlideTimer();
+          this.showShort(item, index, prefetch);
+        }
+      };
       const settle = () => {
         if (generation !== this.shortsSlideGeneration) {
           return;
         }
+        this.clearShortsSlideTimer();
+        this.shortsSlideTimer = setTimeout(complete, 380);
         this.getUIContext().animateTo({
           duration: 235, curve: Curve.EaseOut,
-          onFinish: () => {
-            if (generation === this.shortsSlideGeneration) {
-              this.showShort(item, index, prefetch);
-            }
-          }
-        }, () => { this.shortsDragOffset = direction > 0 ? -this.viewportHeight : this.viewportHeight; });
+          onFinish: complete
+        }, () => { this.shortsDragOffset = target; });
       };
       if (needsLayout) {
-        setTimeout(settle, 24);
+        this.clearShortsSlideTimer();
+        this.shortsSlideTimer = setTimeout(settle, 24);
       } else {
         settle();
       }
@@ -905,17 +1246,26 @@ struct Index {
     this.showShort(item, index, prefetch);
   }
 
+  private shortSurfaceKey(params: WatchParams): string {
+    return 'short:' + this.shortsSessionSeq.toString() + ':' + this.videoKey(params);
+  }
+
   private showShort(item: WatchParams, index: number, prefetch: boolean): void {
+    this.clearShortsSlideTimer();
     const current = this.watchParams?.shorts ? this.watchParams : undefined;
+    const prevKey = this.watchSurfaceKey;
     const goingBack = index < this.shortsIndex;
     this.shortsIndex = index;
     const minimized = this.watchMinimized;
     this.shortsCounts = this.shortMetrics.get(item.id);
-    this.presentWatch(item, false, this.watchSystemPip);
-    this.watchMinimized = minimized;
-    this.shortsPast = goingBack ? undefined : current;
+    this.presentWatch(item, false, this.watchSystemPip, false, minimized);
+    // Only retain current as shortsPast when its surface key matches in-place demotion (never spawn a fresh NWeb for past).
+    const canDemoteInPlace = !goingBack && !this.watchSystemPip && !this.watchMinimized && !this.inBackground &&
+      current !== undefined && current.id !== item.id && prevKey === this.shortSurfaceKey(current);
+    this.shortsPast = canDemoteInPlace ? current : undefined;
     this.shortsStandby = undefined;
     this.shortsSliding = false;
+    this.shortsDragging = false;
     this.shortsDragOffset = 0;
     if (prefetch) {
       this.prefetchShorts(this.shortsGeneration);
@@ -923,10 +1273,11 @@ struct Index {
   }
 
   private queueShortWarmup(): void {
-    if (!this.shortsSliding && this.watchParams?.shorts && this.watchParams.id === this.shortReadyId &&
+    if (!this.inBackground && !this.watchMinimized && !this.watchSystemPip && !this.shortsSliding &&
+      this.watchParams?.shorts && this.watchParams.id === this.shortReadyId &&
       AppStorage.get<string>('qtubeMseSource') === 'rolling') {
-      const next = this.shortsHistory[this.nextUnplayedShortIndex()];
-      if (next && next.id !== this.shortsStandby?.id) {
+      const next = this.shortsHistory[this.nextShortForwardIndex()];
+      if (next && next.id !== this.shortsStandby?.id && next.id !== this.watchParams.id) {
         this.shortsStandby = next;
         hilog.info(0, 'QtubeShorts', 'Scheduled next media warmup');
       }
@@ -938,6 +1289,7 @@ struct Index {
     if (current?.shorts && id === current.id) {
       if (!this.playedShorts.has(id)) {
         this.playedShorts.add(id);
+        this.trimSetCap(this.playedShorts, MAX_SHORT_TRACKING);
         this.shortsProgress?.saveHistory(this.shortCard(current), Date.now()).catch(() => {});
       }
       this.shortReadyId = id;
@@ -945,11 +1297,16 @@ struct Index {
     }
   }
 
+  private syncShortsDataSource(): void {
+    this.shortsDataSource.replaceAll(this.listShorts());
+  }
+
   private loadShortsCache(): void {
     const generation = this.shortsRefreshGeneration;
     this.homeCache?.readBrowse('shorts-feed|' + youtubeLocaleParams()).then(snapshot => {
       if (generation === this.shortsRefreshGeneration && !this.shortsCards.length && snapshot?.cards.length) {
         this.shortsCards = snapshot.cards;
+        this.syncShortsDataSource();
       }
     }).catch(() => {});
   }
@@ -971,52 +1328,48 @@ struct Index {
       (SHORTS_MIN_CARD_WIDTH + SHORTS_GRID_GAP))));
   }
 
-  private shortsCardWidth(): number {
-    const columns = this.shortsColumnCount();
-    const usable = this.contentViewportWidth() - 2 * SHORTS_GRID_INSET - (columns - 1) * SHORTS_GRID_GAP;
-    return usable > 0 ? Math.min(SHORTS_MAX_CARD_WIDTH, usable / columns) : SHORTS_MIN_CARD_WIDTH;
-  }
-
-  private shortRows(): HomeCard[][] {
-    const cards = this.listShorts();
-    const columns = this.shortsColumnCount();
-    const rows: HomeCard[][] = [];
-    for (let index = 0; index < cards.length; index += columns) {
-      rows.push(cards.slice(index, index + columns));
-    }
-    return rows;
-  }
-
   @Builder
   shortsList() {
-    Refresh({ refreshing: this.shortsRefreshing }) {
-      Scroll(this.shortsScroller) {
-        Column({ space: 14 }) {
-          if (!this.listShorts().length) {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Refresh({ refreshing: $$this.shortsRefreshing }) {
+        if (!this.listShorts().length) {
+          Column({ space: 14 }) {
             if (this.shortsListError) {
               Button(tr('重试', this.uiLocale)).onClick(() => this.loadShortsList(true))
             } else if (!this.inBackground) {
               LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 18 })
             }
-          }
-          ForEach(this.shortRows(), (cards: HomeCard[]) => {
-            Row({ space: SHORTS_GRID_GAP }) {
-              ForEach(cards, (card: HomeCard) => {
-                Column() {
-                  qtubeVideoCard(card, () => this.openHomeCard(card), SHORTS_THUMBNAIL_ASPECT, this.uiLocale, false, true)
-                }.width(this.shortsCardWidth())
-              }, (card: HomeCard) => card.id)
-            }.width(this.shortsColumnCount() * (this.shortsCardWidth() + SHORTS_GRID_GAP) - SHORTS_GRID_GAP)
-              .alignItems(VerticalAlign.Top).justifyContent(FlexAlign.Start)
-          }, (cards: HomeCard[]) => cards.map(card => card.id).join('|'))
-          if (this.shortsListLoading && !this.shortsRefreshing && this.listShorts().length && !this.inBackground) {
-            LoadingProgress().width(24).height(24).color(this.accent)
-          }
-        }.width('100%').padding({ top: 5, bottom: this.feedBottomReserve(20) })
-      }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => {
-        this.loadShortsList();
-      })
-    }.width('100%').height('100%').onRefreshing(() => this.loadShortsList(true))
+          }.width('100%').height('100%').justifyContent(FlexAlign.Start).alignItems(HorizontalAlign.Center)
+            .padding({ top: 12, bottom: this.feedBottomReserve(20) })
+        } else {
+          Grid(this.shortsScroller) {
+            LazyForEach(this.shortsDataSource, (card: HomeCard) => {
+              GridItem() {
+                VideoCardView({
+                  card: card,
+                  aspect: SHORTS_THUMBNAIL_ASPECT,
+                  firstTvCard: false,
+                  compactShort: true,
+                  onOpen: () => this.openHomeCard(card)
+                })
+              }.align(Alignment.Top)
+            }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration + '|' + card.image +
+              '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0'))
+          }.columnsTemplate('1fr '.repeat(this.shortsColumnCount()).trim())
+            .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(8)
+            .width('100%').height('100%')
+            .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: 5, bottom: this.feedBottomReserve(24) })
+            .scrollBar(BarState.Off)
+            .onReachEnd(() => {
+              this.loadShortsList();
+            })
+        }
+      }.width('100%').height('100%').onRefreshing(() => this.loadShortsList(true))
+      if (this.shortsListLoading && !this.shortsRefreshing && this.listShorts().length && !this.inBackground) {
+        LoadingProgress().width(24).height(24).color(this.accent).margin({ bottom: this.feedBottomReserve(10) })
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }.width('100%').height('100%')
   }
 
   private shortCard(item: WatchParams): HomeCard {
@@ -1038,12 +1391,23 @@ struct Index {
       return;
     }
     this.shortsCards = this.shortsCards.concat([this.shortCard(item)]);
+    this.syncShortsDataSource();
     this.cacheShortsCards();
   }
 
   private async loadShortsList(refresh: boolean = false): Promise<void> {
-    if (!this.shortsListAttached || this.inBackground || this.activeTab !== 1 || this.watchParams?.shorts ||
+    if (this.inBackground || this.activeTab !== 1 || this.watchParams?.shorts ||
       (this.shortsListLoading && (!refresh || this.shortsListRefreshActive))) {
+      if (refresh && !this.shortsListRefreshActive) {
+        this.shortsRefreshing = false;
+      }
+      return;
+    }
+    if (!this.shortsListAttached) {
+      if (refresh) {
+        this.pendingShortsListRefresh = true;
+        this.resetShortsRefreshWeb();
+      }
       return;
     }
     const generation = ++this.shortsRefreshGeneration;
@@ -1052,7 +1416,11 @@ struct Index {
     this.shortsListLoading = true;
     WebPowerCoordinator.wakeController(this.shortsRefreshWeb, 'shorts-list');
     if (refresh) {
-      this.shortsScroller.scrollEdge(Edge.Top);
+      if (this.listShorts().length > 0) {
+        try {
+          this.shortsScroller.scrollEdge(Edge.Top);
+        } catch (_) {}
+      }
       hilog.info(0, 'QtubeShorts', 'Shorts list refresh started');
     }
     this.shortsListError = false;
@@ -1072,11 +1440,11 @@ struct Index {
       }
       while (Date.now() < deadline && fresh.length < target && !this.inBackground) {
         await new Promise<void>(resolve => { setTimeout(resolve, 350); });
-        if (generation !== this.shortsRefreshGeneration || this.inBackground || (!refresh && this.watchParams?.shorts)) {
+        if (generation !== this.shortsRefreshGeneration || this.inBackground || this.watchParams?.shorts) {
           return;
         }
         try {
-          const feed = decodeShortsFeed(await this.shortsRefreshWeb.runJavaScript(READ_SHORTS_FEED));
+          const feed = decodeShortsFeed(await WebPowerCoordinator.runJs(this.shortsRefreshWeb, READ_SHORTS_FEED, 3000));
           if (generation !== this.shortsRefreshGeneration) {
             return;
           }
@@ -1108,7 +1476,7 @@ struct Index {
             }
           }
           if (fresh.length < target && current && now - lastAdvanceAt >= 850) {
-            await this.shortsRefreshWeb.runJavaScript(ADVANCE_SHORTS_FEED);
+            await WebPowerCoordinator.runJs(this.shortsRefreshWeb, ADVANCE_SHORTS_FEED, 3000);
             lastAdvanceAt = now;
           }
         } catch (_) {
@@ -1148,6 +1516,7 @@ struct Index {
     const added = new Set(fresh.map(card => card.id));
     const retained = this.shortsCards.filter(card => !added.has(card.id));
     this.shortsCards = refresh ? fresh.concat(retained) : retained.concat(fresh);
+    this.syncShortsDataSource();
   }
 
   private openShortsListSource(): void {
@@ -1162,7 +1531,7 @@ struct Index {
     }
     this.shortsPrefetchGeneration = generation;
     WebPowerCoordinator.wakeController(this.shortsWeb, 'shorts-feed');
-    let advancedFrom = '';
+    let lastAdvanceAt = 0;
     let waitedForCounts = 0;
     try {
       for (let attempt = 0; attempt < 28 && generation === this.shortsGeneration && !this.inBackground; attempt++) {
@@ -1171,16 +1540,17 @@ struct Index {
           return;
         }
         try {
-          const feed = decodeShortsFeed(await this.shortsWeb.runJavaScript(READ_SHORTS_FEED));
-          if (generation !== this.shortsGeneration || !this.acceptsShortsFeed(feed[0])) {
+          const feed = decodeShortsFeed(await WebPowerCoordinator.runJs(this.shortsWeb, READ_SHORTS_FEED, 3000));
+          if (generation !== this.shortsGeneration || !this.acceptsShortsFeed(feed[0], attempt)) {
             continue;
           }
-          const metrics = decodeShortsCounts(await this.shortsWeb.runJavaScript(READ_SHORTS_COUNTS));
+          const metrics = decodeShortsCounts(await WebPowerCoordinator.runJs(this.shortsWeb, READ_SHORTS_COUNTS, 3000));
           if (generation !== this.shortsGeneration) {
             return;
           }
           if (metrics?.id && (metrics.likes || metrics.comments)) {
             this.shortMetrics.set(metrics.id, metrics);
+            this.trimMapCap(this.shortMetrics, MAX_SHORT_TRACKING);
             if (metrics.id === this.watchParams?.id) {
               this.shortsCounts = metrics;
             }
@@ -1197,17 +1567,15 @@ struct Index {
             this.queuedShorts.add(item.id);
             this.shortsHistory.push(item);
             this.queueShortWarmup();
-            const embed = 'https://www.youtube.com/embed/' + item.id;
             hilog.info(0, 'QtubeShorts', 'Prefetched feed entries=%{public}d', this.unplayedShortCount());
-            webview.WebviewController.prepareForPageLoad(embed, true, 2);
-            this.shortsWeb.prefetchPage(embed);
           }
           if (this.unplayedShortCount() >= 3) {
             return;
           }
-          if (advancedFrom !== feed[0].id && ((metrics?.likes && metrics.comments) || waitedForCounts >= 4)) {
-            if ((await this.shortsWeb.runJavaScript(ADVANCE_SHORTS_FEED)) === 'true') {
-              advancedFrom = feed[0].id;
+          const now = Date.now();
+          if (now - lastAdvanceAt >= 1500 && ((metrics?.likes && metrics.comments) || waitedForCounts >= 4)) {
+            if ((await WebPowerCoordinator.runJs(this.shortsWeb, ADVANCE_SHORTS_FEED, 3000)) === 'true') {
+              lastAdvanceAt = now;
               waitedForCounts = 0;
             }
           } else {
@@ -1250,7 +1618,11 @@ struct Index {
       this.loadShortsCache();
     }
     try {
-      const cached = await this.homeCache.read(this.localizedCacheKey(HOME_DEFAULT));
+      const results = await Promise.all([
+        this.homeCache.read(this.localizedCacheKey(HOME_DEFAULT)),
+        this.thumbnails ? this.thumbnails.ready() : Promise.resolve()
+      ]);
+      const cached = results[0];
       if (generation !== this.homeGeneration) {
         return;
       }
@@ -1263,19 +1635,25 @@ struct Index {
       }
       this.homeNotice = tr('暂时无法读取首页缓存。', this.uiLocale);
     }
-    if (AppStorage.get<boolean>('videoLinkCacheOnly') === true) {
+    if (AppStorage.get<boolean>('videoLinkCacheOnly') === true || this.inBackground) {
       this.homeLoading = false;
+      this.homeFetching = false;
     } else {
+      this.homeFetching = true;
       this.recreateHomeWeb();
       this.scheduleHome(generation, 0, 1000);
     }
   }
 
   private showHome(snapshot: HomeSnapshot): void {
-    this.homeCards = snapshot.cards.map((card: HomeCard): HomeCard => ({
+    const cards = snapshot.cards.map((card: HomeCard): HomeCard => ({
       id: card.id, title: card.title, author: card.author, stats: card.stats, duration: card.duration,
       shorts: card.shorts, avatar: card.avatar, image: this.thumbnails?.cached(card) || card.image
     }));
+    this.homeCards = cards;
+    this.homeDataSource.replaceAll(cards);
+    this.syncShortsDataSource();
+    this.thumbnails?.pin(cards.map(c => c.id));
     if (snapshot.labels.length > 0) {
       this.chips = snapshot.labels.map((label: string): FeedChip => ({ label: label, selected: false }));
       this.selectedChip = this.requestedChip || snapshot.labels[0];
@@ -1294,6 +1672,7 @@ struct Index {
     const generation = this.homeGeneration;
     this.stopChipTimer();
     this.resetHomeSource();
+    this.selectedChip = label;
     this.requestedChip = label === this.chips[0]?.label ? '' : label;
     this.homeKey = this.requestedChip ? 'topic:' + this.requestedChip : HOME_DEFAULT;
     this.chipAppliedAt = 0;
@@ -1311,8 +1690,14 @@ struct Index {
       // Keep the last displayed recommendations if the category has no readable cache.
     }
     if (generation === this.homeGeneration && !this.inBackground) {
-      this.wakeHomeWeb();
-      this.scheduleHome(generation, 0, 0);
+      this.homeFetching = true;
+      if (!this.homeReady) {
+        this.recreateHomeWeb();
+        this.scheduleHome(generation, 0, 700);
+      } else {
+        this.wakeHomeWeb();
+        this.scheduleHome(generation, 0, 0);
+      }
     }
   }
 
@@ -1343,6 +1728,7 @@ struct Index {
     const generation = ++this.homeGeneration;
     this.stopChipTimer();
     this.homeRefreshing = true;
+    this.homeFetching = true;
     this.resetHomeSource();
     this.homeNotice = '';
     this.homeFallback = false;
@@ -1362,6 +1748,7 @@ struct Index {
   private finishHome(message: string = ''): void {
     this.homeRefreshing = false;
     this.homeLoading = false;
+    this.homeFetching = false;
     this.homeNotice = message;
     if (!this.homePaging) {
       this.sleepHomeWeb();
@@ -1385,7 +1772,7 @@ struct Index {
       return;
     }
     try {
-      const labels = decodeChips(await this.homeWeb.runJavaScript(READ_CHIPS));
+      const labels = decodeChips(await WebPowerCoordinator.runJs(this.homeWeb, READ_CHIPS, 3000));
       if (generation !== this.homeGeneration) {
         return;
       }
@@ -1400,13 +1787,13 @@ struct Index {
       const key = this.homeKey;
       if (labels.length && desired && selected !== desired) {
         if (!this.chipAppliedAt || Date.now() - this.chipAppliedAt >= 1400) {
-          await this.homeWeb.runJavaScript(selectChipScript(desired));
+          await WebPowerCoordinator.runJs(this.homeWeb, selectChipScript(desired), 3000);
           if (generation === this.homeGeneration) {
             this.chipAppliedAt = Date.now();
           }
         }
       } else if (!this.chipAppliedAt || Date.now() - this.chipAppliedAt >= 1400) {
-        const cards = decodeHomeCards(await this.homeWeb.runJavaScript(READ_HOME_CARDS));
+        const cards = decodeHomeCards(await WebPowerCoordinator.runJs(this.homeWeb, READ_HOME_CARDS, 3500));
         if (generation !== this.homeGeneration) {
           return;
         }
@@ -1438,7 +1825,7 @@ struct Index {
           return;
         }
         if (!this.homeFallback && !this.requestedChip && attempt >= 3) {
-          const empty = await this.homeWeb.runJavaScript(NO_HOME_RECOMMENDATIONS);
+          const empty = await WebPowerCoordinator.runJs(this.homeWeb, NO_HOME_RECOMMENDATIONS, 3000);
           if (empty === 'true' && generation === this.homeGeneration) {
             this.homeFallback = true;
             this.homeDocumentReady = false;
@@ -1459,6 +1846,10 @@ struct Index {
       this.homeSourceKey !== this.homeKey || !this.homeCache) {
       return;
     }
+    if (!this.homeReady) {
+      this.refreshNativeHome();
+      return;
+    }
     const generation = this.homeGeneration;
     const category = this.homeKey;
     this.homePaging = true;
@@ -1473,14 +1864,14 @@ struct Index {
       let continuation = false;
       for (let attempt = 0; attempt < 10 && generation === this.homeGeneration && !this.inBackground; attempt++) {
         if (attempt % 3 === 0) {
-          const advanced = await this.homeWeb.runJavaScript(ADVANCE_HOME_FEED);
+          const advanced = await WebPowerCoordinator.runJs(this.homeWeb, ADVANCE_HOME_FEED, 3000);
           continuation = continuation || advanced === 'true';
         }
         await new Promise<void>(resolve => { setTimeout(resolve, 650); });
         if (generation !== this.homeGeneration || this.inBackground) {
           return;
         }
-        const loaded = decodeHomeCards(await this.homeWeb.runJavaScript(READ_HOME_CARDS));
+        const loaded = decodeHomeCards(await WebPowerCoordinator.runJs(this.homeWeb, READ_HOME_CARDS, 3500));
         if (generation !== this.homeGeneration) {
           return;
         }
@@ -1510,7 +1901,7 @@ struct Index {
     } finally {
       if (generation === this.homeGeneration) {
         this.homePaging = false;
-        if (!this.homeLoading && !this.homeRefreshing) {
+        if (!this.homeLoading && !this.homeRefreshing && !this.homeFetching) {
           this.sleepHomeWeb();
         }
       }
@@ -1519,7 +1910,8 @@ struct Index {
 
   private openHomeCard(card: HomeCard): void {
     if (card.shorts) {
-      this.closeWatch();
+      this.resetShortsRefreshWeb();
+      this.closeWatch(false);
       const short: WatchParams = { id: card.id, title: card.title, kids: false, shorts: true };
       this.shortsHistory = [short];
       this.queuedShorts = new Set([card.id]);
@@ -1530,48 +1922,103 @@ struct Index {
         }
       }
       this.showShort(short, 0, false);
-      this.loadShorts();
+      if (this.shortsAttached) {
+        this.loadShorts();
+      }
       return;
     }
     this.presentWatch({ id: card.id, title: card.title, kids: false });
   }
 
-  private presentWatch(params: WatchParams, fromHistory: boolean = false, keepPip: boolean = false,
-    keepFullscreen: boolean = false): void {
-    if (this.watchParams?.id !== params.id || this.watchParams?.localPath !== params.localPath) {
-      if (!params.shorts && !fromHistory) {
-        this.watchHistory = [...this.watchHistory.slice(0, this.watchHistoryIndex + 1), params];
-        this.watchHistoryIndex = this.watchHistory.length - 1;
-      }
-      const reuseSurface = keepPip && this.watchSystemPip &&
-        this.watchNavigation.switchInPip(params, this.shortPositions.get(params.id) ?? 0);
-      if (!reuseSurface) {
-        this.watchNavigation.owner = '';
-        if (!keepFullscreen || this.watchMinimized || this.watchSystemPip || params.shorts) {
-          if (this.watchNavigation.fullscreen || (this.watchParams?.shorts && !params.shorts)) {
-            this.restoreBrowseWindow();
-          }
-          this.watchNavigation.fullscreen = false;
-        }
-        this.watchSurfaceKey = this.videoKey(params);
-        this.watchAspect = params.shorts ? 9 / 16 : 16 / 9;
-        this.watchSystemPip = false;
-      }
-      this.watchParams = params;
-      if (!params.localPath) {
-        AppStorage.setOrCreate('qtubeContinueVideoId', params.id);
-        AppStorage.setOrCreate('qtubeContinueTitle', params.title || 'YouTube');
-        AppStorage.setOrCreate('qtubeContinueKids', params.kids === true);
-        AppStorage.setOrCreate('qtubeContinueShorts', params.shorts === true);
-        AppStorage.setOrCreate('qtubeContinuePosition', Math.max(0, Math.floor(params.startPosition ?? 0)));
-      }
+  private resetShortsRuntime(): void {
+    this.shortsGeneration++;
+    this.shortsSessionSeq++;
+    this.shortsAnchor = '';
+    this.shortsIndex = -1;
+    this.shortsBusy = false;
+    this.pendingNextShort = false;
+    this.clearShortsSlideTimer();
+    if (this.shortsAttached) {
+      WebPowerCoordinator.disposeController(this.shortsWeb, 'shorts-feed');
+    } else {
+      WebPowerCoordinator.release('shorts-feed');
     }
-    this.watchMinimized = false;
+    this.shortsAttached = false;
+    this.shortsSourceReady = false;
+    this.shortsWeb = new webview.WebviewController();
+    this.shortsWebRevision++;
+    this.shortsSlideGeneration++;
+    this.shortsSliding = false;
+    this.shortsDragOffset = 0;
+    this.shortsDragging = false;
+    this.pendingShortAutoplay = false;
+    this.shortsPast = undefined;
+    this.shortsStandby = undefined;
+    this.shortReadyId = '';
+  }
+
+  private presentWatch(params: WatchParams, fromHistory: boolean = false, keepPip: boolean = false,
+    keepFullscreen: boolean = false, keepMinimized: boolean = false): void {
+    const sameVideo = this.watchParams?.id === params.id &&
+      this.watchParams?.localPath === params.localPath &&
+      Boolean(this.watchParams?.shorts) === Boolean(params.shorts);
+    if (sameVideo) {
+      if (typeof params.startPosition === 'number' && Number.isFinite(params.startPosition) && params.startPosition >= 0) {
+        this.watchNavigation.seekTo(params.startPosition);
+      }
+      if (this.watchSystemPip) {
+        this.watchNavigation.stopPip();
+      }
+      this.watchMinimized = false;
+      return;
+    }
+    if (this.watchParams?.shorts && !params.shorts) {
+      this.resetShortsRuntime();
+    }
+    if (!params.shorts && !fromHistory) {
+      const nextHistory = [...this.watchHistory.slice(0, this.watchHistoryIndex + 1), params];
+      this.watchHistory = nextHistory.length > MAX_WATCH_HISTORY ?
+        nextHistory.slice(nextHistory.length - MAX_WATCH_HISTORY) : nextHistory;
+      this.watchHistoryIndex = this.watchHistory.length - 1;
+    }
+    const reuseSurface = keepPip && this.watchSystemPip &&
+      this.watchNavigation.switchInPip(params, this.shortPositions.get(params.id) ?? 0);
+    if (reuseSurface && params.shorts) {
+      // Bump session sequence so navigating back to the previous Short never collides with watchSurfaceKey.
+      this.shortsSessionSeq++;
+    }
+    if (!reuseSurface) {
+      this.watchNavigation.owner = '';
+      if (!keepFullscreen || this.watchMinimized || this.watchSystemPip || params.shorts) {
+        if (this.watchNavigation.fullscreen || (this.watchParams?.shorts && !params.shorts)) {
+          this.restoreBrowseWindow();
+        }
+        this.watchNavigation.fullscreen = false;
+      }
+      this.watchSurfaceKey = params.shorts ? this.shortSurfaceKey(params) :
+        (this.videoKey(params) + '#' + (++this.watchSurfaceSeq).toString());
+      this.watchAspect = params.shorts ? 9 / 16 : 16 / 9;
+      this.watchSystemPip = false;
+    }
+    this.watchParams = params;
+    if (params.localPath) {
+      AppStorage.setOrCreate('qtubeContinueVideoId', '');
+      AppStorage.setOrCreate('qtubeContinuePosition', 0);
+      this.syncContinueAvailability(false);
+    } else {
+      AppStorage.setOrCreate('qtubeContinueVideoId', params.id);
+      AppStorage.setOrCreate('qtubeContinueTitle', params.title || 'YouTube');
+      AppStorage.setOrCreate('qtubeContinueKids', params.kids === true);
+      AppStorage.setOrCreate('qtubeContinueShorts', params.shorts === true);
+      AppStorage.setOrCreate('qtubeContinuePosition', Math.max(0, Math.floor(params.startPosition ?? 0)));
+      this.syncContinueAvailability(true);
+    }
+    this.watchMinimized = keepMinimized;
   }
 
   private moveWatch(direction: number): void {
     if (this.watchParams?.shorts) {
-      const index = direction > 0 ? this.nextUnplayedShortIndex() : this.shortsIndex - 1;
+      const index = direction > 0 ? this.nextShortForwardIndex() : this.shortsIndex - 1;
       const short = this.shortsHistory[index];
       if (short && !this.shortsBusy && !this.shortsSliding) {
         this.activateShort(short, index);
@@ -1593,36 +2040,31 @@ struct Index {
     }
   }
 
-  private closeWatch(): void {
+  private closeWatch(reloadShortsList: boolean = true): void {
     const wasShort = this.watchParams?.shorts;
     this.watchNavigation.owner = '';
     this.watchNavigation.fullscreen = false;
+    AppStorage.setOrCreate('qtubeWatchFullscreen', false);
     if (this.watchParams) {
       this.restoreBrowseWindow();
     }
     if (wasShort) {
-      this.shortsGeneration++;
-      this.shortsAnchor = '';
-      this.shortsIndex = -1;
-      this.shortsBusy = false;
-      if (this.shortsAttached) {
-        WebPowerCoordinator.disposeController(this.shortsWeb, 'shorts-feed');
-      } else {
-        WebPowerCoordinator.release('shorts-feed');
-      }
-      this.shortsAttached = false;
+      this.resetShortsRuntime();
+    } else {
+      this.clearShortsSlideTimer();
+      this.shortsSlideGeneration++;
+      this.shortsSliding = false;
+      this.shortsDragOffset = 0;
+      this.shortsDragging = false;
+      this.pendingShortAutoplay = false;
+      this.shortsPast = undefined;
+      this.shortsStandby = undefined;
+      this.shortReadyId = '';
     }
-    this.shortsSlideGeneration++;
-    this.shortsSliding = false;
-    this.shortsDragOffset = 0;
-    this.shortsDragging = false;
-    this.pendingShortAutoplay = false;
-    this.shortsPast = undefined;
-    this.shortsStandby = undefined;
-    this.shortReadyId = '';
     this.watchParams = undefined;
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
+    this.syncContinueAvailability(false);
     this.watchSurfaceKey = '';
     this.watchSystemPip = false;
     this.watchMinimized = false;
@@ -1630,9 +2072,12 @@ struct Index {
     this.miniOffsetY = 0;
     this.watchNavigation.back = () => false;
     this.watchNavigation.switchInPip = () => false;
-    if (wasShort && this.activeTab === 1 && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+    this.watchNavigation.seekTo = () => {};
+    this.watchNavigation.stopPip = () => {};
+    if (reloadShortsList && wasShort && this.activeTab === 1 && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
       this.loadShortsList();
     }
+    this.focusTvHomeCard();
   }
 
   private playerItems(): WatchParams[] {
@@ -1641,12 +2086,14 @@ struct Index {
       return [];
     }
     const items: WatchParams[] = [this.watchParams];
-    if (!this.inBackground && this.shortsPast && !this.isActiveWatch(this.shortsPast)) {
-      items.push(this.shortsPast);
-    }
-    if (!this.inBackground && this.shortsStandby && !this.isActiveWatch(this.shortsStandby) &&
-      this.shortsStandby.id !== this.shortsPast?.id) {
-      items.push(this.shortsStandby);
+    if (!this.inBackground && !this.watchMinimized && !this.watchSystemPip) {
+      if (this.shortsPast && !this.isActiveWatch(this.shortsPast)) {
+        items.push(this.shortsPast);
+      }
+      if (this.shortsStandby && !this.isActiveWatch(this.shortsStandby) &&
+        this.shortsStandby.id !== this.shortsPast?.id) {
+        items.push(this.shortsStandby);
+      }
     }
     return items;
   }
@@ -1656,11 +2103,20 @@ struct Index {
   }
 
   private isActiveWatch(params: WatchParams): boolean {
-    return this.videoKey(params) === this.watchSurfaceKey || params.id === this.watchParams?.id;
+    return this.watchParams !== undefined && this.videoKey(params) === this.videoKey(this.watchParams);
   }
 
-  private watchOffset(params: WatchParams): number {
-    if (this.isActiveWatch(params)) {
+  private slotKeyFor(params: WatchParams): string {
+    return this.isActiveWatch(params) ? this.watchSurfaceKey :
+      (params.shorts ? this.shortSurfaceKey(params) : this.videoKey(params));
+  }
+
+  private isActiveSlot(slotKey: string): boolean {
+    return this.watchParams !== undefined && slotKey === this.watchSurfaceKey;
+  }
+
+  private watchOffsetForSlot(slotKey: string, params: WatchParams): number {
+    if (this.isActiveSlot(slotKey)) {
       return this.shortsDragOffset;
     }
     return this.shortsDragOffset + (params.id === this.shortsPast?.id ? -1 : 1) * this.viewportHeight;
@@ -1677,14 +2133,18 @@ struct Index {
   }
 
   private miniDefaultBottomMargin(): number {
-    return this.usesSideRail() ? (16 + this.feedTabInset()) : (this.tabHeight + 13);
+    if (this.navDepth > 0) {
+      return 16 + this.feedBottomInset;
+    }
+    return this.usesSideRail() ? (16 + this.feedTabInset()) : (this.tabHeight + TAB_BOTTOM_MARGIN + this.feedTabInset() + 10);
   }
 
   private clampMiniOffsetX(offset: number): number {
-    if (this.viewportWidth <= 0) {
+    const width = this.contentViewportWidth();
+    if (width <= 0) {
       return 0;
     }
-    const minX = -Math.max(0, this.viewportWidth - this.miniPlayerWidth() - 2 * MINI_PLAYER_MARGIN);
+    const minX = -Math.max(0, width - this.miniPlayerWidth() - 2 * MINI_PLAYER_MARGIN);
     return Math.max(minX, Math.min(0, offset));
   }
 
@@ -1694,8 +2154,7 @@ struct Index {
     }
     const defaultBottom = this.miniDefaultBottomMargin();
     const minY = -Math.max(0, this.viewportHeight - this.miniPlayerHeight() - defaultBottom - MINI_PLAYER_MARGIN);
-    const maxY = Math.max(0, defaultBottom - MINI_PLAYER_MARGIN);
-    return Math.max(minY, Math.min(maxY, offset));
+    return Math.max(minY, Math.min(0, offset));
   }
 
   private beginMiniDrag(globalX: number, globalY: number): void {
@@ -1721,13 +2180,13 @@ struct Index {
     this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
   }
 
-  private watchTranslateX(params: WatchParams): number {
-    return this.watchMinimized && this.isActiveWatch(params) ? this.clampMiniOffsetX(this.miniOffsetX) : 0;
+  private watchTranslateXForSlot(slotKey: string): number {
+    return this.watchMinimized && this.isActiveSlot(slotKey) ? this.clampMiniOffsetX(this.miniOffsetX) : 0;
   }
 
-  private watchTranslateY(params: WatchParams): number {
-    return this.watchMinimized && this.isActiveWatch(params) ?
-      this.clampMiniOffsetY(this.miniOffsetY) : this.watchOffset(params);
+  private watchTranslateYForSlot(slotKey: string, params: WatchParams): number {
+    return this.watchMinimized && this.isActiveSlot(slotKey) ?
+      this.clampMiniOffsetY(this.miniOffsetY) : this.watchOffsetForSlot(slotKey, params);
   }
 
   private closeWatchOnBack(): boolean {
@@ -1740,16 +2199,29 @@ struct Index {
     return true;
   }
 
+  private pushRoute(route: string): void {
+    this.appearanceRoutes.pushPathByName(route, undefined);
+    this.navDepth = this.appearanceRoutes.size();
+  }
+
+  private syncNavDepth(): void {
+    this.navDepth = this.appearanceRoutes.size();
+  }
+
   onBackPress(): boolean {
     if (this.closeWatchOnBack()) {
       return true;
     }
     if (this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.pop();
+      this.syncNavDepth();
       return true;
     }
     if (this.activeTab !== 0) {
-      this.tabs.changeIndex(0);
+      if (!this.usesSideRail()) {
+        this.tabs.changeIndex(0);
+      }
+      this.switchTab(0);
       return true;
     }
     return false;
@@ -1759,8 +2231,8 @@ struct Index {
   header() {
     Row({ space: 9 }) {
       if (this.activeTab === 0) {
-        Image($r('app.media.qtube_icon')).width(25).height(25).objectFit(ImageFit.Contain)
-          .borderRadius(6).accessibilityLevel('no')
+        Image(appIconResource(this.appIconId)).width(25).height(25).objectFit(ImageFit.Cover)
+          .borderRadius(6).clip(true).accessibilityLevel('no').draggable(false)
         Text($r('app.string.app_name')).fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK)
       } else {
         Text([tr('首页', this.uiLocale), 'Shorts', tr('订阅', this.uiLocale), tr('我的', this.uiLocale)][this.activeTab])
@@ -1768,7 +2240,7 @@ struct Index {
       }
       Blank().height('100%')
         .gesture(TapGesture({ count: 2 }).onAction(() => this.scrollHomeToTop()))
-      if (!TELEVISION) {
+      if (!HIDE_BIG_SCREEN_TOGGLE) {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           SymbolGlyph($r('sys.symbol.display')).fontSize(20)
             .fontColor([this.bigScreenLandscape ? this.accent : INK])
@@ -1782,7 +2254,7 @@ struct Index {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(22).fontColor([INK])
         }.width(42).height(42).backgroundColor(Color.Transparent).accessibilityText(tr('搜索', this.uiLocale))
-          .onClick(() => this.appearanceRoutes.pushPathByName(SEARCH_ROUTE, undefined))
+          .onClick(() => this.pushRoute(SEARCH_ROUTE))
       } else if (this.activeTab === 1) {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([INK])
@@ -1790,22 +2262,36 @@ struct Index {
           .accessibilityText(tr('刷新', this.uiLocale)).enabled(!this.shortsRefreshing)
           .onClick(() => this.loadShortsList(true))
       }
-    }.width('100%').height(this.compactLandscape() ? 44 : 53).padding({ left: 16, right: 16 })
+    }.width('100%').height(this.compactLandscape() ? 44 : 53).padding({ left: 16, right: 16 + this.feedCutoutRight })
   }
 
   private openBrowse(path: string, title: string): void {
     if (!isNativeBrowsePath(path)) {
       return;
     }
-    if (this.watchParams) {
-      this.closeWatch();
+    if (this.watchParams && !this.watchMinimized && !this.watchSystemPip) {
+      if (this.watchParams.shorts) {
+        this.closeWatch();
+      } else {
+        if (this.watchNavigation.fullscreen) {
+          this.restoreBrowseWindow();
+          this.watchNavigation.fullscreen = false;
+          AppStorage.setOrCreate('qtubeWatchFullscreen', false);
+        }
+        this.watchMinimized = true;
+      }
     }
     const route = BROWSE_PREFIX + path;
     this.browseTitles.set(route, title);
-    this.appearanceRoutes.pushPathByName(route, undefined);
+    this.pushRoute(route);
   }
 
   private openNativeSignIn(): void {
+    const paths = this.appearanceRoutes.getAllPathName();
+    if (paths[paths.length - 1] === LOGIN_ROUTE) {
+      return;
+    }
+    this.signingInFinish = false;
     if (this.loginAttached) {
       WebPowerCoordinator.disposeController(this.loginWeb, 'login-web');
       this.loginAttached = false;
@@ -1813,15 +2299,20 @@ struct Index {
       WebPowerCoordinator.release('login-web');
     }
     this.loginWeb = new webview.WebviewController();
-    this.appearanceRoutes.pushPathByName(LOGIN_ROUTE, undefined);
+    this.pushRoute(LOGIN_ROUTE);
   }
 
   private async readDownloads(): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-    if (!context || this.downloadsLoading) {
+    if (!context) {
+      return;
+    }
+    if (this.downloadsLoading) {
+      this.downloadsDirty = true;
       return;
     }
     this.downloadsLoading = true;
+    this.downloadsDirty = false;
     this.downloadsError = false;
     try {
       this.downloads = await new DownloadLibrary(context).list();
@@ -1829,7 +2320,28 @@ struct Index {
       this.downloadsError = true;
     } finally {
       this.downloadsLoading = false;
+      if (this.downloadsDirty) {
+        this.downloadsDirty = false;
+        this.readDownloads();
+      }
     }
+  }
+
+  private async removeDownload(id: string): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      return;
+    }
+    try {
+      await new DownloadLibrary(context).remove(id);
+      this.downloads = this.downloads.filter(item => item.id !== id);
+    } catch (_) {
+      this.getUIContext().getPromptAction().showToast({ message: tr('删除失败，请重试', this.uiLocale) });
+    }
+  }
+
+  private pushedRouteBottomPadding(): number {
+    return this.watchMinimized ? (this.miniPlayerHeight() + 24 + this.feedBottomInset) : (16 + this.feedBottomInset);
   }
 
   @Builder
@@ -1844,35 +2356,60 @@ struct Index {
           Text(tr('暂无下载', this.uiLocale)).fontSize(15).fontColor(MUTED)
         }
         ForEach(this.downloads, (video: DownloadedVideo) => {
-          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            Row({ space: 12 }) {
-              SymbolGlyph($r('sys.symbol.play_round_triangle')).fontSize(25).fontColor([this.accent])
-              Column({ space: 4 }) {
-                Text(video.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-                if (video.channel) {
-                  Text(video.channel).fontSize(12).fontColor(MUTED).maxLines(1)
-                }
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([MUTED])
-            }.width('100%').padding(14)
-          }.width('100%').borderRadius(14).backgroundColor(LIGHT)
-            .onClick(() => this.presentWatch({ id: video.id, title: video.title, kids: false,
-              localPath: video.path, localDuration: video.duration, localChannel: video.channel }))
-        }, (video: DownloadedVideo) => video.id)
-      }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
+          Row({ space: 8 }) {
+            Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              Row({ space: 12 }) {
+                SymbolGlyph($r('sys.symbol.play_round_triangle')).fontSize(25).fontColor([this.accent])
+                Column({ space: 4 }) {
+                  Text(video.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                  if (video.channel) {
+                    Text(video.channel).fontSize(12).fontColor(MUTED).maxLines(1)
+                  }
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor([MUTED])
+              }.width('100%').padding(14)
+            }.layoutWeight(1).borderRadius(14).backgroundColor(LIGHT)
+              .onClick(() => this.presentWatch({ id: video.id, title: video.title, kids: false,
+                localPath: video.path, localDuration: video.duration, localChannel: video.channel }))
+            Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize(18).fontColor([MUTED])
+            }.width(40).height(40).backgroundColor(LIGHT)
+              .accessibilityText(tr('删除', this.uiLocale))
+              .onClick(() => this.removeDownload(video.id))
+          }.width('100%')
+        }, (video: DownloadedVideo) => video.id + '|' + video.title + '|' + video.channel)
+      }.width('100%').padding({ left: 16, right: 16, top: 16, bottom: this.pushedRouteBottomPadding() }).alignItems(HorizontalAlign.Start)
     }.width('100%').height('100%').align(Alignment.Top)
   }
 
   private async checkNativeSignIn(): Promise<void> {
+    if (this.signingInFinish) {
+      return;
+    }
     try {
-      const result = await this.loginWeb.runJavaScript(
-        '["www.youtube.com", "m.youtube.com"].includes(location.hostname) && window.ytcfg?.get?.("LOGGED_IN") === true');
+      const result = await WebPowerCoordinator.runJs(this.loginWeb,
+        '["www.youtube.com", "m.youtube.com"].includes(location.hostname) && window.ytcfg?.get?.("LOGGED_IN") === true', 3000);
       const paths = this.appearanceRoutes.getAllPathName();
-      if (result === 'true' && paths[paths.length - 1] === LOGIN_ROUTE) {
-        await webview.WebCookieManager.saveCookieAsync();
+      if (result === 'true' && paths[paths.length - 1] === LOGIN_ROUTE && !this.signingInFinish) {
+        this.signingInFinish = true;
+        await webview.WebCookieManager.saveCookieAsync().catch(() => {});
+        await this.homeCache?.clearAll().catch(() => {});
         this.loginRevision++;
         this.appearanceRoutes.pop();
+        const remaining = this.appearanceRoutes.getAllPathName();
+        if (remaining[remaining.length - 1] === PROFILE_ROUTE) {
+          this.appearanceRoutes.pop();
+        }
+        this.syncNavDepth();
+        this.homeFallback = false;
+        this.publicFallback = false;
+        this.refreshNativeHome();
+        this.shortsCards = [];
+        this.syncShortsDataSource();
+        if (this.activeTab === 1) {
+          this.resetShortsRefreshWeb();
+        }
       }
     } catch (_) {
       // The official account page may still be navigating.
@@ -1885,41 +2422,87 @@ struct Index {
       NavDestination() {
         SearchPage({
           viewportWidth: this.viewportWidth,
+          bottomPadding: this.pushedRouteBottomPadding(),
           onVideo: card => this.openHomeCard(card),
           onBrowse: (path, title) => this.openBrowse(path, title)
         })
       }.title(tr('搜索', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === DOWNLOADS_ROUTE) {
       NavDestination() {
         this.downloadList()
-      }.title(tr('下载', this.uiLocale)).backgroundColor($r('app.color.page_surface')).onShown(() => this.readDownloads())
+      }.title(tr('下载', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => { this.syncNavDepth(); this.readDownloads(); })
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
     } else if (name.startsWith(BROWSE_PREFIX)) {
       NavDestination() {
         NativeBrowsePage({
           path: name.slice(BROWSE_PREFIX.length),
           section: 'detail',
+          viewportWidth: this.viewportWidth,
+          bottomPadding: this.pushedRouteBottomPadding(),
           onVideo: card => this.openHomeCard(card),
           onBrowse: (path, title) => this.openBrowse(path, title),
           onSignIn: () => this.openNativeSignIn()
         })
       }.title(this.browseTitles.get(name) ?? tr('频道', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => {
+          this.syncNavDepth();
+          if (!this.appearanceRoutes.getAllPathName().includes(name)) {
+            this.browseTitles.delete(name);
+          }
+        })
+        .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === LOGIN_ROUTE) {
       NavDestination() {
-        Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
-          controller: this.loginWeb })
-          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
-          .onControllerAttached(() => {
-            this.loginAttached = true;
-            WebPowerCoordinator.markWebReady();
-            if (this.loginVisible && !this.inBackground) {
-              WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
-            }
-          })
-          .onPageEnd(() => this.checkNativeSignIn())
-          .width('100%').height('100%')
+        ForEach([this.loginWebRevision], (rev: number) => {
+          Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
+            controller: this.loginWeb })
+            .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
+            .enableWebAVSession(false)
+            .onControllerAttached(() => {
+              if (rev !== this.loginWebRevision) {
+                return;
+              }
+              this.loginAttached = true;
+              WebPowerCoordinator.markWebReady();
+              this.preconnectWebOnce();
+              if (this.loginVisible && !this.inBackground) {
+                WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+              }
+            })
+            .onRenderExited(event => {
+              if (rev !== this.loginWebRevision) {
+                return;
+              }
+              this.loginAttached = false;
+              WebPowerCoordinator.noteRendererExited('login-web', event?.renderExitReason);
+              WebPowerCoordinator.releaseOnly('login-web');
+              if (this.loginVisible && !this.inBackground) {
+                this.loginWeb = new webview.WebviewController();
+                this.loginWebRevision++;
+              }
+            })
+            .onRenderProcessNotResponding(data => {
+              if (rev === this.loginWebRevision) {
+                WebPowerCoordinator.noteRendererNotResponding(this.loginWeb, 'login-web', data);
+              }
+            })
+            .onPageEnd(() => {
+              if (rev === this.loginWebRevision) {
+                this.checkNativeSignIn();
+              }
+            })
+            .width('100%').height('100%')
+        }, (rev: number) => rev.toString())
       }.title(tr('登录 YouTube', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
         .onShown(() => {
+          this.syncNavDepth();
           this.loginVisible = true;
           if (!this.inBackground) {
             if (this.loginAttached) {
@@ -1938,19 +2521,19 @@ struct Index {
           }
         })
         .onDisAppear(() => {
+          this.syncNavDepth();
           this.loginVisible = false;
-          if (this.loginAttached) {
-            WebPowerCoordinator.disposeController(this.loginWeb, 'login-web');
-          } else {
-            WebPowerCoordinator.release('login-web');
-          }
+          this.signingInFinish = false;
           this.loginAttached = false;
+          WebPowerCoordinator.releaseOnly('login-web');
         })
+        .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === PROFILE_ROUTE) {
       NavDestination() {
         Column({ space: 12 }) {
           if (this.profileDetails?.avatar) {
             Image(this.profileDetails.avatar).width(72).height(72).borderRadius(36).objectFit(ImageFit.Cover)
+              .sourceSize({ width: 216, height: 216 }).draggable(false)
           }
           Text(this.profileDetails?.title || tr('YouTube 账号', this.uiLocale)).fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK)
           if (this.profileDetails?.subtitle) {
@@ -1961,6 +2544,9 @@ struct Index {
           }
         }.width('100%').padding(20).alignItems(HorizontalAlign.Start)
       }.title(tr('个人详情', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === LOCALE_ROUTE) {
       NavDestination() {
         Scroll() {
@@ -1992,6 +2578,9 @@ struct Index {
           }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('语言与地区', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === PLAYBACK_ROUTE) {
       NavDestination() {
         Scroll() {
@@ -2037,6 +2626,9 @@ struct Index {
           }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('播放设置', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === APPEARANCE_ROUTE) {
       NavDestination() {
         Scroll() {
@@ -2075,7 +2667,97 @@ struct Index {
             .padding({ left: 18, right: 18, top: 14, bottom: 28 })
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
       }.title(tr('外观', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
+    } else if (name === APP_ICON_ROUTE) {
+      NavDestination() {
+        Scroll() {
+          Column({ space: 16 }) {
+            this.appIconPreviewCard()
+            ForEach(APP_ICON_GROUPS, (group: AppIconGroupMeta) => {
+              Column({ space: 10 }) {
+                Text(tr(group.titleKey, this.uiLocale))
+                  .fontSize(15).fontWeight(FontWeight.Bold).fontColor(INK).padding({ left: 4 })
+                Column({ space: 10 }) {
+                  ForEach(getAppIconRows(group.id), (rowItems: AppIconOption[], rowIdx: number) => {
+                    Row({ space: 8 }) {
+                      ForEach(rowItems, (opt: AppIconOption) => {
+                        this.appIconCell(opt)
+                      }, (opt: AppIconOption) => opt.id)
+                    }.width('100%')
+                  }, (_rowItems: AppIconOption[], rowIdx: number) => group.id + '_' + rowIdx.toString())
+                }.width('100%').padding({ left: 10, right: 10, top: 12, bottom: 12 })
+                  .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }, (group: AppIconGroupMeta) => group.id)
+            if (this.appIconNoticeKey) {
+              Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
+                .padding({ left: 4, right: 4 })
+            }
+            Text(tr('选择你喜欢的 3D 液态玻璃图标，立即同步更新应用内与任务栏图标；上架华为应用市场后支持同步切换系统桌面图标。', this.uiLocale))
+              .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
+          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+      }.title(tr('应用图标', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => {
+          this.appIconNoticeKey = '';
+          this.syncNavDepth();
+        })
+        .onBackPressed(() => this.closeWatchOnBack())
     }
+  }
+
+  @Builder
+  appIconPreviewCard() {
+    Row({ space: 14 }) {
+      Image(appIconResource(this.appIconId))
+        .width(64).height(64).borderRadius(16).objectFit(ImageFit.Cover).clip(true).draggable(false)
+      Column({ space: 4 }) {
+        Text(tr('当前应用图标', this.uiLocale)).fontSize(12).fontColor(MUTED)
+        Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
+          .fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1)
+        Text('#' + findAppIconById(this.appIconId).index.toString().padStart(2, '0') + ' · ' +
+          tr(findAppIconById(this.appIconId).badgeKey, this.uiLocale))
+          .fontSize(12).fontColor(MUTED)
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+    }.width('100%').padding(14).borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
+      .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+  }
+
+  @Builder
+  appIconCell(option: AppIconOption) {
+    Column({ space: 5 }) {
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        Image(option.resource)
+          .width('100%').height('100%').borderRadius(15).objectFit(ImageFit.Cover).clip(true).draggable(false)
+          .border({
+            width: this.appIconId === option.id ? 2.5 : 0.8,
+            color: this.appIconId === option.id ? this.accent : $r('app.color.page_rule')
+          })
+        if (this.appIconId === option.id) {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph($r('sys.symbol.checkmark')).fontSize(10).fontColor([SURFACE])
+          }.width(18).height(18).borderRadius(9).backgroundColor(this.accent)
+            .border({ width: 1.5, color: SURFACE }).margin({ right: -2, bottom: -2 })
+        }
+      }.width('100%').constraintSize({ maxWidth: 60 }).aspectRatio(1)
+      Text(appIconDisplayName(option, this.uiLocale))
+        .fontSize(11.5)
+        .fontWeight(this.appIconId === option.id ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(this.appIconId === option.id ? this.accent : INK)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).textAlign(TextAlign.Center)
+      Text(tr(option.badgeKey, this.uiLocale))
+        .fontSize(10).fontColor(MUTED).maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis }).textAlign(TextAlign.Center)
+    }.alignItems(HorizontalAlign.Center).layoutWeight(1).padding({ top: 4, bottom: 4 })
+      .accessibilityText(appIconDisplayName(option, this.uiLocale) +
+        (this.appIconId === option.id ? tr('，已选中', this.uiLocale) : ''))
+      .accessibilitySelected(this.appIconId === option.id)
+      .onClick(() => this.chooseAppIcon(option.id))
   }
 
   @Builder
@@ -2086,35 +2768,44 @@ struct Index {
   }
 
   @Builder
-  mineSettingRow(title: string, detail: string, icon: Resource, color: ResourceColor, destination: string) {
-    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      Row({ space: 10 }) {
-        this.settingsBadge(icon, color)
-        Text(tr(title, this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1).maxLines(1)
-        Text(tr(detail, this.uiLocale)).fontSize(13).fontColor(MUTED).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '42%' })
-        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(12).fontColor([$r('app.color.settings_chevron')])
-      }.width('100%').padding({ left: 12, right: 14 })
-    }.width('100%').height(49).padding(0).backgroundColor(Color.Transparent)
-      .accessibilityText(tr(title, this.uiLocale)).onClick(() => this.appearanceRoutes.pushPathByName(destination, undefined))
-  }
-
-  @Builder
   mineSettings() {
     Column({ space: 8 }) {
       Text(tr('个性化', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12 })
       Column() {
-        this.mineSettingRow(tr('外观', this.uiLocale), tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale),
-          $r('app.media.settings_appearance'), $r('app.color.settings_badge_appearance'), APPEARANCE_ROUTE)
+        MineSettingRow({
+          titleKey: '外观',
+          detailKey: COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '',
+          icon: $r('app.media.settings_appearance'),
+          badgeColor: $r('app.color.settings_badge_appearance'),
+          onPress: () => this.pushRoute(APPEARANCE_ROUTE)
+        })
         Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
-        this.mineSettingRow(tr('语言与地区', this.uiLocale), '', $r('app.media.settings_languages'),
-          $r('app.color.settings_badge_language'), LOCALE_ROUTE)
+        MineSettingRow({
+          titleKey: '应用图标',
+          detailText: appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale),
+          icon: appIconResource(this.appIconId),
+          fullBleedIcon: true,
+          onPress: () => this.pushRoute(APP_ICON_ROUTE)
+        })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
+        MineSettingRow({
+          titleKey: '语言与地区',
+          detailKey: '',
+          icon: $r('app.media.settings_languages'),
+          badgeColor: $r('app.color.settings_badge_language'),
+          onPress: () => this.pushRoute(LOCALE_ROUTE)
+        })
       }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       Text(tr('播放', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
       Column() {
-        this.mineSettingRow(tr('播放设置', this.uiLocale), tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale),
-          $r('app.media.settings_playback'), $r('app.color.settings_badge_playback'), PLAYBACK_ROUTE)
+        MineSettingRow({
+          titleKey: '播放设置',
+          detailKey: QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '',
+          icon: $r('app.media.settings_playback'),
+          badgeColor: $r('app.color.settings_badge_playback'),
+          onPress: () => this.pushRoute(PLAYBACK_ROUTE)
+        })
       }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       if (this.appVersion) {
@@ -2175,7 +2866,7 @@ struct Index {
   }
 
   private minimumHomeColumns(): number {
-    return this.viewportHeight > 0 && this.viewportWidth > this.viewportHeight ? 3 : 2;
+    return this.viewportHeight > 0 && this.viewportWidth >= 600 && this.viewportWidth > this.viewportHeight ? 3 : 2;
   }
 
   private homeColumnCount(): number {
@@ -2212,8 +2903,12 @@ struct Index {
     if (!TELEVISION) {
       return;
     }
-    setTimeout(() => {
-      if (this.activeTab === 0 && !this.watchParams) {
+    if (this.tvFocusTimer >= 0) {
+      clearTimeout(this.tvFocusTimer);
+    }
+    this.tvFocusTimer = setTimeout(() => {
+      this.tvFocusTimer = -1;
+      if (this.activeTab === 0 && !this.watchParams && this.navDepth === 0) {
         try {
           const focus = this.getUIContext().getFocusController();
           focus.activate(true);
@@ -2235,12 +2930,14 @@ struct Index {
             .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
             .enableWebAVSession(false)
             .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
+            .onInterceptRequest(event => WebPowerCoordinator.interceptScrapingMedia(event))
             .onControllerAttached(() => {
               if (revision === this.homeWebRevision) {
                 this.homeReady = true;
                 WebPowerCoordinator.markWebReady();
+                this.preconnectWebOnce();
                 this.homeWeb.setAudioMuted(true);
-                if (this.inBackground || (!this.homeLoading && !this.homeRefreshing && !this.homePaging)) {
+                if (this.inBackground || (!this.homeLoading && !this.homeRefreshing && !this.homePaging && !this.homeFetching)) {
                   this.sleepHomeWeb(this.inBackground);
                 } else {
                   this.wakeHomeWeb();
@@ -2253,11 +2950,37 @@ struct Index {
             .onPageEnd(() => {
               if (revision === this.homeWebRevision) this.homeDocumentReady = true;
             })
-            .onRenderExited(() => {
+            .onRenderExited(event => {
+              if (revision === this.homeWebRevision) {
+                const wasPaging = this.homePaging;
+                const wasActive = this.homeLoading || this.homeRefreshing || this.homePaging || this.homeFetching;
+                this.homeGeneration++;
+                this.stopChipTimer();
+                this.homeReady = false;
+                this.homeDocumentReady = false;
+                this.homePaging = false;
+                this.homeFetching = false;
+                if (wasPaging) {
+                  this.retryMore = true;
+                }
+                WebPowerCoordinator.noteRendererExited('home-feed', event?.renderExitReason);
+                if (wasActive) {
+                  this.finishHome(this.homeCards.length ? tr('暂时无法刷新，已保留本地内容。', this.uiLocale) : tr('暂时无法加载首页。', this.uiLocale));
+                } else {
+                  WebPowerCoordinator.releaseOnly('home-feed');
+                }
+              }
+            })
+            .onRenderProcessNotResponding(data => {
+              if (revision === this.homeWebRevision) {
+                WebPowerCoordinator.noteRendererNotResponding(this.homeWeb, 'home-feed', data);
+              }
+            })
+            .onDisAppear(() => {
               if (revision === this.homeWebRevision) {
                 this.homeReady = false;
                 this.homeDocumentReady = false;
-                this.finishHome(this.homeCards.length ? tr('暂时无法刷新，已保留本地内容。', this.uiLocale) : tr('暂时无法加载首页。', this.uiLocale));
+                WebPowerCoordinator.releaseOnly('home-feed');
               }
             })
             .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None).focusable(false)
@@ -2271,18 +2994,33 @@ struct Index {
             this.homeRetryButton()
           }.width('100%').padding({ left: 14, right: 14, bottom: 5 })
         }
+        if (this.homeLoading && this.homeCards.length > 0 && !this.homeRefreshing && !this.inBackground && this.activeTab === 0) {
+          Row({ space: 6 }) {
+            LoadingProgress().width(16).height(16).color(this.accent)
+            Text(tr('正在加载首页', this.uiLocale)).fontSize(12).fontColor(MUTED)
+          }.width('100%').justifyContent(FlexAlign.Center).padding({ top: 2, bottom: 4 })
+        }
         if (this.homeCards.length > 0) {
           Refresh({ refreshing: $$this.homeRefreshing }) {
             Grid(this.homeScroller) {
-              ForEach(this.homeCards, (card: HomeCard, index: number) => {
+              LazyForEach(this.homeDataSource, (card: HomeCard, index: number) => {
                 GridItem() {
-                  qtubeVideoCard(card, () => this.openHomeGridCard(card), 16 / 9, this.uiLocale, TELEVISION && index === 0)
+                  VideoCardView({
+                    card: card,
+                    aspect: 16 / 9,
+                    firstTvCard: TELEVISION && index === 0,
+                    compactShort: false,
+                    onOpen: () => this.openHomeGridCard(card)
+                  })
                 }.align(Alignment.Top)
-              }, (card: HomeCard) => card.id + card.title + card.author + card.stats + card.image + card.duration)
+              }, (card: HomeCard, index: number) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration +
+                '|' + card.image + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0') +
+                (TELEVISION && index === 0 ? '|tv0' : ''))
             }.columnsTemplate('1fr '.repeat(this.homeColumnCount()).trim()).columnsGap(HOME_GRID_GAP).rowsGap(19)
+              .cachedCount(6)
               .width('100%').height('100%')
               .onAppear(() => this.focusTvHomeCard())
-              .padding({ left: HOME_GRID_INSET, right: HOME_GRID_INSET, bottom: this.feedBottomReserve(16) })
+              .padding({ left: HOME_GRID_INSET, right: HOME_GRID_INSET + this.feedCutoutRight, bottom: this.feedBottomReserve(16) })
               .scrollBar(BarState.Off).onReachEnd(() => this.moreHome())
               .onTouch(event => {
                 if (event.touches.length > 1) {
@@ -2298,6 +3036,9 @@ struct Index {
                 .onActionEnd(() => {
                   this.homeLastPinchAt = Date.now();
                   this.resizeHomeCards();
+                })
+                .onActionCancel(() => {
+                  this.homeLastPinchAt = Date.now();
                 }))
           }.width('100%').layoutWeight(1).onRefreshing(() => this.refreshNativeHome())
         } else {
@@ -2345,48 +3086,46 @@ struct Index {
   }
 
   @Builder
-  sideRailItem(index: number, icon: Resource, selectedIcon: Resource, label: string) {
-    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      Column({ space: 5 }) {
-        SymbolGlyph(this.activeTab === index ? selectedIcon : icon)
-          .fontSize(22).fontWeight(FontWeight.Medium)
-          .fontColor([this.activeTab === index ? this.accent : INK])
-        Text(label).fontSize(11).fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.activeTab === index ? this.accent : INK).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }.width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-    }.width(76).height(this.compactLandscape() ? 50 : 60).padding(0).borderRadius(14)
-      .backgroundColor(this.activeTab === index ? LIGHT : Color.Transparent)
-      .accessibilityText(label).accessibilitySelected(this.activeTab === index)
-      .onClick(() => {
-        this.homeTabTapped(index);
-        if (this.activeTab !== index) {
-          this.switchTab(index);
-        }
-      })
-  }
-
-  @Builder
   sideRail() {
     Column({ space: this.compactLandscape() ? 6 : 10 }) {
-      Image($r('app.media.qtube_icon')).width(this.compactLandscape() ? 26 : 30).height(this.compactLandscape() ? 26 : 30)
-        .objectFit(ImageFit.Contain)
+      Image(appIconResource(this.appIconId)).width(this.compactLandscape() ? 26 : 30).height(this.compactLandscape() ? 26 : 30)
+        .objectFit(ImageFit.Cover).clip(true).draggable(false)
         .borderRadius(7).margin({ top: this.compactLandscape() ? 8 : 12, bottom: this.compactLandscape() ? 4 : 8 })
         .accessibilityLevel('no')
-      this.sideRailItem(0, $r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_fill_grid_2x2'), tr('首页', this.uiLocale))
-      this.sideRailItem(1, $r('sys.symbol.play_round_triangle'), $r('sys.symbol.play_round_triangle_fill'), 'Shorts')
-      this.sideRailItem(2, $r('sys.symbol.rectangle_on_rectangle'), $r('sys.symbol.rectangle_on_rectangle_fill'), tr('订阅', this.uiLocale))
-      this.sideRailItem(3, $r('sys.symbol.person'), $r('sys.symbol.person_fill'), tr('我的', this.uiLocale))
+      SideRailItem({
+        index: 0, activeTab: this.activeTab, compact: this.compactLandscape(),
+        icon: $r('sys.symbol.square_grid_2x2'), selectedIcon: $r('sys.symbol.square_fill_grid_2x2'),
+        labelKey: '首页', localizeLabel: true,
+        onPress: () => { this.homeTabTapped(0); if (this.activeTab !== 0) { this.switchTab(0); } }
+      })
+      SideRailItem({
+        index: 1, activeTab: this.activeTab, compact: this.compactLandscape(),
+        icon: $r('sys.symbol.play_round_triangle'), selectedIcon: $r('sys.symbol.play_round_triangle_fill'),
+        labelKey: 'Shorts', localizeLabel: false,
+        onPress: () => { this.homeTabTapped(1); if (this.activeTab !== 1) { this.switchTab(1); } }
+      })
+      SideRailItem({
+        index: 2, activeTab: this.activeTab, compact: this.compactLandscape(),
+        icon: $r('sys.symbol.rectangle_on_rectangle'), selectedIcon: $r('sys.symbol.rectangle_on_rectangle_fill'),
+        labelKey: '订阅', localizeLabel: true,
+        onPress: () => { this.homeTabTapped(2); if (this.activeTab !== 2) { this.switchTab(2); } }
+      })
+      SideRailItem({
+        index: 3, activeTab: this.activeTab, compact: this.compactLandscape(),
+        icon: $r('sys.symbol.person'), selectedIcon: $r('sys.symbol.person_fill'),
+        labelKey: '我的', localizeLabel: true,
+        onPress: () => { this.homeTabTapped(3); if (this.activeTab !== 3) { this.switchTab(3); } }
+      })
       Blank()
-    }.width(SIDE_RAIL_WIDTH).height('100%')
-      .padding({ left: 8, right: 8, bottom: (this.compactLandscape() ? 10 : 24) + this.feedTabInset() })
+    }.width(SIDE_RAIL_WIDTH + this.feedCutoutLeft).height('100%')
+      .padding({ left: 8 + this.feedCutoutLeft, right: 8, bottom: (this.compactLandscape() ? 10 : 24) + this.feedTabInset() })
       .backgroundColor($r('app.color.page_surface'))
       .border({ width: { right: 0.5 }, color: $r('app.color.page_rule') })
       .alignItems(HorizontalAlign.Center)
   }
 
   @Builder
-  mainBody(showBottomTabs: boolean) {
+  mainBody() {
     Column() {
       this.header()
       if (this.activeTab === 0) {
@@ -2397,7 +3136,8 @@ struct Index {
           this.homeFeed()
         }.width('100%').height('100%').visibility(this.activeTab === 0 ? Visibility.Visible : Visibility.Hidden)
         if (this.activeTab === 2 || this.activeTab === 3) {
-          ForEach([this.activeTab.toString() + ':' + this.loginRevision.toString() + ':' + youtubeLocaleParams()],
+          ForEach([this.activeTab.toString() + ':' + this.loginRevision.toString() + ':' +
+            this.contentLanguage + ':' + this.contentRegion],
             (_route: string) => {
               NativeBrowsePage({
                 path: this.activeTab === 2 ? '/feed/subscriptions' : '/feed/you',
@@ -2407,10 +3147,10 @@ struct Index {
                 onVideo: card => this.openHomeCard(card),
                 onBrowse: (path, title) => this.openBrowse(path, title),
                 onSignIn: () => this.openNativeSignIn(),
-                onDownloads: () => this.appearanceRoutes.pushPathByName(DOWNLOADS_ROUTE, undefined),
+                onDownloads: () => this.pushRoute(DOWNLOADS_ROUTE),
                 onProfile: (profile?: BrowseSnapshot) => {
                   this.profileDetails = profile;
-                  this.appearanceRoutes.pushPathByName(PROFILE_ROUTE, undefined);
+                  this.pushRoute(PROFILE_ROUTE);
                 },
                 mineSettings: () => { this.mineSettings(); }
               })
@@ -2419,7 +3159,7 @@ struct Index {
         if (this.activeTab === 1) {
           this.shortsList()
         }
-        if (showBottomTabs) {
+        if (!this.usesSideRail()) {
           Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
             TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_fill_grid_2x2'),
               tr('首页', this.uiLocale), this.tabHeight, this.accent))
@@ -2429,17 +3169,14 @@ struct Index {
               tr('订阅', this.uiLocale), this.tabHeight, this.accent))
             TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
               tr('我的', this.uiLocale), this.tabHeight, this.accent))
-          }.width('100%').height(this.tabHeight + TAB_BOTTOM_MARGIN).barHeight(this.tabHeight)
-            .barOverlap(true).attributeModifier({
-              applyNormalAttribute: (instance: TabsAttribute): void => {
-                if (HAS_SYSTEM_GLASS) {
-                  instance.barFloatingStyle(this.floatingTab);
-                } else {
-                  instance.barBackgroundColor($r('app.color.page_surface'));
-                }
-              }
-            }).scrollable(false)
-            .margin({ bottom: this.feedTabInset() })
+          }.width('100%').height(this.tabHeight + (HAS_SYSTEM_GLASS ? TAB_BOTTOM_MARGIN : this.feedTabInset()))
+            .barHeight(this.tabHeight)
+            .barOverlap(HAS_SYSTEM_GLASS)
+            .attributeModifier(this.tabBarModifier)
+            .backgroundColor(HAS_SYSTEM_GLASS ? Color.Transparent : $r('app.color.page_surface'))
+            .padding({ bottom: HAS_SYSTEM_GLASS ? 0 : this.feedTabInset() })
+            .margin({ bottom: HAS_SYSTEM_GLASS ? this.feedTabInset() : 0 })
+            .scrollable(false)
             .onTabBarClick(index => this.homeTabTapped(index))
             .onChange(index => this.switchTab(index))
         }
@@ -2453,7 +3190,7 @@ struct Index {
       if (this.usesSideRail()) {
         this.sideRail()
       }
-      this.mainBody(!this.usesSideRail())
+      this.mainBody()
     }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
       .visibility(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? Visibility.Hidden : Visibility.Visible)
       .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
@@ -2462,59 +3199,129 @@ struct Index {
   @Builder
   contentLayer() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (this.activeTab === 1) {
-        Web({ src: '', controller: this.shortsRefreshWeb })
-          .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
-          .enableWebAVSession(false)
-          .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
-          .onControllerAttached(() => {
-            this.shortsListAttached = true;
-            WebPowerCoordinator.markWebReady();
-            this.shortsRefreshWeb.setAudioMuted(true);
-            if (!this.inBackground && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
-              this.loadShortsList();
-            } else {
-              WebPowerCoordinator.sleepController(this.shortsRefreshWeb, 'shorts-list', true);
-            }
-          })
-          .onDisAppear(() => {
-            if (this.shortsListAttached) {
-              WebPowerCoordinator.disposeController(this.shortsRefreshWeb, 'shorts-list');
-            } else {
-              WebPowerCoordinator.release('shorts-list');
-            }
-            this.shortsListAttached = false;
-          })
-          .width('100%').height('100%').opacity(0)
-          .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
+      if (this.activeTab === 1 && !this.watchParams?.shorts) {
+        ForEach([this.shortsRefreshWebRevision], (revision: number) => {
+          Web({ src: 'about:blank', controller: this.shortsRefreshWeb })
+            .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+            .enableWebAVSession(false)
+            .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
+            .onInterceptRequest(event => WebPowerCoordinator.interceptScrapingMedia(event))
+            .onControllerAttached(() => {
+              if (revision !== this.shortsRefreshWebRevision) {
+                return;
+              }
+              this.shortsListAttached = true;
+              WebPowerCoordinator.markWebReady();
+              this.preconnectWebOnce();
+              this.shortsRefreshWeb.setAudioMuted(true);
+              if (!this.inBackground && (this.pendingShortsListRefresh || this.shortsCards.length < SHORTS_INITIAL_COUNT)) {
+                const forceRefresh = this.pendingShortsListRefresh;
+                this.pendingShortsListRefresh = false;
+                this.loadShortsList(forceRefresh);
+              } else {
+                WebPowerCoordinator.sleepController(this.shortsRefreshWeb, 'shorts-list', true);
+              }
+            })
+            .onRenderExited(event => {
+              if (revision !== this.shortsRefreshWebRevision) {
+                return;
+              }
+              const wasRefresh = this.shortsListRefreshActive;
+              this.shortsRefreshGeneration++;
+              this.shortsListAttached = false;
+              this.shortsListSourceReady = false;
+              this.shortsListLoading = false;
+              this.shortsRefreshing = false;
+              this.shortsListRefreshActive = false;
+              WebPowerCoordinator.noteRendererExited('shorts-list', event?.renderExitReason);
+              WebPowerCoordinator.releaseOnly('shorts-list');
+              if (wasRefresh) {
+                this.pendingShortsListRefresh = true;
+              }
+              if (this.activeTab === 1 && !this.watchParams?.shorts && !this.inBackground) {
+                this.shortsRefreshWeb = new webview.WebviewController();
+                this.shortsRefreshWebRevision++;
+              }
+            })
+            .onRenderProcessNotResponding(data => {
+              if (revision === this.shortsRefreshWebRevision) {
+                WebPowerCoordinator.noteRendererNotResponding(this.shortsRefreshWeb, 'shorts-list', data);
+              }
+            })
+            .onDisAppear(() => {
+              if (revision !== this.shortsRefreshWebRevision) {
+                return;
+              }
+              this.shortsListAttached = false;
+              this.shortsListSourceReady = false;
+              WebPowerCoordinator.releaseOnly('shorts-list');
+            })
+            .width('100%').height('100%').opacity(0)
+            .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
+        }, (revision: number) => revision.toString())
       }
       if (this.watchParams?.shorts) {
-        Web({ src: '', controller: this.shortsWeb })
-          .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
-          .enableWebAVSession(false)
-          .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
-          .onControllerAttached(() => {
-            this.shortsAttached = true;
-            WebPowerCoordinator.markWebReady();
-            this.shortsWeb.setAudioMuted(true);
-            if (this.watchParams?.shorts && !this.inBackground) {
-              this.loadShorts();
-            } else {
-              WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', true);
-            }
-          })
-          .onDisAppear(() => {
-            if (this.shortsAttached) {
-              WebPowerCoordinator.disposeController(this.shortsWeb, 'shorts-feed');
-            } else {
-              WebPowerCoordinator.release('shorts-feed');
-            }
-            this.shortsAttached = false;
-          })
-          .width('100%').height('100%').opacity(0)
-          .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
+        ForEach([this.shortsWebRevision], (revision: number) => {
+          Web({ src: 'about:blank', controller: this.shortsWeb })
+            .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+            .enableWebAVSession(false)
+            .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
+            .onInterceptRequest(event => WebPowerCoordinator.interceptScrapingMedia(event))
+            .onControllerAttached(() => {
+              if (revision !== this.shortsWebRevision) {
+                return;
+              }
+              this.shortsAttached = true;
+              WebPowerCoordinator.markWebReady();
+              this.preconnectWebOnce();
+              this.shortsWeb.setAudioMuted(true);
+              if (this.watchParams?.shorts && !this.inBackground) {
+                this.loadShorts();
+                if (this.pendingNextShort) {
+                  this.pendingNextShort = false;
+                  this.nextShort();
+                }
+              } else {
+                WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', true);
+              }
+            })
+            .onRenderExited(event => {
+              if (revision !== this.shortsWebRevision) {
+                return;
+              }
+              const wasBusy = this.shortsBusy;
+              this.shortsGeneration++;
+              this.shortsAttached = false;
+              this.shortsSourceReady = false;
+              this.shortsBusy = false;
+              WebPowerCoordinator.noteRendererExited('shorts-feed', event?.renderExitReason);
+              WebPowerCoordinator.releaseOnly('shorts-feed');
+              if (wasBusy) {
+                this.pendingNextShort = true;
+              }
+              if (this.watchParams?.shorts && !this.inBackground) {
+                this.shortsWeb = new webview.WebviewController();
+                this.shortsWebRevision++;
+              }
+            })
+            .onRenderProcessNotResponding(data => {
+              if (revision === this.shortsWebRevision) {
+                WebPowerCoordinator.noteRendererNotResponding(this.shortsWeb, 'shorts-feed', data);
+              }
+            })
+            .onDisAppear(() => {
+              if (revision !== this.shortsWebRevision) {
+                return;
+              }
+              this.shortsAttached = false;
+              this.shortsSourceReady = false;
+              WebPowerCoordinator.releaseOnly('shorts-feed');
+            })
+            .width('100%').height('100%').opacity(0)
+            .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
+        }, (revision: number) => revision.toString())
       }
       Navigation(this.appearanceRoutes) {
         this.mainPage()
@@ -2523,51 +3330,8 @@ struct Index {
         .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
 
       ForEach(this.playerItems(), (params: WatchParams) => {
-        WatchPage({
-          initialVideo: params,
-          shortsCounts: this.shortsCounts,
-          minimized: this.$watchMinimized,
-          systemPip: this.$watchSystemPip,
-          navigationInset: this.extendsLandscapeVideoBottom() ? this.feedBottomInset : 0,
-          standby: !this.isActiveWatch(params),
-          shortResume: this.shortPositions.get(params.id) ?? 0,
-          onShortProgress: (id: string, seconds: number) => { this.shortPositions.set(id, seconds); },
-          onVideoAspect: (ratio: number) => {
-            if (this.isActiveWatch(params)) {
-              this.watchAspect = ratio;
-              this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
-              this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
-            }
-          },
-          onPlaybackReady: (id: string) => this.watchPlaybackReady(id),
-          navigation: this.watchNavigation,
-          onClose: () => this.closeWatch(),
-          onOpenRelated: (related: WatchParams, keepPip: boolean) => this.presentWatch(related, false, keepPip, true),
-          onNextShort: () => this.nextShort(),
-          hasPreviousVideo: params.shorts ? this.shortsIndex > 0 : this.watchHistoryIndex > 0,
-          hasQueuedVideo: !params.shorts && this.watchHistoryIndex + 1 < this.watchHistory.length,
-          onPreviousVideo: () => this.moveWatch(-1),
-          onQueuedVideo: () => this.moveWatch(1),
-          onShortDragStart: () => this.beginShortDrag(params.id),
-          onShortDragMove: (offset: number) => this.moveShortDrag(offset),
-          onShortDragEnd: (offset: number, velocity: number) => this.finishShortDrag(offset, velocity),
-          onShortDragCancel: () => this.resetShortDrag(),
-          onMiniDragStart: (globalX: number, globalY: number) => this.beginMiniDrag(globalX, globalY),
-          onMiniDragMove: (globalX: number, globalY: number, offsetX: number, offsetY: number) =>
-            this.moveMiniDrag(globalX, globalY, offsetX, offsetY),
-          onMiniDragEnd: () => this.endMiniDrag(),
-          onOpenChannel: (path: string, title: string) => this.openBrowse(path, title)
-        }).width(this.watchMinimized ? this.miniPlayerWidth() : '100%')
-          .height(this.watchMinimized ? this.miniPlayerHeight() : '100%')
-          .translate({ x: this.watchTranslateX(params), y: this.watchTranslateY(params) })
-          .borderRadius(this.watchMinimized ? 12 : 0)
-          .clip(this.watchMinimized)
-          .shadow(this.watchMinimized ? { radius: 16, color: '#55000000', offsetY: 4 } : { radius: 0, color: Color.Transparent })
-          .zIndex(this.watchSystemPip || !this.watchParams ? -1 : (this.isActiveWatch(params) ? 1 : 2))
-          .hitTestBehavior(this.isActiveWatch(params) && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
-          .accessibilityLevel(this.watchSystemPip || !this.isActiveWatch(params) ? 'no-hide-descendants' : 'auto')
-          .margin({ bottom: this.watchMinimized ? this.miniDefaultBottomMargin() : 0, right: this.watchMinimized ? MINI_PLAYER_MARGIN : 0 })
-      }, (params: WatchParams) => this.isActiveWatch(params) ? this.watchSurfaceKey : this.videoKey(params))
+        this.watchSlot(params, this.slotKeyFor(params))
+      }, (params: WatchParams) => this.slotKeyFor(params))
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
       .ignoreLayoutSafeArea(this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaType.SYSTEM] : [],
         this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaEdge.BOTTOM] : [])
@@ -2577,6 +3341,63 @@ struct Index {
         this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
         this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
       })
+  }
+
+  @Builder
+  watchSlot(params: WatchParams, slotKey: string) {
+    WatchPage({
+      initialVideo: params,
+      shortsCounts: this.shortsCounts,
+      minimized: this.$watchMinimized,
+      systemPip: this.$watchSystemPip,
+      navigationInset: this.extendsLandscapeVideoBottom() ? this.feedBottomInset : 0,
+      standby: !this.isActiveSlot(slotKey),
+      shortResume: this.shortPositions.get(params.id) ?? 0,
+      onShortProgress: (id: string, seconds: number) => {
+        this.shortPositions.set(id, seconds);
+        this.trimMapCap(this.shortPositions, MAX_SHORT_TRACKING);
+      },
+      onVideoAspect: (ratio: number) => {
+        if (this.isActiveSlot(slotKey)) {
+          this.watchAspect = ratio;
+          this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
+          this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
+        }
+      },
+      onPlaybackReady: (id: string) => this.watchPlaybackReady(id),
+      navigation: this.watchNavigation,
+      onClose: () => { if (this.isActiveSlot(slotKey)) { this.closeWatch(); } },
+      onOpenRelated: (related: WatchParams, keepPip: boolean) => {
+        if (this.isActiveSlot(slotKey)) {
+          this.presentWatch(related, false, keepPip, true);
+        }
+      },
+      onNextShort: () => this.isActiveSlot(slotKey) ? this.nextShort() : false,
+      hasPreviousVideo: (this.isActiveSlot(slotKey) ? Boolean(this.watchParams?.shorts) : Boolean(params.shorts)) ?
+        this.shortsIndex > 0 : this.watchHistoryIndex > 0,
+      hasQueuedVideo: !(this.isActiveSlot(slotKey) ? Boolean(this.watchParams?.shorts) : Boolean(params.shorts)) &&
+        this.watchHistoryIndex + 1 < this.watchHistory.length,
+      onPreviousVideo: () => { if (this.isActiveSlot(slotKey)) { this.moveWatch(-1); } },
+      onQueuedVideo: () => { if (this.isActiveSlot(slotKey)) { this.moveWatch(1); } },
+      onShortDragStart: () => this.beginShortDragByKey(slotKey),
+      onShortDragMove: (offset: number) => this.moveShortDrag(offset),
+      onShortDragEnd: (offset: number, velocity: number) => this.finishShortDrag(offset, velocity),
+      onShortDragCancel: () => this.resetShortDrag(),
+      onMiniDragStart: (globalX: number, globalY: number) => this.beginMiniDrag(globalX, globalY),
+      onMiniDragMove: (globalX: number, globalY: number, offsetX: number, offsetY: number) =>
+        this.moveMiniDrag(globalX, globalY, offsetX, offsetY),
+      onMiniDragEnd: () => this.endMiniDrag(),
+      onOpenChannel: (path: string, title: string) => this.openBrowse(path, title)
+    }).width(this.watchMinimized ? this.miniPlayerWidth() : '100%')
+      .height(this.watchMinimized ? this.miniPlayerHeight() : '100%')
+      .translate({ x: this.watchTranslateXForSlot(slotKey), y: this.watchTranslateYForSlot(slotKey, params) })
+      .borderRadius(this.watchMinimized ? 12 : 0)
+      .clip(this.watchMinimized)
+      .shadow(this.watchMinimized ? { radius: 16, color: '#55000000', offsetY: 4 } : { radius: 0, color: Color.Transparent })
+      .zIndex(this.watchSystemPip || !this.watchParams ? -1 : (this.isActiveSlot(slotKey) ? 1 : 2))
+      .hitTestBehavior(this.isActiveSlot(slotKey) && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
+      .accessibilityLevel(this.watchSystemPip || !this.isActiveSlot(slotKey) ? 'no-hide-descendants' : 'auto')
+      .margin({ bottom: this.watchMinimized ? this.miniDefaultBottomMargin() : 0, right: this.watchMinimized ? MINI_PLAYER_MARGIN : 0 })
   }
 
   build() {

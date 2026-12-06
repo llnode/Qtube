@@ -14,9 +14,9 @@ interface SearchFilter {
 
 const FILTERS: SearchFilter[] = [
   { label: '全部', token: '' },
-  { label: '视频', token: 'EgIQAfABAQ%3D%3D' },
-  { label: '频道', token: 'EgIQAvABAQ%3D%3D' },
-  { label: '播放列表', token: 'EgIQA_ABAQ%3D%3D' }
+  { label: '视频', token: 'EgIQAfABAQ==' },
+  { label: '频道', token: 'EgIQAvABAQ==' },
+  { label: '播放列表', token: 'EgIQA_ABAQ==' }
 ];
 const TEXT = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
@@ -28,15 +28,19 @@ export struct SearchPage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
   @StorageProp('qtubeInBackground') @Watch('onBackgroundChanged') inBackground: boolean = false;
   @Prop viewportWidth: number = 0;
+  @Prop bottomPadding: number = 16;
   @State input: string = '';
   @State submitted: string = '';
   @State filter: string = '';
+  @State reloadNonce: number = 0;
   @State suggestions: string[] = [];
   @State recent: string[] = [];
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
   private history?: preferences.Preferences;
+  private historyPromise?: Promise<preferences.Preferences | undefined>;
+  private historyCleared: boolean = false;
   private timer: number = -1;
   private generation: number = 0;
   private request?: http.HttpRequest;
@@ -59,11 +63,18 @@ export struct SearchPage {
   }
 
   private async readHistory(context: common.UIAbilityContext): Promise<void> {
+    this.historyPromise = preferences.getPreferences(context, { name: 'search_history' })
+      .then(store => {
+        this.history = store;
+        return store;
+      })
+      .catch(() => undefined);
     try {
-      this.history = await preferences.getPreferences(context, { name: 'search_history' });
-      const saved = await this.history.get('recent', '[]');
-      if (typeof saved === 'string' && !this.recent.length) {
-        this.recent = (JSON.parse(saved) as string[]).slice(0, 12);
+      const store = await this.historyPromise;
+      const saved = await store?.get('recent', '[]');
+      if (typeof saved === 'string' && !this.historyCleared && !this.recent.length) {
+        this.recent = Array.from(new Set((JSON.parse(saved) as string[])
+          .filter(item => typeof item === 'string' && item.trim().length > 0))).slice(0, 12);
       }
     } catch (_) {
       // Search still works if local history is unavailable.
@@ -72,8 +83,9 @@ export struct SearchPage {
 
   private async saveHistory(entries: string[]): Promise<void> {
     try {
-      await this.history?.put('recent', JSON.stringify(entries));
-      await this.history?.flush();
+      const store = this.history ?? await this.historyPromise;
+      await store?.put('recent', JSON.stringify(entries));
+      await store?.flush();
     } catch (_) {
       // Keep this session's recent searches visible.
     }
@@ -91,7 +103,13 @@ export struct SearchPage {
     this.cancelSuggestions();
     this.suggestions = [];
     const query = value.trim();
-    if (query && query !== this.submitted) {
+    if (!query) {
+      // Unmount any hidden search WebView when the input is cleared back to empty.
+      this.submitted = '';
+      this.filter = '';
+      return;
+    }
+    if (query !== this.submitted) {
       const generation = this.generation;
       this.timer = setTimeout(() => this.fetchSuggestions(query, generation), 300);
     }
@@ -109,8 +127,9 @@ export struct SearchPage {
       if (generation === this.generation && response.responseCode === 200 && typeof response.result === 'string') {
         const result = JSON.parse(response.result) as Object[];
         const words = result[1] as string[];
-        this.suggestions = Array.isArray(words) ? words.filter(word => typeof word === 'string' && word.length > 0)
-          .slice(0, 8) : [];
+        this.suggestions = Array.isArray(words)
+          ? Array.from(new Set(words.filter(word => typeof word === 'string' && word.trim().length > 0))).slice(0, 8)
+          : [];
         hilog.info(0, 'QtubeSearch', 'Suggestions count=%{public}d', this.suggestions.length);
       }
     } catch (_) {
@@ -137,7 +156,12 @@ export struct SearchPage {
     if (query !== this.submitted) {
       this.filter = '';
       this.submitted = query;
+    } else if (this.filter) {
+      this.filter = '';
+    } else {
+      this.reloadNonce++;
     }
+    this.historyCleared = false;
     this.recent = [query].concat(this.recent.filter(term => term !== query)).slice(0, 12);
     this.saveHistory(this.recent);
   }
@@ -155,6 +179,7 @@ export struct SearchPage {
             Text(tr('最近搜索', this.uiLocale)).fontSize(14).fontColor(MUTED).layoutWeight(1)
             Button(tr('清空', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13).fontColor(this.accent)
               .onClick(() => {
+                this.historyCleared = true;
                 this.recent = [];
                 this.saveHistory([]);
               })
@@ -184,24 +209,29 @@ export struct SearchPage {
           .enabled(this.input.trim().length > 0).onClick(() => this.submit(this.input))
       }.width('100%').padding({ left: 14, right: 10 })
       if (this.submitted && this.input.trim() === this.submitted) {
-        Row({ space: 8 }) {
-          ForEach(FILTERS, (option: SearchFilter) => {
-            Button(tr(option.label, this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-              .height(33).padding({ left: 12, right: 12 }).fontSize(13)
-              .fontColor(this.filter === option.token ? Color.White : TEXT)
-              .backgroundColor(this.filter === option.token ? this.accent : RAISED)
-              .onClick(() => { this.filter = option.token; })
-          }, (option: SearchFilter) => option.label)
-        }.width('100%').padding({ left: 14, right: 14 })
+        Scroll() {
+          Row({ space: 8 }) {
+            ForEach(FILTERS, (option: SearchFilter) => {
+              Button(tr(option.label, this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(33).padding({ left: 12, right: 12 }).fontSize(13)
+                .fontColor(this.filter === option.token ? Color.White : TEXT)
+                .backgroundColor(this.filter === option.token ? this.accent : RAISED)
+                .onClick(() => { this.filter = option.token; })
+            }, (option: SearchFilter) => option.label)
+          }.padding({ left: 14, right: 14 })
+        }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
       }
       Stack() {
         if (this.submitted) {
-          ForEach([this.resultPath(this.submitted, this.filter)], (path: string) => {
-            NativeBrowsePage({
-              path, section: 'search', viewportWidth: this.viewportWidth, onVideo: card => this.onVideo(card),
-              onBrowse: (path, title) => this.onBrowse(path, title)
-            })
-          }, (path: string) => path)
+          NativeBrowsePage({
+            path: this.resultPath(this.submitted, this.filter),
+            reloadNonce: this.reloadNonce,
+            section: 'search',
+            bottomPadding: this.bottomPadding,
+            viewportWidth: this.viewportWidth,
+            onVideo: card => this.onVideo(card),
+            onBrowse: (path, title) => this.onBrowse(path, title)
+          })
         }
         if (this.input.trim() !== this.submitted || !this.submitted) {
           Column() {

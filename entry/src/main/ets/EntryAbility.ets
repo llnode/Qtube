@@ -1,5 +1,5 @@
 import { webview } from '@kit.ArkWeb';
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -17,8 +17,15 @@ import { WebPowerCoordinator } from './player/WebPowerCoordinator';
 import { WindowDisplayAdapter } from './player/WindowDisplayAdapter';
 
 export default class EntryAbility extends UIAbility {
+  private windowStageLoaded: boolean = false;
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate('qtubeInBackground', false);
+    AppStorage.setOrCreate('qtubeWatchFullscreen', false);
+    AppStorage.setOrCreate('qtubeContinueVideoId', '');
+    AppStorage.setOrCreate('qtubeContinuePosition', 0);
+    this.context.setMissionContinueState(AbilityConstant.ContinueState.INACTIVE).catch(() => {});
+    this.sweepStaleRelayDirs();
     const shaderCacheDir = this.context.cacheDir + '/mpv-shaders';
     try {
       if (!fs.accessSync(shaderCacheDir)) {
@@ -46,23 +53,40 @@ export default class EntryAbility extends UIAbility {
     if (this.context.applicationInfo.debug && want.parameters?.videoLinkInspect === true) {
       webview.WebviewController.setWebDebuggingAccess(true);
     }
-    this.restoreContinuationFromWant(want, launchParam);
+    this.restoreContinuationFromWant(want, launchParam, false);
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    this.restoreContinuationFromWant(want, launchParam);
+    this.restoreContinuationFromWant(want, launchParam, true);
     WindowDisplayAdapter.scheduleRefresh(true);
   }
 
+  private sweepStaleRelayDirs(): void {
+    const cacheDir = this.context.cacheDir;
+    fs.listFile(cacheDir).then((entries: string[]) => {
+      for (const name of entries) {
+        if (name.startsWith('qtube-stream-')) {
+          fs.rmdir(cacheDir + '/' + name).catch(() => {});
+        }
+      }
+    }).catch(() => {});
+  }
+
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
+    // Qflick is a single-page ArkUI app; disable automatic router page-stack restoration so onWindowStageRestore
+    // does not double-load pages/Index and drop qtubePendingContinue.
+    wantParam[wantConstant.Params.SUPPORT_CONTINUE_PAGE_STACK_KEY] = false;
     const videoId = AppStorage.get<string>('qtubeContinueVideoId') ?? '';
-    if (videoId.length > 0) {
-      wantParam[CONTINUE_KEY_VIDEO_ID] = videoId;
-      wantParam[CONTINUE_KEY_TITLE] = AppStorage.get<string>('qtubeContinueTitle') ?? 'YouTube';
-      wantParam[CONTINUE_KEY_KIDS] = AppStorage.get<boolean>('qtubeContinueKids') === true;
-      wantParam[CONTINUE_KEY_SHORTS] = AppStorage.get<boolean>('qtubeContinueShorts') === true;
-      wantParam[CONTINUE_KEY_POSITION] = Math.max(0, Math.floor(AppStorage.get<number>('qtubeContinuePosition') ?? 0));
+    if (videoId.length === 0) {
+      return AbilityConstant.OnContinueResult.REJECT;
     }
+    const livePos = WindowDisplayAdapter.readLiveContinuePosition();
+    const pos = livePos !== undefined ? livePos : (AppStorage.get<number>('qtubeContinuePosition') ?? 0);
+    wantParam[CONTINUE_KEY_VIDEO_ID] = videoId;
+    wantParam[CONTINUE_KEY_TITLE] = AppStorage.get<string>('qtubeContinueTitle') ?? 'YouTube';
+    wantParam[CONTINUE_KEY_KIDS] = AppStorage.get<boolean>('qtubeContinueKids') === true;
+    wantParam[CONTINUE_KEY_SHORTS] = AppStorage.get<boolean>('qtubeContinueShorts') === true;
+    wantParam[CONTINUE_KEY_POSITION] = Math.max(0, Math.floor(Number.isFinite(pos) ? pos : 0));
     return AbilityConstant.OnContinueResult.AGREE;
   }
 
@@ -73,25 +97,43 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
-    if (AppStorage.get<boolean>('qtubePlaybackActive') === true) {
+    const activePlayback = BackgroundPlayback.isActuallyPlaying() || BackgroundPlayback.isFocusHeld() ||
+      BackgroundPlayback.isHandoffPreserved() ||
+      AppStorage.get<boolean>('qtubePlaybackActive') === true;
+    if (activePlayback) {
       BackgroundPlayback.ensureContinuousTaskOnBackground(this.context);
     } else {
       BackgroundPlayback.stopContinuousTaskIfIdle(this.context);
     }
     AppStorage.setOrCreate('qtubeInBackground', true);
-    WebPowerCoordinator.flushIfIdle();
+    // Defer idle flush by one tick so @Watch('backgroundChanged') handlers on Index/Watch can release
+    // their foreground WebPower owners first.
+    setTimeout(() => {
+      if (AppStorage.get<boolean>('qtubeInBackground') === true) {
+        WebPowerCoordinator.flushIfIdle();
+      }
+    }, 50);
     webview.WebCookieManager.saveCookieAsync().catch(() => {
       hilog.warn(0x0, 'VideoLink', 'ArkWeb session could not be flushed');
     });
   }
 
   onWindowStageDestroy(): void {
+    this.windowStageLoaded = false;
+    AppStorage.setOrCreate('qtubeWatchFullscreen', false);
+    AppStorage.setOrCreate('qtubeContinueVideoId', '');
+    AppStorage.setOrCreate('qtubeContinuePosition', 0);
+    this.context.setMissionContinueState(AbilityConstant.ContinueState.INACTIVE).catch(() => {});
     WindowDisplayAdapter.detach();
   }
 
   onDestroy(): void {
+    this.windowStageLoaded = false;
+    AppStorage.setOrCreate('qtubeWatchFullscreen', false);
+    AppStorage.setOrCreate('qtubeContinueVideoId', '');
+    AppStorage.setOrCreate('qtubeContinuePosition', 0);
     WindowDisplayAdapter.detach();
-    BackgroundPlayback.stopContinuousTaskIfIdle(this.context);
+    BackgroundPlayback.shutdown(this.context);
   }
 
   onWindowStageCreate(stage: window.WindowStage): void {
@@ -102,7 +144,7 @@ export default class EntryAbility extends UIAbility {
     this.loadMainPage(stage);
   }
 
-  private restoreContinuationFromWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+  private restoreContinuationFromWant(want: Want, launchParam: AbilityConstant.LaunchParam, _warmStart: boolean): void {
     if (launchParam.launchReason !== AbilityConstant.LaunchReason.CONTINUATION &&
       !want.parameters?.[CONTINUE_KEY_VIDEO_ID]) {
       return;
@@ -113,7 +155,9 @@ export default class EntryAbility extends UIAbility {
       const seq = (AppStorage.get<number>('qtubePendingContinueSeq') ?? 0) + 1;
       AppStorage.setOrCreate('qtubePendingContinueSeq', seq);
     }
-    if (launchParam.launchReason === AbilityConstant.LaunchReason.CONTINUATION) {
+    // Invoke restoreWindowStage whenever windowStage is not yet loaded during continuation
+    // (covers both cold onCreate and background-kept ability resumed via onNewWant after stage destroy).
+    if (!this.windowStageLoaded && launchParam.launchReason === AbilityConstant.LaunchReason.CONTINUATION) {
       try {
         this.context.restoreWindowStage(new LocalStorage());
       } catch (_) {
@@ -123,10 +167,14 @@ export default class EntryAbility extends UIAbility {
   }
 
   private async loadMainPage(stage: window.WindowStage): Promise<void> {
-    try {
-      await stage.loadContent('pages/Index');
-    } catch (_) {
-      hilog.error(0x0, 'VideoLink', 'Player page failed to load');
+    if (!this.windowStageLoaded) {
+      this.windowStageLoaded = true;
+      try {
+        await stage.loadContent('pages/Index');
+      } catch (_) {
+        this.windowStageLoaded = false;
+        hilog.error(0x0, 'VideoLink', 'Player page failed to load');
+      }
     }
     try {
       const main = await stage.getMainWindow();

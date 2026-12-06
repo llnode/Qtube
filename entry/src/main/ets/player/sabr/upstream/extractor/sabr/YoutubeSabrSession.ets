@@ -98,7 +98,7 @@ const VIDEO_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 const SEEK_KEEP_WINDOW_MS = 8000;
 const EVICT_BEHIND_MS = 10000;
 /** Total wall-clock budget for in-pump network-error retries of one POST. */
-const NETWORK_RETRY_BUDGET_MS = 75000;
+const NETWORK_RETRY_BUDGET_MS = 22000;
 /** 主机不可达（DNS/连接/无路由）时的快速重试次数，发生在主机轮换之前。 */
 const MAX_DNS_RETRIES = 2;
 const DNS_RETRY_DELAY_MS = 500;
@@ -152,6 +152,10 @@ export class YoutubeSabrSession {
   private activePostAbort?: HttpAbortToken;
   /** True while activePostAbort was tripped intentionally for a seek jump (not a close/error). */
   private activePumpSeekAbort: boolean = false;
+  /** True while activePostAbort was tripped intentionally for network handover (retry cleanly). */
+  private activePumpHandoverAbort: boolean = false;
+  /** True while postBinaryWithNetworkRetry is sleeping between retry attempts (seek may interrupt). */
+  private sleepingNetworkRetry: boolean = false;
   /** Request playerTimeMs of the currently running UMP POST. */
   private activePumpPlayerTimeMs: number = 0;
   /** Monotonic counter bumped on seek/reposition so stale pre-seek POSTs don't overwrite playbackCookie. */
@@ -278,11 +282,13 @@ export class YoutubeSabrSession {
    * aborted rn is simply re-sent). Returns true when a POST was aborted.
    */
   abortInFlightPost(reason: string): boolean {
-    if (this.closed || !this.activePostAbort) {
+    if (this.closed || (!this.activePostAbort && !this.backoffWaker)) {
       return false;
     }
+    this.activePumpHandoverAbort = true;
     logger.info(`[SABR] abort in-flight POST rn=${this.epoch.requestNumber}: ${reason}`);
-    this.activePostAbort.abort();
+    this.backoffWaker?.();
+    this.activePostAbort?.abort();
     return true;
   }
 
@@ -459,8 +465,14 @@ export class YoutubeSabrSession {
             }
             continue;
           }
-          // 'reload_player' never reaches the fetch phase: the pump policy decides
-          // and executes it for every response (see pumpOnceLocked).
+          if (action.type === 'reload_player') {
+            const reloaded = await this.executeReloadPlayer(action.message || 'fetch_policy', action.token);
+            if (reloaded) {
+              this.consecutiveNoMedia = 0;
+              break;
+            }
+            continue;
+          }
           if (action.type === 'recover_hole') {
             if (!requestFormat) {
               break;
@@ -519,10 +531,12 @@ export class YoutubeSabrSession {
   ): void {
     const cachedTailSequence = this.getMaxCachedSequence(request.itag);
     // DASH normally asks for the segment immediately after the cached tail as read-ahead.
-    // Audio segments are ~10s long, so a time-only +8s test misclassified normal audio prefetch.
+    // Audio segments are ~10s long and FFmpeg/mpv can prefetch 2-3 segments ahead, so a
+    // time-only +8s test misclassified normal audio prefetch as a forward_jump and wiped video.
     const lastServed = this.lastServedSeqByItag.get(request.itag) ?? -1;
-    const sequentialReadAhead = (cachedTailSequence > 0 && request.sequenceNumber <= cachedTailSequence + 1) ||
-      (lastServed > 0 && request.sequenceNumber >= lastServed && request.sequenceNumber <= lastServed + 1);
+    const readAheadAllowance = requestFormat === this.audioFormat ? 3 : 2;
+    const sequentialReadAhead = (cachedTailSequence > 0 && request.sequenceNumber <= cachedTailSequence + readAheadAllowance) ||
+      (lastServed > 0 && request.sequenceNumber >= lastServed && request.sequenceNumber <= lastServed + readAheadAllowance);
     if (!sequentialReadAhead
       && requestTargetMs > this.streamState.getBufferedEndMs(requestFormat) + 8000) {
       this.prepareForForwardJump(requestTargetMs);
@@ -530,6 +544,12 @@ export class YoutubeSabrSession {
       return;
     }
     const lastSeq = this.streamState.getLastSequence(requestFormat);
+    const minSeq = this.streamState.getStartSegment(requestFormat);
+    if (lastSeq < minSeq && request.sequenceNumber > minSeq) {
+      this.prepareForForwardJump(requestTargetMs);
+      this.abortActivePumpForSeek('forward_jump');
+      return;
+    }
     if (lastSeq >= request.sequenceNumber) {
       // Track already advertised at/past this sequence, yet it is absent from cache.
       const companion = requestFormat === this.audioFormat ? this.videoFormat : this.audioFormat;
@@ -720,19 +740,14 @@ export class YoutubeSabrSession {
         + `tMs=${Math.floor(this.activePumpPlayerTimeMs)} `
         + `lmA=${this.audioFormat.lastModified || 0} lmV=${this.videoFormat.lastModified || 0}`);
 
-      const abortToken = new HttpAbortToken();
-      this.activePostAbort = abortToken;
       let response: http.HttpResponse;
       const postStartedMs = Date.now();
       let receivedBytes = 0;
-      // PipePipe SabrStreamingResponseReader: the UMP reply is decoded while it
-      // downloads. A completed segment is handed to the segment cache right
-      // away and wakes any waiting reader, so playback starts on the first
-      // segment instead of waiting for a 64MB+ response to finish.
-      const reader = new UmpStreamReader();
-      deliveredSeq.clear();
+      // PipePipe SabrStreamingResponseReader: reset reader/processor/counters on EVERY retry attempt
+      // so a failed mid-stream POST never leaks half-parsed bytes into the next attempt.
+      let reader = new UmpStreamReader();
       let firstSegmentLogged = false;
-      const processor = new SabrPartProcessor(
+      const createProcessor = (): SabrPartProcessor => new SabrPartProcessor(
         (segment: SabrMediaSegment) => {
           this.ingestAndCacheSegment(segment);
           if (!segment.header.initSegment && segment.header.sequenceNumber >= 0) {
@@ -750,8 +765,9 @@ export class YoutubeSabrSession {
         (meta: SabrFormatInitMeta) => { this.streamState.observeFormatInitMeta(meta); },
         (liveMeta: SabrLiveMetadata) => { this.streamState.observeLiveMetadata(liveMeta); }
       );
+      let processor = createProcessor();
       try {
-        response = await this.postBinaryWithNetworkRetry(url, body, headers, abortToken,
+        response = await this.postBinaryWithNetworkRetry(url, body, headers,
           (chunk: Uint8Array) => {
             receivedBytes += chunk.length;
             reader.push(chunk);
@@ -760,6 +776,13 @@ export class YoutubeSabrSession {
               processor.acceptPart(part);
               part = reader.nextPart();
             }
+          },
+          () => {
+            receivedBytes = 0;
+            firstSegmentLogged = false;
+            deliveredSeq.clear();
+            reader = new UmpStreamReader();
+            processor = createProcessor();
           });
       } catch (e) {
         if (e instanceof SabrSeekAbortedError) {
@@ -773,10 +796,10 @@ export class YoutubeSabrSession {
         }
         throw e instanceof Error ? e : new Error(String(e));
       } finally {
-        if (this.activePostAbort === abortToken) {
-          this.activePostAbort = undefined;
-        }
+        this.activePostAbort = undefined;
         this.activePumpSeekAbort = false;
+        this.activePumpHandoverAbort = false;
+        this.sleepingNetworkRetry = false;
       }
       const status = response.responseCode;
       const contentType = extractContentType(response.header);
@@ -862,7 +885,7 @@ export class YoutubeSabrSession {
     }
 
     const seekChangedDuringPost = this.seekEpoch !== startSeekEpoch;
-    this.streamState.ingest(decoded);
+    this.streamState.ingest(decoded, seekChangedDuringPost);
     if (seekChangedDuringPost) {
       // A seek repositioned the stream while this pre-seek response was finishing;
       // do not let the stale pre-seek playbackCookie contaminate the next seek POST.
@@ -893,7 +916,7 @@ export class YoutubeSabrSession {
       if (decoded.streamProtectionStatus >= 2 && !this.streamState.getRawPoToken()) {
         this.startPoTokenWarmup();
       }
-    } else {
+    } else if (!(decoded.redirectUrl && decoded.redirectUrl.length > 0)) {
       this.consecutiveNoMedia++;
       // 无进展预算：锁内运行时间（不含等待本地锁）累计，超过上限即失败。
       this.continuousNoProgressMs += Math.max(0, Date.now() - lockedStartMs);
@@ -962,37 +985,47 @@ export class YoutubeSabrSession {
    * controller's recovery ladder) instead of hanging the read forever.
    */
   private async postBinaryWithNetworkRetry(url: string, body: Uint8Array,
-    headers: Record<string, string[] | string>, abortToken: HttpAbortToken,
-    onChunk?: (chunk: Uint8Array) => void): Promise<http.HttpResponse> {
+    headers: Record<string, string[] | string>,
+    onChunk?: (chunk: Uint8Array) => void, onAttemptStart?: () => void): Promise<http.HttpResponse> {
     const deadline = Date.now() + NETWORK_RETRY_BUDGET_MS;
     let attempt = 0;
     let dnsRetries = 0;
+    let handoverRetries = 0;
     let postUrl = url;
     while (true) {
       if (this.closed) {
         throw new SabrProtocolException('SABR session closed', 'closed');
       }
-      if (abortToken.aborted) {
-        if (this.activePumpSeekAbort) {
-          throw new SabrSeekAbortedError();
-        }
-        throw new SabrProtocolException('SABR request aborted', 'closed');
+      if (this.activePumpSeekAbort) {
+        throw new SabrSeekAbortedError();
       }
+      const attemptAbort = new HttpAbortToken();
+      this.activePostAbort = attemptAbort;
       attempt++;
+      onAttemptStart?.();
       try {
         // Inner downloader retry disabled: this method owns the retry policy so
         // DNS retries + host rotation are not stacked on the downloader's 3x loop.
         return onChunk
           ? await this.httpClient.postBinaryStreaming(postUrl, body, headers, this.useAuth,
-            onChunk, (bytes: number) => networkTrafficSink?.(bytes), abortToken, false)
+            onChunk, (bytes: number) => networkTrafficSink?.(bytes), attemptAbort, false)
           : await this.httpClient.postBinary(postUrl, body, headers, this.useAuth,
-            (bytes: number) => networkTrafficSink?.(bytes), abortToken, false);
+            (bytes: number) => networkTrafficSink?.(bytes), attemptAbort, false);
       } catch (e) {
         if (this.closed) {
           throw new SabrProtocolException('SABR session closed', 'closed');
         }
-        if (this.activePumpSeekAbort && abortToken.aborted) {
+        if (this.activePumpSeekAbort) {
           throw new SabrSeekAbortedError();
+        }
+        if (this.activePumpHandoverAbort && attemptAbort.aborted) {
+          this.activePumpHandoverAbort = false;
+          if (handoverRetries < 3 && Date.now() < deadline) {
+            handoverRetries++;
+            logger.info(`[SABR] retrying POST after network handover #${handoverRetries} rn=${this.epoch.requestNumber}`);
+            continue;
+          }
+          throw new SabrProtocolException('SABR network handover retries exhausted', 'network');
         }
         const hostUnreachable = e instanceof HttpError && e.isHostUnreachable;
         // 1) 传输层主机不可达（DNS/连接/无路由）：轮换之前先做几次快速重试 ——
@@ -1001,14 +1034,20 @@ export class YoutubeSabrSession {
           dnsRetries++;
           logger.warn(`[SABR] host unreachable, DNS retry ${dnsRetries}/${MAX_DNS_RETRIES} `
             + `host=${hostOfUrl(postUrl) || '-'} rn=${this.epoch.requestNumber}`);
-          await this.sleepBackoffInterruptible(DNS_RETRY_DELAY_MS);
+          this.sleepingNetworkRetry = true;
+          try {
+            await this.sleepBackoffInterruptible(DNS_RETRY_DELAY_MS);
+          } finally {
+            this.sleepingNetworkRetry = false;
+          }
           continue;
         }
         // 2) 重试仍不可达 → 换一个 googlevideo 节点（rn/epoch 不变，无响应即同一逻辑请求）。
         if (hostUnreachable) {
           const from = hostOfUrl(postUrl) || '-';
           if (this.rotateHost()) {
-            postUrl = this.epoch.serverAbrStreamingUrl;
+            postUrl = YoutubeSabrRequestBuilder.withSabrSessionParameters(
+              this.epoch.serverAbrStreamingUrl, this.info.cpn, this.epoch.requestNumber);
             dnsRetries = 0;
             logger.warn(`[SABR] host_rotate from=${from} to=${hostOfUrl(postUrl) || '-'} `
               + `rn=${this.epoch.requestNumber}`);
@@ -1031,7 +1070,16 @@ export class YoutubeSabrSession {
         const waitMs = Math.min(1000 * attempt, 5000);
         logger.warn(`[SABR] network retry attempt=${attempt} waitMs=${waitMs} `
           + `rn=${this.epoch.requestNumber} error=${(e as Error).message}`);
-        await this.sleepBackoffInterruptible(waitMs);
+        this.sleepingNetworkRetry = true;
+        try {
+          await this.sleepBackoffInterruptible(waitMs);
+        } finally {
+          this.sleepingNetworkRetry = false;
+        }
+      } finally {
+        if (this.activePostAbort === attemptAbort) {
+          this.activePostAbort = undefined;
+        }
       }
     }
   }
@@ -1141,17 +1189,25 @@ export class YoutubeSabrSession {
   prepareForRewind(targetMs: number): void {
     this.seekEpoch++;
     this.consecutiveNoMedia = 0;
+    this.lastServedSeqByItag.clear();
     this.streamState.prepareForSeek(targetMs);
     this.evictOutsideWindow(targetMs);
+    this.setPlayHeadMs(targetMs);
   }
 
   prepareForForwardJump(targetMs: number): void {
     this.seekEpoch++;
     this.consecutiveNoMedia = 0;
+    this.lastServedSeqByItag.clear();
     this.streamState.prepareForSeek(targetMs);
     this.evictOutsideWindow(targetMs);
     this.setPlayHeadMs(targetMs);
     logger.info(`[SABR] prepare seek targetMs=${Math.floor(targetMs)}`);
+  }
+
+  seekToStartMs(targetMs: number): void {
+    this.prepareForForwardJump(targetMs);
+    this.abortActivePumpForSeek('initial_seek');
   }
 
   /**
@@ -1250,13 +1306,20 @@ export class YoutubeSabrSession {
   }
 
   private abortActivePumpForSeek(reason: string): void {
-    if (this.closed || !this.pumpBusy || !this.activePostAbort || this.activePumpSeekAbort) {
+    if (this.closed || !this.pumpBusy || this.activePumpSeekAbort) {
       return;
     }
-    // Never interrupt server-mandated backoff (only abort an active old-window HTTP download).
+    if (!this.activePostAbort && !this.sleepingNetworkRetry) {
+      return;
+    }
+    // Never interrupt server-mandated backoff (only abort an active old-window HTTP download
+    // or an in-pump network-retry sleep).
     this.activePumpSeekAbort = true;
     logger.info(`[SABR] abort in-flight POST for seek (${reason}) rn=${this.epoch.requestNumber}`);
-    this.activePostAbort.abort();
+    if (this.sleepingNetworkRetry) {
+      this.backoffWaker?.();
+    }
+    this.activePostAbort?.abort();
   }
 
   private addCachedSegment(key: string, seg: SabrMediaSegment): void {
@@ -1288,6 +1351,9 @@ export class YoutubeSabrSession {
   }
 
   private ingestAndCacheSegment(segment: SabrMediaSegment): void {
+    if (segment.header.itag !== this.audioFormat.itag && segment.header.itag !== this.videoFormat.itag) {
+      return;
+    }
     let mediaSegment: SabrMediaSegment = segment;
     if (this.info.isPostLive && !segment.header.initSegment) {
       const split = splitSelfInitializingSegment(segment.data);
@@ -1531,8 +1597,13 @@ export class YoutubeSabrSession {
     if (current && current.length > 0 && !forceRefresh) {
       return false;
     }
+    const expectedVisitor = this.info.visitorData || '';
     try {
       const token = await this.poTokenProvider.getPoToken(this.info, this.streamState, forceRefresh);
+      if ((this.info.visitorData || '') !== expectedVisitor) {
+        logger.warn('[SABR] discarding PO token minted for stale visitorData');
+        return false;
+      }
       if (token && token.length > 0) {
         this.streamState.setPoToken(token);
         logger.info(`[SABR] PO token applied bytes=${token.length} force=${forceRefresh}`);
@@ -1688,11 +1759,18 @@ export class YoutubeSabrSession {
     this.info = newInfo;
     this.epoch.resetServerState();
     this.epoch.serverAbrStreamingUrl = newInfo.serverAbrStreamingUrl;
+    this.updateHostCandidates(newInfo.serverAbrStreamingUrl);
     this.epoch.requestNumber = 0;
     this.epoch.redirectCount = 0;
     this.epoch.backoffUntilMs = 0;
     this.epoch.poTokenRefreshes = 0;
+    this.consecutiveNoMedia = 0;
+    this.consecutiveIntegrityFailures = 0;
     this.consecutiveAttestationPending = 0;
+    this.continuousBackoffMs = 0;
+    this.continuousNoProgressMs = 0;
+    this.poTokenWarmup = undefined;
+    this.streamState.setPoToken(undefined);
     logger.info(`[SABR] rotate identity applied video=${videoId} visitorChanged=true `
       + `urlLen=${newInfo.serverAbrStreamingUrl.length}`);
     if (!(await this.maybeApplyPoToken(false))) {

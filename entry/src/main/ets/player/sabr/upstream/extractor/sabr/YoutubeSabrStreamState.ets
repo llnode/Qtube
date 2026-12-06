@@ -206,13 +206,15 @@ class FormatProgress {
   }
 
   shrinkTo(targetMs: number): void {
-    if (targetMs < this.bufferedEndMs) {
-      this.bufferedEndMs = Math.max(0, targetMs);
+    const t = Math.max(0, targetMs);
+    if (t < this.bufferedEndMs) {
+      this.bufferedEndMs = t;
     }
+    this.startTimeMs = this.isPostLive ? this.postLiveStartTimeMs : 0;
     const minSeq = this.minSequence();
-    // Soft reset sequence tracking near seek target; next headers re-fill.
-    this.firstSequence = -1;
-    this.lastSequence = Math.max(minSeq - 1, this.getSegmentNumberAtOrAfterTimeMs(targetMs) - 1);
+    const endSeq = Math.max(minSeq - 1, this.getSegmentNumberAtOrAfterTimeMs(t) - 1);
+    this.firstSequence = endSeq >= minSeq ? minSeq : -1;
+    this.lastSequence = endSeq;
     this.aheadSegments.clear();
   }
 
@@ -275,11 +277,11 @@ class FormatProgress {
 
   getSegmentStartMs(sequenceNumber: number): number {
     if (this.segmentIndex) {
-      if (sequenceNumber <= 1) {
-        return 0;
-      }
       const indexed = this.segmentIndex.getEntry(sequenceNumber);
-      return indexed ? indexed.startMs : -1;
+      if (indexed) {
+        return indexed.startMs;
+      }
+      return sequenceNumber <= 1 ? 0 : -1;
     }
     if (this.isPostLive) {
       const startSeq = Math.max(0, this.postLiveStartSequence);
@@ -436,7 +438,7 @@ export class YoutubeSabrStreamState {
       this.liveSeekableStartTimeMs, this.liveSeekableEndTimeMs);
   }
 
-  ingest(response: SabrDecodedResponse): boolean {
+  ingest(response: SabrDecodedResponse, skipMedia: boolean = false): boolean {
     let progressed = false;
     if (response.nextRequestPolicy) {
       if (response.nextRequestPolicy.playbackCookie) {
@@ -453,14 +455,16 @@ export class YoutubeSabrStreamState {
       }
     }
     this.syncPostLiveWindows();
-    for (const header of response.mediaHeaders) {
-      const progress = this.findProgressForItag(header.itag);
-      if (progress) {
-        progressed = progress.observeHeader(header) || progressed;
+    if (!skipMedia) {
+      for (const header of response.mediaHeaders) {
+        const progress = this.findProgressForItag(header.itag);
+        if (progress) {
+          progressed = progress.observeHeader(header) || progressed;
+        }
       }
-    }
-    for (const segment of response.segments) {
-      progressed = this.ingestSegment(segment) || progressed;
+      for (const segment of response.segments) {
+        progressed = this.ingestSegment(segment) || progressed;
+      }
     }
     for (const update of response.sabrContextUpdates) {
       this.ingestContextUpdate(update);
@@ -537,12 +541,12 @@ export class YoutubeSabrStreamState {
   }
 
   getRequestPlayerTimeMs(): number {
-    if (this.playerTimeMsOverride >= 0) {
-      return this.playerTimeMsOverride;
-    }
     if ((this.isAudioEnabled() && !this.audio.initReceived)
       || (this.isVideoEnabled() && !this.video.initReceived)) {
       return 0;
+    }
+    if (this.playerTimeMsOverride >= 0) {
+      return this.playerTimeMsOverride;
     }
     return this.getPlayerTimeMs();
   }

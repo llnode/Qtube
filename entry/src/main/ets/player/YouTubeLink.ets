@@ -16,15 +16,16 @@ export function parseVideoId(input: string): string | undefined {
     if ((link.protocol !== 'https:' && link.protocol !== 'http:') || link.username || link.password || link.port) {
       return undefined;
     }
+    const host = link.hostname.toLowerCase();
     const segments = link.pathname.split('/').filter(segment => segment.length > 0);
     let id: string | null | undefined;
-    if (link.hostname === 'youtu.be' && segments.length === 1) {
+    if ((host === 'youtu.be' || host === 'www.youtu.be') && segments.length === 1) {
       id = segments[0];
-    } else if (YOUTUBE_HOSTS.includes(link.hostname) && link.pathname === '/watch') {
+    } else if (YOUTUBE_HOSTS.includes(host) && segments.length === 1 && segments[0] === 'watch') {
       id = link.searchParams.get('v');
-    } else if (segments.length === 2 &&
-      ((YOUTUBE_HOSTS.includes(link.hostname) && ['embed', 'shorts', 'live'].includes(segments[0])) ||
-      (EMBED_HOSTS.includes(link.hostname) && segments[0] === 'embed'))) {
+    } else if (segments.length >= 2 &&
+      ((YOUTUBE_HOSTS.includes(host) && ['embed', 'shorts', 'live', 'v'].includes(segments[0])) ||
+      (EMBED_HOSTS.includes(host) && segments[0] === 'embed'))) {
       id = segments[1];
     }
     return id && VIDEO_ID.test(id) ? id : undefined;

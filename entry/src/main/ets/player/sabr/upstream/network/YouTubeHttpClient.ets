@@ -1,6 +1,8 @@
 import { YTCoreLogger } from '../common/YTCoreLogger';
+import { url as arkUrl } from '@kit.ArkTS';
 import { http } from '@kit.NetworkKit';
 import { HttpDownloader, HttpAbortToken, HttpError } from './HttpDownloader';
+import { ProxyUnavailableError } from './HttpProxyOptions';
 import { CookieJar, Cookie } from './CookieJar';
 import { Localization } from '../model/Localization';
 import { ContentCountry } from '../model/ContentCountry';
@@ -17,6 +19,7 @@ const logger = YTCoreLogger.getInstance('YouTubeHttpClient');
  */
 export class YouTubeHttpClient implements ClientVersionGet {
   private static requestSequence: number = 0;
+  private static sharedCookieJar?: CookieJar;
   private downloader: HttpDownloader = new HttpDownloader();
   private cookieJar: CookieJar;
   private localization: Localization;
@@ -54,7 +57,10 @@ export class YouTubeHttpClient implements ClientVersionGet {
 
   constructor(context: Context, localization?: Localization, contentCountry?: ContentCountry) {
     this.context = context;
-    this.cookieJar = new CookieJar(context);
+    if (!YouTubeHttpClient.sharedCookieJar) {
+      YouTubeHttpClient.sharedCookieJar = new CookieJar(context);
+    }
+    this.cookieJar = YouTubeHttpClient.sharedCookieJar;
     this.localization = localization || Localization.DEFAULT;
     this.contentCountry = contentCountry || ContentCountry.DEFAULT;
     this.authSession = AuthSessionManager.getInstance() || undefined;
@@ -100,6 +106,9 @@ export class YouTubeHttpClient implements ClientVersionGet {
       if (e instanceof HttpError) {
         throw e;
       }
+      if (e instanceof ProxyUnavailableError) {
+        throw e;
+      }
       throw new Error(String(e));
     }
   }
@@ -121,7 +130,7 @@ export class YouTubeHttpClient implements ClientVersionGet {
     const startedAt = Date.now();
     logger.info(`[NET] id=${requestId} phase=start method=POST target=${target} `
       + `webAuth=${withAuth} tvAuth=${withTvAuth} bytes=${data?.length ?? 0}`);
-    const headers = await this.prepareHeaders(customHeaders, url, withAuth, withTvAuth);
+    const headers = await this.prepareHeaders(customHeaders, url, withAuth, withTvAuth, Boolean(contentType));
 
     const postHeaders: Record<string, string[]> = {};
     const headerKeys = Object.keys(headers);
@@ -143,6 +152,9 @@ export class YouTubeHttpClient implements ClientVersionGet {
     } catch (e) {
       logger.error(`[NET] id=${requestId} phase=failed method=POST target=${target} elapsed=${Date.now() - startedAt}ms error=${String(e)}`);
       if (e instanceof HttpError) {
+        throw e;
+      }
+      if (e instanceof ProxyUnavailableError) {
         throw e;
       }
       throw new Error(String(e));
@@ -225,15 +237,37 @@ export class YouTubeHttpClient implements ClientVersionGet {
         headers[keys[i]] = customHeaders[keys[i]];
       }
     }
-    if (withAuth) {
-      // SABR is mweb/WEB-shaped: Cookie only, never Bearer.
-      await this.injectWebAuthHeaders(headers);
+    let host = '';
+    try {
+      const parsed = arkUrl.URL.parseURL(url);
+      if (parsed.protocol === 'https:') {
+        host = parsed.hostname.toLowerCase();
+      }
+    } catch (_e) {
+      host = '';
     }
+    const isGoogleVideoHost = host === 'googlevideo.com' || host.endsWith('.googlevideo.com');
+    if (withAuth) {
+      // Host-allowlist guard: on googlevideo.com attach Cookie only (never SAPISIDHASH/Origin);
+      // on youtube.com attach full WEB rail headers; never leak credentials to third-party hosts.
+      if (isGoogleVideoHost) {
+        const activeAuthSession = this.authSession || AuthSessionManager.getInstance() || undefined;
+        if (activeAuthSession && activeAuthSession.hasWebAuthForPlayback()) {
+          const cookieStr = activeAuthSession.getCookieStringForPlayback() || '';
+          if (cookieStr) {
+            headers['Cookie'] = cookieStr;
+          }
+        }
+      } else if (host === 'youtube.com' || host.endsWith('.youtube.com')) {
+        await this.injectWebAuthHeaders(headers);
+      }
+    }
+    const requestLocalization = isGoogleVideoHost ? undefined : this.localization;
     try {
       const response = streaming
-        ? await this.downloader.postBinaryStreaming(url, data, headers, this.localization,
+        ? await this.downloader.postBinaryStreaming(url, data, headers, requestLocalization,
           enableRetry, onChunk, onData, abortToken)
-        : await this.downloader.postBinary(url, data, headers, this.localization,
+        : await this.downloader.postBinary(url, data, headers, requestLocalization,
           enableRetry, onData, abortToken);
       this.saveCookiesFromResponse(response, url);
       logger.info(`[NET] id=${requestId} phase=complete method=POST_BINARY target=${target} status=${response.responseCode} elapsed=${Date.now() - startedAt}ms`);
@@ -241,6 +275,9 @@ export class YouTubeHttpClient implements ClientVersionGet {
     } catch (e) {
       logger.error(`[NET] id=${requestId} phase=failed method=POST_BINARY target=${target} elapsed=${Date.now() - startedAt}ms error=${String(e)}`);
       if (e instanceof HttpError) {
+        throw e;
+      }
+      if (e instanceof ProxyUnavailableError) {
         throw e;
       }
       throw new Error(String(e));
@@ -310,13 +347,14 @@ export class YouTubeHttpClient implements ClientVersionGet {
     customHeaders?: Record<string, string | string[]>,
     targetUrl?: string,
     withAuth: boolean = false,
-    withTvAuth: boolean = false
+    withTvAuth: boolean = false,
+    hasContentType: boolean = false
   ): Promise<Record<string, string | string[]>> {
     const headers: Record<string, string | string[]> = {};
 
     // 判断是否为 API 请求（InnerTube POST）— 不应注入浏览器页面头
-    const isApiRequest = customHeaders !== undefined &&
-      Object.keys(customHeaders).some(k => k.toLowerCase() === 'content-type');
+    const isApiRequest = hasContentType || (customHeaders !== undefined &&
+      Object.keys(customHeaders).some(k => k.toLowerCase() === 'content-type'));
 
     if (!isApiRequest) {
       // 页面请求：注入完整浏览器头
@@ -363,18 +401,31 @@ export class YouTubeHttpClient implements ClientVersionGet {
       }
     }
 
-    // 合并自定义头（最高优先级，覆盖所有默认值）
+    // 合并自定义头（最高优先级，按大小写不敏感覆盖同名默认头，避免重复头字段）
     if (customHeaders) {
+      const customLower = new Set<string>();
       const customHeaderKeys = Object.keys(customHeaders);
+      for (let i = 0; i < customHeaderKeys.length; i++) {
+        customLower.add(customHeaderKeys[i].toLowerCase());
+      }
+      const merged: Record<string, string | string[]> = {};
+      const existingKeys = Object.keys(headers);
+      for (let i = 0; i < existingKeys.length; i++) {
+        const key = existingKeys[i];
+        if (!customLower.has(key.toLowerCase())) {
+          merged[key] = headers[key];
+        }
+      }
       for (let i = 0; i < customHeaderKeys.length; i++) {
         const key = customHeaderKeys[i];
         const value = customHeaders[key];
         if (Array.isArray(value)) {
-          headers[key] = value.join(', ');
+          merged[key] = value.join(', ');
         } else {
-          headers[key] = value;
+          merged[key] = value;
         }
       }
+      return merged;
     }
 
     return headers;
@@ -384,12 +435,27 @@ export class YouTubeHttpClient implements ClientVersionGet {
    * 从响应中保存 Cookie
    */
   private saveCookiesFromResponse(response: http.HttpResponse, requestUrl: string): void {
-    // 从响应头中提取 Set-Cookie（netstack 可能归一化为小写，两种写法都查，
-    // 与 HttpDownloader.notifySetCookie 保持一致）
-    const header = response.header as Record<string, string | string[]>;
-    const setCookieHeader = header?.['Set-Cookie'] || header?.['set-cookie'];
-    if (setCookieHeader) {
-      this.cookieJar.parseSetCookie(setCookieHeader, requestUrl);
+    // 从响应头中提取 Set-Cookie（大小写不敏感匹配）
+    const header = response.header as Record<string, string | string[]> | undefined;
+    if (!header) {
+      return;
+    }
+    const collected: string[] = [];
+    const keys = Object.keys(header);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() === 'set-cookie') {
+        const val = header[keys[i]];
+        if (Array.isArray(val)) {
+          for (let j = 0; j < val.length; j++) {
+            collected.push(val[j]);
+          }
+        } else if (typeof val === 'string' && val.length > 0) {
+          collected.push(val);
+        }
+      }
+    }
+    if (collected.length > 0) {
+      this.cookieJar.parseSetCookie(collected, requestUrl);
       // 异步保存到持久化存储
       this.cookieJar.save().catch((err: Error) => {
         logger.error('Failed to save cookies:', err);
@@ -404,7 +470,7 @@ export class YouTubeHttpClient implements ClientVersionGet {
     const cookie = new Cookie(
       name,
       value,
-      domain || '.youtube.com',
+      domain || 'youtube.com',
       path || '/'
     );
     this.cookieJar.setCookie(cookie);

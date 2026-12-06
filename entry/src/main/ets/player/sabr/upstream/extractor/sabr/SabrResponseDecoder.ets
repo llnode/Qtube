@@ -121,9 +121,10 @@ export class SabrPartProcessor {
           break;
         }
         case PART_MEDIA: {
-          if (part.data.length > 0) {
-            const headerId = part.data[0];
-            const media = part.data.subarray(1);
+          const prefix = decodeUmpVarintPrefix(part.data);
+          if (prefix) {
+            const headerId = prefix.value;
+            const media = part.data.subarray(prefix.length);
             this.mediaBytesByHeaderId.set(headerId,
               (this.mediaBytesByHeaderId.get(headerId) ?? 0) + media.length);
             const entry = this.open.get(headerId);
@@ -134,8 +135,9 @@ export class SabrPartProcessor {
           break;
         }
         case PART_MEDIA_END: {
-          if (part.data.length > 0) {
-            const headerId = part.data[0];
+          const prefix = decodeUmpVarintPrefix(part.data);
+          if (prefix) {
+            const headerId = prefix.value;
             this.decoded.mediaEndHeaderIds.push(headerId);
             const entry = this.open.get(headerId);
             if (entry) {
@@ -588,6 +590,53 @@ function decodeLiveMetadata(data: Uint8Array): SabrLiveMetadata {
     }
   }
   return meta;
+}
+
+export interface UmpVarintPrefix {
+  value: number;
+  length: number;
+}
+
+/**
+ * Decode a leading UMP varint (matching UmpStreamReader / PipePipe UmpCursor.readUmpInt).
+ * Required for PART_MEDIA / PART_MEDIA_END headerId prefixes when headerId >= 128.
+ */
+export function decodeUmpVarintPrefix(data: Uint8Array): UmpVarintPrefix | undefined {
+  if (data.length === 0) {
+    return undefined;
+  }
+  const first = data[0];
+  let length: number;
+  let value: number;
+  if (first < 128) {
+    length = 1;
+    value = first;
+  } else if (first < 192) {
+    length = 2;
+    value = first & 0x3f;
+  } else if (first < 224) {
+    length = 3;
+    value = first & 0x1f;
+  } else if (first < 240) {
+    length = 4;
+    value = first & 0x0f;
+  } else {
+    length = 5;
+    value = 0;
+  }
+  if (data.length < length) {
+    return undefined;
+  }
+  if (length === 2) {
+    value += 64 * data[1];
+  } else if (length === 3) {
+    value += 32 * (data[1] + 256 * data[2]);
+  } else if (length === 4) {
+    value += 16 * (data[1] + 256 * data[2] + 65536 * data[3]);
+  } else if (length === 5) {
+    value += data[1] + 256 * data[2] + 65536 * data[3] + 16777216 * data[4];
+  }
+  return { value: value, length: length };
 }
 
 export function requireUmpContentType(contentType: string | undefined, status: number): void {

@@ -2,7 +2,7 @@
   "color": [
     {
       "name": "launch_background",
-      "value": "#101010"
+      "value": "#000000"
     },
     {
       "name": "page_surface",

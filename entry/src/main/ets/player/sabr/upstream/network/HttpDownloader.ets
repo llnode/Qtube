@@ -1,4 +1,5 @@
 import { YTCoreLogger } from '../common/YTCoreLogger';
+import { url as arkUrl } from '@kit.ArkTS';
 import { connection, http } from '@kit.NetworkKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { Localization } from '../model/Localization';
@@ -9,26 +10,20 @@ const logger = YTCoreLogger.getInstance('HttpDownloader');
 /** 响应 Set-Cookie 观察者（AuthSessionManager 用于跟踪账号 cookie 被服务端清除/轮换）。 */
 export type SetCookieObserver = (setCookie: string | string[], url: string) => void;
 
-/** 提取 URL 的 host（小写，去 scheme/端口/路径）；解析失败返回空串。 */
+/** 提取 URL 的 host（小写，严格使用 WHATWG URL 解析，防止 userinfo/@/?/# 绕过）；解析失败返回空串。 */
 function extractHost(requestUrl: string): string {
   if (!requestUrl) {
     return '';
   }
-  let rest = requestUrl.toLowerCase();
-  const schemeIdx = rest.indexOf('://');
-  if (schemeIdx >= 0) {
-    rest = rest.substring(schemeIdx + 3);
+  try {
+    const parsed = arkUrl.URL.parseURL(requestUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    return parsed.hostname.toLowerCase();
+  } catch (_e) {
+    return '';
   }
-  let end = rest.length;
-  const slashIdx = rest.indexOf('/');
-  if (slashIdx >= 0 && slashIdx < end) {
-    end = slashIdx;
-  }
-  const portIdx = rest.indexOf(':');
-  if (portIdx >= 0 && portIdx < end) {
-    end = portIdx;
-  }
-  return rest.substring(0, end);
 }
 
 /**
@@ -283,9 +278,35 @@ export class HttpError extends Error {
 export class HttpAbortToken {
   public aborted: boolean = false;
   public request?: http.HttpRequest;
+  private listeners: Array<() => void> = [];
+
+  onAbort(listener: () => void): () => void {
+    if (this.aborted) {
+      listener();
+      return () => {};
+    }
+    this.listeners.push(listener);
+    return () => {
+      const idx = this.listeners.indexOf(listener);
+      if (idx >= 0) {
+        this.listeners.splice(idx, 1);
+      }
+    };
+  }
 
   abort(): void {
+    if (this.aborted) {
+      return;
+    }
     this.aborted = true;
+    const pending = this.listeners.slice();
+    this.listeners = [];
+    for (let i = 0; i < pending.length; i++) {
+      try {
+        pending[i]();
+      } catch (_e) {
+      }
+    }
     try {
       this.request?.destroy();
     } catch (_e) {
@@ -395,9 +416,13 @@ export class HttpDownloader {
       return;
     }
     const header = response.header as Record<string, Object>;
-    let value: Object | undefined = header['Set-Cookie'];
-    if (!value) {
-      value = header['set-cookie'];
+    let value: Object | undefined = undefined;
+    const headerKeys = Object.keys(header);
+    for (let i = 0; i < headerKeys.length; i++) {
+      if (headerKeys[i].toLowerCase() === 'set-cookie') {
+        value = header[headerKeys[i]];
+        break;
+      }
     }
     if (!value) {
       return;
@@ -413,12 +438,16 @@ export class HttpDownloader {
     }
   }
 
-  /** Inject app proxy into request options. Loopback / exclusion always bypass. */
+  /** Inject app proxy into request options. Loopback / exclusion always bypass; otherwise defer to system proxy when no app proxy is configured. */
   static applyProxyToOptions(options: http.HttpRequestOptions, url: string): void {
     const snap: AppHttpProxySnapshot = HttpProxyOptions.getSnapshot();
     HttpProxyOptions.assertAvailable(url, snap, deviceInfo.sdkApiVersion < 26);
-    if (!HttpProxyOptions.isActive(snap) || HttpProxyOptions.shouldBypass(url, snap)) {
+    if (HttpProxyOptions.shouldBypass(url, snap)) {
       options.usingProxy = false;
+      return;
+    }
+    if (!HttpProxyOptions.isActive(snap)) {
+      // Leave options.usingProxy unset so OHOS NetStack honors the device's system Wi-Fi HTTP proxy.
       return;
     }
     if (snap.kind === 'http') {
@@ -528,7 +557,8 @@ export class HttpDownloader {
         logger.debug(`${method} ${extractHost(url) || '-'} (attempt ${attempt}/${maxAttempts})`);
 
         // 1. 处理请求头（合并默认头和传入头，添加本地化相关头）
-        const requestHeaders = this.processHeaders(headers, localization)
+        const includeDefaultJson = method.toUpperCase() !== 'GET' && method.toUpperCase() !== 'HEAD';
+        const requestHeaders = this.processHeaders(headers, localization, includeDefaultJson)
 
         // 禁用压缩，避免收到 gzip 内容
         requestHeaders['Accept-Encoding'] = 'identity'
@@ -682,19 +712,50 @@ export class HttpDownloader {
   /**
    * 延迟函数
    */
-  private sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+  private sleep(ms: number, abortToken?: HttpAbortToken): Promise<void> {
+    if (!abortToken) {
+      return new Promise(resolve => setTimeout(resolve, ms));
+    }
+    if (abortToken.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>(resolve => {
+      let detach: (() => void) | undefined = undefined;
+      const timer = setTimeout(() => {
+        detach?.();
+        resolve();
+      }, ms);
+      detach = abortToken.onAbort(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 
   /**
-   * 处理请求头（合并默认头、添加 Accept-Language）
+   * 处理请求头（合并默认头、添加 Accept-Language，大小写不敏感去重）
    */
   public processHeaders(
     customHeaders?: Record<string, string[] | string>,
-    localization?: Localization
+    localization?: Localization,
+    includeDefaultJsonContentType: boolean = true
   ): Record<string, string[] | string> {
     // 基础默认头
-    const headers: Record<string, string | string[]> = { 'Content-Type': 'application/json' };
+    const headers: Record<string, string | string[]> = {};
+    const lowerToKey = new Map<string, string>();
+    const setHeader = (key: string, value: string): void => {
+      const lower = key.toLowerCase();
+      const existing = lowerToKey.get(lower);
+      if (existing && existing !== key) {
+        headers[existing] = value;
+      } else {
+        headers[key] = value;
+        lowerToKey.set(lower, key);
+      }
+    };
+    if (includeDefaultJsonContentType) {
+      setHeader('Content-Type', 'application/json');
+    }
 
     // 添加本地化头（Accept-Language）
     if (localization) {
@@ -703,24 +764,20 @@ export class HttpDownloader {
       const acceptLanguage = countryCode
         ? `${langCode}-${countryCode},${langCode};q=0.9`
         : langCode
-      headers['Accept-Language'] = acceptLanguage
+      setHeader('Accept-Language', acceptLanguage)
     }
-    // 合并自定义头（覆盖默认头）
+    // 合并自定义头（覆盖默认头，大小写不敏感）
     if (customHeaders) {
       Object.keys(customHeaders).forEach((key: string) => {
         const value = customHeaders[key];
-        // 检查值的类型并进行相应处理
         if (Array.isArray(value)) {
-          // 如果是数组，将其转换为逗号分隔的字符串
-          // 过滤掉空字符串，避免不必要的逗号
           const nonEmptyValues = value.filter(item => typeof item === 'string' && item.trim() !== '');
           if (nonEmptyValues.length > 0) {
-            headers[key] = nonEmptyValues.join(',');
+            setHeader(key, nonEmptyValues.join(','));
           }
         } else if (typeof value === 'string') {
-          // 如果是字符串且非空，直接赋值
           if (value.trim() !== '') {
-            headers[key] = value;
+            setHeader(key, value);
           }
         }
       })
@@ -738,8 +795,14 @@ export class HttpDownloader {
     contentType?: string,
     timeoutMs: number = 30000
   ): Promise<http.HttpResponse> {
-    // 处理 Content-Type
-    const postHeaders: Record<string, string[] | string> = headers ? headers : {}
+    // 浅拷贝调用方 header，避免污染调用方对象
+    const postHeaders: Record<string, string[] | string> = {};
+    if (headers) {
+      const keys = Object.keys(headers);
+      for (let i = 0; i < keys.length; i++) {
+        postHeaders[keys[i]] = headers[keys[i]];
+      }
+    }
     if (contentType) {
       postHeaders['Content-Type'] = [contentType]
     }
@@ -801,14 +864,15 @@ export class HttpDownloader {
     const accountRevision = HttpDownloader.accountRevisionProvider();
     let lastError: HttpError | null = null;
     let attempt = 0;
+    const maxAttempts = enableRetry ? HttpDownloader.MAX_RETRIES : 1;
     // SABR web-like posts must not inject default application/json Content-Type.
-    while (attempt < (enableRetry ? HttpDownloader.MAX_RETRIES : 1)) {
+    while (attempt < maxAttempts) {
       attempt++;
       if (abortToken?.aborted) {
         throw new HttpError('request aborted', url, 'POST');
       }
       try {
-        logger.debug(`POST-BIN-STREAM ${extractHost(url) || '-'} (attempt ${attempt}/${HttpDownloader.MAX_RETRIES}) bytes=${data.length}`);
+        logger.debug(`POST-BIN-STREAM ${extractHost(url) || '-'} (attempt ${attempt}/${maxAttempts}) bytes=${data.length}`);
         const response = await this.postBinaryStreamOnce(
           url, data, headers, localization, onData, abortToken, onChunk, accumulate, accountRevision);
         if (response.responseCode && response.responseCode >= 400) {
@@ -835,15 +899,16 @@ export class HttpDownloader {
             `HTTP ${response.responseCode}`,
             errBody
           );
+          lastError = httpError;
           // 403 on SABR is not recoverable by blind retry (often wrong headers/body).
           if (response.responseCode === 403) {
             throw httpError;
           }
-          if (httpError.isRecoverable && attempt < HttpDownloader.MAX_RETRIES) {
+          if (httpError.isRecoverable && attempt < maxAttempts) {
             if (abortToken?.aborted) {
               throw new HttpError('request aborted', url, 'POST');
             }
-            await this.sleep(HttpDownloader.RETRY_DELAY * attempt);
+            await this.sleep(HttpDownloader.RETRY_DELAY * attempt, abortToken);
             continue;
           }
           throw httpError;
@@ -856,22 +921,22 @@ export class HttpDownloader {
           if (err.responseCode === 403) {
             throw err;
           }
-          if (err.isRecoverable && attempt < HttpDownloader.MAX_RETRIES) {
+          if (err.isRecoverable && attempt < maxAttempts) {
             if (abortToken?.aborted) {
               throw new HttpError('request aborted', url, 'POST');
             }
-            await this.sleep(HttpDownloader.RETRY_DELAY * attempt);
+            await this.sleep(HttpDownloader.RETRY_DELAY * attempt, abortToken);
             continue;
           }
           throw err;
         }
         const businessError = err as BusinessError;
         lastError = HttpDownloader.fromNetworkError(businessError, url, 'POST');
-        if (lastError.isRecoverable && attempt < HttpDownloader.MAX_RETRIES) {
+        if (lastError.isRecoverable && attempt < maxAttempts) {
           if (abortToken?.aborted) {
             throw new HttpError('request aborted', url, 'POST');
           }
-          await this.sleep(HttpDownloader.RETRY_DELAY * attempt);
+          await this.sleep(HttpDownloader.RETRY_DELAY * attempt, abortToken);
           continue;
         }
         throw lastError;
@@ -919,6 +984,7 @@ export class HttpDownloader {
     return new Promise<http.HttpResponse>((resolve, reject) => {
       const chunks: ArrayBuffer[] = [];
       let totalBytes = 0;
+      let accumulatedBytes = 0;
       let responseCode = 0;
       let responseHeader: Object = new Object();
       let requestReturned = false;
@@ -934,6 +1000,8 @@ export class HttpDownloader {
       const idleReadTimeoutMs = 12000;
       let watchdogTimer: number = -1;
       let idleTimer: number = -1;
+      let emptyEndTimer: number = -1;
+      let detachAbort: (() => void) | undefined = undefined;
 
       const clearWatchdog = (): void => {
         if (watchdogTimer >= 0) {
@@ -943,6 +1011,10 @@ export class HttpDownloader {
         if (idleTimer >= 0) {
           clearTimeout(idleTimer);
           idleTimer = -1;
+        }
+        if (emptyEndTimer >= 0) {
+          clearTimeout(emptyEndTimer);
+          emptyEndTimer = -1;
         }
       };
 
@@ -963,6 +1035,8 @@ export class HttpDownloader {
 
       const cleanup = (): void => {
         clearWatchdog();
+        detachAbort?.();
+        detachAbort = undefined;
         if (abortToken && abortToken.request === httpRequest) {
           abortToken.request = undefined;
         }
@@ -984,8 +1058,8 @@ export class HttpDownloader {
         }
         settled = true;
         let result = new ArrayBuffer(0);
-        if (accumulate) {
-          result = new ArrayBuffer(totalBytes);
+        if ((accumulate || nonUmpContent) && accumulatedBytes > 0) {
+          result = new ArrayBuffer(accumulatedBytes);
           const out = new Uint8Array(result);
           let offset = 0;
           for (let i = 0; i < chunks.length; i++) {
@@ -1019,14 +1093,59 @@ export class HttpDownloader {
         reject(error);
       };
 
+      let nonUmpContent = false;
+      const isNonUmpHeader = (hdrs: Object): boolean => {
+        try {
+          const rec = hdrs as Record<string, Object>;
+          const keys = Object.keys(rec);
+          for (let i = 0; i < keys.length; i++) {
+            if (keys[i].toLowerCase() === 'content-type') {
+              const raw = rec[keys[i]];
+              const ct = (Array.isArray(raw) ? String(raw[0] ?? '') : String(raw ?? '')).toLowerCase();
+              if (ct.length > 0 && !ct.includes('vnd.yt-ump') && !ct.includes('octet-stream')) {
+                return true;
+              }
+            }
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      const armEmptyEndTimer = (): void => {
+        if (settled || !requestReturned || streamEnded) {
+          return;
+        }
+        if (emptyEndTimer >= 0) {
+          clearTimeout(emptyEndTimer);
+        }
+        emptyEndTimer = setTimeout(() => {
+          emptyEndTimer = -1;
+          if (!settled && requestReturned && !streamEnded) {
+            streamEnded = true;
+            finishOk();
+          }
+        }, 500);
+      };
+
       httpRequest.on('headersReceive', (hdrs: Object) => {
         responseHeader = hdrs;
+        // Recompute on every headersReceive so an intermediate 302 text/html redirect never latches
+        // nonUmpContent=true onto the final 200 application/vnd.yt-ump response.
+        nonUmpContent = !accumulate && isNonUmpHeader(hdrs);
+        if (!nonUmpContent && !accumulate) {
+          chunks.length = 0;
+          accumulatedBytes = 0;
+        }
         armIdleTimer(idleReadTimeoutMs, 'idle');
       });
 
       httpRequest.on('dataReceive', (chunk: ArrayBuffer) => {
-        if (settled) {
+        if (settled || abortToken?.aborted) {
           return;
+        }
+        if (emptyEndTimer >= 0) {
+          clearTimeout(emptyEndTimer);
+          emptyEndTimer = -1;
         }
         armIdleTimer(idleReadTimeoutMs, 'idle');
         if (chunk && chunk.byteLength > 0) {
@@ -1034,9 +1153,12 @@ export class HttpDownloader {
           const copy = new ArrayBuffer(chunk.byteLength);
           const bytes = new Uint8Array(copy);
           bytes.set(new Uint8Array(chunk));
-          if (accumulate) {
-            chunks.push(copy);
-          } else {
+          if (accumulate || nonUmpContent) {
+            if (accumulatedBytes + chunk.byteLength <= 64 * 1024 || accumulate) {
+              chunks.push(copy);
+              accumulatedBytes += chunk.byteLength;
+            }
+          } else if (responseCode === 0 || (responseCode >= 200 && responseCode < 300)) {
             // Streaming consumer: hand the chunk over and drop the body. The
             // consumer owns the copy from here on.
             try {
@@ -1044,12 +1166,16 @@ export class HttpDownloader {
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
               logger.error(`POST-BIN-STREAM chunk consumer failed: ${msg}`);
-              finishErr(new HttpError(`chunk consumer failed: ${msg}`, url, 'POST'));
+              finishErr(new HttpError(`chunk consumer failed: ${msg}`, url, 'POST',
+                responseCode > 0 ? responseCode : undefined));
             }
           }
           totalBytes += chunk.byteLength;
           // Arrival-time traffic sample for the connection-speed meter.
           onData?.(chunk.byteLength);
+        }
+        if (requestReturned && !streamEnded) {
+          armEmptyEndTimer();
         }
       });
 
@@ -1064,6 +1190,9 @@ export class HttpDownloader {
           finishErr(new HttpError('request aborted', url, 'POST'));
           return;
         }
+        detachAbort = abortToken.onAbort(() => {
+          finishErr(new HttpError('request aborted', url, 'POST'));
+        });
       }
 
       watchdogTimer = setTimeout(() => {
@@ -1076,7 +1205,12 @@ export class HttpDownloader {
       httpRequest.requestInStream(url, httpOptions).then((code: number) => {
         responseCode = code || 0;
         requestReturned = true;
-        finishOk();
+        if (streamEnded) {
+          finishOk();
+        } else if (!settled) {
+          // Empty-body responses (e.g., 204 / 0-byte 200 / 4xx) may never fire dataEnd.
+          armEmptyEndTimer();
+        }
       }).catch((error: Error) => {
         finishErr(error);
       });
@@ -1091,13 +1225,16 @@ export class HttpDownloader {
     customHeaders?: Record<string, string[] | string>,
     localization?: Localization
   ): Record<string, string | string[]> {
-    const headers: Record<string, string | string[]> = {};
+    const entries: Map<string, [string, string | string[]]> = new Map();
+    const setHeader = (key: string, val: string | string[]): void => {
+      entries.set(key.toLowerCase(), [key, val]);
+    };
     if (localization) {
       const langCode = localization.getLanguageCode();
       const countryCode = localization.getCountryCode();
-      headers['Accept-Language'] = countryCode
+      setHeader('Accept-Language', countryCode
         ? `${langCode}-${countryCode},${langCode};q=0.9`
-        : langCode;
+        : langCode);
     }
     if (customHeaders) {
       Object.keys(customHeaders).forEach((key: string) => {
@@ -1105,13 +1242,17 @@ export class HttpDownloader {
         if (Array.isArray(value)) {
           const nonEmpty = value.filter(item => typeof item === 'string' && item.trim() !== '');
           if (nonEmpty.length > 0) {
-            headers[key] = nonEmpty.join(',');
+            setHeader(key, nonEmpty.join(','));
           }
         } else if (typeof value === 'string' && value.trim() !== '') {
-          headers[key] = value;
+          setHeader(key, value);
         }
       });
     }
+    const headers: Record<string, string | string[]> = {};
+    entries.forEach((pair: [string, string | string[]]) => {
+      headers[pair[0]] = pair[1];
+    });
     return headers;
   }
 

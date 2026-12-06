@@ -1,5 +1,6 @@
 import { webview } from '@kit.ArkWeb';
 import { media } from '@kit.MediaKit';
+import { audio } from '@kit.AudioKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { common } from '@kit.AbilityKit';
@@ -56,6 +57,9 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
   private onCompleted?: () => void;
   private onStarted?: () => void;
   private onFailure?: () => void;
+  private playInFlight: boolean = false;
+  private playQueued: boolean = false;
+  private pausedByFocus: boolean = false;
   private title: string = 'Qflick MP4';
 
   constructor(handler: webview.NativeMediaPlayerHandler | undefined, surfaceId: string, muted: boolean,
@@ -67,6 +71,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     this.streamUrl = streamUrl;
     this.wantsPlay = streamUrl !== undefined && autoplay;
     this.ownsBackgroundSession = !background;
+    this.title = background ? '' : 'Qflick MP4';
     this.backgroundSession = background ?? new BackgroundPlayback(context, 'qtube-owns-background-control',
       playing => this.setPlayingFromSession(playing));
     this.open().catch((error: BusinessError) => this.reportError(error));
@@ -98,8 +103,25 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
       }
     });
     player.on('audioInterrupt', event => {
+      if (this.released) {
+        return;
+      }
       hilog.info(0x0, TAG, 'AVPlayer audio interrupt type=%{public}d hint=%{public}d',
         event.eventType, event.hintType);
+      if (event.hintType === audio.InterruptHint.INTERRUPT_HINT_PAUSE) {
+        if (this.wantsPlay || this.relayPlaying) {
+          this.pausedByFocus = true;
+          this.pauseNative(true);
+        }
+      } else if (event.hintType === audio.InterruptHint.INTERRUPT_HINT_STOP) {
+        this.pausedByFocus = false;
+        this.pauseNative(false);
+      } else if (event.hintType === audio.InterruptHint.INTERRUPT_HINT_RESUME) {
+        if (this.pausedByFocus && !this.wantsPlay) {
+          this.pausedByFocus = false;
+          this.play();
+        }
+      }
     });
     player.on('stateChange', state => {
       if (this.released) {
@@ -126,14 +148,15 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         }
       } else if (state === 'playing' || state === 'paused') {
         this.relayPlaying = state === 'playing';
+        if (this.relayPlaying && !this.wantsPlay) {
+          player.pause().catch(() => {});
+          return;
+        }
         if (this.relayPlaying) {
           this.notifyStarted();
           if (!this.hasStarted && !this.handler && this.streamUrl) {
             clearTimeout(this.renderTimer);
             this.renderTimer = setTimeout(() => {
-              if (!this.released && !this.hasStarted && this.relayPlaying) {
-                this.notifyStarted();
-              }
               if (!this.released && !this.hasStarted && this.relayPlaying) {
                 hilog.warn(0x0, TAG, 'Native surface did not receive a first frame');
                 this.onFailure?.();
@@ -145,7 +168,11 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         this.handler?.handleStatusChanged(state === 'playing' ? webview.PlaybackStatus.PLAYING :
           webview.PlaybackStatus.PAUSED);
         if (state === 'paused') {
-          this.backgroundSession.update(false, this.title);
+          if (this.wantsPlay && !this.playInFlight) {
+            this.startPlayback().catch((error: BusinessError) => this.reportError(error));
+          } else if (!this.wantsPlay && !this.pausedByFocus && !BackgroundPlayback.isFocusHeld()) {
+            this.backgroundSession.update(false, this.title);
+          }
         }
       } else if (state === 'completed') {
         this.relayPlaying = false;
@@ -166,13 +193,17 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         }
       });
       player.on('bufferingUpdate', (type, value) => {
-        if (this.hasStarted && (type === media.BufferingInfoType.BUFFERING_START || type === media.BufferingInfoType.BUFFERING_END)) {
+        if (!this.released && this.hasStarted &&
+          (type === media.BufferingInfoType.BUFFERING_START || type === media.BufferingInfoType.BUFFERING_END)) {
           hilog.info(0x0, TAG, 'AVPlayer buffering %{public}d at %{public}d ms value=%{public}d', type,
             Math.round(this.currentTime() * 1000), value);
         }
       });
     }
     player.on('timeUpdate', milliseconds => {
+      if (this.released) {
+        return;
+      }
       if (this.hasStarted && this.relayPlaying && this.streamUrl && !this.handler) {
         const now = Date.now();
         const progress = milliseconds - this.lastTickPosition;
@@ -197,17 +228,21 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
         hilog.info(0x0, TAG, 'AVPlayer seconds=%{public}d', Math.floor(seconds));
       }
     });
-    player.on('seekDone', () => this.handler?.handleSeekFinished());
-    const fragments = this.fragments;
-    if (fragments) {
+    player.on('seekDone', () => {
+      if (!this.released) {
+        this.handler?.handleSeekFinished();
+      }
+    });
+    if (this.fragments) {
       player.dataSrc = {
-        fileSize: fragments.length,
+        fileSize: this.fragments.length,
         callback: (buffer: ArrayBuffer, length: number, pos?: number): number => {
-          if (pos === undefined || pos < 0 || pos >= fragments.length) {
+          const data = this.fragments;
+          if (this.released || !data || pos === undefined || pos < 0 || pos >= data.length) {
             return -1;
           }
-          const size = Math.min(length, buffer.byteLength, fragments.length - pos);
-          new Uint8Array(buffer).set(fragments.subarray(pos, pos + size));
+          const size = Math.min(length, buffer.byteLength, data.length - pos);
+          new Uint8Array(buffer).set(data.subarray(pos, pos + size));
           return size;
         }
       };
@@ -252,6 +287,9 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
 
   setStartHandler(onStarted: () => void): void {
     this.onStarted = onStarted;
+    if (this.hasStarted) {
+      onStarted();
+    }
   }
 
   setCompletionHandler(onCompleted: () => void): void {
@@ -289,24 +327,48 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
 
   play(): void {
     clearTimeout(this.pauseTimer);
+    this.pausedByFocus = false;
     this.wantsPlay = true;
     this.startPlayback().catch((error: BusinessError) => this.reportError(error));
   }
 
   private async startPlayback(): Promise<void> {
-    const player = this.player;
-    if (player?.state !== 'prepared' && player?.state !== 'paused' && player?.state !== 'completed') {
+    if (this.playInFlight) {
+      this.playQueued = true;
       return;
     }
-    await this.backgroundSession.update(true, this.title);
-    if (!this.released && this.wantsPlay &&
-      (player.state === 'prepared' || player.state === 'paused' || player.state === 'completed')) {
-      await player.play();
+    const player = this.player;
+    if (!player || (player.state !== 'prepared' && player.state !== 'paused' &&
+      player.state !== 'completed' && player.state !== 'playing')) {
+      return;
+    }
+    this.playInFlight = true;
+    this.playQueued = false;
+    try {
+      await this.backgroundSession.update(true, this.title);
+      if (!this.released && this.wantsPlay &&
+        (player.state === 'prepared' || player.state === 'paused' || player.state === 'completed')) {
+        await player.play();
+      }
+    } finally {
+      this.playInFlight = false;
+      if (this.playQueued && !this.released && this.wantsPlay) {
+        this.playQueued = false;
+        this.startPlayback().catch((error: BusinessError) => this.reportError(error));
+      } else {
+        this.playQueued = false;
+      }
     }
   }
 
   pause(): void {
-    if (this.released || (this.streamUrl && !this.hasStarted)) {
+    if (this.released) {
+      return;
+    }
+    if (this.streamUrl && !this.hasStarted) {
+      if (!this.pageInBackground && AppStorage.get<boolean>('qtubeInBackground') !== true) {
+        this.wantsPlay = false;
+      }
       return;
     }
     // ArkWeb reports its automatic pause separately from the background transition.
@@ -320,12 +382,20 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     }, 150);
   }
 
-  private pauseNative(): void {
+  private pauseNative(forFocus: boolean = false): void {
     if (this.released) {
       return;
     }
     this.wantsPlay = false;
-    this.backgroundSession.update(false, this.title);
+    this.playQueued = false;
+    if (!forFocus) {
+      this.pausedByFocus = false;
+    }
+    if (forFocus) {
+      this.backgroundSession.pauseForFocus();
+    } else {
+      this.backgroundSession.update(false, this.title);
+    }
     if (this.player?.state === 'playing') {
       this.player.pause().catch((error: BusinessError) => this.reportError(error));
     }
@@ -361,10 +431,18 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
   }
 
   setPlaybackRate(rate: number): void {
-    if (rate === 1 && (this.player?.state === 'playing' || this.player?.state === 'paused')) {
-      this.player.setSpeed(media.PlaybackSpeed.SPEED_FORWARD_1_00_X);
-      this.handler?.handlePlaybackRateChanged(rate);
+    if (this.player?.state !== 'playing' && this.player?.state !== 'paused') {
+      return;
     }
+    const mapped = rate <= 0.625 ? media.PlaybackSpeed.SPEED_FORWARD_0_50_X :
+      rate <= 0.875 ? media.PlaybackSpeed.SPEED_FORWARD_0_75_X :
+      rate <= 1.125 ? media.PlaybackSpeed.SPEED_FORWARD_1_00_X :
+      rate <= 1.375 ? media.PlaybackSpeed.SPEED_FORWARD_1_25_X :
+      rate <= 1.625 ? media.PlaybackSpeed.SPEED_FORWARD_1_50_X :
+      rate <= 1.875 ? media.PlaybackSpeed.SPEED_FORWARD_1_75_X :
+      media.PlaybackSpeed.SPEED_FORWARD_2_00_X;
+    this.player.setSpeed(mapped);
+    this.handler?.handlePlaybackRateChanged(rate);
   }
 
   enterFullscreen(): void {}
@@ -394,7 +472,18 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
       this.backgroundSession.close();
     }
     this.fragments = undefined;
-    this.player?.release().catch(() => {});
+    const player = this.player;
     this.player = undefined;
+    if (player) {
+      try { player.off('error'); } catch (_) {}
+      try { player.off('startRenderFrame'); } catch (_) {}
+      try { player.off('audioInterrupt'); } catch (_) {}
+      try { player.off('stateChange'); } catch (_) {}
+      try { player.off('bufferingUpdate'); } catch (_) {}
+      try { player.off('timeUpdate'); } catch (_) {}
+      try { player.off('seekDone'); } catch (_) {}
+      try { player.offMetricsEvent(); } catch (_) {}
+      player.release().catch(() => {});
+    }
   }
 }

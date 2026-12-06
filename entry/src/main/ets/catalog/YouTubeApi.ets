@@ -71,13 +71,14 @@ interface ApiErrorDetail {
 }
 
 function displayDuration(value: string): string {
-  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(value);
-  if (!match || value === 'PT0S') {
+  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(value);
+  if (!match || value === 'P' || value === 'PT' || value === 'PT0S') {
     return '';
   }
-  const hours = Number(match[1] || 0);
-  const minutes = Number(match[2] || 0);
-  const seconds = Number(match[3] || 0).toString().padStart(2, '0');
+  const days = Number(match[1] || 0);
+  const hours = days * 24 + Number(match[2] || 0);
+  const minutes = Number(match[3] || 0);
+  const seconds = Number(match[4] || 0).toString().padStart(2, '0');
   return hours > 0 ? hours + ':' + minutes.toString().padStart(2, '0') + ':' + seconds : minutes + ':' + seconds;
 }
 
@@ -96,9 +97,17 @@ export class YouTubeApi {
     return key;
   }
 
+  private parseJson<T>(body: string): T {
+    try {
+      return JSON.parse(body) as T;
+    } catch (_) {
+      throw new Error('搜索服务返回了无效数据');
+    }
+  }
+
   async search(query: string, key: string): Promise<Video[]> {
-    const result = JSON.parse(await this.get('search?part=snippet&type=video&videoEmbeddable=true' +
-      '&videoSyndicated=true&maxResults=20&q=' + encodeURIComponent(query), key)) as SearchResponse;
+    const result = this.parseJson<SearchResponse>(await this.get('search?part=snippet&type=video&videoEmbeddable=true' +
+      '&videoSyndicated=true&maxResults=20&q=' + encodeURIComponent(query), key));
     const ids: string[] = [];
     for (const item of result.items ?? []) {
       const id = item.id?.videoId;
@@ -113,8 +122,8 @@ export class YouTubeApi {
     if (ids.length === 0) {
       return [];
     }
-    const result = JSON.parse(await this.get('videos?part=snippet,status,contentDetails&id=' +
-      encodeURIComponent(ids.join(',')), key)) as VideoResponse;
+    const result = this.parseJson<VideoResponse>(await this.get('videos?part=snippet,status,contentDetails&id=' +
+      encodeURIComponent(ids.join(',')), key));
     const videos = new Map<string, Video>();
     for (const item of result.items ?? []) {
       if (!item.snippet || item.status?.privacyStatus !== 'public' || !item.status.embeddable ||

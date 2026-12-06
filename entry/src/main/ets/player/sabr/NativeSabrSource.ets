@@ -1,4 +1,5 @@
 import { FragmentPlaylist, PlaylistResponse, PlaylistSource } from '../FragmentPlaylist';
+import { isHardwareDecodeAllowed } from '../MpvControlPlayer';
 import { util } from '@kit.ArkTS';
 import bridge from 'libqtube_player.so';
 import { LiveHlsSource } from '../LiveHlsSource';
@@ -82,6 +83,20 @@ function usable(source: SabrBootstrap): boolean {
     !!source.config && Array.isArray(source.formats);
 }
 
+const CPN_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function resolvePlaybackNonce(raw: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (/^[A-Za-z0-9_-]{8,32}$/.test(trimmed)) {
+    return trimmed;
+  }
+  let out = '';
+  for (let i = 0; i < 16; i++) {
+    out += CPN_ALPHABET.charAt(Math.floor(Math.random() * CPN_ALPHABET.length));
+  }
+  return out;
+}
+
 function codecName(format: YoutubeSabrFormatMeta): string {
   const mime = format.mimeType ?? '';
   if (/av01/i.test(mime)) {
@@ -113,9 +128,26 @@ export class NativeSabrSource implements PlaylistSource {
   private manifest?: Uint8Array;
   private closed: boolean = false;
   private readonly hardware: boolean;
+  private mediaDurationSeconds: number = 0;
 
   meetsDecoderRequirements(): boolean {
     return meetsDecoderRequirements(this.video, this.hardware);
+  }
+
+  supportsVideoHardware(): boolean {
+    return this.hardware;
+  }
+
+  height(): number {
+    return sabrVideoHeight(this.video);
+  }
+
+  durationSeconds(): number {
+    return this.mediaDurationSeconds;
+  }
+
+  isComplete(): boolean {
+    return this.session?.isComplete() ?? false;
   }
 
   frameRate(): number {
@@ -132,11 +164,21 @@ export class NativeSabrSource implements PlaylistSource {
   }
 
   matchesDecodedFrame(height: number, aspect: number): boolean {
+    if (height <= 0) {
+      return false;
+    }
     const expectedHeight = this.video.height ?? 0;
     const expectedWidth = this.video.width ?? 0;
-    return height > 0 && (expectedHeight ? height === expectedHeight :
-      Math.round(height * Math.min(1, aspect || 1)) === sabrVideoHeight(this.video)) &&
-      (!expectedWidth || !aspect || Math.abs(height * aspect - expectedWidth) <= 2);
+    if (expectedHeight > 0 && expectedWidth > 0) {
+      const directMatch = Math.abs(height - expectedHeight) <= 2 &&
+        (!aspect || Math.abs(height * aspect - expectedWidth) <= 4);
+      const rotatedMatch = Math.abs(height - expectedWidth) <= 2 &&
+        (!aspect || Math.abs(height * aspect - expectedHeight) <= 4);
+      const nominalHeight = Math.round(height * Math.min(1, aspect || 1));
+      const expectedShort = Math.min(expectedWidth, expectedHeight);
+      return directMatch || rotatedMatch || Math.abs(nominalHeight - expectedShort) <= 2;
+    }
+    return Math.round(height * Math.min(1, aspect || 1)) === sabrVideoHeight(this.video);
   }
 
   constructor(bootstrap: SabrBootstrap, height: number, context: Context, hdrOnly: boolean = false) {
@@ -144,9 +186,10 @@ export class NativeSabrSource implements PlaylistSource {
     this.context = context;
     const videos = bootstrap.formats.filter(format => isVideo(format) && sabrVideoHeight(format) === height &&
       (!hdrOnly || isHdr(format)));
-    const hardwareItags = new Set(videos.filter(format =>
+    const allowHardware = isHardwareDecodeAllowed();
+    const hardwareItags = new Set(allowHardware ? videos.filter(format =>
       bridge.supportsVideoHardware(codecName(format), format.width ?? 0, format.height ?? 0, format.fps ?? 60))
-      .map(format => format.itag));
+      .map(format => format.itag) : []);
     const playable = (format: YoutubeSabrFormatMeta): number => Number(meetsDecoderRequirements(format,
       hardwareItags.has(format.itag)));
     const preferredCodec = (format: YoutubeSabrFormatMeta): number => {
@@ -173,7 +216,8 @@ export class NativeSabrSource implements PlaylistSource {
     if (this.closed) {
       throw new Error('SABR source closed');
     }
-    const info = new YoutubeSabrInfo('web', source.videoId, source.playbackNonce, source.clientVersion, source.formats);
+    const info = new YoutubeSabrInfo('web', source.videoId, resolvePlaybackNonce(source.playbackNonce),
+      source.clientVersion, source.formats);
     info.serverAbrStreamingUrl = endpoint;
     info.videoPlaybackUstreamerConfig = source.config;
     info.visitorData = source.visitorData;
@@ -182,36 +226,54 @@ export class NativeSabrSource implements PlaylistSource {
     }
     info.hl = source.hl || info.hl;
     info.gl = source.gl || info.gl;
-    const session = new YoutubeSabrSession(info, this.audio, this.video, new YouTubeHttpClient(this.context));
-    this.session = session;
-    await Promise.all([
-      session.fetchSegment(SabrSegmentRequest.init(this.video.itag)),
-      session.fetchSegment(SabrSegmentRequest.init(this.audio.itag))
-    ]);
-    if (position > 10) {
-      await session.waitForCurrentResponse();
-    }
+    const httpClient = new YouTubeHttpClient(this.context);
+    await httpClient.initialize().catch(() => {});
     if (this.closed) {
       throw new Error('SABR source closed');
     }
-    const state = session.getStreamState();
-    const videoEnd = state.getSegmentEndMs(this.video, state.getEndSegment(this.video));
-    const duration = Math.max(videoEnd, this.video.approxDurationMs ?? 0);
-    if (!Number.isFinite(duration) || duration <= 0) {
-      throw new Error('Missing SABR media duration');
+    const session = new YoutubeSabrSession(info, this.audio, this.video, httpClient);
+    this.session = session;
+    try {
+      // Fetch init segments first at t=0 so SIDX/Cue tables and streamState initialize cleanly
+      // before jumping the playhead for a resumed start position.
+      await Promise.all([
+        session.fetchSegment(SabrSegmentRequest.init(this.video.itag)),
+        session.fetchSegment(SabrSegmentRequest.init(this.audio.itag))
+      ]);
+      if (this.closed) {
+        throw new Error('SABR source closed');
+      }
+      if (position > 8) {
+        session.seekToStartMs(position * 1000);
+      } else if (position > 0) {
+        session.setPlayHeadMs(position * 1000);
+      }
+      const state = session.getStreamState();
+      const videoEnd = state.getSegmentEndMs(this.video, state.getEndSegment(this.video));
+      const duration = Math.max(videoEnd, this.video.approxDurationMs ?? 0);
+      if (!Number.isFinite(duration) || duration <= 0) {
+        throw new Error('Missing SABR media duration');
+      }
+      this.mediaDurationSeconds = duration / 1000;
+      this.manifest = this.encoder.encodeInto('<?xml version="1.0" encoding="UTF-8"?>' +
+        '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" ' +
+        'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1.5S" ' +
+        'mediaPresentationDuration="PT' + (duration / 1000).toFixed(3) + 'S">' +
+        '<Period id="0" start="PT0S">' + this.adaptation(this.video, 'video') +
+        this.adaptation(this.audio, 'audio') + '</Period></MPD>');
+      this.server.serve(this);
+      const video = await this.server.open();
+      if (!video || this.closed) {
+        throw new Error('SABR source closed while opening');
+      }
+      return { video, hardware: this.hardware };
+    } catch (error) {
+      session.close();
+      if (this.session === session) {
+        this.session = undefined;
+      }
+      throw error instanceof Error ? error : new Error(String(error));
     }
-    this.manifest = this.encoder.encodeInto('<?xml version="1.0" encoding="UTF-8"?>' +
-      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" ' +
-      'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" minBufferTime="PT1.5S" ' +
-      'mediaPresentationDuration="PT' + (duration / 1000).toFixed(3) + 'S">' +
-      '<Period id="0" start="PT0S">' + this.adaptation(this.video, 'video') +
-      this.adaptation(this.audio, 'audio') + '</Period></MPD>');
-    this.server.serve(this);
-    const video = await this.server.open();
-    if (!video || this.closed) {
-      throw new Error('SABR source closed while opening');
-    }
-    return { video, hardware: this.hardware };
   }
 
   private adaptation(format: YoutubeSabrFormatMeta, kind: string): string {
@@ -223,13 +285,19 @@ export class NativeSabrSource implements PlaylistSource {
     const extension = mime.endsWith('/webm') ? 'webm' : 'mp4';
     const dim = kind === 'video' ? ' width="' + (format.width ?? 0) + '" height="' + (format.height ?? 0) + '"' : '';
     let segments = ' duration="' + Math.max(1, state?.getLiveSegmentDurationMs(format) ?? 5000) + '"/>';
-    if (state && last >= first && last - first <= 20000) {
+    if (state && last >= first && last - first <= 100000) {
       const entries: string[] = [];
       let runStart = 0;
       let runDuration = 0;
       let runCount = 0;
+      let truncated = false;
       for (let sequence = first; sequence <= last; sequence++) {
-        const start = Math.max(0, state.getSegmentStartMs(format, sequence));
+        const rawStart = state.getSegmentStartMs(format, sequence);
+        if (rawStart < 0) {
+          truncated = true;
+          break;
+        }
+        const start = Math.max(0, rawStart);
         const duration = Math.max(1, state.getSegmentEndMs(format, sequence) - start);
         if (runCount && start === runStart + runDuration * runCount && duration === runDuration) {
           runCount++;
@@ -242,8 +310,10 @@ export class NativeSabrSource implements PlaylistSource {
           runCount = 1;
         }
       }
-      entries.push('<S t="' + runStart + '" d="' + runDuration + '" r="' + (runCount - 1) + '"/>');
-      segments = '><SegmentTimeline>' + entries.join('') + '</SegmentTimeline></SegmentTemplate>';
+      if (!truncated && runCount) {
+        entries.push('<S t="' + runStart + '" d="' + runDuration + '" r="' + (runCount - 1) + '"/>');
+        segments = '><SegmentTimeline>' + entries.join('') + '</SegmentTimeline></SegmentTemplate>';
+      }
     }
     return '<AdaptationSet contentType="' + kind + '" mimeType="' + mime + '"><Representation id="' + format.itag +
       '" bandwidth="' + Math.max(1, format.bitrate ?? 1) + '"' + dim + '>' +
@@ -268,11 +338,21 @@ export class NativeSabrSource implements PlaylistSource {
     const request = init ? SabrSegmentRequest.init(format.itag) :
       SabrSegmentRequest.media(format.itag, Number.parseInt(segment[2]));
     const media = await session.fetchSegment(request);
-    if (!init) {
-      session.markSegmentServed(request);
-    }
     const bytes = init ? session.getStreamState().getPlaybackInitializationData(format, media.data) : media.data;
-    return { bytes: bytes.slice(), type: format.mimeType?.split(';')[0] ?? 'application/octet-stream' };
+    return { bytes, type: format.mimeType?.split(';')[0] ?? 'application/octet-stream' };
+  }
+
+  markServed(path: string): void {
+    const session = this.session;
+    if (!session || this.closed) {
+      return;
+    }
+    const segment = /^(video|audio)\/(\d{1,8})\.(mp4|webm)$/.exec(path);
+    if (!segment) {
+      return;
+    }
+    const format = segment[1] === 'video' ? this.video : this.audio;
+    session.markSegmentServed(SabrSegmentRequest.media(format.itag, Number.parseInt(segment[2])));
   }
 
   async warm(position: number): Promise<void> {
@@ -286,8 +366,10 @@ export class NativeSabrSource implements PlaylistSource {
       const after = state.getSegmentNumberAtOrAfterTimeMs(format, time);
       const first = state.getStartSegment(format);
       const last = state.getEndSegment(format);
-      const sequence = state.getSegmentStartMs(format, after) > time ? after - 1 : after;
-      const current = Math.max(first, sequence);
+      const afterStart = state.getSegmentStartMs(format, after);
+      const sequence = afterStart > time || afterStart < 0 ? after - 1 : after;
+      const clamped = last >= first ? Math.min(last, sequence) : sequence;
+      const current = Math.max(first, clamped);
       await session.fetchSegment(SabrSegmentRequest.media(format.itag, current));
     }));
   }

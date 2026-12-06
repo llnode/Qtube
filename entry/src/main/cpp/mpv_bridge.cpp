@@ -7,12 +7,16 @@
 #include <napi/native_api.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <future>
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -61,12 +65,19 @@ struct MpvApi {
 MpvApi mpv;
 struct Player {
     mpv_handle* handle;
+    std::string surface;
     double position = 0;
+    double lastTimePos = -1;
     int64_t droppedFrames = 0;
     int64_t decoderDroppedFrames = 0;
     bool started = false;
     bool paused = false;
     bool buffering = false;
+    bool seeking = false;
+    bool seekReplyReceived = false;
+    double preSeekPosition = 0;
+    uint64_t activeSeekId = 0;
+    std::chrono::steady_clock::time_point seekStartedAt {};
     bool completed = false;
     int error = 0;
     int64_t height = 0;
@@ -76,6 +87,10 @@ struct Player {
 };
 std::map<int32_t, Player> players;
 int32_t nextPlayer = 0;
+uint64_t nextSeekReplyId = 100;
+uint64_t nextRetireSeq = 0;
+std::mutex retireMutex;
+std::unordered_map<std::string, std::vector<std::pair<uint64_t, std::shared_future<void>>>> retiringBySurface;
 
 napi_value Number(napi_env env, double value)
 {
@@ -109,16 +124,81 @@ int32_t Int(napi_env env, napi_value value)
     return number;
 }
 
-void Retire(mpv_handle* handle)
+void WaitForSurfaceRetirement(const std::string& surface)
 {
-    int flag = 1;
-    double zero = 0.0;
-    mpv.property(handle, 0, "pause", MPV_FORMAT_FLAG, &flag);
-    mpv.property(handle, 0, "mute", MPV_FORMAT_FLAG, &flag);
-    mpv.property(handle, 0, "volume", MPV_FORMAT_DOUBLE, &zero);
-    const char* stopCmd[] = {"stop", nullptr};
-    mpv.command(handle, 0, stopCmd);
-    std::thread([handle] { mpv.terminate(handle); }).detach();
+    if (surface.empty()) {
+        return;
+    }
+    std::vector<std::shared_future<void>> pending;
+    {
+        std::lock_guard<std::mutex> lock(retireMutex);
+        const auto it = retiringBySurface.find(surface);
+        if (it == retiringBySurface.end() || it->second.empty()) {
+            return;
+        }
+        pending.reserve(it->second.size());
+        for (const auto& entry : it->second) {
+            if (entry.second.valid()) {
+                pending.push_back(entry.second);
+            }
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    for (const auto& future : pending) {
+        if (!future.valid()) {
+            continue;
+        }
+        const auto status = future.wait_until(deadline);
+        if (status == std::future_status::timeout) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                "Timed out waiting for retiring player on surface %{public}s", surface.c_str());
+            break;
+        }
+    }
+}
+
+void Retire(mpv_handle* handle, const std::string& surface, bool initialized = true)
+{
+    if (!handle) {
+        return;
+    }
+    if (initialized) {
+        int flag = 1;
+        double zero = 0.0;
+        const char* nullAo = "null";
+        mpv.property(handle, 0, "pause", MPV_FORMAT_FLAG, &flag);
+        mpv.property(handle, 0, "mute", MPV_FORMAT_FLAG, &flag);
+        mpv.property(handle, 0, "volume", MPV_FORMAT_DOUBLE, &zero);
+        mpv.property(handle, 0, "ao", MPV_FORMAT_STRING, &nullAo);
+        const char* stopCmd[] = {"stop", nullptr};
+        mpv.command(handle, 0, stopCmd);
+    }
+    auto done = std::make_shared<std::promise<void>>();
+    std::shared_future<void> future = done->get_future().share();
+    uint64_t seq = 0;
+    if (!surface.empty()) {
+        std::lock_guard<std::mutex> lock(retireMutex);
+        seq = ++nextRetireSeq;
+        retiringBySurface[surface].emplace_back(seq, future);
+    }
+    std::thread([handle, surface, seq, done] {
+        mpv.terminate(handle);
+        done->set_value();
+        if (!surface.empty()) {
+            std::lock_guard<std::mutex> lock(retireMutex);
+            const auto it = retiringBySurface.find(surface);
+            if (it != retiringBySurface.end()) {
+                auto& list = it->second;
+                list.erase(std::remove_if(list.begin(), list.end(),
+                    [seq](const std::pair<uint64_t, std::shared_future<void>>& item) {
+                        return item.first == seq;
+                    }), list.end());
+                if (list.empty()) {
+                    retiringBySurface.erase(it);
+                }
+            }
+        }
+    }).detach();
 }
 
 bool IsPrivateDownload(const std::string& path)
@@ -170,8 +250,8 @@ const char* HwDecCodecsWhitelist()
 
 napi_value Create(napi_env env, napi_callback_info info)
 {
-    size_t count = 10;
-    napi_value args[10];
+    size_t count = 11;
+    napi_value args[11];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
     if (count < 7) {
         return Number(env, 0);
@@ -179,6 +259,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     const auto url = String(env, args[0]);
     const auto surface = String(env, args[1]);
     const bool liveHls = url.size() >= 10 && url.compare(url.size() - 10, 10, "/live.m3u8") == 0;
+    const bool dvrHls = url.size() >= 9 && url.compare(url.size() - 9, 9, "/dvr.m3u8") == 0;
     if ((url.rfind("http://127.0.0.1:", 0) != 0 && !IsPrivateDownload(url)) || surface.empty() ||
         surface.find_first_not_of("0123456789") != std::string::npos) {
         return Number(env, 0);
@@ -187,7 +268,13 @@ napi_value Create(napi_env env, napi_callback_info info)
     if (!available) {
         return Number(env, 0);
     }
+    // Wait briefly if a previous player bound to this exact OHNativeWindow surface is still retiring,
+    // preventing Vulkan VkSwapchainKHR / BufferQueue dual-attach errors.
+    WaitForSurfaceRetirement(surface);
+
     const bool dash = url.size() >= 4 && url.compare(url.size() - 4, 4, ".mpd") == 0;
+    const bool rollingHls = (url.size() >= 12 && url.compare(url.size() - 12, 12, "/stream.m3u8") == 0) ||
+        (url.find("/resume-") != std::string::npos && url.size() >= 5 && url.compare(url.size() - 5, 5, ".m3u8") == 0);
     bool playing = true;
     napi_get_value_bool(env, args[2], &playing);
     bool hardwareDecode = true;
@@ -198,6 +285,10 @@ napi_value Create(napi_env env, napi_callback_info info)
     }
     const int32_t outputFrameRateLimit = count >= 9 ? Int(env, args[8]) : 0;
     const std::string shaderCacheDir = count >= 10 ? String(env, args[9]) : std::string();
+    bool videoOutputEnabled = true;
+    if (count >= 11) {
+        napi_get_value_bool(env, args[10], &videoOutputEnabled);
+    }
     auto* handle = mpv.create();
     if (!handle) {
         return Number(env, 0);
@@ -214,11 +305,9 @@ napi_value Create(napi_env env, napi_callback_info info)
         {"dither", "no"}, {"deband", "no"},
         {"correct-downscaling", "no"}, {"linear-downscaling", "no"}, {"sigmoid-upscaling", "no"},
         {"hdr-compute-peak", "no"}, {"gpu-shader-cache", "yes"},
-        // Only skip loop filter on non-reference frames so long-GOP reference frames do not accumulate corruption.
-        {"vd-lavc-skiploopfilter", "nonref"},
         {"audio-buffer", "0.2"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
         {"cache", dash ? "yes" : "auto"},
-        {"demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0"}, {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
+        {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
         {"config", "no"}, {"load-scripts", "no"}, {"ytdl", "no"}, {"osc", "no"},
         {"input-default-bindings", "no"}, {"input-vo-keyboard", "no"},
@@ -229,6 +318,13 @@ napi_value Create(napi_env env, napi_callback_info info)
         if (result < 0) {
             OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "MPV option %{public}s: %{public}s", name, mpv.error(result));
         }
+    }
+    if (!hardwareDecode && outputFrameRateLimit > 0) {
+        // Only skip loop filter on non-reference frames during high-res software fallback.
+        mpv.option(handle, "vd-lavc-skiploopfilter", "nonref");
+    }
+    if (rollingHls || liveHls || dvrHls) {
+        mpv.option(handle, "demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0");
     }
     if (!shaderCacheDir.empty() && IsPrivateCachePath(shaderCacheDir)) {
         mpv.option(handle, "gpu-shader-cache-dir", shaderCacheDir.c_str());
@@ -245,22 +341,25 @@ napi_value Create(napi_env env, napi_callback_info info)
                     name, mpv.error(result));
             }
         }
+    } else {
+        mpv.option(handle, "demuxer-max-bytes", "64MiB");
+        mpv.option(handle, "demuxer-max-back-bytes", "16MiB");
+    }
+    if (!videoOutputEnabled) {
+        mpv.option(handle, "vid", "no");
     }
     if (outputFrameRateLimit == 30) {
         const int result = mpv.option(handle, "vf", "lavfi=[fps=30]");
         OH_LOG_Print(LOG_APP, result < 0 ? LOG_WARN : LOG_INFO, kLogDomain, kLogTag,
             "4K software output frame rate limit: %{public}s", result < 0 ? mpv.error(result) : "30 fps");
     }
-    const bool rollingHls = (url.size() >= 12 && url.compare(url.size() - 12, 12, "/stream.m3u8") == 0) ||
-        (url.find("/resume-") != std::string::npos && url.size() >= 5 && url.compare(url.size() - 5, 5, ".m3u8") == 0);
-    if (rollingHls || liveHls) {
-        // These playlists already identify the tracks. Avoid reading several segments just to probe them.
-        mpv.option(handle, "demuxer-lavf-analyzeduration", liveHls ? "1.2" : "0.3");
+    if (rollingHls || liveHls || dvrHls) {
+        // Give FFmpeg enough probesize/analyzeduration on loopback to always discover both video and audio tracks.
+        mpv.option(handle, "demuxer-lavf-analyzeduration", (liveHls || dvrHls) ? "1.2" : "0.8");
     }
     if (rollingHls) {
-        mpv.option(handle, "demuxer-lavf-probesize", "262144");
-        // The relay already includes the keyframe preroll for exact resume and seek.
-        mpv.option(handle, "hr-seek-demuxer-offset", "0");
+        mpv.option(handle, "demuxer-lavf-probesize", "1048576");
+        mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
     }
     double offset = 0;
     if (napi_get_value_double(env, args[3], &offset) == napi_ok && std::isfinite(offset) && offset > 0) {
@@ -275,7 +374,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     const int status = mpv.initialize(handle);
     if (status < 0) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, "MPV initialize: %{public}s", mpv.error(status));
-        Retire(handle);
+        Retire(handle, surface, false);
         return Number(env, 0);
     }
     mpv.requestLogs(handle, "warn");
@@ -296,11 +395,16 @@ napi_value Create(napi_env env, napi_callback_info info)
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
-        Retire(handle);
+        Retire(handle, surface, true);
         return Number(env, 0);
     }
     const int32_t id = ++nextPlayer;
-    players.emplace(id, Player {handle, 0, 0, 0, false, !playing});
+    Player player {};
+    player.handle = handle;
+    player.surface = surface;
+    player.position = std::max(0.0, offset);
+    player.paused = !playing;
+    players.emplace(id, std::move(player));
     return Number(env, id);
 }
 
@@ -310,7 +414,13 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
         return;
     }
     if (id == 1 && property->format == MPV_FORMAT_DOUBLE) {
-        player.position = std::max(0.0, *static_cast<double*>(property->data));
+        const double pos = std::max(0.0, *static_cast<double*>(property->data));
+        if (!player.seeking || player.seekReplyReceived) {
+            player.lastTimePos = pos;
+        }
+        if (!player.seeking) {
+            player.position = pos;
+        }
     } else if (id == 2 && property->format == MPV_FORMAT_FLAG) {
         player.paused = *static_cast<int*>(property->data) != 0;
     } else if (id == 3 && property->format == MPV_FORMAT_FLAG) {
@@ -368,16 +478,72 @@ void Drain(Player& player)
                 } else if (prefix == "ao" || prefix.rfind("ao/", 0) == 0 || prefix == "ad") {
                     OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "Audio detail [%{public}s] %{public}s",
                         log->prefix, log->text);
+                } else if (log->log_level <= MPV_LOG_LEVEL_WARN &&
+                    (prefix == "vo" || prefix.rfind("vo/", 0) == 0 || prefix == "ffmpeg" ||
+                     prefix == "demux" || prefix == "hls" || prefix == "cplayer")) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "Engine detail [%{public}s] %{public}s",
+                        log->prefix, log->text);
                 }
             }
+        } else if (event->event_id == MPV_EVENT_START_FILE) {
+            player.completed = false;
+            player.error = 0;
+        } else if (event->event_id == MPV_EVENT_SEEK) {
+            player.lastTimePos = -1;
         } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
             player.started = true;
+            if (player.seeking && (player.activeSeekId == 0 || player.seekReplyReceived)) {
+                player.seeking = false;
+                player.activeSeekId = 0;
+                player.seekReplyReceived = false;
+                if (player.lastTimePos >= 0) {
+                    player.position = player.lastTimePos;
+                }
+            }
+            player.completed = false;
         } else if (event->event_id == MPV_EVENT_END_FILE) {
             const auto* end = static_cast<mpv_event_end_file*>(event->data);
-            player.completed = end->reason == MPV_END_FILE_REASON_EOF;
-            player.error = end->reason == MPV_END_FILE_REASON_ERROR ? end->error : 0;
+            const bool pendingUnrepliedSeek = player.seeking && !player.seekReplyReceived;
+            player.seeking = false;
+            player.activeSeekId = 0;
+            player.seekReplyReceived = false;
+            if (end->reason == MPV_END_FILE_REASON_EOF && pendingUnrepliedSeek) {
+                // Seek raced with EOF: report as seek failure instead of completion so caller can reopen.
+                player.completed = false;
+                player.position = player.preSeekPosition;
+                player.error = MPV_ERROR_COMMAND;
+            } else {
+                player.completed = end->reason == MPV_END_FILE_REASON_EOF;
+                if (end->reason == MPV_END_FILE_REASON_ERROR) {
+                    player.error = end->error < 0 ? end->error : -1;
+                } else if (end->reason == MPV_END_FILE_REASON_STOP || end->reason == MPV_END_FILE_REASON_QUIT) {
+                    player.error = -2;
+                } else {
+                    player.error = 0;
+                }
+            }
         } else if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->reply_userdata == 1 && event->error < 0) {
             player.error = event->error;
+        } else if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->reply_userdata >= 100) {
+            if (event->reply_userdata == player.activeSeekId) {
+                if (event->error < 0) {
+                    player.seeking = false;
+                    player.activeSeekId = 0;
+                    player.seekReplyReceived = false;
+                    player.position = player.preSeekPosition;
+                } else {
+                    player.seekReplyReceived = true;
+                    player.lastTimePos = -1;
+                }
+            }
+        }
+    }
+    if (player.seeking && std::chrono::steady_clock::now() - player.seekStartedAt >= std::chrono::milliseconds(3000)) {
+        player.seeking = false;
+        player.activeSeekId = 0;
+        player.seekReplyReceived = false;
+        if (player.lastTimePos >= 0) {
+            player.position = player.lastTimePos;
         }
     }
 }
@@ -400,10 +566,12 @@ napi_value Poll(napi_env env, napi_callback_info info)
     napi_set_named_property(env, result, "started", Boolean(env, player.started));
     napi_set_named_property(env, result, "paused", Boolean(env, player.paused));
     napi_set_named_property(env, result, "buffering", Boolean(env, player.buffering));
+    napi_set_named_property(env, result, "seeking", Boolean(env, player.seeking));
     napi_set_named_property(env, result, "completed", Boolean(env, player.completed));
     napi_set_named_property(env, result, "droppedFrames", Number(env, player.droppedFrames));
     napi_set_named_property(env, result, "decoderDroppedFrames", Number(env, player.decoderDroppedFrames));
     napi_set_named_property(env, result, "height", Number(env, player.height));
+    napi_set_named_property(env, result, "displayHeight", Number(env, player.displayHeight));
     napi_set_named_property(env, result, "hdrOutput", Boolean(env, player.hdrOutput));
     const double aspect = player.displayHeight > 0 ? static_cast<double>(player.width) / player.displayHeight : 0;
     napi_set_named_property(env, result, "aspect", Number(env, aspect));
@@ -447,7 +615,7 @@ napi_value SetSpeed(napi_env env, napi_callback_info info)
     const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
     double speed = 0;
     if (it == players.end() || napi_get_value_double(env, args[1], &speed) != napi_ok ||
-        !std::isfinite(speed) || speed < 0.5 || speed > 2) {
+        !std::isfinite(speed) || speed < 0.25 || speed > 3.0) {
         return Boolean(env, false);
     }
     return Boolean(env, mpv.property(it->second.handle, 0, "speed", MPV_FORMAT_DOUBLE, &speed) >= 0);
@@ -533,9 +701,26 @@ napi_value Seek(napi_env env, napi_callback_info info)
         !std::isfinite(seconds) || seconds < 0) {
         return Boolean(env, false);
     }
+    // Drain pending END_FILE before accepting seek so post-EOF seeks fail cleanly instead of hanging in idle.
+    Drain(it->second);
+    if (it->second.completed || it->second.error < 0) {
+        return Boolean(env, false);
+    }
     const auto target = std::to_string(seconds);
     const char* command[] = {"seek", target.c_str(), "absolute", nullptr};
-    return Boolean(env, mpv.command(it->second.handle, 0, command) >= 0);
+    const uint64_t seekId = ++nextSeekReplyId;
+    const int status = mpv.command(it->second.handle, seekId, command);
+    if (status >= 0) {
+        it->second.preSeekPosition = it->second.position;
+        it->second.seeking = true;
+        it->second.seekReplyReceived = false;
+        it->second.lastTimePos = -1;
+        it->second.activeSeekId = seekId;
+        it->second.seekStartedAt = std::chrono::steady_clock::now();
+        it->second.completed = false;
+        it->second.position = seconds;
+    }
+    return Boolean(env, status >= 0);
 }
 
 napi_value Release(napi_env env, napi_callback_info info)
@@ -545,7 +730,7 @@ napi_value Release(napi_env env, napi_callback_info info)
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
     const auto it = players.find(count ? Int(env, args[0]) : 0);
     if (it != players.end()) {
-        Retire(it->second.handle);
+        Retire(it->second.handle, it->second.surface, true);
         players.erase(it);
     }
     return Boolean(env, true);

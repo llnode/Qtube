@@ -18,6 +18,8 @@
       "startWindowBackground": "$color:launch_background",
       "orientation": "follow_desktop",
       "supportWindowMode": ["fullscreen", "split", "floating"],
+      "minWindowRatio": 0.4,
+      "maxWindowRatio": 3.5,
       "preferMultiWindowOrientation": "landscape_auto",
       "continuable": true,
       "exported": true,

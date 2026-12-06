@@ -83,10 +83,10 @@ export class Cookie {
    * 检查 Cookie 是否过期
    */
   isExpired(): boolean {
-    if (!this.expires) {
+    if (this.expires === undefined) {
       return false; // 会话 Cookie，不过期
     }
-    return Date.now() > this.expires;
+    return Date.now() >= this.expires;
   }
 
   /**
@@ -116,10 +116,12 @@ export class Cookie {
         }
       }
 
-      // 检查 Path
+      // 检查 Path（RFC 6265 路径边界匹配：/watch 不得匹配 /watch_later）
       if (this.path) {
         const pathname = urlObj.pathname || '/';
-        if (!pathname.startsWith(this.path)) {
+        if (pathname !== this.path &&
+          !(pathname.startsWith(this.path) &&
+            (this.path.endsWith('/') || pathname.charAt(this.path.length) === '/'))) {
           return false;
         }
       }
@@ -190,12 +192,30 @@ export function splitSetCookieHeader(headerValue: string): string[] {
  * CookieJar - 管理 HTTP Cookie 的存储和检索
  */
 export class CookieJar {
+  private static sharedPrefs?: Promise<preferences.Preferences>;
   private cookies: Map<string, Cookie> = new Map();
+  private deletedKeys: Set<string> = new Set();
+  private deletedNames: Set<string> = new Set();
+  private clearedBeforeLoad: boolean = false;
   private storageName: string = YOUTUBE_COOKIE_STORAGE_NAME;
   private context: Context;
+  private loaded: boolean = false;
+  private loadingPromise?: Promise<void>;
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(context: Context) {
     this.context = context;
+  }
+
+  private getPrefs(): Promise<preferences.Preferences> {
+    if (!CookieJar.sharedPrefs) {
+      CookieJar.sharedPrefs = preferences.getPreferences(this.context, { name: this.storageName })
+        .catch((err: Error) => {
+          CookieJar.sharedPrefs = undefined;
+          throw err;
+        });
+    }
+    return CookieJar.sharedPrefs;
   }
 
   /**
@@ -226,6 +246,9 @@ export class CookieJar {
 
       const name = nameValue.substring(0, equalIndex).trim();
       const value = nameValue.substring(equalIndex + 1).trim();
+      if (!name) {
+        continue;
+      }
 
       // Account cookies are credential material, not anonymous jar state. They
       // are merged into AuthSessionManager separately; storing them here would
@@ -240,15 +263,16 @@ export class CookieJar {
       let domain = '';
       let path = '/';
       let expires: number | undefined;
+      let hasMaxAge = false;
       let secure = false;
       let httpOnly = false;
       let sameSite: string | undefined;
 
       for (let i = 1; i < parts.length; i++) {
         const part = parts[i].trim();
-        const splitResult = part.split('=');
-        const attrName = splitResult[0].trim();
-        const attrValue = splitResult.length > 1 ? splitResult[1].trim() : '';
+        const eqIdx = part.indexOf('=');
+        const attrName = (eqIdx >= 0 ? part.substring(0, eqIdx) : part).trim();
+        const attrValue = eqIdx >= 0 ? part.substring(eqIdx + 1).trim() : '';
         const lowerAttrName = attrName.toLowerCase();
 
         switch (lowerAttrName) {
@@ -256,11 +280,11 @@ export class CookieJar {
             domain = attrValue || '';
             break;
           case 'path':
-            path = attrValue || '/';
+            path = attrValue && attrValue.startsWith('/') ? attrValue : '/';
             break;
           case 'expires':
-            if (attrValue) {
-              // 解析 HTTP-date 格式
+            if (!hasMaxAge && attrValue) {
+              // 解析 HTTP-date 格式（RFC 6265：Max-Age 优先于 Expires）
               const date = new Date(attrValue);
               if (!isNaN(date.getTime())) {
                 expires = date.getTime();
@@ -271,7 +295,8 @@ export class CookieJar {
             if (attrValue) {
               const maxAge = parseInt(attrValue, 10);
               if (!isNaN(maxAge)) {
-                expires = Date.now() + maxAge * 1000;
+                hasMaxAge = true;
+                expires = maxAge <= 0 ? 0 : Date.now() + maxAge * 1000;
               }
             }
             break;
@@ -287,24 +312,45 @@ export class CookieJar {
         }
       }
 
-      // 如果没有指定 domain，从 URL 提取，并标记为 host-only（RFC 6265：不下发子域）
-      let hostOnly = false;
-      if (!domain) {
-        hostOnly = true;
-        try {
-          const urlObj = new url.URL(requestUrl);
-          domain = urlObj.hostname;
-        } catch (e) {
-          domain = '';
-        }
+      let requestHost = '';
+      try {
+        requestHost = new url.URL(requestUrl).hostname.toLowerCase();
+      } catch (_e) {
+        requestHost = '';
       }
 
-      // 创建 Cookie 对象并存储
+      // 如果没有指定 domain，从 URL 提取，并标记为 host-only（RFC 6265：不下发子域）
+      let hostOnly = false;
+      if (!requestHost) {
+        continue;
+      }
+      if (!domain) {
+        hostOnly = true;
+        domain = requestHost;
+      } else {
+        const normalizedDomain = domain.toLowerCase();
+        const bareDomain = normalizedDomain.startsWith('.') ? normalizedDomain.substring(1) : normalizedDomain;
+        if (!bareDomain || !bareDomain.includes('.') ||
+          (requestHost !== bareDomain && !requestHost.endsWith('.' + bareDomain))) {
+          logger.debug(`Reject cross-domain cookie ${name} domain=${domain} from host=${requestHost}`);
+          continue;
+        }
+        // RFC 6265: strip leading '.' so .youtube.com and youtube.com share one canonical key.
+        domain = bareDomain;
+      }
+
+      // 创建 Cookie 对象并存储（若已过期则立即删除已有条目）
       const cookie = new Cookie(name, value, domain, path, expires, secure, httpOnly, sameSite, hostOnly);
       const key = `${name}:${domain}:${path}`;
-      this.cookies.set(key, cookie);
-
-      logger.debug(`Stored cookie: ${name}, domain=${domain}, path=${path}`);
+      if (cookie.isExpired()) {
+        this.cookies.delete(key);
+        this.deletedKeys.add(key);
+        logger.debug(`Deleted expired cookie: ${name}, domain=${domain}, path=${path}`);
+      } else {
+        this.deletedKeys.delete(key);
+        this.cookies.set(key, cookie);
+        logger.debug(`Stored cookie: ${name}, domain=${domain}, path=${path}`);
+      }
       }
     }
   }
@@ -350,7 +396,16 @@ export class CookieJar {
    * 设置 Cookie（手动添加）
    */
   setCookie(cookie: Cookie): void {
+    if (!cookie.name) {
+      return;
+    }
+    if (!cookie.hostOnly && cookie.domain.startsWith('.')) {
+      cookie.domain = cookie.domain.substring(1).toLowerCase();
+    } else if (cookie.domain) {
+      cookie.domain = cookie.domain.toLowerCase();
+    }
     const key = `${cookie.name}:${cookie.domain}:${cookie.path}`;
+    this.deletedKeys.delete(key);
     this.cookies.set(key, cookie);
   }
 
@@ -359,8 +414,10 @@ export class CookieJar {
    */
   deleteCookie(name: string, domain?: string, path?: string): void {
     if (domain && path) {
-      const key = `${name}:${domain}:${path}`;
+      const normalized = domain.startsWith('.') ? domain.substring(1).toLowerCase() : domain.toLowerCase();
+      const key = `${name}:${normalized}:${path}`;
       this.cookies.delete(key);
+      this.deletedKeys.add(key);
     } else {
       // 删除所有同名 Cookie
       const keysToDelete: string[] = [];
@@ -369,7 +426,11 @@ export class CookieJar {
           keysToDelete.push(key);
         }
       });
-      keysToDelete.forEach(key => this.cookies.delete(key));
+      keysToDelete.forEach(key => {
+        this.cookies.delete(key);
+        this.deletedKeys.add(key);
+      });
+      this.deletedNames.add(name);
     }
   }
 
@@ -378,6 +439,10 @@ export class CookieJar {
    */
   clearAll(): void {
     this.cookies.clear();
+    this.deletedKeys.clear();
+    this.deletedNames.clear();
+    this.clearedBeforeLoad = true;
+    this.loaded = true;
     logger.debug('All cookies cleared');
   }
 
@@ -389,11 +454,22 @@ export class CookieJar {
   }
 
   /**
-   * 保存到持久化存储（Local Storage）
+   * 保存到持久化存储（Local Storage，串行排队避免并发写互相覆盖）
    */
   async save(): Promise<void> {
+    const task = this.saveChain.then(async () => {
+      await this.saveInner();
+    });
+    this.saveChain = task.catch(() => {});
+    return task;
+  }
+
+  private async saveInner(): Promise<void> {
     try {
-      const storage = preferences.getPreferencesSync(this.context, { name: this.storageName });
+      if (!this.loaded) {
+        await this.load();
+      }
+      const storage = await this.getPrefs();
 
       // 转换为可序列化的数组
       const cookieArray: CookieData[] = [];
@@ -413,7 +489,7 @@ export class CookieJar {
         }
       }
 
-      storage.putSync('cookies', JSON.stringify(cookieArray));
+      await storage.put('cookies', JSON.stringify(cookieArray));
       await storage.flush();
       logger.debug(`Saved ${cookieArray.length} cookies to storage`);
     } catch (e) {
@@ -422,37 +498,68 @@ export class CookieJar {
   }
 
   /**
-   * 从持久化存储加载（Local Storage）
+   * 从持久化存储加载（Local Storage，异步非阻塞；保留已在内存中解析的新 Cookie）
    */
   async load(): Promise<void> {
+    if (this.loaded) {
+      return;
+    }
+    if (this.loadingPromise) {
+      return this.loadingPromise;
+    }
+    this.loadingPromise = this.loadInner().finally(() => {
+      this.loadingPromise = undefined;
+    });
+    return this.loadingPromise;
+  }
+
+  private async loadInner(): Promise<void> {
     try {
-      const storage = preferences.getPreferencesSync(this.context, { name: this.storageName });
-      const cookieString = storage.getSync('cookies', '[]') as string;
+      const storage = await this.getPrefs();
+      const cookieString = await storage.get('cookies', '[]') as string;
       const cookieArray = JSON.parse(cookieString) as object[];
 
-      this.cookies.clear();
       for (const obj of cookieArray) {
+        if (this.clearedBeforeLoad) {
+          break;
+        }
         const data = obj as CookieData;
-        // JSON.parse 出来的是裸对象，没有 isExpired 方法；直接按 expires 字段判过期
-        if (data.expires && Date.now() > data.expires) {
+        if (!data.name) {
           continue;
         }
-        const key = `${data.name}:${data.domain}:${data.path}`;
-        this.cookies.set(key, new Cookie(
-          data.name,
-          data.value,
-          data.domain,
-          data.path,
-          data.expires,
-          data.secure,
-          data.httpOnly,
-          data.sameSite,
-          data.hostOnly ?? false
-        ));
+        if (data.expires !== undefined && Date.now() >= data.expires) {
+          continue;
+        }
+        const hostOnly = data.hostOnly ?? false;
+        let normDomain = (data.domain || '').toLowerCase();
+        if (!hostOnly && normDomain.startsWith('.')) {
+          normDomain = normDomain.substring(1);
+        }
+        const key = `${data.name}:${normDomain}:${data.path}`;
+        if (this.deletedKeys.has(key) || this.deletedNames.has(data.name)) {
+          continue;
+        }
+        // 不覆盖内存中刚从网络响应更新的同名 Cookie
+        if (!this.cookies.has(key)) {
+          this.cookies.set(key, new Cookie(
+            data.name,
+            data.value,
+            normDomain,
+            data.path,
+            data.expires,
+            data.secure,
+            data.httpOnly,
+            data.sameSite,
+            hostOnly
+          ));
+        }
       }
-
+      this.deletedKeys.clear();
+      this.deletedNames.clear();
+      this.loaded = true;
       logger.debug(`Loaded ${this.cookies.size} cookies from storage`);
     } catch (e) {
+      this.loaded = true;
       logger.error('Failed to load cookies:', e);
     }
   }

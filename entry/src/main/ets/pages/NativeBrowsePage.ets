@@ -2,7 +2,7 @@ import { tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { qtubeVideoCard } from '../components/VideoCard';
+import { HomeCardDataSource, VideoCardView } from '../components/VideoCard';
 import { HomeCache } from '../feed/HomeCache';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADVANCE_NATIVE_BROWSE, isNativeBrowsePath }
@@ -26,20 +26,22 @@ let nextBrowseOwnerSeq = 0;
 export struct NativeBrowsePage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
   @StorageProp('qtubeInBackground') @Watch('onBackgroundChanged') inBackground: boolean = false;
-  @Prop path: string;
+  @Prop @Watch('onPathChanged') path: string;
+  @Prop @Watch('onReloadNonceChanged') reloadNonce: number = 0;
   @Prop section: string;
   @Prop bottomPadding: number = 16;
   @Prop viewportWidth: number = 0;
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
   @StorageProp('qtubeHistoryRevision') @Watch('reloadLocalHistory') historyRevision: number = 0;
-  @State snapshot: BrowseSnapshot | undefined = undefined;
+  @State @Watch('syncCardDataSource') snapshot: BrowseSnapshot | undefined = undefined;
   @State busy: boolean = true;
   @State message: string = '';
   @State channelPath: string = '';
   @State channelTabs: BrowseLink[] = [];
   @State refreshing: boolean = false;
-  @State localHistory: HomeCard[] = [];
+  @State @Watch('syncCardDataSource') localHistory: HomeCard[] = [];
   @State searchGridWidth: number = 0;
+  @State private webRevision: number = 0;
   @StorageLink('qtubeSearchCardWidth') searchCardWidth: number = 0;
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
@@ -51,10 +53,19 @@ export struct NativeBrowsePage {
   private web: webview.WebviewController = new webview.WebviewController();
   private readonly webOwner: string = 'browse:' + (++nextBrowseOwnerSeq).toString();
   private webAttached: boolean = false;
+  private webRemounting: boolean = false;
+  private renderRetries: number = 0;
+  private documentReady: boolean = false;
+  private pendingRefresh: boolean = false;
+  private pendingForceNetwork: boolean = false;
+  private browseScroller: Scroller = new Scroller();
+  private cardDataSource: HomeCardDataSource = new HomeCardDataSource();
+  private readonly browseGridOptions: GridLayoutOptions = { regularSize: [1, 1], irregularIndexes: [0] };
   private cache?: HomeCache;
   private timer: number = -1;
   private generation: number = 0;
   private paging: boolean = false;
+  private pagingSeq: number = 0;
   private noMore: boolean = false;
   private historyStore?: PlaybackProgress;
   private historyRead: number = 0;
@@ -62,7 +73,65 @@ export struct NativeBrowsePage {
   private searchPinchScale: number = 1;
   private searchLastPinchAt: number = 0;
 
+  private syncCardDataSource(): void {
+    const remote = this.snapshot?.cards ?? [];
+    const localIds = new Set(this.localHistory.map(card => card.id));
+    const cards = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
+    this.cardDataSource.replaceAll(cards);
+  }
+
+  private onPathChanged(): void {
+    this.channelPath = '';
+    this.channelTabs = [];
+    this.snapshot = undefined;
+    this.noMore = false;
+    this.paging = false;
+    this.pagingSeq++;
+    this.renderRetries = 0;
+    this.message = '';
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (this.path === '/feed/history') {
+      if (context && !this.historyStore) {
+        this.historyStore = new PlaybackProgress(context);
+      }
+      this.reloadLocalHistory();
+    } else {
+      this.historyStore = undefined;
+      this.localHistory = [];
+    }
+    this.syncCardDataSource();
+    this.scrollBrowseTop();
+    this.refresh();
+  }
+
+  private scrollBrowseTop(): void {
+    try {
+      this.browseScroller.scrollTo({ xOffset: 0, yOffset: 0, animation: false });
+    } catch (_) {}
+  }
+
+  private remountBrowseWeb(): void {
+    if (this.webRemounting) {
+      return;
+    }
+    this.webRemounting = true;
+    this.webAttached = false;
+    this.documentReady = false;
+    this.web = new webview.WebviewController();
+    this.webRevision++;
+  }
+
+  private onReloadNonceChanged(): void {
+    if (this.reloadNonce > 0) {
+      this.refresh(true);
+    }
+  }
+
   aboutToAppear(): void {
+    if (this.inBackground) {
+      this.busy = false;
+      this.pendingRefresh = true;
+    }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (context) {
       this.cache = new HomeCache(context);
@@ -94,19 +163,27 @@ export struct NativeBrowsePage {
 
   private onBackgroundChanged(): void {
     if (this.inBackground) {
+      this.pendingRefresh = this.pendingRefresh || this.busy || this.refreshing;
+      this.pendingForceNetwork = this.pendingForceNetwork || this.refreshing;
       this.generation++;
       clearTimeout(this.timer);
       this.timer = -1;
       this.busy = false;
       this.refreshing = false;
       this.paging = false;
+      this.pagingSeq++;
       if (this.webAttached) {
         WebPowerCoordinator.sleepController(this.web, this.webOwner, false, true);
       } else {
         WebPowerCoordinator.release(this.webOwner, true);
       }
-    } else if (this.webAttached && !this.snapshot && !this.localHistory.length && !this.busy) {
-      this.refresh();
+    } else {
+      this.renderRetries = 0;
+      if (!this.webAttached) {
+        this.remountBrowseWeb();
+      } else if ((!this.snapshot || this.pendingRefresh) && !this.busy) {
+        this.refresh(this.pendingForceNetwork);
+      }
     }
   }
 
@@ -119,23 +196,61 @@ export struct NativeBrowsePage {
   }
 
   private browseScript(): string {
-    if (this.section !== 'search') {
-      return READ_NATIVE_BROWSE;
-    }
+    const target = this.sourcePath();
+    const isSearch = this.section === 'search';
     return `(() => {
-      const expected = new URL(${JSON.stringify(this.path)}, location.origin);
-      const current = new URL(location.href);
-      if (current.pathname !== expected.pathname ||
-        [...expected.searchParams].some(([key, value]) => current.searchParams.get(key) !== value)) return '';
+      try {
+        const expected = new URL(${JSON.stringify(target)}, location.origin);
+        const current = new URL(location.href);
+        const norm = p => p.toLowerCase().replace(/\\/+$/, '').replace(/\\/featured$/, '');
+        const expPath = norm(expected.pathname);
+        const curPath = norm(current.pathname);
+        if (${isSearch ? 'true' : 'false'}) {
+          if (curPath !== '/results') return '';
+          if ((current.searchParams.get('search_query') || '') !== (expected.searchParams.get('search_query') || '')) return '';
+          if ((current.searchParams.get('sp') || '') !== (expected.searchParams.get('sp') || '')) return '';
+        } else {
+          const isYouPair = (expPath === '/feed/you' || expPath === '/feed/library') &&
+            (curPath === '/feed/you' || curPath === '/feed/library');
+          const expWl = expPath === '/feed/watch_later' || (expPath === '/playlist' && expected.searchParams.get('list') === 'WL');
+          const curWl = curPath === '/feed/watch_later' || (curPath === '/playlist' && current.searchParams.get('list') === 'WL');
+          const expLl = expPath === '/feed/liked_videos' || (expPath === '/playlist' && expected.searchParams.get('list') === 'LL');
+          const curLl = curPath === '/feed/liked_videos' || (curPath === '/playlist' && current.searchParams.get('list') === 'LL');
+          const chanRe = /^\\/(?:@[^/]+|(?:channel|c|user)\\/[^/]+)(\\/(?:videos|shorts|streams|playlists|releases|podcasts))?$/;
+          const expChan = chanRe.exec(expPath);
+          const curChan = chanRe.exec(curPath);
+          const sameChanTab = Boolean(expChan && curChan && (expChan[1] || '') === (curChan[1] || ''));
+          if (expWl ? !curWl : expLl ? !curLl :
+            ((curPath !== expPath && !isYouPair && !sameChanTab) ||
+              (expected.searchParams.has('list') && current.searchParams.get('list') !== expected.searchParams.get('list')))) return '';
+        }
+      } catch (_) {
+        return '';
+      }
       return ${READ_NATIVE_BROWSE.trim().replace(/;$/, '')};
     })()`;
   }
 
   private refresh(forceNetwork: boolean = false): void {
+    if (forceNetwork) {
+      this.renderRetries = 0;
+    }
     if (this.inBackground) {
+      this.pendingRefresh = true;
+      this.pendingForceNetwork = this.pendingForceNetwork || forceNetwork;
       this.finish();
       return;
     }
+    if (!this.webAttached) {
+      this.pendingRefresh = true;
+      this.pendingForceNetwork = this.pendingForceNetwork || forceNetwork;
+      this.busy = true;
+      this.remountBrowseWeb();
+      return;
+    }
+    this.pendingRefresh = false;
+    this.pendingForceNetwork = false;
+    this.documentReady = false;
     const generation = ++this.generation;
     clearTimeout(this.timer);
     this.timer = -1;
@@ -183,21 +298,27 @@ export struct NativeBrowsePage {
   }
 
   private async read(generation: number, attempt: number): Promise<void> {
-    if (generation !== this.generation) {
+    if (generation !== this.generation || this.inBackground || !this.webAttached) {
+      return;
+    }
+    if (!this.documentReady && attempt < 4) {
+      this.schedule(generation, attempt + 1);
       return;
     }
     try {
-      const data = decodeNativeBrowse(await this.web.runJavaScript(this.browseScript()));
-      if (generation !== this.generation) {
+      const data = decodeNativeBrowse(await WebPowerCoordinator.runJs(this.web, this.browseScript()));
+      if (generation !== this.generation || this.inBackground || !this.webAttached) {
         return;
       }
-      if (data?.ready && (data.cards.length > 0 || data.links.length > 0 || attempt >= 8)) {
+      const needsCards = this.section !== 'mine' && data?.signedIn !== false && data?.cards.length === 0;
+      if (data?.ready && (data.cards.length > 0 || (data.links.length > 0 && (!needsCards || attempt >= 6)) || attempt >= 8)) {
         if (data.tabs?.length) {
           this.channelTabs = data.tabs;
         }
         if (this.section === 'search' || !this.snapshot || data.cards.length || data.links.length || data.title || !data.signedIn) {
           this.snapshot = data;
         }
+        this.renderRetries = 0;
         hilog.info(0x0, 'QtubeBrowse', 'Rendered videos=%{public}d categories=%{public}d',
           data.cards.length, this.channelTabs.length);
         if (this.section === 'search' || data.cards.length || data.title || data.links.length) {
@@ -208,6 +329,9 @@ export struct NativeBrowsePage {
       }
     } catch (_) {
       // The source may still be navigating.
+    }
+    if (generation !== this.generation || this.inBackground || !this.webAttached) {
+      return;
     }
     if (attempt >= 18) {
       this.finish(tr('暂时无法加载', this.uiLocale));
@@ -223,21 +347,23 @@ export struct NativeBrowsePage {
       return;
     }
     const before = this.snapshot;
-    if (!before || this.inBackground || this.busy || this.paging || this.noMore || !before.cards.length) {
+    if (!before || !this.webAttached || this.inBackground || this.busy || this.paging || this.noMore || !before.cards.length) {
       return;
     }
     const generation = this.generation;
+    const pagingSeq = ++this.pagingSeq;
     this.paging = true;
     WebPowerCoordinator.wakeController(this.web, this.webOwner);
     try {
       let withoutContinuation = 0;
       const known = new Set(before.cards.map(card => card.id));
       for (let attempt = 0; attempt < 8 && this.generation === generation && !this.inBackground; attempt++) {
-        const signal = await this.web.runJavaScript(ADVANCE_NATIVE_BROWSE);
+        const signal = await WebPowerCoordinator.runJs(this.web, ADVANCE_NATIVE_BROWSE);
         withoutContinuation = signal.includes('no-continuation') ? withoutContinuation + 1 : 0;
         await new Promise<void>(resolve => { setTimeout(resolve, 550); });
-        if (this.generation !== generation || this.inBackground) return;
-        const next = decodeNativeBrowse(await this.web.runJavaScript(this.browseScript()));
+        if (this.generation !== generation || this.inBackground || !this.webAttached) return;
+        const next = decodeNativeBrowse(await WebPowerCoordinator.runJs(this.web, this.browseScript()));
+        if (this.generation !== generation || this.inBackground || !this.webAttached) return;
         const additional = next?.cards.filter(card => !known.has(card.id)) || [];
         if (additional.length) {
           const snapshot: BrowseSnapshot = {
@@ -258,12 +384,14 @@ export struct NativeBrowsePage {
     } catch (_) {
       // The next scroll to the end can retry.
     } finally {
-      this.paging = false;
-      if (!this.busy) {
-        if (this.webAttached) {
-          WebPowerCoordinator.sleepController(this.web, this.webOwner, false);
-        } else {
-          WebPowerCoordinator.release(this.webOwner);
+      if (this.pagingSeq === pagingSeq) {
+        this.paging = false;
+        if (!this.busy) {
+          if (this.webAttached) {
+            WebPowerCoordinator.sleepController(this.web, this.webOwner, false);
+          } else {
+            WebPowerCoordinator.release(this.webOwner);
+          }
         }
       }
     }
@@ -283,6 +411,7 @@ export struct NativeBrowsePage {
     }
     this.channelPath = link.path;
     this.snapshot = undefined;
+    this.scrollBrowseTop();
     this.refresh();
   }
 
@@ -296,17 +425,6 @@ export struct NativeBrowsePage {
         this.localHistory = cards;
       }
     }).catch(() => {});
-  }
-
-  private rows(columns: number): HomeCard[][] {
-    const remote = this.snapshot?.cards ?? [];
-    const localIds = new Set(this.localHistory.map(card => card.id));
-    const cards = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
-    const result: HomeCard[][] = [];
-    for (let offset = 0; offset < cards.length; offset += columns) {
-      result.push(cards.slice(offset, offset + columns));
-    }
-    return result;
   }
 
   private resultWidth(): number {
@@ -338,74 +456,30 @@ export struct NativeBrowsePage {
     }
   }
 
-  private emptyCardSlots(count: number): number[] {
-    const slots: number[] = [];
-    for (let index = 0; index < count; index++) {
-      slots.push(index);
+  private gridColumns(): number {
+    if (this.section === 'search') {
+      return this.searchColumns();
     }
-    return slots;
+    const available = this.resultWidth();
+    if (available <= 0) {
+      return 2;
+    }
+    const preferred = available >= 900 ? 270 : 235;
+    return Math.max(2, Math.min(6, Math.floor((available + CARD_GAP) / (preferred + CARD_GAP))));
   }
 
   @Builder
-  cardRows(columns: number) {
-    ForEach(this.rows(columns), (cards: HomeCard[]) => {
-      Row({ space: CARD_GAP }) {
-        ForEach(cards, (card: HomeCard) => {
-          Column() {
-            qtubeVideoCard(card, () => {
-              if (this.section !== 'search' || Date.now() - this.searchLastPinchAt > 200) {
-                this.openCard(card);
-              }
-            }, 16 / 9, this.uiLocale)
-          }.layoutWeight(1)
-        }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.author + '|' + card.duration)
-        ForEach(this.emptyCardSlots(columns - cards.length), (index: number) => {
-          Blank().layoutWeight(1)
-        }, (index: number) => index.toString())
-      }.width('100%').alignItems(VerticalAlign.Top)
-    }, (cards: HomeCard[]) => columns.toString() + '|' +
-      cards.map(card => card.id + ':' + card.title + ':' + card.author + ':' + card.duration).join('|'))
-  }
-
-  @Builder
-  searchResults() {
-    Column({ space: 13 }) {
-      this.cardRows(this.searchColumns())
-    }.width('100%')
-      .onSizeChange((_previous: SizeOptions, current: SizeOptions) => {
-        const width = Number(current.width);
-        if (Number.isFinite(width) && width > 0 && Math.abs(width - this.searchGridWidth) >= 0.5) {
-          this.searchGridWidth = width;
-        }
-      })
-      .onTouch(event => {
-        if (event.touches.length > 1) {
-          this.searchLastPinchAt = Date.now();
-        }
-      })
-      .priorityGesture(PinchGesture({ fingers: 2, distance: 6 })
-        .onActionStart((event: GestureEvent) => {
-          this.searchLastPinchAt = Date.now();
-          this.searchPinchScale = event.scale;
-        })
-        .onActionUpdate((event: GestureEvent) => { this.searchPinchScale = event.scale; })
-        .onActionEnd(() => {
-          this.searchLastPinchAt = Date.now();
-          this.resizeSearchCards();
-        })
-        .onActionCancel(() => { this.searchLastPinchAt = Date.now(); }))
-  }
-
-  @Builder
-  linkButton(link: BrowseLink) {
+  linkButton(link: BrowseLink, localize: boolean = false) {
     Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Row({ space: 5 }) {
         if (link.avatar) {
           Image(link.avatar).width(24).height(24).borderRadius(12).objectFit(ImageFit.Cover)
+            .draggable(false).sourceSize({ width: 72, height: 72 })
         }
-        Text(link.title).fontSize(13).fontColor(this.accent).maxLines(1)
+        Text(localize ? tr(link.title, this.uiLocale) : link.title).fontSize(13).fontColor(this.accent).maxLines(1)
       }.padding({ left: 11, right: 11 })
-    }.height(37).backgroundColor($r('app.color.page_raised')).onClick(() => this.onBrowse(link.path, link.title))
+    }.height(37).backgroundColor($r('app.color.page_raised'))
+      .onClick(() => this.onBrowse(link.path, localize ? tr(link.title, this.uiLocale) : link.title))
   }
 
   private additionalLinks(): BrowseLink[] {
@@ -442,6 +516,7 @@ export struct NativeBrowsePage {
           Row({ space: 12 }) {
             if (this.snapshot?.avatar) {
               Image(this.snapshot?.avatar).width(52).height(52).borderRadius(13).objectFit(ImageFit.Cover)
+                .draggable(false).sourceSize({ width: 156, height: 156 })
             } else {
               Stack() {
                 SymbolGlyph($r('sys.symbol.person')).fontSize(25).fontColor([MUTED])
@@ -464,6 +539,7 @@ export struct NativeBrowsePage {
       Row({ space: 12 }) {
         if (this.snapshot?.avatar) {
           Image(this.snapshot?.avatar).width(52).height(52).borderRadius(26).objectFit(ImageFit.Cover)
+            .draggable(false).sourceSize({ width: 156, height: 156 })
         }
         Column({ space: 4 }) {
           if (this.snapshot?.title) {
@@ -482,10 +558,10 @@ export struct NativeBrowsePage {
     if (this.section === 'mine') {
       Scroll() {
         Row({ space: 8 }) {
-          this.linkButton({ title: tr('历史记录', this.uiLocale), path: '/feed/history', avatar: '' })
+          this.linkButton({ title: '历史记录', path: '/feed/history', avatar: '' }, true)
           if (this.snapshot?.signedIn) {
-            this.linkButton({ title: tr('播放列表', this.uiLocale), path: '/feed/playlists', avatar: '' })
-            this.linkButton({ title: tr('稍后观看', this.uiLocale), path: '/playlist?list=WL', avatar: '' })
+            this.linkButton({ title: '播放列表', path: '/feed/playlists', avatar: '' }, true)
+            this.linkButton({ title: '稍后观看', path: '/playlist?list=WL', avatar: '' }, true)
           }
           Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
             Row({ space: 7 }) {
@@ -497,7 +573,7 @@ export struct NativeBrowsePage {
       }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
     } else if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
       Row() {
-        this.linkButton({ title: tr('全部频道', this.uiLocale), path: '/feed/channels', avatar: '' })
+        this.linkButton({ title: '全部频道', path: '/feed/channels', avatar: '' }, true)
       }.width('100%')
     }
     if (this.channelTabs.length) {
@@ -510,7 +586,7 @@ export struct NativeBrowsePage {
               .backgroundColor(link.path === this.sourcePath() ? this.accent : $r('app.color.page_raised'))
               .onClick(() => this.selectChannelTab(link))
           }, (link: BrowseLink) => link.path)
-        }.width('100%')
+        }
       }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
     }
     if (this.additionalLinks().length) {
@@ -526,63 +602,172 @@ export struct NativeBrowsePage {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      Web({ src: '', controller: this.web })
-        .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-        .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
-        .enableWebAVSession(false)
-        .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
-        .onControllerAttached(() => {
-          this.webAttached = true;
-          WebPowerCoordinator.markWebReady();
-          this.web.setAudioMuted(true);
-          if (!this.inBackground) {
-            this.refresh();
-          } else {
-            WebPowerCoordinator.sleepController(this.web, this.webOwner, true, true);
-          }
-        })
-        .onPageEnd(() => {
-          if (this.busy && !this.inBackground) {
-            this.schedule(this.generation, 0);
-          }
-        })
-        .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None)
-        .accessibilityLevel('no-hide-descendants')
-      Refresh({ refreshing: $$this.refreshing }) {
-        Scroll() {
-          Column({ space: 13 }) {
-            this.profileHeader()
-            if (this.section === 'mine') {
-              this.mineSettings()
+      ForEach([this.webRevision], (rev: number) => {
+        Web({ src: 'about:blank', controller: this.web })
+          .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+          .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+          .enableWebAVSession(false)
+          .javaScriptOnDocumentStart([{ script: NO_MEDIA_PLAY_SCRIPT, scriptRules: NO_MEDIA_PLAY_ORIGINS }])
+          .onInterceptRequest(event => WebPowerCoordinator.interceptScrapingMedia(event))
+          .onControllerAttached(() => {
+            if (rev !== this.webRevision) {
+              return;
             }
-            if (this.message && !this.localHistory.length) {
-              Row({ space: 8 }) {
-                Text(this.message).fontSize(14).fontColor(MUTED)
-                Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
-                  .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh())
-              }.width('100%')
-            }
-            if (this.busy && !this.snapshot && !this.localHistory.length && !this.inBackground) {
-              LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
-            } else if (!this.snapshot?.cards.length && !this.snapshot?.links.length &&
-              !this.snapshot?.signedIn && (this.section === 'mine' || this.section === 'subscriptions') && !this.message) {
-              Text(this.section === 'mine' ? tr('登录后查看你的播放记录和播放列表', this.uiLocale) : tr('登录后查看你订阅的频道', this.uiLocale))
-                .fontSize(14).fontColor(MUTED)
-              Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
-                .backgroundColor(this.accent).onClick(() => this.onSignIn())
-            } else if (!this.busy && this.snapshot && !this.snapshot.cards.length && !this.localHistory.length &&
-              !this.snapshot.links.length && this.section !== 'mine' && !this.message) {
-              Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
-            }
-            if (this.section === 'search') {
-              this.searchResults()
+            this.webRemounting = false;
+            this.webAttached = true;
+            WebPowerCoordinator.markWebReady();
+            this.web.setAudioMuted(true);
+            if (!this.inBackground) {
+              this.refresh(this.pendingForceNetwork);
             } else {
-              this.cardRows(2)
+              this.busy = false;
+              this.refreshing = false;
+              this.pendingRefresh = true;
+              WebPowerCoordinator.sleepController(this.web, this.webOwner, true, true);
             }
-          }.width('100%').alignItems(HorizontalAlign.Start).padding({
-            top: 13, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding
           })
-        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).onReachEnd(() => this.more())
+          .onPageBegin(() => {
+            if (rev === this.webRevision) {
+              this.documentReady = false;
+            }
+          })
+          .onPageEnd(() => {
+            if (rev !== this.webRevision) {
+              return;
+            }
+            this.documentReady = true;
+            if (this.busy && !this.inBackground) {
+              this.schedule(this.generation, 0);
+            }
+          })
+          .onRenderExited(event => {
+            if (rev !== this.webRevision) {
+              return;
+            }
+            const wasBusy = this.busy || this.refreshing;
+            this.generation++;
+            clearTimeout(this.timer);
+            this.timer = -1;
+            this.webRemounting = false;
+            this.webAttached = false;
+            this.documentReady = false;
+            this.paging = false;
+            this.pagingSeq++;
+            WebPowerCoordinator.noteRendererExited(this.webOwner, event?.renderExitReason);
+            WebPowerCoordinator.releaseOnly(this.webOwner);
+            if (!this.inBackground) {
+              if ((wasBusy || !this.snapshot) && this.renderRetries < 2) {
+                this.renderRetries++;
+                this.pendingRefresh = true;
+                this.remountBrowseWeb();
+              } else if (wasBusy || !this.snapshot) {
+                this.finish(tr('暂时无法加载', this.uiLocale));
+              } else {
+                this.finish();
+              }
+            } else {
+              this.pendingRefresh = this.pendingRefresh || wasBusy;
+              this.finish();
+            }
+          })
+          .onRenderProcessNotResponding(data => {
+            if (rev === this.webRevision) {
+              WebPowerCoordinator.noteRendererNotResponding(this.web, this.webOwner, data);
+            }
+          })
+          .onDisAppear(() => {
+            if (rev !== this.webRevision) {
+              return;
+            }
+            WebPowerCoordinator.releaseOnly(this.webOwner);
+            this.webRemounting = false;
+            this.webAttached = false;
+            this.documentReady = false;
+          })
+          .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None).focusable(false)
+          .accessibilityLevel('no-hide-descendants')
+      }, (rev: number) => rev.toString())
+      Refresh({ refreshing: $$this.refreshing }) {
+        Grid(this.browseScroller, this.browseGridOptions) {
+          GridItem() {
+            Column({ space: 13 }) {
+              this.profileHeader()
+              if (this.section === 'mine') {
+                this.mineSettings()
+              }
+              if (this.message && !this.localHistory.length) {
+                Row({ space: 8 }) {
+                  Text(this.message).fontSize(14).fontColor(MUTED)
+                  Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
+                    .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh(true))
+                }.width('100%')
+              }
+              if (this.busy && !this.snapshot && !this.localHistory.length && !this.inBackground) {
+                LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
+              } else if (!this.busy && !this.snapshot?.signedIn &&
+                (this.section === 'mine' || this.section === 'subscriptions') && !this.message) {
+                Text(this.section === 'mine' ? tr('登录后查看你的播放记录和播放列表', this.uiLocale) : tr('登录后查看你订阅的频道', this.uiLocale))
+                  .fontSize(14).fontColor(MUTED)
+                Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
+                  .backgroundColor(this.accent).onClick(() => this.onSignIn())
+              } else if (!this.busy && this.snapshot && !this.snapshot.cards.length && !this.localHistory.length &&
+                !this.snapshot.links.length && this.section !== 'mine' && !this.message) {
+                Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)
+              }
+            }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+          LazyForEach(this.cardDataSource, (card: HomeCard) => {
+            GridItem() {
+              VideoCardView({
+                card: card,
+                aspect: 16 / 9,
+                onOpen: () => {
+                  if (this.section !== 'search' || Date.now() - this.searchLastPinchAt > 200) {
+                    this.openCard(card);
+                  }
+                }
+              })
+            }.align(Alignment.Top)
+          }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration + '|' + card.image +
+            '|' + (card.browsePath ?? '') + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0'))
+        }.width('100%').height('100%')
+          .columnsTemplate('1fr '.repeat(this.gridColumns()).trim())
+          .columnsGap(CARD_GAP).rowsGap(13).cachedCount(6)
+          .padding({ top: 13, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding })
+          .scrollBar(BarState.Off)
+          .onReachEnd(() => this.more())
+          .onSizeChange((_previous: SizeOptions, current: SizeOptions) => {
+            const width = Number(current.width) - 2 * BROWSE_INSET;
+            if (Number.isFinite(width) && width > 0 && Math.abs(width - this.searchGridWidth) >= 0.5) {
+              this.searchGridWidth = width;
+            }
+          })
+          .onTouch(event => {
+            if (this.section === 'search' && event.touches.length > 1) {
+              this.searchLastPinchAt = Date.now();
+            }
+          })
+          .priorityGesture(PinchGesture({ fingers: 2, distance: 6 })
+            .onActionStart((event: GestureEvent) => {
+              if (this.section !== 'search') return;
+              this.searchLastPinchAt = Date.now();
+              this.searchPinchScale = event.scale;
+            })
+            .onActionUpdate((event: GestureEvent) => {
+              if (this.section === 'search') {
+                this.searchPinchScale = event.scale;
+              }
+            })
+            .onActionEnd(() => {
+              if (this.section !== 'search') return;
+              this.searchLastPinchAt = Date.now();
+              this.resizeSearchCards();
+            })
+            .onActionCancel(() => {
+              if (this.section === 'search') {
+                this.searchLastPinchAt = Date.now();
+              }
+            }))
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
     }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
   }

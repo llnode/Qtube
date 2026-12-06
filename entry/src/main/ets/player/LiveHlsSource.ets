@@ -18,6 +18,7 @@ interface Variant {
   descriptor: string;
   href: string;
   height: number;
+  bandwidth: number;
 }
 
 export interface LiveHlsPayload {
@@ -28,13 +29,20 @@ export interface LiveHlsPayload {
 export class LiveHlsSource {
   private readonly resources = new Map<string, string>();
   private readonly names = new Map<string, string>();
+  private readonly pinnedResources = new Set<string>();
+  private readonly videoPlaylistPaths = new Set<string>();
   private readonly warmedPlaylists = new Set<string>();
   private readonly startupSegments = new Map<string, Promise<Uint8Array | undefined>>();
+  private readonly startupTimers = new Set<number>();
+  private readonly activeRequests = new Set<http.HttpRequest>();
+  private closed = false;
   private firstMediaReceived = false;
   private static preparedScript = '';
   private static preparedPlayer?: Promise<boolean>;
   private selectedHeight = 0;
+  private availableVariantHeights: number[] = [];
   private startupAnchor?: number;
+  private startupAnchorKind?: 'pdt' | 'seq';
   private readonly warmedManifests = new Map<string, LiveHlsPayload>();
   private readonly encoder = new util.TextEncoder();
   private readonly decoder = new util.TextDecoder();
@@ -48,6 +56,7 @@ export class LiveHlsSource {
   private dvrTemplate = '';
   private dvrProbeStarted = false;
   private dvrAvailable = false;
+  private dvrMinSegment = 0;
   private segmentSeconds = 0;
   private latestSegment = -1;
   private dvrStart = -1;
@@ -66,8 +75,22 @@ export class LiveHlsSource {
     return this.selectedHeight;
   }
 
+  availableHeights(): number[] {
+    return [...this.availableVariantHeights];
+  }
+
   anchor(): number | undefined {
     return this.startupAnchor;
+  }
+
+  anchorKind(): 'pdt' | 'seq' | undefined {
+    return this.startupAnchorKind;
+  }
+
+  resetLiveAnchor(): void {
+    this.warmedPlaylists.clear();
+    this.startupAnchor = undefined;
+    this.startupAnchorKind = undefined;
   }
 
   async warm(entry: string): Promise<boolean> {
@@ -95,6 +118,22 @@ export class LiveHlsSource {
     return downloaded.some(bytes => bytes !== undefined);
   }
 
+  async prepareDvrAt(entry: string, targetSeconds: number): Promise<number | undefined> {
+    const ok = await this.warm(entry);
+    if (!ok || this.closed) {
+      return undefined;
+    }
+    if (this.muxed && this.dvrTemplate && !this.dvrProbeStarted) {
+      this.dvrProbeStarted = true;
+      await this.probeOpeningSegment();
+    }
+    if (this.closed || !this.canSeek()) {
+      return undefined;
+    }
+    this.warmedManifests.clear();
+    return this.seek(targetSeconds);
+  }
+
   canSeek(): boolean {
     return this.dvrAvailable;
   }
@@ -104,12 +143,36 @@ export class LiveHlsSource {
   }
 
   seek(seconds: number): number {
+    if (!this.segmentSeconds) {
+      this.dvrStart = -1;
+      return this.edge();
+    }
     this.dvrStart = seconds >= this.edge() - this.segmentSeconds ? -1 :
-      Math.max(0, Math.floor(seconds / this.segmentSeconds));
+      Math.max(this.dvrMinSegment, Math.floor(seconds / this.segmentSeconds));
+    if (this.dvrStart < 0) {
+      this.resetLiveAnchor();
+    }
     return this.dvrStart < 0 ? this.edge() : this.dvrStart * this.segmentSeconds;
   }
 
+  close(): void {
+    this.closed = true;
+    for (const timer of this.startupTimers) {
+      clearTimeout(timer);
+    }
+    this.startupTimers.clear();
+    this.startupSegments.clear();
+    this.warmedManifests.clear();
+    for (const request of this.activeRequests) {
+      try { request.destroy(); } catch (_) {}
+    }
+    this.activeRequests.clear();
+  }
+
   async read(path: string, localBase: string): Promise<LiveHlsPayload | undefined> {
+    if (this.closed) {
+      return undefined;
+    }
     const warmed = this.warmedManifests.get(path);
     if (warmed) {
       this.warmedManifests.delete(path);
@@ -148,7 +211,7 @@ export class LiveHlsSource {
         return { bytes, type: path.endsWith('.ts') ? 'video/mp2t' : 'video/mp4' };
       }
       const playlist = this.decoder.decodeToString(bytes);
-      if (!playlist.startsWith('#EXTM3U') || /#EXT-X-(?:SESSION-)?KEY:(?!METHOD=NONE(?:,|$))/m.test(playlist)) {
+      if (!playlist.startsWith('#EXTM3U') || /#EXT-X-(?:SESSION-)?KEY:(?!METHOD=NONE(?:,|\r?$))/m.test(playlist)) {
         return undefined;
       }
       const rawLines = playlist.split(/\r?\n/);
@@ -161,40 +224,66 @@ export class LiveHlsSource {
       const segments: string[] = [];
       for (const line of lines) {
         if (line.startsWith('#')) {
-          result.push(line.replace(/URI="([^"]+)"/g, (_match: string, location: string): string =>
-            'URI="' + this.localUrl(remote, location, localBase, line.startsWith('#EXT-X-MEDIA:')) + '"'));
+          const isMedia = line.startsWith('#EXT-X-MEDIA:');
+          const isMap = line.startsWith('#EXT-X-MAP:');
+          const isIFrame = line.startsWith('#EXT-X-I-FRAME-STREAM-INF:');
+          if (isMedia || isMap || isIFrame) {
+            result.push(line.replace(/URI="([^"]+)"/g, (_match: string, location: string): string =>
+              'URI="' + this.localUrl(remote, location, localBase, isMedia || isIFrame, isMap) + '"'));
+          } else {
+            result.push(line);
+          }
         } else if (line.trim()) {
-          const resource = this.localUrl(remote, line.trim(), localBase, variantList);
+          const resource = this.localUrl(remote, line.trim(), localBase, variantList, false);
           result.push(resource);
-          if (!variantList) {
-            segments.push(resource.slice(localBase.length));
+          const relName = resource.slice(localBase.length);
+          if (variantList) {
+            this.videoPlaylistPaths.add(relName);
+          } else {
+            segments.push(relName);
           }
         }
       }
       if (master) {
         hilog.info(0, 'QtubeLive', 'Master playlist reply %{public}d ms', Date.now() - startedAt);
       }
+      const isVideoPlaylist = this.muxed || this.videoPlaylistPaths.has(path) || this.videoPlaylistPaths.size === 0;
       if (!variantList && this.dvrStart < 0 && !this.warmedPlaylists.has(path) &&
-        this.warmedPlaylists.size < 2 && !playlist.includes('#EXT-X-ENDLIST') && !playlist.includes('#EXT-X-BYTERANGE')) {
+        (this.warmedPlaylists.size < 2 || (isVideoPlaylist && this.startupAnchor === undefined)) &&
+        !playlist.includes('#EXT-X-ENDLIST') && !playlist.includes('#EXT-X-BYTERANGE')) {
         this.warmedPlaylists.add(path);
         hilog.info(0, 'QtubeLive', 'Media playlist reply %{public}d ms', Date.now() - startedAt);
         // libavformat begins three segments from the live edge.
         const start = Math.max(0, segments.length - 3);
         const firstSequence = /#EXT-X-MEDIA-SEQUENCE:(\d+)/.exec(playlist)?.[1];
+        const targetDuration = Number(/#EXT-X-TARGETDURATION:(\d+)/.exec(playlist)?.[1]);
         const segmentLength = Number(/#EXTINF:([\d.]+)/.exec(playlist)?.[1]);
-        if (this.muxed && firstSequence !== undefined && segmentLength > 0) {
-          this.startupAnchor = (Number(firstSequence) + start) * segmentLength;
+        if (isVideoPlaylist) {
+          // Prefer exact wall-clock PROGRAM-DATE-TIME for the start segment (immune to 24/7
+          // high-sequence * fractional-EXTINF drift across variants); fall back to integer
+          // TARGETDURATION * sequence so variants agree on anchor delta.
+          const pdtAnchor = this.segmentProgramDateTimeSeconds(rawLines, start);
+          if (pdtAnchor !== undefined) {
+            this.startupAnchor = pdtAnchor;
+            this.startupAnchorKind = 'pdt';
+          } else if (firstSequence !== undefined && (targetDuration > 0 || segmentLength > 0)) {
+            const step = targetDuration > 0 ? targetDuration : segmentLength;
+            this.startupAnchor = (Number(firstSequence) + start) * step;
+            this.startupAnchorKind = 'seq';
+          }
         }
         for (const name of segments.slice(start, start + 2)) {
           const segmentUrl = this.resources.get(name);
           if (segmentUrl && !this.startupSegments.has(segmentUrl)) {
             const download = this.download(segmentUrl);
             this.startupSegments.set(segmentUrl, download);
-            setTimeout(() => {
+            const timerId = setTimeout(() => {
+              this.startupTimers.delete(timerId);
               if (this.startupSegments.get(segmentUrl) === download) {
                 this.startupSegments.delete(segmentUrl);
               }
             }, 10000);
+            this.startupTimers.add(timerId);
           }
         }
       }
@@ -205,18 +294,23 @@ export class LiveHlsSource {
   }
 
   private async download(remote: string): Promise<Uint8Array | undefined> {
+    if (this.closed) {
+      return undefined;
+    }
     const request = http.createHttp();
+    this.activeRequests.add(request);
     try {
       const response = await request.request(remote, {
         expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 4000, readTimeout: 6500,
         header: { 'Referer': 'https://www.youtube.com/' }
       });
-      if (response.responseCode === 200 && response.result instanceof ArrayBuffer) {
+      if (!this.closed && response.responseCode === 200 && response.result instanceof ArrayBuffer) {
         return new Uint8Array(response.result);
       }
     } catch (_) {
       // A failed speculative request can be retried on demand.
     } finally {
+      this.activeRequests.delete(request);
       request.destroy();
     }
     return undefined;
@@ -252,21 +346,82 @@ export class LiveHlsSource {
     return true;
   }
 
-  private async probeOpeningSegment(): Promise<void> {
+  private segmentProgramDateTimeSeconds(rawLines: string[], targetIndex: number): number | undefined {
+    let segIndex = 0;
+    let lastPdtMs = Number.NaN;
+    let accumulatedSec = 0;
+    let currentSegDur = 0;
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = rawLines[i].trim();
+      if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+        const parsed = Date.parse(line.slice('#EXT-X-PROGRAM-DATE-TIME:'.length).trim());
+        if (Number.isFinite(parsed)) {
+          lastPdtMs = parsed;
+          accumulatedSec = 0;
+        }
+      } else if (line.startsWith('#EXTINF:')) {
+        const dur = Number(/^#EXTINF:([\d.]+)/.exec(line)?.[1]);
+        if (Number.isFinite(dur) && dur > 0) {
+          currentSegDur = dur;
+        }
+      } else if (line && !line.startsWith('#')) {
+        if (segIndex === targetIndex) {
+          return Number.isFinite(lastPdtMs) ? lastPdtMs / 1000 + accumulatedSec : undefined;
+        }
+        if (Number.isFinite(lastPdtMs) && currentSegDur > 0) {
+          accumulatedSec += currentSegDur;
+        }
+        currentSegDur = 0;
+        segIndex++;
+      }
+    }
+    return undefined;
+  }
+
+  private async probeSegmentRange(sequence: number): Promise<boolean> {
+    if (this.closed || sequence < 0) {
+      return false;
+    }
     const request = http.createHttp();
+    this.activeRequests.add(request);
     try {
-      const response = await request.request(this.segmentUrl(0), {
+      const response = await request.request(this.segmentUrl(sequence), {
         expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 4000, readTimeout: 6500,
         header: { 'Referer': 'https://www.youtube.com/', 'Range': 'bytes=0-375' }
       });
-      if ((response.responseCode === 200 || response.responseCode === 206) && response.result instanceof ArrayBuffer) {
+      if (!this.closed && (response.responseCode === 200 || response.responseCode === 206) &&
+        response.result instanceof ArrayBuffer) {
         const bytes = new Uint8Array(response.result);
-        this.dvrAvailable = bytes[0] === 0x47 && bytes[188] === 0x47;
+        return bytes.length >= 189 && bytes[0] === 0x47 && bytes[188] === 0x47;
       }
     } catch (_) {
       // The live edge remains playable without an available DVR window.
     } finally {
+      this.activeRequests.delete(request);
       request.destroy();
+    }
+    return false;
+  }
+
+  private async probeOpeningSegment(): Promise<void> {
+    if (this.closed) {
+      return;
+    }
+    if (await this.probeSegmentRange(0)) {
+      if (!this.closed) {
+        this.dvrMinSegment = 0;
+        this.dvrAvailable = true;
+      }
+      return;
+    }
+    // For >12h / 24x7 streams, sq/0 may have expired out of the DVR window while recent
+    // hours remain seekable. Probe a conservative recent window (~10 min behind live edge).
+    if (!this.closed && this.latestSegment > 120) {
+      const recentMin = Math.max(1, this.latestSegment - 120);
+      if (await this.probeSegmentRange(recentMin) && !this.closed) {
+        this.dvrMinSegment = recentMin;
+        this.dvrAvailable = true;
+      }
     }
   }
 
@@ -288,7 +443,7 @@ export class LiveHlsSource {
   }
 
   static async prewarm(playerScript: string): Promise<string> {
-    const script = /^https:\/\/www\.youtube\.com\/s\/player\/([a-fA-F0-9]+)\/[A-Za-z0-9_./-]+\/base\.js$/
+    const script = /^https:\/\/(?:www|m)\.youtube(?:-nocookie)?\.com\/s\/player\/([a-fA-F0-9]+)\/[A-Za-z0-9_./-]+\/base\.js$/
       .exec(playerScript);
     if (!script) {
       return '';
@@ -308,9 +463,15 @@ export class LiveHlsSource {
   }
 
   static async resolveSource(source: string, playerScript: string): Promise<string> {
-    const challenge = /[/?&]n[/=]([^/?&]+)/.exec(source)?.[1];
-    if (!challenge) {
+    const rawChallenge = /[/?&]n[/=]([^/?&#]+)/.exec(source)?.[1];
+    if (!rawChallenge) {
       return source;
+    }
+    let challenge = rawChallenge;
+    try {
+      challenge = decodeURIComponent(rawChallenge);
+    } catch (_) {
+      challenge = rawChallenge;
     }
     try {
       const version = await LiveHlsSource.prewarm(playerScript);
@@ -319,9 +480,9 @@ export class LiveHlsSource {
       }
       const result = JSON.parse(await solver.decodeBatch(version, [], [challenge])) as SolverReply;
       const decoded = result.responses?.[0]?.data?.[challenge];
-      if (decoded && /^[A-Za-z0-9_-]+$/.test(decoded) && decoded !== challenge) {
-        return source.replace('/n/' + challenge + '/', '/n/' + decoded + '/')
-          .replace('n=' + challenge, 'n=' + decoded);
+      if (decoded && /^[\x21-\x7e]+$/.test(decoded) && decoded !== challenge) {
+        const encoded = encodeURIComponent(decoded);
+        return source.replace(/([/?&]n[/=])[^/?&#]+/, '$1' + encoded);
       }
     } catch (_) {
       // Let the original manifest run when it already contains a usable value.
@@ -352,25 +513,38 @@ export class LiveHlsSource {
     const variants: Variant[] = [];
     for (let i = 0; i + 1 < lines.length; i++) {
       if (lines[i].startsWith('#EXT-X-STREAM-INF:') && !lines[i + 1].startsWith('#')) {
-        variants.push({ descriptor: lines[i], href: lines[i + 1],
-          height: Number(/RESOLUTION=\d+x(\d+)/.exec(lines[i])?.[1]) || 0 });
+        const res = /RESOLUTION=(\d+)x(\d+)/.exec(lines[i]);
+        const width = res ? Number(res[1]) : 0;
+        const rawHeight = res ? Number(res[2]) : 0;
+        const nominalHeight = width > 0 && rawHeight > 0 ? Math.min(width, rawHeight) : rawHeight;
+        variants.push({
+          descriptor: lines[i],
+          href: lines[i + 1],
+          height: nominalHeight,
+          bandwidth: Number(/BANDWIDTH=(\d+)/.exec(lines[i])?.[1]) || 0
+        });
       }
     }
-    variants.sort((a, b) => b.height - a.height);
-    const chosen = variants.find(variant => variant.height <= this.maxHeight) || variants[variants.length - 1];
+    const videoVariants = variants.filter(v => v.height > 0);
+    this.availableVariantHeights = Array.from(new Set(videoVariants.map(v => v.height)))
+      .sort((a, b) => b - a);
+    const pool = videoVariants.length > 0 ? videoVariants : variants;
+    pool.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+    const chosen = pool.find(variant => variant.height <= this.maxHeight) || pool[pool.length - 1];
     if (!chosen) {
       return [];
     }
     this.selectedHeight = chosen.height;
-    const audioGroup = /(?:^|,)AUDIO="([^"]+)"/.exec(chosen.descriptor)?.[1];
-    const audio = lines.filter(line => line.startsWith('#EXT-X-MEDIA:TYPE=AUDIO,') &&
-      /(?:^|,)GROUP-ID="([^"]+)"/.exec(line)?.[1] === audioGroup);
+    const audioGroup = /(?:[:,])AUDIO="([^"]+)"/.exec(chosen.descriptor)?.[1];
+    const audio = lines.filter(line => line.startsWith('#EXT-X-MEDIA:') && /(?:[:,])TYPE=AUDIO(?:,|$)/.test(line) &&
+      /(?:[:,])GROUP-ID="([^"]+)"/.exec(line)?.[1] === audioGroup);
     this.muxed = !audioGroup && /(?:mp4a|opus|ac-3|ec-3)/.test(chosen.descriptor);
     const descriptor = chosen.descriptor.replace(/,SUBTITLES="[^"]+"/g, '');
     return ['#EXTM3U', ...audio, descriptor, chosen.href];
   }
 
-  private localUrl(base: string, reference: string, localBase: string, playlist: boolean): string {
+  private localUrl(base: string, reference: string, localBase: string, playlist: boolean,
+    pinned: boolean = false): string {
     const parsed = url.URL.parseURL(reference, base);
     if (!this.googleVideoUrl(parsed.href)) {
       throw new Error('Unexpected HLS resource host');
@@ -382,9 +556,12 @@ export class LiveHlsSource {
       name = (++this.sequence).toString() + ext;
       this.names.set(href, name);
       this.resources.set(name, href);
+      if (pinned) {
+        this.pinnedResources.add(name);
+      }
       if (this.resources.size > 1800) {
         for (const key of this.resources.keys()) {
-          if (!key.endsWith('.m3u8')) {
+          if (!key.endsWith('.m3u8') && !this.pinnedResources.has(key)) {
             const value = this.resources.get(key);
             if (value) {
               this.names.delete(value);
@@ -394,6 +571,8 @@ export class LiveHlsSource {
           }
         }
       }
+    } else if (pinned) {
+      this.pinnedResources.add(name);
     }
     return localBase + name;
   }

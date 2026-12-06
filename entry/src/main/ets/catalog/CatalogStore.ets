@@ -3,17 +3,34 @@ import { relationalStore as rdb } from '@kit.ArkData';
 import { Video } from './Models';
 
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 
 export class CatalogStore {
+  private static sharedStores: Map<string, Promise<CatalogStore>> = new Map();
+  private static lastCleanupAt: number = 0;
   private db: rdb.RdbStore;
 
   private constructor(db: rdb.RdbStore) {
     this.db = db;
   }
 
-  static async open(context: common.UIAbilityContext, fixture: boolean): Promise<CatalogStore> {
+  static open(context: common.UIAbilityContext, fixture: boolean): Promise<CatalogStore> {
+    const dbName = fixture ? 'video_catalog_fixture.db' : 'video_catalog.db';
+    const existing = CatalogStore.sharedStores.get(dbName);
+    if (existing) {
+      return existing;
+    }
+    const created = CatalogStore.openInternal(context, dbName).catch((err: Error) => {
+      CatalogStore.sharedStores.delete(dbName);
+      throw err;
+    });
+    CatalogStore.sharedStores.set(dbName, created);
+    return created;
+  }
+
+  private static async openInternal(context: common.UIAbilityContext, dbName: string): Promise<CatalogStore> {
     const db = await rdb.getRdbStore(context, {
-      name: fixture ? 'video_catalog_fixture.db' : 'video_catalog.db',
+      name: dbName,
       securityLevel: rdb.SecurityLevel.S1
     });
     await db.executeSql('CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, title TEXT NOT NULL, ' +
@@ -22,13 +39,20 @@ export class CatalogStore {
     await db.executeSql('CREATE TABLE IF NOT EXISTS matches (term TEXT NOT NULL, position INTEGER NOT NULL, ' +
       'id TEXT NOT NULL, PRIMARY KEY (term, position))');
     await db.executeSql('CREATE TABLE IF NOT EXISTS favorites (id TEXT PRIMARY KEY, saved INTEGER NOT NULL)');
+    await db.executeSql('CREATE INDEX IF NOT EXISTS idx_videos_saved ON videos(saved)');
+    await db.executeSql('CREATE INDEX IF NOT EXISTS idx_searches_saved ON searches(saved)');
     const store = new CatalogStore(db);
     await store.expire();
     return store;
   }
 
   private async expire(): Promise<void> {
-    const cutoff = Date.now() - MAX_AGE_MS;
+    const now = Date.now();
+    if (now - CatalogStore.lastCleanupAt < CLEANUP_INTERVAL_MS) {
+      return;
+    }
+    CatalogStore.lastCleanupAt = now;
+    const cutoff = now - MAX_AGE_MS;
     const tx = await this.db.createTransaction();
     try {
       await tx.execute('DELETE FROM matches WHERE term IN (SELECT term FROM searches WHERE saved <= ?)', [cutoff]);
@@ -94,12 +118,17 @@ export class CatalogStore {
     }
   }
 
-  async updateVideos(videos: Video[]): Promise<void> {
+  async updateVideos(videos: Video[], missingIds: string[] = []): Promise<void> {
     const tx = await this.db.createTransaction();
     try {
       const now = Date.now();
       for (const video of videos) {
         await this.writeVideo(tx, video, now);
+      }
+      for (const id of missingIds) {
+        await tx.execute('INSERT INTO videos (id, title, channel, thumbnail, duration, kids, saved) ' +
+          'VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET saved = excluded.saved',
+          [id, 'YouTube 视频', id, '', '', 1, now]);
       }
       await tx.commit();
     } catch (_) {

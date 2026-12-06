@@ -3,6 +3,7 @@ import { STREAM_QUALITIES } from './PlaybackPreferences';
 export interface PlayerState {
   ready: boolean;
   isLive?: boolean;
+  adShowing?: boolean;
   liveManifest?: string;
   livePlayerScript?: string;
   state: number;
@@ -80,7 +81,7 @@ window.qtubeTakeSabrBootstrap = () => {
   sabrBootstrap = '';
   return value;
 };
-let isLive = false, liveManifest = '', livePlayerScript = '', iframeDuration = 0;
+let isLive = false, adShowing = false, liveManifest = '', livePlayerScript = '', iframeDuration = 0;
 let videoCodec = '', pipReady = false, pipStatus = '', pipDetail = '', pipSequence = 0;
 window.addEventListener('message', event => {
   if (event.source !== iframe.contentWindow || event.origin !== embedHost) return;
@@ -88,6 +89,8 @@ window.addEventListener('message', event => {
   if (status === 'live') {
     isLive = true;
     window.qtubeLiveRelay = true;
+  } else if (status === 'ad') {
+    adShowing = event.data.detail === '1';
   } else if (status === 'duration') {
     const parsed = Number(event.data.detail);
     if (Number.isFinite(parsed) && parsed > 0) iframeDuration = parsed;
@@ -142,7 +145,11 @@ window.qtubeSeekSourceForQuality = seconds => {
   }
 };
 window.qtubeRequestMore = (seconds, refill = false) => {
-  if (!ready || (!sourceViewportLocked && !document.getElementById('qtubeNativeRelay'))) return;
+  if (!sourceViewportLocked && !document.getElementById('qtubeNativeRelay')) return;
+  if (!ready) {
+    iframe.contentWindow?.postMessage({ qtubePip: 'seek', seconds, refill }, embedHost);
+    return;
+  }
   player.mute();
   if (sourceOnly && !refill) {
     player.pauseVideo();
@@ -190,6 +197,10 @@ window.qtubeStartRelay = url => {
 };
 window.qtubeCommitBackground = (nativeSurface = false) => {
   clearTimeout(handoffTimer);
+  if (nativeSurface) {
+    sourceViewportLocked = true;
+    iframe.contentWindow?.postMessage({ qtubePip: 'idle' }, embedHost);
+  }
   if (!ready || (!nativeSurface && !document.getElementById('qtubeNativeRelay'))) return false;
   sourceViewportLocked = nativeSurface;
   player.mute();
@@ -213,7 +224,7 @@ window.qtubeCommitForeground = (seconds, playing) => {
   window.qtubeRollingProbe?.restart(seconds);
   window.videoLinkPlayer = foregroundPlayer;
   foregroundPlayer = undefined;
-  if (playing) player.unMute();
+  player.unMute();
   document.getElementById('qtubeNativeRelay')?.remove();
   return true;
 };
@@ -229,9 +240,10 @@ window.qtubeStopRelay = () => {
 const supportsCaptionSize = () => ready && Boolean(player.getOptions?.('captions')?.includes('fontSize'));
 window.videoLinkPlayer = {
   state() {
-    return { ready, isLive, liveManifest, livePlayerScript, state: ready ? player.getPlayerState() : -1,
+    const apiDuration = (!adShowing && ready) ? (player.getDuration() || 0) : 0;
+    return { ready, isLive, adShowing, liveManifest, livePlayerScript, state: ready ? player.getPlayerState() : -1,
       seconds: ready ? player.getCurrentTime() || 0 : 0,
-      duration: (ready ? player.getDuration() || 0 : 0) || iframeDuration, error,
+      duration: apiDuration || iframeDuration, error,
       rate: ready ? player.getPlaybackRate() || 1 : 1, rates: ready ? player.getAvailablePlaybackRates() : [1],
       captionSize: supportsCaptionSize() ? player.getOption('captions', 'fontSize') ?? 0 : -9,
       videoCodec, qualities, formatSummary, sabrBootstrap: sabrBootstrap ? 'ready' : '',

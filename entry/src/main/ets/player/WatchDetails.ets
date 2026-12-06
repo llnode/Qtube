@@ -64,9 +64,17 @@ const WATCH_DOM = `
 `;
 
 const COMMENT_TOOLS = `
+  const safeUrl = (href, base) => {
+    if (!href) return null;
+    try {
+      return base ? new URL(href, base) : new URL(href);
+    } catch (_) {
+      return null;
+    }
+  };
   const commentId = row => {
     const link = row?.querySelector('#published-time-text a')?.href;
-    return row?.data?.commentId || (link ? new URL(link).searchParams.get('lc') : '') || '';
+    return row?.data?.commentId || safeUrl(link, location.href)?.searchParams.get('lc') || '';
   };
   const rootComment = thread => thread.querySelector('#comment, ytd-comment-view-model, ytd-comment-renderer');
   const repliesFor = thread => thread.querySelector('ytd-comment-replies-renderer');
@@ -116,25 +124,26 @@ export function readWatchDetails(id: string): string {
     for (const card of document.querySelectorAll('ytd-watch-next-secondary-results-renderer yt-lockup-view-model, '
         + 'ytd-watch-next-secondary-results-renderer ytd-compact-video-renderer')) {
       const link = card.querySelector('a[href^="/watch?"]');
-      const id = link && new URL(link.href, location.href).searchParams.get('v');
+      const id = safeUrl(link?.href, location.href)?.searchParams.get('v');
       const name = label(card.querySelector('.ytLockupMetadataViewModelTitle, #video-title'));
       if (!/^[A-Za-z0-9_-]{11}$/.test(id || '') || !name || seen.has(id)) continue;
       const author = label(card.querySelector('#channel-name, .ytContentMetadataViewModelMetadataText a, '
         + '.ytContentMetadataViewModelMetadataText'));
-      const poster = card.querySelector('img[src*="i.ytimg.com/"]');
-      const image = poster?.currentSrc || poster?.src || '';
       const fields = [...card.querySelectorAll('.ytContentMetadataViewModelMetadataText, #metadata-line span')];
-      const stats = label(fields.find(field => /观看|觀看|views?/i.test(label(field))));
+      const fieldTexts = fields.map(field => label(field)).filter(Boolean);
+      const stats = fieldTexts.find(t => /观看|觀看|views?|回視聴|조회|vues|Aufrufe|visualizaciones|visualizzazioni|weergaven|wyświetleń|visualizações|просмотр/i.test(t))
+        || fieldTexts.find(t => /[0-9]/.test(t) && t !== author) || '';
       const duration = label(card.querySelector('yt-thumbnail-overlay-time-status-renderer, .ytThumbnailOverlayBadgeViewModelBadge'), 22);
       related.push({ id, title: name, author, avatar: avatar(card.querySelector('yt-avatar-shape img, #avatar img')),
-        stats, image: image.startsWith('https://i.ytimg.com/') ? image : 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg',
+        stats, image: 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg',
         duration, shorts: false });
       seen.add(id);
       if (related.length >= 12) break;
     }
     const video = document.querySelector('ytd-watch-flexy #movie_player video');
+    const playerDataMatches = window.ytInitialPlayerResponse?.videoDetails?.videoId === videoId;
     let fallbackAspect = 0;
-    if (!(video?.videoWidth && video?.videoHeight)) {
+    if (!(video?.videoWidth && video?.videoHeight) && playerDataMatches) {
       const formats = (window.ytInitialPlayerResponse?.streamingData?.adaptiveFormats || [])
         .concat(window.ytInitialPlayerResponse?.streamingData?.formats || []);
       const sized = formats.find(f => f && f.width > 0 && f.height > 0);
@@ -142,21 +151,22 @@ export function readWatchDetails(id: string): string {
         fallbackAspect = sized.width / sized.height;
       }
     }
-    const count = text => text?.match(/[0-9]+(?:[.,，][0-9]+)*(?:\\s*[万萬亿億KMB])?/i)?.[0] || '';
+    const count = text => text?.match(/[0-9]+(?:[.,，\\s\\u00A0][0-9]+)*(?:[\\s\\u00A0]*(?:[万萬亿億千천만]|тыс\\.?|млн\\.?|млрд\\.?|Tsd\\.?|Mio\\.?|Mrd\\.?|tys\\.?|mln\\.?|mld\\.?|mila?(?![A-Za-z])|[KMB](?![A-Za-z])))?/i)?.[0] || '';
     const commentCount = label(comments?.querySelector('ytd-comments-header-renderer #count')) ||
       label(document.querySelector('ytd-comments-entry-point-header-renderer #comment-count, ' +
         'ytd-comments-entry-point-header-renderer #count'));
     const owner = document.querySelector('ytd-watch-metadata ytd-video-owner-renderer');
-    const initialOwner = window.ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents
-      ?.find(row => row.videoSecondaryInfoRenderer?.owner)?.videoSecondaryInfoRenderer?.owner?.videoOwnerRenderer;
+    const initialDataMatches = window.ytInitialData?.currentVideoEndpoint?.watchEndpoint?.videoId === videoId;
+    const initialOwner = initialDataMatches ? window.ytInitialData?.contents?.twoColumnWatchNextResults?.results?.results?.contents
+      ?.find(row => row.videoSecondaryInfoRenderer?.owner)?.videoSecondaryInfoRenderer?.owner?.videoOwnerRenderer : null;
     const publishedAvatar = [...(initialOwner?.thumbnail?.thumbnails || [])]
       .reverse().map(thumb => avatar({src: thumb.url})).find(Boolean) || '';
     const ownerLink = owner?.querySelector('#channel-name a, a[href^="/@"], a[href^="/channel/"]')?.href;
-    const ownerPath = ownerLink ? new URL(ownerLink, location.href).pathname :
+    const ownerPath = safeUrl(ownerLink, location.href)?.pathname ||
       initialOwner?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl ||
       (initialOwner?.navigationEndpoint?.browseEndpoint?.browseId
         ? '/channel/' + initialOwner.navigationEndpoint.browseEndpoint.browseId : '') ||
-      (window.ytInitialPlayerResponse?.videoDetails?.channelId
+      (playerDataMatches && window.ytInitialPlayerResponse?.videoDetails?.channelId
         ? '/channel/' + window.ytInitialPlayerResponse.videoDetails.channelId : '');
     const ownerImage = [...(owner?.querySelectorAll('img') || [])].map(avatar).find(Boolean) || publishedAvatar;
     return JSON.stringify({
@@ -222,9 +232,11 @@ export function readWatchReplies(id: string, parent: WebComment, limit: number, 
     const parsed = readRows(nodes, false);
     const next = [...replies.querySelectorAll('ytd-continuation-item-renderer')]
       .find(item => item.getClientRects().length && (item.data?.continuationEndpoint || item.querySelector('button')));
-    const labelText = ${JSON.stringify(parent.repliesLabel)}.replace(/[,.，]/g, '');
+    const rawLabel = ${JSON.stringify(parent.repliesLabel)};
+    const hasMultiplier = /(?:[万萬亿億千천만]|тыс\\.?|млн\\.?|млрд\\.?|Tsd\\.?|Mio\\.?|Mrd\\.?|tys\\.?|mln\\.?|mld\\.?|(?<![A-Za-z])mila?(?![A-Za-z])|(?<![A-Za-z])[KMB](?![A-Za-z]))/i.test(rawLabel);
+    const labelText = rawLabel.replace(/[,.\\s\\u00A0，]/g, '');
     const advertised = /^[^0-9]*([0-9]+)[^0-9]*$/.exec(labelText);
-    const total = advertised ? Number(advertised[1]) : 0;
+    const total = (!hasMultiplier && advertised) ? Number(advertised[1]) : 0;
     if (${requestMore} && parsed.length < ${limit}) {
       if (next && (!total || parsed.length < total)) {
         next.scrollIntoView({ block: 'center' });

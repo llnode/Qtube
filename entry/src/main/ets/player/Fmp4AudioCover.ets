@@ -1,6 +1,9 @@
 export interface TrackInitInfo {
   videoTrackId: number;
   videoScale: number;
+  videoDefaultDuration: number;
+  videoDefaultSize: number;
+  videoDefaultFlags: number;
   audioTrackId: number;
   audioScale: number;
   audioDefaultDuration: number;
@@ -282,6 +285,9 @@ export function parseInitTrackInfo(initBytes: Uint8Array): TrackInitInfo | undef
     if (!videoTrackId || !videoScale || !audioTrackId || !audioScale) {
       return undefined;
     }
+    let videoDefaultDuration = 0;
+    let videoDefaultSize = 0;
+    let videoDefaultFlags = 0;
     let audioDefaultDuration = 0;
     let audioDefaultSize = 0;
     let audioDefaultFlags = 0;
@@ -294,17 +300,24 @@ export function parseInitTrackInfo(initBytes: Uint8Array): TrackInitInfo | undef
         }
         const trex = mvexChildren[i].data;
         const dv = new DataView(trex.buffer, trex.byteOffset, trex.byteLength);
-        if (dv.getUint32(12) === audioTrackId) {
+        const trexTrackId = dv.getUint32(12);
+        if (trexTrackId === videoTrackId) {
+          videoDefaultDuration = dv.getUint32(20);
+          videoDefaultSize = dv.getUint32(24);
+          videoDefaultFlags = dv.getUint32(28);
+        } else if (trexTrackId === audioTrackId) {
           audioDefaultDuration = dv.getUint32(20);
           audioDefaultSize = dv.getUint32(24);
           audioDefaultFlags = dv.getUint32(28);
-          break;
         }
       }
     }
     return {
       videoTrackId,
       videoScale,
+      videoDefaultDuration,
+      videoDefaultSize,
+      videoDefaultFlags,
       audioTrackId,
       audioScale,
       audioDefaultDuration,
@@ -538,9 +551,9 @@ function parseSegmentFragments(bytes: Uint8Array, info: TrackInitInfo): ParsedMo
       return undefined;
     }
     const defaults = parseTfhd(tfhd,
-      trackId === info.audioTrackId ? info.audioDefaultDuration : 0,
-      trackId === info.audioTrackId ? info.audioDefaultSize : 0,
-      trackId === info.audioTrackId ? info.audioDefaultFlags : 0);
+      trackId === info.audioTrackId ? info.audioDefaultDuration : info.videoDefaultDuration,
+      trackId === info.audioTrackId ? info.audioDefaultSize : info.videoDefaultSize,
+      trackId === info.audioTrackId ? info.audioDefaultFlags : info.videoDefaultFlags);
     if (!defaults) {
       return undefined;
     }
@@ -898,8 +911,10 @@ export function alignSegmentAudioWindow(
       }
       if (frag.at < videoStart - 0.1) {
         const split = splitAudioFragmentAtTicks(frag, info, leadCutTicks);
-        if (split && split.tail) {
-          leadingProcessed.push(split.tail);
+        if (split) {
+          if (split.tail) {
+            leadingProcessed.push(split.tail);
+          }
           trimmedLeading = true;
           continue;
         }
@@ -951,6 +966,7 @@ export function alignSegmentAudioWindow(
 
   // Place audio before video for matching timestamps so FFmpeg's non-seekable HLS mov demuxer
   // discovers the small (~40-80 KB) audio moof+mdat before multi-megabyte video mdat within probesize.
+  // Guarantee the earliest audio fragment is always emitted first even if audio starts up to ~2s after video.
   const needsAudioFirstReorder = keptAudio.length > 0 && parsed[0].trackId !== info.audioTrackId;
   const changed = carriedInCount > 0 || splitCount > 0 || trimmedLeading || nextCarry.length > 0 ||
     keptAudio.length !== rawAudioFrags.length || needsAudioFirstReorder;
@@ -969,7 +985,8 @@ export function alignSegmentAudioWindow(
   }
 
   const combined: ParsedMoof[] = [];
-  for (let i = 0; i < keptAudio.length; i++) {
+  const firstAudio = keptAudio.length > 0 ? keptAudio[0] : undefined;
+  for (let i = 1; i < keptAudio.length; i++) {
     combined.push(keptAudio[i]);
   }
   for (let i = 0; i < videoFrags.length; i++) {
@@ -980,6 +997,9 @@ export function alignSegmentAudioWindow(
     const rightKey = right.trackId === info.audioTrackId ? right.at - 0.1 : right.at;
     return leftKey - rightKey;
   });
+  if (firstAudio) {
+    combined.unshift(firstAudio);
+  }
 
   const outputParts: Uint8Array[] = [];
   for (let i = 0; i < combined.length; i++) {
@@ -1078,7 +1098,7 @@ function absorbPreviousSegment(state: CoverState, targetInfo: TrackInitInfo, pre
     if (Number.isFinite(state.earliestCovered) && frag.at >= state.earliestCovered - 0.005) {
       continue;
     }
-    const sliced = buildTrimmedAudioFragment(frag, targetInfo, state.minTimeTicks, state.earliestCoveredTicks);
+    const sliced = buildTrimmedAudioFragment(frag, prev.info, state.minTimeTicks, state.earliestCoveredTicks);
     if (sliced) {
       state.added.push(sliced);
       if (sliced.at < state.earliestCovered) {
@@ -1093,7 +1113,12 @@ function absorbPreviousSegment(state: CoverState, targetInfo: TrackInitInfo, pre
   return !(prevMaxEnd > 0 && prevMaxEnd < state.videoStart - 30);
 }
 
-function finalizeCoverState(state: CoverState, targetBytes: Uint8Array): AudioCoverResult {
+interface TaggedBuiltFragment {
+  isAudio: boolean;
+  frag: BuiltFragment;
+}
+
+function finalizeCoverState(state: CoverState, targetBytes: Uint8Array, audioTrackId: number): AudioCoverResult {
   if (state.added.length === 0) {
     return {
       bytes: targetBytes,
@@ -1103,24 +1128,34 @@ function finalizeCoverState(state: CoverState, targetBytes: Uint8Array): AudioCo
       videoStart: state.videoStart
     };
   }
-  const combined: BuiltFragment[] = [];
+  const addedSorted: BuiltFragment[] = state.added.slice();
+  addedSorted.sort((left: BuiltFragment, right: BuiltFragment) => left.at - right.at);
+  const firstAdded = addedSorted[0];
+  const rest: TaggedBuiltFragment[] = [];
+  for (let i = 1; i < addedSorted.length; i++) {
+    rest.push({ isAudio: true, frag: addedSorted[i] });
+  }
   for (let i = 0; i < state.targetFrags.length; i++) {
-    combined.push({
-      at: state.targetFrags[i].at,
-      end: state.targetFrags[i].end,
-      baseTicks: state.targetFrags[i].baseTicks,
-      moof: state.targetFrags[i].moof,
-      mdat: state.targetFrags[i].mdat
+    rest.push({
+      isAudio: state.targetFrags[i].trackId === audioTrackId,
+      frag: {
+        at: state.targetFrags[i].at,
+        end: state.targetFrags[i].end,
+        baseTicks: state.targetFrags[i].baseTicks,
+        moof: state.targetFrags[i].moof,
+        mdat: state.targetFrags[i].mdat
+      }
     });
   }
-  for (let i = 0; i < state.added.length; i++) {
-    combined.push(state.added[i]);
-  }
-  combined.sort((left, right) => left.at - right.at);
+  rest.sort((left: TaggedBuiltFragment, right: TaggedBuiltFragment) => {
+    const leftKey = left.isAudio ? left.frag.at - 0.1 : left.frag.at;
+    const rightKey = right.isAudio ? right.frag.at - 0.1 : right.frag.at;
+    return leftKey - rightKey;
+  });
 
-  const outputParts: Uint8Array[] = [];
-  for (let i = 0; i < combined.length; i++) {
-    outputParts.push(setMfhdSequence(combined[i].moof, i + 1), combined[i].mdat);
+  const outputParts: Uint8Array[] = [setMfhdSequence(firstAdded.moof, 1), firstAdded.mdat];
+  for (let i = 0; i < rest.length; i++) {
+    outputParts.push(setMfhdSequence(rest[i].frag.moof, i + 2), rest[i].frag.mdat);
   }
   return {
     bytes: concatBytes(outputParts),
@@ -1152,7 +1187,7 @@ export async function ensureResumeSegmentAudio(
       break;
     }
   }
-  return finalizeCoverState(state, targetBytes);
+  return finalizeCoverState(state, targetBytes, targetInfo.audioTrackId);
 }
 
 export function ensureResumeSegmentAudioSync(
@@ -1172,5 +1207,5 @@ export function ensureResumeSegmentAudioSync(
       break;
     }
   }
-  return finalizeCoverState(state, targetBytes);
+  return finalizeCoverState(state, targetBytes, targetInfo.audioTrackId);
 }
