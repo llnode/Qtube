@@ -448,7 +448,7 @@ export struct WatchPage {
   private sabrManifestUrl: string = '';
   private sabrHardware: boolean = false;
   private sabrHdrFallback: boolean = false;
-  private embeddedPlaybackFallback: boolean = false;
+  @State private embeddedPlaybackFallback: boolean = false;
   private sabrOptions: string[] = [];
   private sabrDropBaseline: number = 0;
   private sabrSampleStart: number = -1;
@@ -1974,6 +1974,7 @@ export struct WatchPage {
 
   private loadDirectPlayer(id: string, appOrigin: string, start: number, autoplay: boolean): void {
     this.stopPlayerPolling();
+    this.usingAlternateSource = false;
     this.usingDirectPlayer = true;
     this.firstPartySource = false;
     if (!this.initialVideo.shorts) {
@@ -2058,6 +2059,11 @@ export struct WatchPage {
     const offMs = this.backgroundVideoOffAt ? Date.now() - this.backgroundVideoOffAt : 0;
     this.backgroundVideoOffAt = 0;
     if (!native.isVideoOutputEnabled()) {
+      // If system PiP is active, stageQuality() is disallowed; re-enable video directly so PiP isn't stuck black.
+      if (this.systemPip) {
+        native.setVideoOutput(true);
+        return;
+      }
       // Never toggle vid=auto on a running vid=no HLS/DASH libmpv instance: mpv pauses audio
       // while waiting for discarded video packets. Stage a fresh video player on the alternate
       // surface instead so audio continues uninterrupted until the decoded video frame swaps in.
@@ -2224,6 +2230,13 @@ export struct WatchPage {
     const standaloneManifest = !!manifest && !sabr && this.liveHlsRelay !== undefined;
     const videoOutputEnabled = !(this.inBackground && !this.systemPip && !this.standby);
     const allowHardwareOverride = sabr ? (this.sabrSource?.supportsVideoHardware() ?? useTvHardware) : undefined;
+    // Release any previous player BEFORE creating a new one on the same surface so mpv_bridge's
+    // WaitForSurfaceRetirement(surface) actually waits for VkSwapchainKHR / BufferQueue teardown.
+    if (!prepared && this.nativeControl) {
+      const oldNative = this.nativeControl;
+      this.nativeControl = undefined;
+      oldNative.release();
+    }
     const native = prepared ?? new MpvControlPlayer(source, surface, this.requestedAutoplay && !this.standby,
       standaloneManifest ? 0 : this.relayTimelineBase, standaloneManifest || this.isLiveStream ? 0 : this.requestedStart,
       this.nativeSurfaceWidth, this.nativeSurfaceHeight, this.backgroundPlayback, useTvHardware, false,
@@ -2231,9 +2244,6 @@ export struct WatchPage {
     if (!native.isActive()) {
       native.release();
       return false;
-    }
-    if (this.nativeControl && this.nativeControl !== native && !prepared) {
-      this.nativeControl.release();
     }
     hilog.info(0x0, 'QtubeRelay', 'Starting libmpv directly at %{public}d ms, source starts at %{public}d ms',
       Math.round(this.requestedStart * 1000), Math.round(this.relayTimelineBase * 1000));
@@ -2445,7 +2455,7 @@ export struct WatchPage {
 
   private finishNativePlayback(native: NativeControlPlayer | MpvControlPlayer): void {
     const time = native.currentTime();
-    const nearEnd = this.duration <= 0 || time + 0.85 >= this.duration ||
+    const nearEnd = this.duration <= 0 || time + 1.5 >= this.duration ||
       this.relay?.isFinished() === true ||
       (this.sabrSource !== undefined && time + 2.5 >= this.duration);
     if (!this.params?.localPath && !nearEnd) {
@@ -2605,6 +2615,7 @@ export struct WatchPage {
 
   private closeRelay(keepPip: boolean = false): void {
     this.readingFragmentsGen = -1;
+    this.usingFragments = false;
     this.nativeVisible = false;
     this.sabrSource?.close();
     this.sabrSource = undefined;
@@ -2772,6 +2783,7 @@ export struct WatchPage {
         return;
       }
       const canStartNow = !this.isLiveStream && this.usesNativePlayback() && !this.usingFragments && !!this.nativeSurfaceId;
+      let readyToIdleSource = false;
       if (canStartNow && this.relay.hasStartupNear(this.requestedStart, startupRunway, duration)) {
         if (this.sabrSource) {
           if (this.previousQuality !== undefined || Date.now() - this.playerOpeningAt < PREFERRED_STREAM_HEAD_START_MS) {
@@ -2779,12 +2791,15 @@ export struct WatchPage {
           }
           this.useBufferedStartup();
         }
+        readyToIdleSource = true;
+      }
+      await this.startAudioHandoff(generation);
+      if (readyToIdleSource && generation === this.generation && this.usingFragments && this.nativeControl?.isActive()) {
         await WebPowerCoordinator.runJs(sourceController, 'window.qtubeIdleSource?.()');
         if (this.standby) {
           hilog.info(0, 'QtubeShorts', 'Next source has startup fragments');
         }
       }
-      await this.startAudioHandoff(generation);
       const native = this.nativeControl;
       const mode = AppStorage.get<string>('qtubeMseSource');
       if (generation === this.generation && !this.isLiveStream && this.usingFragments &&
@@ -3167,7 +3182,7 @@ export struct WatchPage {
             this.saveCheckpoint();
           }
         } else {
-          const openTimeout = this.liveHlsRelay ? 16000 : (this.previousQuality !== undefined ? 18000 : 12500);
+          const openTimeout = this.liveHlsRelay ? 14000 : (this.previousQuality !== undefined ? 15000 : 8500);
           if (Date.now() - this.playerOpeningAt >= openTimeout) {
             if (this.liveHlsRelay) {
               hilog.warn(0x0, 'QtubeRelay', 'Live HLS open timed out; falling back');
@@ -3304,7 +3319,7 @@ export struct WatchPage {
       this.syncSourceWebPower();
       if (this.usesNativePlayback()) {
         if (!this.nativeControl?.isActive() &&
-          Date.now() - this.playerOpeningAt >= (this.previousQuality !== undefined ? 18000 : 12500)) {
+          Date.now() - this.playerOpeningAt >= (this.previousQuality !== undefined ? 15000 : 8500)) {
           if (waitForSabr || this.sabrSource) {
             this.fallBackFromSabr();
           } else {
@@ -4617,6 +4632,7 @@ export struct WatchPage {
     if (this.params?.shorts && this.nativeControl) {
       this.onShortProgress(this.params.id, this.nativeControl.currentTime());
     }
+    this.closeRelay(true);
     this.videoDownload?.cancel();
     this.downloadMounted = false;
     this.videoDownload = undefined;
@@ -5118,6 +5134,7 @@ export struct WatchPage {
       })
       .width('100%').height('100%').renderFit(RenderFit.RESIZE_CONTAIN)
       .onAreaChange((_oldArea: Area, area: Area) => { if (alternate === this.alternateSurfaceActive) { this.updateNativeSurface(area); } })
+      .visibility(this.usesNativePlayback() ? Visibility.Visible : Visibility.None)
       .zIndex(this.usesNativePlayback() ? (alternate === this.alternateSurfaceActive ? 1 : 0) : -1)
       .hitTestBehavior(alternate === this.alternateSurfaceActive ? HitTestMode.Default : HitTestMode.None)
       .gesture(TapGesture({ distanceThreshold: (this.initialVideo.shorts || this.minimized) ? 6 : undefined }).onAction(() => {

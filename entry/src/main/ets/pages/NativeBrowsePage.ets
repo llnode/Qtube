@@ -692,6 +692,14 @@ export struct NativeBrowsePage {
           GridItem() {
             Column({ space: 13 }) {
               this.profileHeader()
+              if (!this.snapshot?.signedIn && (this.section === 'mine' || this.section === 'subscriptions')) {
+                Column({ space: 8 }) {
+                  Text(this.section === 'mine' ? tr('登录后查看你的播放记录和播放列表', this.uiLocale) : tr('登录后查看你订阅的频道', this.uiLocale))
+                    .fontSize(14).fontColor(MUTED)
+                  Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
+                    .backgroundColor(this.accent).onClick(() => this.onSignIn())
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              }
               if (this.section === 'mine') {
                 this.mineSettings()
               }
@@ -704,12 +712,6 @@ export struct NativeBrowsePage {
               }
               if (this.busy && !this.snapshot && !this.localHistory.length && !this.inBackground) {
                 LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
-              } else if (!this.busy && !this.snapshot?.signedIn &&
-                (this.section === 'mine' || this.section === 'subscriptions') && !this.message) {
-                Text(this.section === 'mine' ? tr('登录后查看你的播放记录和播放列表', this.uiLocale) : tr('登录后查看你订阅的频道', this.uiLocale))
-                  .fontSize(14).fontColor(MUTED)
-                Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
-                  .backgroundColor(this.accent).onClick(() => this.onSignIn())
               } else if (!this.busy && this.snapshot && !this.snapshot.cards.length && !this.localHistory.length &&
                 !this.snapshot.links.length && this.section !== 'mine' && !this.message) {
                 Text(this.section === 'search' ? tr('没有找到结果', this.uiLocale) : tr('暂无可显示的视频', this.uiLocale)).fontSize(14).fontColor(MUTED)

@@ -44,6 +44,8 @@ export function playerPage(id: string, host: string, origin: string, officialCon
     flags.push('qtube-mp4');
   } else if (preferAvc) {
     flags.push('qtube-avc');
+  } else if (sourceOnly) {
+    flags.push('qtube-mp4');
   }
   if (nativeSabr) {
     flags.push('qtube-sabr');
@@ -83,8 +85,9 @@ window.qtubeTakeSabrBootstrap = () => {
 };
 let isLive = false, adShowing = false, liveManifest = '', livePlayerScript = '', iframeDuration = 0;
 let videoCodec = '', pipReady = false, pipStatus = '', pipDetail = '', pipSequence = 0;
+const allowedHosts = new Set([embedHost, 'https://www.youtube.com', 'https://m.youtube.com', 'https://www.youtube-nocookie.com']);
 window.addEventListener('message', event => {
-  if (event.source !== iframe.contentWindow || event.origin !== embedHost) return;
+  if (event.source !== iframe.contentWindow || !allowedHosts.has(event.origin)) return;
   const status = event.data?.qtubePip;
   if (status === 'live') {
     isLive = true;

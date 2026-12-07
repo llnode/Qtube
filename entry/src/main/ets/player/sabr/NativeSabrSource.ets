@@ -188,7 +188,7 @@ export class NativeSabrSource implements PlaylistSource {
       (!hdrOnly || isHdr(format)));
     const allowHardware = isHardwareDecodeAllowed();
     const hardwareItags = new Set(allowHardware ? videos.filter(format =>
-      bridge.supportsVideoHardware(codecName(format), format.width ?? 0, format.height ?? 0, format.fps ?? 60))
+      bridge.supportsVideoHardware(codecName(format), format.width ?? 0, format.height ?? 0, format.fps ?? 30))
       .map(format => format.itag) : []);
     const playable = (format: YoutubeSabrFormatMeta): number => Number(meetsDecoderRequirements(format,
       hardwareItags.has(format.itag)));
@@ -250,7 +250,8 @@ export class NativeSabrSource implements PlaylistSource {
       }
       const state = session.getStreamState();
       const videoEnd = state.getSegmentEndMs(this.video, state.getEndSegment(this.video));
-      const duration = Math.max(videoEnd, this.video.approxDurationMs ?? 0);
+      const audioEnd = state.getSegmentEndMs(this.audio, state.getEndSegment(this.audio));
+      const duration = Math.max(videoEnd, audioEnd, this.video.approxDurationMs ?? 0);
       if (!Number.isFinite(duration) || duration <= 0) {
         throw new Error('Missing SABR media duration');
       }
@@ -269,6 +270,7 @@ export class NativeSabrSource implements PlaylistSource {
       return { video, hardware: this.hardware };
     } catch (error) {
       session.close();
+      this.server.close();
       if (this.session === session) {
         this.session = undefined;
       }
@@ -282,6 +284,8 @@ export class NativeSabrSource implements PlaylistSource {
     const last = state?.getEndSegment(format) ?? -1;
     const prefix = kind + '/';
     const mime = format.mimeType?.split(';')[0] ?? (kind + '/mp4');
+    const codecsMatch = /codecs="([^"]+)"/.exec(format.mimeType ?? '');
+    const codecsAttr = codecsMatch ? ' codecs="' + codecsMatch[1] + '"' : '';
     const extension = mime.endsWith('/webm') ? 'webm' : 'mp4';
     const dim = kind === 'video' ? ' width="' + (format.width ?? 0) + '" height="' + (format.height ?? 0) + '"' : '';
     let segments = ' duration="' + Math.max(1, state?.getLiveSegmentDurationMs(format) ?? 5000) + '"/>';
@@ -316,7 +320,7 @@ export class NativeSabrSource implements PlaylistSource {
       }
     }
     return '<AdaptationSet contentType="' + kind + '" mimeType="' + mime + '"><Representation id="' + format.itag +
-      '" bandwidth="' + Math.max(1, format.bitrate ?? 1) + '"' + dim + '>' +
+      '" bandwidth="' + Math.max(1, format.bitrate ?? 1) + '"' + codecsAttr + dim + '>' +
       '<SegmentTemplate timescale="1000" startNumber="' + first + '" initialization="' + prefix + 'init.' + extension +
       '" media="' + prefix + '$Number$.' + extension + '"' + segments + '</Representation></AdaptationSet>';
   }

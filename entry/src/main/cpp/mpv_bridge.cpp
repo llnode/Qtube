@@ -75,6 +75,7 @@ struct Player {
     bool buffering = false;
     bool seeking = false;
     bool seekReplyReceived = false;
+    bool seekRestartSeen = false;
     double preSeekPosition = 0;
     uint64_t activeSeekId = 0;
     std::chrono::steady_clock::time_point seekStartedAt {};
@@ -83,6 +84,8 @@ struct Player {
     int64_t height = 0;
     int64_t width = 0;
     int64_t displayHeight = 0;
+    int surfaceWidth = 0;
+    int surfaceHeight = 0;
     bool hdrOutput = false;
 };
 std::map<int32_t, Player> players;
@@ -143,7 +146,7 @@ void WaitForSurfaceRetirement(const std::string& surface)
             }
         }
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
     for (const auto& future : pending) {
         if (!future.valid()) {
             continue;
@@ -166,10 +169,12 @@ void Retire(mpv_handle* handle, const std::string& surface, bool initialized = t
         int flag = 1;
         double zero = 0.0;
         const char* nullAo = "null";
+        const char* noVid = "no";
         mpv.property(handle, 0, "pause", MPV_FORMAT_FLAG, &flag);
         mpv.property(handle, 0, "mute", MPV_FORMAT_FLAG, &flag);
         mpv.property(handle, 0, "volume", MPV_FORMAT_DOUBLE, &zero);
         mpv.property(handle, 0, "ao", MPV_FORMAT_STRING, &nullAo);
+        mpv.property(handle, 0, "vid", MPV_FORMAT_STRING, &noVid);
         const char* stopCmd[] = {"stop", nullptr};
         mpv.command(handle, 0, stopCmd);
     }
@@ -298,6 +303,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         // Follow the input transfer function so SDR clips keep their SDR surface.
         {"target-colorspace-hint", "yes"}, {"target-colorspace-hint-mode", "source"},
         {"ao", "ohaudio"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
+        {"vd-lavc-threads", "0"},
         {"hwdec-codecs", HwDecCodecsWhitelist()},
         {"video-sync", "audio"}, {"framedrop", "vo"},
         // Lightweight libplacebo pipeline and persistent shader cache reduce startup and GPU stalls on all streams.
@@ -305,7 +311,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         {"dither", "no"}, {"deband", "no"},
         {"correct-downscaling", "no"}, {"linear-downscaling", "no"}, {"sigmoid-upscaling", "no"},
         {"hdr-compute-peak", "no"}, {"gpu-shader-cache", "yes"},
-        {"audio-buffer", "0.2"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
+        {"audio-buffer", "0.5"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
         {"cache", dash ? "yes" : "auto"},
         {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
@@ -333,7 +339,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         for (const auto& [name, value] : std::initializer_list<std::pair<const char*, const char*>>{
             // Limit DASH read-ahead so a denied next segment does not trigger requests far ahead of the playhead.
             {"cache-secs", "10"}, {"demuxer-max-bytes", "40MiB"}, {"demuxer-max-back-bytes", "8MiB"},
-            {"demuxer-lavf-analyzeduration", "0.5"}, {"demuxer-lavf-probesize", "524288"}
+            {"demuxer-lavf-analyzeduration", "1.0"}, {"demuxer-lavf-probesize", "1048576"}
         }) {
             const int result = mpv.option(handle, name, value);
             if (result < 0) {
@@ -402,6 +408,8 @@ napi_value Create(napi_env env, napi_callback_info info)
     Player player {};
     player.handle = handle;
     player.surface = surface;
+    player.surfaceWidth = width > 0 ? width : 0;
+    player.surfaceHeight = height > 0 ? height : 0;
     player.position = std::max(0.0, offset);
     player.paused = !playing;
     players.emplace(id, std::move(player));
@@ -491,13 +499,25 @@ void Drain(Player& player)
         } else if (event->event_id == MPV_EVENT_SEEK) {
             player.lastTimePos = -1;
         } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+            const bool firstStart = !player.started;
             player.started = true;
-            if (player.seeking && (player.activeSeekId == 0 || player.seekReplyReceived)) {
-                player.seeking = false;
-                player.activeSeekId = 0;
-                player.seekReplyReceived = false;
-                if (player.lastTimePos >= 0) {
-                    player.position = player.lastTimePos;
+            if (firstStart && player.surfaceWidth > 0 && player.surfaceHeight > 0) {
+                // Re-apply ohos-surface-size once VO is active so ohosvk never stays on stale/zero swapchain dimensions.
+                const auto size = std::to_string(player.surfaceWidth) + "x" + std::to_string(player.surfaceHeight);
+                const char* value = size.c_str();
+                mpv.property(player.handle, 2, "ohos-surface-size", MPV_FORMAT_STRING, &value);
+            }
+            if (player.seeking) {
+                if (player.activeSeekId == 0 || player.seekReplyReceived) {
+                    player.seeking = false;
+                    player.activeSeekId = 0;
+                    player.seekReplyReceived = false;
+                    player.seekRestartSeen = false;
+                    if (player.lastTimePos >= 0) {
+                        player.position = player.lastTimePos;
+                    }
+                } else {
+                    player.seekRestartSeen = true;
                 }
             }
             player.completed = false;
@@ -507,6 +527,7 @@ void Drain(Player& player)
             player.seeking = false;
             player.activeSeekId = 0;
             player.seekReplyReceived = false;
+            player.seekRestartSeen = false;
             if (end->reason == MPV_END_FILE_REASON_EOF && pendingUnrepliedSeek) {
                 // Seek raced with EOF: report as seek failure instead of completion so caller can reopen.
                 player.completed = false;
@@ -530,7 +551,16 @@ void Drain(Player& player)
                     player.seeking = false;
                     player.activeSeekId = 0;
                     player.seekReplyReceived = false;
+                    player.seekRestartSeen = false;
                     player.position = player.preSeekPosition;
+                } else if (player.seekRestartSeen) {
+                    player.seeking = false;
+                    player.activeSeekId = 0;
+                    player.seekReplyReceived = false;
+                    player.seekRestartSeen = false;
+                    if (player.lastTimePos >= 0) {
+                        player.position = player.lastTimePos;
+                    }
                 } else {
                     player.seekReplyReceived = true;
                     player.lastTimePos = -1;
@@ -542,6 +572,7 @@ void Drain(Player& player)
         player.seeking = false;
         player.activeSeekId = 0;
         player.seekReplyReceived = false;
+        player.seekRestartSeen = false;
         if (player.lastTimePos >= 0) {
             player.position = player.lastTimePos;
         }
@@ -635,6 +666,8 @@ napi_value Resize(napi_env env, napi_callback_info info)
     if (width <= 0 || height <= 0) {
         return Boolean(env, false);
     }
+    it->second.surfaceWidth = width;
+    it->second.surfaceHeight = height;
     const auto size = std::to_string(width) + "x" + std::to_string(height);
     const char* value = size.c_str();
     const int status = mpv.property(it->second.handle, 2, "ohos-surface-size", MPV_FORMAT_STRING, &value);
@@ -685,6 +718,11 @@ napi_value SetVideoOutput(napi_env env, napi_callback_info info)
     const char* value = enabled ? "auto" : "no";
     const int status = mpv.property(it->second.handle, 0, "vid", MPV_FORMAT_STRING, &value);
     if (status >= 0) {
+        if (enabled && it->second.surfaceWidth > 0 && it->second.surfaceHeight > 0) {
+            const auto size = std::to_string(it->second.surfaceWidth) + "x" + std::to_string(it->second.surfaceHeight);
+            const char* sizeValue = size.c_str();
+            mpv.property(it->second.handle, 2, "ohos-surface-size", MPV_FORMAT_STRING, &sizeValue);
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video output vid=%{public}s", value);
     }
     return Boolean(env, status >= 0);
@@ -714,6 +752,7 @@ napi_value Seek(napi_env env, napi_callback_info info)
         it->second.preSeekPosition = it->second.position;
         it->second.seeking = true;
         it->second.seekReplyReceived = false;
+        it->second.seekRestartSeen = false;
         it->second.lastTimePos = -1;
         it->second.activeSeekId = seekId;
         it->second.seekStartedAt = std::chrono::steady_clock::now();

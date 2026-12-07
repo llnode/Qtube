@@ -527,12 +527,6 @@ export class BackgroundPlayback {
     this.speed = 1;
     if (BackgroundPlayback.sharedSession && BackgroundPlayback.activeOwner === this) {
       this.queueMetadataPublish();
-      BackgroundPlayback.enqueue(async () => {
-        if (BackgroundPlayback.activeOwner !== this || this.closed) {
-          return;
-        }
-        await this.publishPlaybackState(this.playing);
-      });
     }
   }
 
@@ -571,15 +565,16 @@ export class BackgroundPlayback {
       return;
     }
     const now = Date.now();
+    const elapsedSinceLast = now - this.lastTimelineUpdate;
     if (!this.playing) {
       // While paused, only push explicit seek jumps (throttled) and never flood state updates before startup.
-      if (!jump || now - this.lastTimelineUpdate < 500) {
+      if (!jump || elapsedSinceLast < 1000) {
         return;
       }
     } else {
-      const minIntervalMs = AppStorage.get<boolean>('qtubeInBackground') === true ? 15000 : 5000;
-      const elapsedSinceLast = now - this.lastTimelineUpdate;
-      if (!changed && (!jump || elapsedSinceLast < 500) && elapsedSinceLast < minIntervalMs) {
+      // HarmonyOS AVSession interpolates elapsedTime automatically using speed + updateTime;
+      // only send IPC on duration/speed changes or explicit seek jumps to avoid syncExecutor timeouts.
+      if (!changed && (!jump || elapsedSinceLast < 1000)) {
         return;
       }
     }
@@ -727,7 +722,8 @@ export class BackgroundPlayback {
     const state: avSession.AVPlaybackState = {
       state: playing ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
       position: { elapsedTime: Math.max(0, this.positionMs), updateTime: now },
-      speed: playing ? this.speed : 0
+      // HarmonyOS AVPlaybackState::IsValid requires speed > 0 even in PLAYBACK_STATE_PAUSE.
+      speed: Number.isFinite(this.speed) && this.speed > 0 ? this.speed : 1
     };
     if (this.durationMs > 0) {
       state.duration = this.durationMs;
@@ -781,8 +777,12 @@ export class BackgroundPlayback {
         throw new Error(String(error));
       }
     } else if (!BackgroundPlayback.sharedSessionActive) {
-      await BackgroundPlayback.sharedSession.activate().catch(() => {});
-      BackgroundPlayback.sharedSessionActive = true;
+      try {
+        await BackgroundPlayback.sharedSession.activate();
+        BackgroundPlayback.sharedSessionActive = true;
+      } catch (error) {
+        hilog.warn(0x0, 'QtubeRelay', 'AVSession reactivate failed code=%{public}s', String((error as BusinessError).code ?? error));
+      }
     }
     await this.publishMetadata().catch((error: BusinessError) => {
       hilog.warn(0x0, 'QtubeRelay', 'Media metadata update failed code=%{public}s', String(error.code ?? error));

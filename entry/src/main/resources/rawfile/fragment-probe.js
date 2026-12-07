@@ -32,6 +32,7 @@
   const overflowed = { audio: false, video: false };
   const awaitingBoundary = { audio: false, video: false };
   let lastAudioAcceptSig = '';
+  let lastVideoAcceptSig = '';
   let captureVersion = 0;
   let lastEmptyKey = '';
   let stopped = false;
@@ -120,6 +121,7 @@
     awaitingBoundary.audio = false;
     awaitingBoundary.video = false;
     lastAudioAcceptSig = '';
+    lastVideoAcceptSig = '';
     lastEmptyKey = '';
     captureVersion++;
   }
@@ -131,23 +133,30 @@
     const isInitStart = bytes.byteLength >= 8 && (ascii(incomingU8, 4) === 'ftyp' ||
       (webmRelay && kind === 'video' && new DataView(bytes).getUint32(0) === 0x1a45dfa3));
     if (isInitStart) {
-      if (kind === 'audio' && ascii(incomingU8, 4) === 'ftyp') {
+      if ((kind === 'audio' || kind === 'video') && ascii(incomingU8, 4) === 'ftyp') {
         const info = audioInitInfo(incomingU8);
-        if (info && tracks.audio.length > 0 && lastAudioAcceptSig && info.sig === lastAudioAcceptSig) {
-          // Identical audio init re-appended (e.g., on ABR video switch): strip any aborted partial tail
-          // and keep existing complete audio fragments intact.
-          stripIncompleteTail('audio');
+        const prevSig = kind === 'audio' ? lastAudioAcceptSig : lastVideoAcceptSig;
+        const sameInit = info && tracks[kind].length > 0 && prevSig && info.sig === prevSig &&
+          (kind === 'audio' || info.mediaOffset >= incomingU8.length);
+        if (sameInit) {
+          // Identical fMP4 init re-appended (e.g., on ABR/refill): strip any aborted partial tail
+          // and keep existing complete fragments intact.
+          stripIncompleteTail(kind);
           if (info.mediaOffset >= incomingU8.length) {
             return;
           }
           bytes = incomingU8.slice(info.mediaOffset).buffer;
         } else {
-          tracks.audio = [];
-          sizes.audio = 0;
-          trackEpoch.audio++;
-          overflowed.audio = false;
-          awaitingBoundary.audio = false;
-          lastAudioAcceptSig = info ? info.sig : '';
+          tracks[kind] = [];
+          sizes[kind] = 0;
+          trackEpoch[kind]++;
+          overflowed[kind] = false;
+          awaitingBoundary[kind] = false;
+          if (kind === 'audio') {
+            lastAudioAcceptSig = info ? info.sig : '';
+          } else {
+            lastVideoAcceptSig = info ? info.sig : '';
+          }
         }
       } else {
         tracks[kind] = [];
@@ -155,6 +164,9 @@
         trackEpoch[kind]++;
         overflowed[kind] = false;
         awaitingBoundary[kind] = false;
+        if (kind === 'video') {
+          lastVideoAcceptSig = '';
+        }
       }
     }
     if (overflowed[kind] || awaitingBoundary[kind]) {
@@ -999,6 +1011,11 @@
     const cut = videoGroup[videoGroup.length - 1].end;
     const audioGroup = [];
     let audioCursor = audioEnd;
+    if (sequence > 0 && nextAudio.length > 0 && nextAudio[0].at > audioCursor + 0.14 &&
+      (trackEpoch.audio !== lastAudioEpoch || nextAudio[0].at <= cut + 1.0)) {
+      // Recover from small audio gaps or audio format switches instead of freezing playback forever.
+      audioCursor = nextAudio[0].at;
+    }
     for (const part of nextAudio) {
       if (part.at >= cut || part.at > audioCursor + 0.14) break;
       audioGroup.push(part);
@@ -1019,6 +1036,7 @@
     lastEmptyKey = '';
     qualityWait = '';
     lastVideoEpoch = trackEpoch.video;
+    lastAudioEpoch = trackEpoch.audio;
     const nextVideoSig = trackSignature(video);
     const nextAudioSig = trackSignature(audio);
     if (!window.qtubeFileDownload && (nextVideoSig !== videoInitSig || nextAudioSig !== audioInitSig)) {
@@ -1068,6 +1086,7 @@
       initialOverlapWaitAt = 0;
       qualityWaitSince = 0;
       lastAudioAcceptSig = '';
+      lastVideoAcceptSig = '';
       lastEmptyKey = '';
       videoInitSig = '';
       audioInitSig = '';

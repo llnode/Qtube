@@ -144,6 +144,11 @@ export class WebPowerCoordinator {
     } catch (_) {
       // Controller may not be attached yet.
     }
+    try {
+      controller.resumeAllMedia();
+    } catch (_) {
+      // Controller may not be attached yet or have no paused media.
+    }
   }
 
   static sleepController(controller: webview.WebviewController | undefined, owner?: string,

@@ -7,7 +7,7 @@ import { BackgroundPlayback } from './BackgroundPlayback';
 const TAG = 'QtubeMpv';
 
 export function isHardwareDecodeAllowed(): boolean {
-  const userHardwareDecode = AppStorage.get<boolean>('qtubeHardwareDecode') !== false;
+  const userHardwareDecode = AppStorage.get<boolean>('qtubeHardwareDecode') === true;
   return userHardwareDecode && deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
 }
 

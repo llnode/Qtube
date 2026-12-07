@@ -236,7 +236,7 @@ struct Index {
   @StorageLink('qtubeContentRegion') contentRegion: string = '';
   @StorageLink('qtubePlaybackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
-  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
+  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
   @State shortsError: boolean = false;
   @State shortsBusy: boolean = false;
   @State shortsRefreshing: boolean = false;
@@ -661,8 +661,8 @@ struct Index {
       const region = await store.get('contentRegion', '');
       const quality = await store.get('quality', DEFAULT_QUALITY);
       const resume = await store.get('resumeEnabled', true);
-      const defaultHardwareDecode = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
-      const hardwareDecode = await store.get('hardwareDecode', defaultHardwareDecode);
+      const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
+      const hardwareDecode = await store.get('hardwareDecodeV2', false);
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
         this.contentLanguage = language;
       }
@@ -673,7 +673,7 @@ struct Index {
         this.quality = quality;
       }
       this.resumeEnabled = resume !== false;
-      this.hardwareDecode = defaultHardwareDecode && hardwareDecode !== false;
+      this.hardwareDecode = hardwareDecodeAllowed && hardwareDecode === true;
       const stored = await store.get('accent', ACCENTS[0].value);
       if (typeof stored === 'string') {
         const current = LEGACY_ACCENTS.get(stored) ?? stored;
@@ -2229,9 +2229,8 @@ struct Index {
   header() {
     Row({ space: 9 }) {
       if (this.activeTab === 0) {
-        Image(appIconResource(this.appIconId)).width(25).height(25).objectFit(ImageFit.Cover)
-          .borderRadius(6).clip(true).accessibilityLevel('no').draggable(false)
-        Text($r('app.string.app_name')).fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK)
+        Image(appIconResource(this.appIconId)).width(32).height(32).objectFit(ImageFit.Cover)
+          .borderRadius(8).clip(true).accessibilityText($r('app.string.app_name')).draggable(false)
       } else {
         Text([tr('首页', this.uiLocale), 'Shorts', tr('订阅', this.uiLocale), tr('我的', this.uiLocale)][this.activeTab])
           .fontSize(19).fontWeight(FontWeight.Bold).fontColor(INK)
@@ -2614,7 +2613,7 @@ struct Index {
                 Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
                   .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
                     this.hardwareDecode = enabled;
-                    this.storeSetting('hardwareDecode', enabled);
+                    this.storeSetting('hardwareDecodeV2', enabled);
                   })
               }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
             }

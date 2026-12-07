@@ -261,7 +261,9 @@ class SharedRelayServer {
       : connHeader.includes('keep-alive');
 
     if (match) {
-      const fullPath = match[2];
+      const rawPath = match[2];
+      const queryIndex = rawPath.indexOf('?');
+      const fullPath = queryIndex >= 0 ? rawPath.slice(0, queryIndex) : rawPath;
       const secondSlash = fullPath.indexOf('/', 1);
       if (secondSlash > 1) {
         const token = fullPath.slice(0, secondSlash + 1);
@@ -301,7 +303,8 @@ export class FragmentPlaylist {
   private customSource?: PlaylistSource;
   private sourceEnd: number = 0;
   private startOffset: number = 0;
-  private targetDuration: number = 8;
+  private targetDuration: number = 12;
+  private discontinuitySequence: number = 0;
   private cacheDirectory?: string;
   private cachePath?: string;
   private spillDisabled: boolean = false;
@@ -440,6 +443,9 @@ export class FragmentPlaylist {
             return false;
           }
           const dropped = this.items.shift();
+          if (dropped?.discontinuity) {
+            this.discontinuitySequence++;
+          }
           this.alongside = Math.max(0, this.alongside - (dropped?.bytes?.length ?? 0));
           if (dropped?.cachedPath) {
             fs.unlink(dropped.cachedPath).catch(() => {});
@@ -457,6 +463,9 @@ export class FragmentPlaylist {
       } else {
         this.keepTimeline = false;
         const dropped = this.items.shift();
+        if (dropped?.discontinuity) {
+          this.discontinuitySequence++;
+        }
         this.alongside = Math.max(0, this.alongside - (dropped?.bytes?.length ?? 0));
         if (dropped?.cachedPath) {
           fs.unlink(dropped.cachedPath).catch(() => {});
@@ -691,14 +700,17 @@ export class FragmentPlaylist {
     const clamped = Math.max(0, Math.min(startIndex, Math.max(0, this.items.length - 1)));
     const first = this.items[clamped];
     const firstInit = first?.initIndex ?? 0;
-    let target = targetOverride ?? Math.max(8, this.targetDuration);
+    let target = targetOverride ?? Math.max(12, this.targetDuration);
     for (let i = clamped; i < this.items.length; i++) {
       target = Math.max(target, Math.ceil(this.items[i].seconds));
     }
     const lines = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:' + target,
-      '#EXT-X-MEDIA-SEQUENCE:' + (first?.sequence ?? 0),
-      '#EXT-X-START:TIME-OFFSET=' + startOffset.toFixed(3) + ',PRECISE=YES',
-      '#EXT-X-MAP:URI="' + this.base + 'init-' + firstInit + '.mp4"'];
+      '#EXT-X-MEDIA-SEQUENCE:' + (first?.sequence ?? 0)];
+    if (this.discontinuitySequence > 0) {
+      lines.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + this.discontinuitySequence);
+    }
+    lines.push('#EXT-X-START:TIME-OFFSET=' + startOffset.toFixed(3) + ',PRECISE=YES',
+      '#EXT-X-MAP:URI="' + this.base + 'init-' + firstInit + '.mp4"');
     if (this.keepTimeline) {
       lines.push('#EXT-X-PLAYLIST-TYPE:EVENT');
     }
@@ -868,9 +880,6 @@ export class FragmentPlaylist {
     } else if (content && content.length > 0) {
       markCustomServed = true;
     }
-    if (markCustomServed && this.customSource && method === 'GET' && !this.closed) {
-      this.customSource.markServed?.(path);
-    }
     const keepAlive = wantsKeepAlive && !this.closed;
     const header = 'HTTP/1.1 ' + status + '\r\nContent-Type: ' + type + '\r\nAccept-Ranges: bytes\r\nContent-Length: ' +
       (content?.length ?? 0) + '\r\nConnection: ' + (keepAlive ? 'keep-alive' : 'close') +
@@ -897,6 +906,9 @@ export class FragmentPlaylist {
       await connection.send({
         data: headerBytes.buffer.slice(headerBytes.byteOffset, headerBytes.byteOffset + headerBytes.byteLength)
       });
+    }
+    if (markCustomServed && this.customSource && method === 'GET' && !this.closed) {
+      this.customSource.markServed?.(path);
     }
     return { keepAlive };
   }
