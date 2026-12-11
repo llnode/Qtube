@@ -73,7 +73,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onContinue(wantParam: Record<string, Object>): AbilityConstant.OnContinueResult {
-    // Qflick is a single-page ArkUI app; disable automatic router page-stack restoration so onWindowStageRestore
+    // Qtube is a single-page ArkUI app; disable automatic router page-stack restoration so onWindowStageRestore
     // does not double-load pages/Index and drop qtubePendingContinue.
     wantParam[wantConstant.Params.SUPPORT_CONTINUE_PAGE_STACK_KEY] = false;
     const videoId = AppStorage.get<string>('qtubeContinueVideoId') ?? '';

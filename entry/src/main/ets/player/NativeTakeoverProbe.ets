@@ -60,7 +60,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
   private playInFlight: boolean = false;
   private playQueued: boolean = false;
   private pausedByFocus: boolean = false;
-  private title: string = 'Qflick MP4';
+  private title: string = 'Qtube MP4';
 
   constructor(handler: webview.NativeMediaPlayerHandler | undefined, surfaceId: string, muted: boolean,
     context: common.UIAbilityContext, fragments?: Uint8Array, streamUrl?: string, background?: BackgroundPlayback, autoplay: boolean = true) {
@@ -71,7 +71,7 @@ export class NativeControlPlayer implements webview.NativeMediaPlayerBridge {
     this.streamUrl = streamUrl;
     this.wantsPlay = streamUrl !== undefined && autoplay;
     this.ownsBackgroundSession = !background;
-    this.title = background ? '' : 'Qflick MP4';
+    this.title = background ? '' : 'Qtube MP4';
     this.backgroundSession = background ?? new BackgroundPlayback(context, 'qtube-owns-background-control',
       playing => this.setPlayingFromSession(playing));
     this.open().catch((error: BusinessError) => this.reportError(error));

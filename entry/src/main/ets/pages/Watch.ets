@@ -6076,7 +6076,7 @@ export struct WatchPage {
             Column({ space: 13 }) {
               if (this.downloadMounted) {
                 Row() {
-                  Text(this.downloadPercent >= 100 ? tr('正在保存到 Qflick', this.uiLocale) : tr('正在下载 ', this.uiLocale) + this.downloadPercent.toString() + '%')
+                  Text(this.downloadPercent >= 100 ? tr('正在保存到 Qtube', this.uiLocale) : tr('正在下载 ', this.uiLocale) + this.downloadPercent.toString() + '%')
                     .fontSize(13).fontColor(SECONDARY).layoutWeight(1)
                   Button(tr('取消', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(32)
                     .onClick(() => this.videoDownload?.cancel())

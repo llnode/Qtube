@@ -695,7 +695,7 @@ export class BackgroundPlayback {
     if (!session || !BackgroundPlayback.sharedSessionActive || BackgroundPlayback.activeOwner !== this) {
       return;
     }
-    const metadata: avSession.AVMetadata = { assetId: this.assetId, title: this.title || 'Qflick' };
+    const metadata: avSession.AVMetadata = { assetId: this.assetId, title: this.title || 'Qtube' };
     if (this.artist) {
       metadata.artist = this.artist;
     }
@@ -756,7 +756,7 @@ export class BackgroundPlayback {
     }
     const agent = await BackgroundPlayback.buildLaunchAgent(this.context);
     if (!BackgroundPlayback.sharedSession) {
-      const session = await avSession.createAVSession(this.context, 'Qflick', 'video');
+      const session = await avSession.createAVSession(this.context, 'Qtube', 'video');
       try {
         session.on('play', () => BackgroundPlayback.activeOwner?.control(true));
         session.on('pause', () => BackgroundPlayback.activeOwner?.control(false));
