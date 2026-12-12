@@ -44,6 +44,9 @@ const TAG = 'VideoLink';
 const BACKGROUND = '#000000';
 const VIDEO_CONTROL_FALLBACK = '#99212121';
 const TELEVISION = deviceInfo.deviceType === 'tv';
+const IS_PC_DEVICE: boolean = ((deviceInfo.deviceType || '').toLowerCase() === '2in1' ||
+  (deviceInfo.deviceType || '').toLowerCase() === 'pc');
+const PC_WINDOW_CONTROLS_AVOID_RIGHT = 152;
 const TV_FULLSCREEN_CONTROL = 'qtube-tv-fullscreen';
 const TV_PLAYBACK_SURFACE = 'qtube-tv-playback-surface';
 
@@ -5015,7 +5018,7 @@ export struct WatchPage {
       } else if (!this.usingDirectPlayer && this.videoControlsVisible) {
         this.playerButtonGroup()
       }
-    }.width('100%').height('100%').padding({ left: 20, right: 20 })
+    }.width('100%').height('100%').padding({ left: 20, right: IS_PC_DEVICE ? (20 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 20 })
   }
 
   @Builder
@@ -5437,8 +5440,9 @@ export struct WatchPage {
           .titleMode(NavigationTitleMode.Mini)
           .hideBackButton(true)
           .hideToolBar(true)
-          .title({ builder: this.videoHeader, height: 42 }, { backgroundColor: Color.Transparent })
-          .height(42).width('100%').position({ x: 0, y: this.fullscreen ? 16 : 8 }).backgroundColor(Color.Transparent)
+          .title({ builder: this.videoHeader, height: IS_PC_DEVICE ? 40 : 42 }, { backgroundColor: Color.Transparent })
+          .height(IS_PC_DEVICE ? 40 : 42).width('100%')
+          .position({ x: 0, y: IS_PC_DEVICE ? 8 : (this.fullscreen ? 16 : 8) }).backgroundColor(Color.Transparent)
           .transition(TransitionEffect.OPACITY)
           .onTouch(() => this.showVideoControls())
       }

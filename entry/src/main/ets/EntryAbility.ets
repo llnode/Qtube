@@ -1,6 +1,7 @@
 import { webview } from '@kit.ArkWeb';
 import { AbilityConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
@@ -15,6 +16,13 @@ import {
 } from './player/DisplayLayoutPolicy';
 import { WebPowerCoordinator } from './player/WebPowerCoordinator';
 import { WindowDisplayAdapter } from './player/WindowDisplayAdapter';
+
+const PC_WINDOW_DECOR_HEIGHT = 56;
+
+function isPcDevice(): boolean {
+  const deviceType = (deviceInfo.deviceType || '').toLowerCase();
+  return deviceType === '2in1' || deviceType === 'pc';
+}
 
 export default class EntryAbility extends UIAbility {
   private windowStageLoaded: boolean = false;
@@ -166,18 +174,63 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private applyPcWindowDecor(mainWindow: window.Window | undefined): void {
+    if (!mainWindow || !isPcDevice()) {
+      return;
+    }
+    try {
+      mainWindow.setWindowDecorVisible(false);
+      mainWindow.setWindowDecorHeight(PC_WINDOW_DECOR_HEIGHT);
+    } catch (_) {
+      hilog.warn(0x0, 'VideoLink', 'PC window decor fusion unavailable');
+    }
+  }
+
+  private syncStatusBarInset(mainWindow: window.Window | undefined): void {
+    if (isPcDevice()) {
+      AppStorage.setOrCreate('statusBarInset', 0);
+      return;
+    }
+    if (!mainWindow) {
+      return;
+    }
+    try {
+      const topHeight = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height;
+      AppStorage.setOrCreate('statusBarInset', topHeight);
+    } catch (_) {
+      AppStorage.setOrCreate('statusBarInset', 0);
+    }
+  }
+
   private async loadMainPage(stage: window.WindowStage): Promise<void> {
+    let main: window.Window | undefined = undefined;
+    try {
+      main = await stage.getMainWindow();
+      this.applyPcWindowDecor(main);
+      this.syncStatusBarInset(main);
+    } catch (_) {
+      hilog.warn(0x0, 'VideoLink', 'Could not fetch main window before loadContent');
+    }
     if (!this.windowStageLoaded) {
       this.windowStageLoaded = true;
       try {
         await stage.loadContent('pages/Index');
+        if (!main) {
+          main = await stage.getMainWindow();
+        }
+        this.applyPcWindowDecor(main);
+        this.syncStatusBarInset(main);
       } catch (_) {
         this.windowStageLoaded = false;
         hilog.error(0x0, 'VideoLink', 'Player page failed to load');
       }
     }
     try {
-      const main = await stage.getMainWindow();
+      if (!main) {
+        main = await stage.getMainWindow();
+      }
+      this.applyPcWindowDecor(main);
+      this.syncStatusBarInset(main);
       await WindowDisplayAdapter.attach(main);
     } catch (_) {
       hilog.warn(0x0, 'VideoLink', 'Could not attach window display adapter');

@@ -42,6 +42,10 @@ const MINI_PLAYER_WIDTH = 202;
 const WIDE_MINI_PLAYER_WIDTH = 280;
 const MINI_PLAYER_MARGIN = 10;
 const SIDE_RAIL_WIDTH = 92;
+const IS_PC_DEVICE: boolean = ((deviceInfo.deviceType || '').toLowerCase() === '2in1' ||
+  (deviceInfo.deviceType || '').toLowerCase() === 'pc');
+const PC_TITLE_BAR_HEIGHT = 56;
+const PC_WINDOW_CONTROLS_AVOID_RIGHT = 152;
 const SHORTS_INITIAL_COUNT = 24;
 const SHORTS_PAGE_SIZE = 16;
 const SHORTS_CACHE_LIMIT = 180;
@@ -613,12 +617,25 @@ struct Index {
     if (!this.mainWindow) {
       return;
     }
-    const system = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).bottomRect.height;
+    const systemArea = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+    const system = systemArea.bottomRect.height;
     const gesture = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
     const cutout = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
     this.feedBottomInset = this.getUIContext().px2vp(Math.max(system, gesture));
     this.feedCutoutLeft = this.getUIContext().px2vp(cutout.leftRect.width);
     this.feedCutoutRight = this.getUIContext().px2vp(cutout.rightRect.width);
+    AppStorage.setOrCreate('statusBarInset', IS_PC_DEVICE ? 0 : this.getUIContext().px2vp(systemArea.topRect.height));
+  }
+
+  private contentIgnoreSafeAreaEdges(): LayoutSafeAreaEdge[] {
+    const edges: LayoutSafeAreaEdge[] = [];
+    if (IS_PC_DEVICE) {
+      edges.push(LayoutSafeAreaEdge.TOP);
+    }
+    if (this.extendsFeedBottom() || this.extendsLandscapeVideoBottom()) {
+      edges.push(LayoutSafeAreaEdge.BOTTOM);
+    }
+    return edges;
   }
 
   private extendsFeedBottom(): boolean {
@@ -2198,8 +2215,22 @@ struct Index {
   }
 
   private pushRoute(route: string): void {
-    this.appearanceRoutes.pushPathByName(route, undefined);
+    this.appearanceRoutes.pushPathByName(route, undefined, !IS_PC_DEVICE);
     this.navDepth = this.appearanceRoutes.size();
+  }
+
+  private popRoute(): void {
+    if (this.appearanceRoutes.size() > 0) {
+      this.appearanceRoutes.pop(!IS_PC_DEVICE);
+      this.syncNavDepth();
+    }
+  }
+
+  private clearRoutesForSideRail(): void {
+    if (IS_PC_DEVICE && this.appearanceRoutes.size() > 0) {
+      this.appearanceRoutes.clear(false);
+      this.syncNavDepth();
+    }
   }
 
   private syncNavDepth(): void {
@@ -2211,7 +2242,7 @@ struct Index {
       return true;
     }
     if (this.appearanceRoutes.size() > 0) {
-      this.appearanceRoutes.pop();
+      this.appearanceRoutes.pop(!IS_PC_DEVICE);
       this.syncNavDepth();
       return true;
     }
@@ -2250,16 +2281,19 @@ struct Index {
       if (this.activeTab === 0) {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(22).fontColor([INK])
-        }.width(42).height(42).backgroundColor(Color.Transparent).accessibilityText(tr('搜索', this.uiLocale))
+        }.width(IS_PC_DEVICE ? 40 : 42).height(IS_PC_DEVICE ? 40 : 42).backgroundColor(Color.Transparent)
+          .accessibilityText(tr('搜索', this.uiLocale))
           .onClick(() => this.pushRoute(SEARCH_ROUTE))
       } else if (this.activeTab === 1) {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
           SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([INK])
-        }.width(42).height(42).backgroundColor(Color.Transparent)
+        }.width(IS_PC_DEVICE ? 40 : 42).height(IS_PC_DEVICE ? 40 : 42).backgroundColor(Color.Transparent)
           .accessibilityText(tr('刷新', this.uiLocale)).enabled(!this.shortsRefreshing)
           .onClick(() => this.loadShortsList(true))
       }
-    }.width('100%').height(this.compactLandscape() ? 44 : 53).padding({ left: 16, right: 16 + this.feedCutoutRight })
+    }.width('100%').height(IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : (this.compactLandscape() ? 44 : 53))
+      .padding({ left: 16, right: 16 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0) })
+      .alignItems(VerticalAlign.Center)
   }
 
   private openBrowse(path: string, title: string): void {
@@ -2393,10 +2427,10 @@ struct Index {
         await webview.WebCookieManager.saveCookieAsync().catch(() => {});
         await this.homeCache?.clearAll().catch(() => {});
         this.loginRevision++;
-        this.appearanceRoutes.pop();
+        this.appearanceRoutes.pop(!IS_PC_DEVICE);
         const remaining = this.appearanceRoutes.getAllPathName();
         if (remaining[remaining.length - 1] === PROFILE_ROUTE) {
-          this.appearanceRoutes.pop();
+          this.appearanceRoutes.pop(!IS_PC_DEVICE);
         }
         this.syncNavDepth();
         this.homeFallback = false;
@@ -2414,38 +2448,74 @@ struct Index {
   }
 
   @Builder
+  pcSubpageHeader(title: string) {
+    Row({ space: 8 }) {
+      Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([INK])
+      }.width(40).height(40).backgroundColor(Color.Transparent)
+        .accessibilityText(tr('返回', this.uiLocale))
+        .onClick(() => this.popRoute())
+      Text(title).fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+    }.width('100%').height(PC_TITLE_BAR_HEIGHT)
+      .padding({ left: 12, right: 16 + this.feedCutoutRight + PC_WINDOW_CONTROLS_AVOID_RIGHT })
+      .alignItems(VerticalAlign.Center)
+      .backgroundColor($r('app.color.page_surface'))
+  }
+
+  @Builder
   appearanceDestination(name: string) {
     if (name === SEARCH_ROUTE) {
       NavDestination() {
-        SearchPage({
-          viewportWidth: this.viewportWidth,
-          bottomPadding: this.pushedRouteBottomPadding(),
-          onVideo: card => this.openHomeCard(card),
-          onBrowse: (path, title) => this.openBrowse(path, title)
-        })
-      }.title(tr('搜索', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('搜索', this.uiLocale))
+          }
+          SearchPage({
+            viewportWidth: IS_PC_DEVICE ? this.contentViewportWidth() : this.viewportWidth,
+            bottomPadding: this.pushedRouteBottomPadding(),
+            onVideo: card => this.openHomeCard(card),
+            onBrowse: (path, title) => this.openBrowse(path, title)
+          }).layoutWeight(1)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('搜索', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === DOWNLOADS_ROUTE) {
       NavDestination() {
-        this.downloadList()
-      }.title(tr('下载', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('下载', this.uiLocale))
+          }
+          Column() {
+            this.downloadList()
+          }.width('100%').layoutWeight(1)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('下载', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => { this.syncNavDepth(); this.readDownloads(); })
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name.startsWith(BROWSE_PREFIX)) {
       NavDestination() {
-        NativeBrowsePage({
-          path: name.slice(BROWSE_PREFIX.length),
-          section: 'detail',
-          viewportWidth: this.viewportWidth,
-          bottomPadding: this.pushedRouteBottomPadding(),
-          onVideo: card => this.openHomeCard(card),
-          onBrowse: (path, title) => this.openBrowse(path, title),
-          onSignIn: () => this.openNativeSignIn()
-        })
-      }.title(this.browseTitles.get(name) ?? tr('频道', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(this.browseTitles.get(name) ?? tr('频道', this.uiLocale))
+          }
+          NativeBrowsePage({
+            path: name.slice(BROWSE_PREFIX.length),
+            section: 'detail',
+            viewportWidth: IS_PC_DEVICE ? this.contentViewportWidth() : this.viewportWidth,
+            bottomPadding: this.pushedRouteBottomPadding(),
+            onVideo: card => this.openHomeCard(card),
+            onBrowse: (path, title) => this.openBrowse(path, title),
+            onSignIn: () => this.openNativeSignIn()
+          }).layoutWeight(1)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : (this.browseTitles.get(name) ?? tr('频道', this.uiLocale))).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => {
           this.syncNavDepth();
@@ -2456,48 +2526,56 @@ struct Index {
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === LOGIN_ROUTE) {
       NavDestination() {
-        ForEach([this.loginWebRevision], (rev: number) => {
-          Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
-            controller: this.loginWeb })
-            .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
-            .enableWebAVSession(false)
-            .onControllerAttached(() => {
-              if (rev !== this.loginWebRevision) {
-                return;
-              }
-              this.loginAttached = true;
-              WebPowerCoordinator.markWebReady();
-              this.preconnectWebOnce();
-              if (this.loginVisible && !this.inBackground) {
-                WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
-              }
-            })
-            .onRenderExited(event => {
-              if (rev !== this.loginWebRevision) {
-                return;
-              }
-              this.loginAttached = false;
-              WebPowerCoordinator.noteRendererExited('login-web', event?.renderExitReason);
-              WebPowerCoordinator.releaseOnly('login-web');
-              if (this.loginVisible && !this.inBackground) {
-                this.loginWeb = new webview.WebviewController();
-                this.loginWebRevision++;
-              }
-            })
-            .onRenderProcessNotResponding(data => {
-              if (rev === this.loginWebRevision) {
-                WebPowerCoordinator.noteRendererNotResponding(this.loginWeb, 'login-web', data);
-              }
-            })
-            .onPageEnd(() => {
-              if (rev === this.loginWebRevision) {
-                this.checkNativeSignIn();
-              }
-            })
-            .width('100%').height('100%')
-        }, (rev: number) => rev.toString())
-      }.title(tr('登录 YouTube', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('登录 YouTube', this.uiLocale))
+          }
+          Stack() {
+            ForEach([this.loginWebRevision], (rev: number) => {
+              Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
+                controller: this.loginWeb })
+                .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+                .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
+                .enableWebAVSession(false)
+                .onControllerAttached(() => {
+                  if (rev !== this.loginWebRevision) {
+                    return;
+                  }
+                  this.loginAttached = true;
+                  WebPowerCoordinator.markWebReady();
+                  this.preconnectWebOnce();
+                  if (this.loginVisible && !this.inBackground) {
+                    WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+                  }
+                })
+                .onRenderExited(event => {
+                  if (rev !== this.loginWebRevision) {
+                    return;
+                  }
+                  this.loginAttached = false;
+                  WebPowerCoordinator.noteRendererExited('login-web', event?.renderExitReason);
+                  WebPowerCoordinator.releaseOnly('login-web');
+                  if (this.loginVisible && !this.inBackground) {
+                    this.loginWeb = new webview.WebviewController();
+                    this.loginWebRevision++;
+                  }
+                })
+                .onRenderProcessNotResponding(data => {
+                  if (rev === this.loginWebRevision) {
+                    WebPowerCoordinator.noteRendererNotResponding(this.loginWeb, 'login-web', data);
+                  }
+                })
+                .onPageEnd(() => {
+                  if (rev === this.loginWebRevision) {
+                    this.checkNativeSignIn();
+                  }
+                })
+                .width('100%').height('100%')
+            }, (rev: number) => rev.toString())
+          }.width('100%').layoutWeight(1)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('登录 YouTube', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => {
           this.syncNavDepth();
           this.loginVisible = true;
@@ -2527,178 +2605,208 @@ struct Index {
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === PROFILE_ROUTE) {
       NavDestination() {
-        Column({ space: 12 }) {
-          if (this.profileDetails?.avatar) {
-            Image(this.profileDetails.avatar).width(72).height(72).borderRadius(36).objectFit(ImageFit.Cover)
-              .sourceSize({ width: 216, height: 216 }).draggable(false)
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('个人详情', this.uiLocale))
           }
-          Text(this.profileDetails?.title || tr('YouTube 账号', this.uiLocale)).fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK)
-          if (this.profileDetails?.subtitle) {
-            Text(this.profileDetails.subtitle).fontSize(14).fontColor(MUTED)
-          }
-          if (!this.profileDetails?.signedIn) {
-            Button(tr('登录 YouTube', this.uiLocale)).onClick(() => this.openNativeSignIn())
-          }
-        }.width('100%').padding(20).alignItems(HorizontalAlign.Start)
-      }.title(tr('个人详情', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+          Column({ space: 12 }) {
+            if (this.profileDetails?.avatar) {
+              Image(this.profileDetails.avatar).width(72).height(72).borderRadius(36).objectFit(ImageFit.Cover)
+                .sourceSize({ width: 216, height: 216 }).draggable(false)
+            }
+            Text(this.profileDetails?.title || tr('YouTube 账号', this.uiLocale)).fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK)
+            if (this.profileDetails?.subtitle) {
+              Text(this.profileDetails.subtitle).fontSize(14).fontColor(MUTED)
+            }
+            if (!this.profileDetails?.signedIn) {
+              Button(tr('登录 YouTube', this.uiLocale)).onClick(() => this.openNativeSignIn())
+            }
+          }.width('100%').layoutWeight(1).padding(20).alignItems(HorizontalAlign.Start)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('个人详情', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === LOCALE_ROUTE) {
       NavDestination() {
-        Scroll() {
-          Column({ space: 10 }) {
-            Text(tr('界面语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-            ForEach(UI_LANGUAGES, (option: SettingChoice) => {
-              SettingChoiceButton({
-                label: option.label, selected: this.interfaceLanguage === option.value,
-                onSelect: () => this.chooseInterfaceLanguage(option.value)
-              })
-            }, (option: SettingChoice) => option.value)
-            Text(tr('YouTube 内容语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
-            ForEach(CONTENT_LANGUAGES, (choice: SettingChoice) => {
-              SettingChoiceButton({
-                label: choice.label, selected: this.contentLanguage === choice.value,
-                onSelect: () => this.chooseLocale(true, choice.value)
-              })
-            }, (choice: SettingChoice) => choice.value)
-            Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
-            ForEach(CONTENT_REGIONS, (choice: SettingChoice) => {
-              SettingChoiceButton({
-                label: choice.label, selected: this.contentRegion === choice.value,
-                onSelect: () => this.chooseLocale(false, choice.value)
-              })
-            }, (choice: SettingChoice) => choice.value)
-            if (this.settingsMessage) {
-              Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
-            }
-          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
-        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
-      }.title(tr('语言与地区', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('语言与地区', this.uiLocale))
+          }
+          Scroll() {
+            Column({ space: 10 }) {
+              Text(tr('界面语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+              ForEach(UI_LANGUAGES, (option: SettingChoice) => {
+                SettingChoiceButton({
+                  label: option.label, selected: this.interfaceLanguage === option.value,
+                  onSelect: () => this.chooseInterfaceLanguage(option.value)
+                })
+              }, (option: SettingChoice) => option.value)
+              Text(tr('YouTube 内容语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
+              ForEach(CONTENT_LANGUAGES, (choice: SettingChoice) => {
+                SettingChoiceButton({
+                  label: choice.label, selected: this.contentLanguage === choice.value,
+                  onSelect: () => this.chooseLocale(true, choice.value)
+                })
+              }, (choice: SettingChoice) => choice.value)
+              Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
+              ForEach(CONTENT_REGIONS, (choice: SettingChoice) => {
+                SettingChoiceButton({
+                  label: choice.label, selected: this.contentRegion === choice.value,
+                  onSelect: () => this.chooseLocale(false, choice.value)
+                })
+              }, (choice: SettingChoice) => choice.value)
+              if (this.settingsMessage) {
+                Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
+              }
+            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
+          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('语言与地区', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === PLAYBACK_ROUTE) {
       NavDestination() {
-        Scroll() {
-          Column({ space: 10 }) {
-            Text(tr('默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-            ForEach(QUALITY_CHOICES, (choice: SettingChoice) => {
-              SettingChoiceButton({
-                label: choice.label, selected: this.quality === choice.value,
-                onSelect: () => {
-                  this.quality = choice.value;
-                  this.storeSetting('quality', choice.value);
-                }
-              })
-            }, (choice: SettingChoice) => choice.value)
-            Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-            Row({ space: 10 }) {
-              Column({ space: 4 }) {
-                Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
-                .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
-                  this.resumeEnabled = enabled;
-                  this.storeSetting('resumeEnabled', enabled);
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('播放设置', this.uiLocale))
+          }
+          Scroll() {
+            Column({ space: 10 }) {
+              Text(tr('默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+              ForEach(QUALITY_CHOICES, (choice: SettingChoice) => {
+                SettingChoiceButton({
+                  label: choice.label, selected: this.quality === choice.value,
+                  onSelect: () => {
+                    this.quality = choice.value;
+                    this.storeSetting('quality', choice.value);
+                  }
                 })
-            }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15).margin({ top: 10 })
-            if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
+              }, (choice: SettingChoice) => choice.value)
+              Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
               Row({ space: 10 }) {
                 Column({ space: 4 }) {
-                  Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                  Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
-                  .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
-                    this.hardwareDecode = enabled;
-                    this.storeSetting('hardwareDecodeV2', enabled);
+                Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
+                  .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.resumeEnabled = enabled;
+                    this.storeSetting('resumeEnabled', enabled);
                   })
-              }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
-            }
-            if (this.settingsMessage) {
-              Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
-            }
-          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
-        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
-      }.title(tr('播放设置', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+              }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15).margin({ top: 10 })
+              if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
+                Row({ space: 10 }) {
+                  Column({ space: 4 }) {
+                    Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
+                    .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.hardwareDecode = enabled;
+                      this.storeSetting('hardwareDecodeV2', enabled);
+                    })
+                }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
+              }
+              if (this.settingsMessage) {
+                Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
+              }
+            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
+          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('播放设置', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === APPEARANCE_ROUTE) {
       NavDestination() {
-        Scroll() {
-          Column({ space: 13 }) {
-            Text(tr('外观模式', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-            ForEach(COLOR_MODES, (option: SettingChoice) => {
-              SettingChoiceButton({
-                label: option.label, selected: this.colorMode === option.value,
-                onSelect: () => this.chooseColorMode(option.value)
-              })
-            }, (option: SettingChoice) => option.value)
-            Text(tr('主题色', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-            ForEach([0, 2, 4, 6, 8, 10, 12], (offset: number) => {
-              Row({ space: 10 }) {
-                this.accentButton(ACCENTS[offset])
-                this.accentButton(ACCENTS[offset + 1])
-              }.width('100%')
-            }, (offset: number) => offset.toString())
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('外观', this.uiLocale))
+          }
+          Scroll() {
+            Column({ space: 13 }) {
+              Text(tr('外观模式', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+              ForEach(COLOR_MODES, (option: SettingChoice) => {
+                SettingChoiceButton({
+                  label: option.label, selected: this.colorMode === option.value,
+                  onSelect: () => this.chooseColorMode(option.value)
+                })
+              }, (option: SettingChoice) => option.value)
+              Text(tr('主题色', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+              ForEach([0, 2, 4, 6, 8, 10, 12], (offset: number) => {
+                Row({ space: 10 }) {
+                  this.accentButton(ACCENTS[offset])
+                  this.accentButton(ACCENTS[offset + 1])
+                }.width('100%')
+              }, (offset: number) => offset.toString())
 
-            Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
-            Row({ space: 9 }) {
-              ForEach(TAB_HEIGHTS, (height: number) => {
-                Button(height.toString() + ' vp', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                  .height(44).layoutWeight(1).fontSize(14)
-                  .fontWeight(this.tabHeight === height ? FontWeight.Bold : FontWeight.Medium)
-                  .fontColor(this.tabHeight === height ? SURFACE : INK)
-                  .backgroundColor(this.tabHeight === height ? this.accent : LIGHT)
-                  .accessibilityText(height.toString() + ' vp' + (this.tabHeight === height ? tr('，已选中', this.uiLocale) : ''))
-                  .onClick(() => this.chooseTabHeight(height))
-              }, (height: number) => height.toString())
-            }.width('100%')
-            if (this.appearanceMessage) {
-              Text(this.appearanceMessage).fontColor(MUTED).fontSize(12)
-            }
-          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
-            .padding({ left: 18, right: 18, top: 14, bottom: 28 })
-        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
-      }.title(tr('外观', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+              Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
+              Row({ space: 9 }) {
+                ForEach(TAB_HEIGHTS, (height: number) => {
+                  Button(height.toString() + ' vp', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                    .height(44).layoutWeight(1).fontSize(14)
+                    .fontWeight(this.tabHeight === height ? FontWeight.Bold : FontWeight.Medium)
+                    .fontColor(this.tabHeight === height ? SURFACE : INK)
+                    .backgroundColor(this.tabHeight === height ? this.accent : LIGHT)
+                    .accessibilityText(height.toString() + ' vp' + (this.tabHeight === height ? tr('，已选中', this.uiLocale) : ''))
+                    .onClick(() => this.chooseTabHeight(height))
+                }, (height: number) => height.toString())
+              }.width('100%')
+              if (this.appearanceMessage) {
+                Text(this.appearanceMessage).fontColor(MUTED).fontSize(12)
+              }
+            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
+              .padding({ left: 18, right: 18, top: 14, bottom: 28 })
+          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('外观', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
     } else if (name === APP_ICON_ROUTE) {
       NavDestination() {
-        Scroll() {
-          Column({ space: 16 }) {
-            this.appIconPreviewCard()
-            ForEach(APP_ICON_GROUPS, (group: AppIconGroupMeta) => {
-              Column({ space: 10 }) {
-                Text(tr(group.titleKey, this.uiLocale))
-                  .fontSize(15).fontWeight(FontWeight.Bold).fontColor(INK).padding({ left: 4 })
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('应用图标', this.uiLocale))
+          }
+          Scroll() {
+            Column({ space: 16 }) {
+              this.appIconPreviewCard()
+              ForEach(APP_ICON_GROUPS, (group: AppIconGroupMeta) => {
                 Column({ space: 10 }) {
-                  ForEach(getAppIconRows(group.id), (rowItems: AppIconOption[], rowIdx: number) => {
-                    Row({ space: 8 }) {
-                      ForEach(rowItems, (opt: AppIconOption) => {
-                        this.appIconCell(opt)
-                      }, (opt: AppIconOption) => opt.id)
-                    }.width('100%')
-                  }, (_rowItems: AppIconOption[], rowIdx: number) => group.id + '_' + rowIdx.toString())
-                }.width('100%').padding({ left: 10, right: 10, top: 12, bottom: 12 })
-                  .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
-                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-              }.width('100%').alignItems(HorizontalAlign.Start)
-            }, (group: AppIconGroupMeta) => group.id)
-            if (this.appIconNoticeKey) {
-              Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
-                .padding({ left: 4, right: 4 })
-            }
-            Text(tr('选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
-              .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
-          }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
-            .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
-        }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
-      }.title(tr('应用图标', this.uiLocale)).backgroundColor($r('app.color.page_surface'))
+                  Text(tr(group.titleKey, this.uiLocale))
+                    .fontSize(15).fontWeight(FontWeight.Bold).fontColor(INK).padding({ left: 4 })
+                  Column({ space: 10 }) {
+                    ForEach(getAppIconRows(group.id), (rowItems: AppIconOption[], rowIdx: number) => {
+                      Row({ space: 8 }) {
+                        ForEach(rowItems, (opt: AppIconOption) => {
+                          this.appIconCell(opt)
+                        }, (opt: AppIconOption) => opt.id)
+                      }.width('100%')
+                    }, (_rowItems: AppIconOption[], rowIdx: number) => group.id + '_' + rowIdx.toString())
+                  }.width('100%').padding({ left: 10, right: 10, top: 12, bottom: 12 })
+                    .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
+                    .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              }, (group: AppIconGroupMeta) => group.id)
+              if (this.appIconNoticeKey) {
+                Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
+                  .padding({ left: 4, right: 4 })
+              }
+              Text(tr('选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
+                .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
+            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
+              .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : tr('应用图标', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => {
           this.appIconNoticeKey = '';
@@ -3085,37 +3193,43 @@ struct Index {
   @Builder
   sideRail() {
     Column({ space: this.compactLandscape() ? 6 : 10 }) {
-      Image(appIconResource(this.appIconId)).width(this.compactLandscape() ? 26 : 30).height(this.compactLandscape() ? 26 : 30)
+      Image(appIconResource(this.appIconId))
+        .width(IS_PC_DEVICE ? 26 : (this.compactLandscape() ? 26 : 30))
+        .height(IS_PC_DEVICE ? 26 : (this.compactLandscape() ? 26 : 30))
         .objectFit(ImageFit.Cover).clip(true).draggable(false)
-        .borderRadius(7).margin({ top: this.compactLandscape() ? 8 : 12, bottom: this.compactLandscape() ? 4 : 8 })
+        .borderRadius(7)
+        .margin({
+          top: IS_PC_DEVICE ? 15 : (this.compactLandscape() ? 8 : 12),
+          bottom: IS_PC_DEVICE ? 15 : (this.compactLandscape() ? 4 : 8)
+        })
         .accessibilityLevel('no')
       SideRailItem({
         index: 0, activeTab: this.activeTab, compact: this.compactLandscape(),
         icon: $r('sys.symbol.square_grid_2x2'), selectedIcon: $r('sys.symbol.square_fill_grid_2x2'),
         labelKey: '首页', localizeLabel: true,
-        onPress: () => { this.homeTabTapped(0); if (this.activeTab !== 0) { this.switchTab(0); } }
+        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(0); if (this.activeTab !== 0) { this.switchTab(0); } }
       })
       SideRailItem({
         index: 1, activeTab: this.activeTab, compact: this.compactLandscape(),
         icon: $r('sys.symbol.play_round_triangle'), selectedIcon: $r('sys.symbol.play_round_triangle_fill'),
         labelKey: 'Shorts', localizeLabel: false,
-        onPress: () => { this.homeTabTapped(1); if (this.activeTab !== 1) { this.switchTab(1); } }
+        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(1); if (this.activeTab !== 1) { this.switchTab(1); } }
       })
       SideRailItem({
         index: 2, activeTab: this.activeTab, compact: this.compactLandscape(),
         icon: $r('sys.symbol.rectangle_on_rectangle'), selectedIcon: $r('sys.symbol.rectangle_on_rectangle_fill'),
         labelKey: '订阅', localizeLabel: true,
-        onPress: () => { this.homeTabTapped(2); if (this.activeTab !== 2) { this.switchTab(2); } }
+        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(2); if (this.activeTab !== 2) { this.switchTab(2); } }
       })
       SideRailItem({
         index: 3, activeTab: this.activeTab, compact: this.compactLandscape(),
         icon: $r('sys.symbol.person'), selectedIcon: $r('sys.symbol.person_fill'),
         labelKey: '我的', localizeLabel: true,
-        onPress: () => { this.homeTabTapped(3); if (this.activeTab !== 3) { this.switchTab(3); } }
+        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(3); if (this.activeTab !== 3) { this.switchTab(3); } }
       })
       Blank()
     }.width(SIDE_RAIL_WIDTH + this.feedCutoutLeft).height('100%')
-      .padding({ left: 8 + this.feedCutoutLeft, right: 8, bottom: (this.compactLandscape() ? 10 : 24) + this.feedTabInset() })
+      .padding({ top: 0, left: 8 + this.feedCutoutLeft, right: 8, bottom: (this.compactLandscape() ? 10 : 24) + this.feedTabInset() })
       .backgroundColor($r('app.color.page_surface'))
       .border({ width: { right: 0.5 }, color: $r('app.color.page_rule') })
       .alignItems(HorizontalAlign.Center)
@@ -3320,18 +3434,30 @@ struct Index {
             .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
         }, (revision: number) => revision.toString())
       }
-      Navigation(this.appearanceRoutes) {
-        this.mainPage()
-      }.width('100%').height('100%').mode(NavigationMode.Stack).hideTitleBar(true)
-        .navDestination(this.appearanceDestination)
-        .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
+      if (IS_PC_DEVICE && this.usesSideRail()) {
+        Row() {
+          this.sideRail()
+          Navigation(this.appearanceRoutes) {
+            this.mainBody()
+          }.layoutWeight(1).height('100%').mode(NavigationMode.Stack).hideTitleBar(true)
+            .navDestination(this.appearanceDestination)
+        }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
+          .visibility(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? Visibility.Hidden : Visibility.Visible)
+          .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
+      } else {
+        Navigation(this.appearanceRoutes) {
+          this.mainPage()
+        }.width('100%').height('100%').mode(NavigationMode.Stack).hideTitleBar(true)
+          .navDestination(this.appearanceDestination)
+          .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
+      }
 
       ForEach(this.playerItems(), (params: WatchParams) => {
         this.watchSlot(params, this.slotKeyFor(params))
       }, (params: WatchParams) => this.slotKeyFor(params))
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
-      .ignoreLayoutSafeArea(this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaType.SYSTEM] : [],
-        this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() ? [LayoutSafeAreaEdge.BOTTOM] : [])
+      .ignoreLayoutSafeArea(this.contentIgnoreSafeAreaEdges().length > 0 ? [LayoutSafeAreaType.SYSTEM] : [],
+        this.contentIgnoreSafeAreaEdges())
       .onSizeChange((_oldSize, size) => {
         this.viewportWidth = Number(size.width);
         this.viewportHeight = Number(size.height);
@@ -3395,6 +3521,13 @@ struct Index {
       .hitTestBehavior(this.isActiveSlot(slotKey) && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
       .accessibilityLevel(this.watchSystemPip || !this.isActiveSlot(slotKey) ? 'no-hide-descendants' : 'auto')
       .margin({ bottom: this.watchMinimized ? this.miniDefaultBottomMargin() : 0, right: this.watchMinimized ? MINI_PLAYER_MARGIN : 0 })
+  }
+
+  pageTransition() {
+    if (IS_PC_DEVICE) {
+      PageTransitionEnter({ duration: 0 })
+      PageTransitionExit({ duration: 0 })
+    }
   }
 
   build() {
