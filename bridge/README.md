@@ -1,11 +1,12 @@
-# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.0)
+# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.1)
 
 Self-hosted personal YouTube relay bridge for **Qtube (HarmonyOS)**.
-Runs a lightweight Node 22 + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.
+Runs a lightweight `node:22-alpine` + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.
 
 ## Highlights
 
-- **Ultra-Fast In-Process Stream Resolution**: Multi-client cascade (`WEB_CREATOR` with full SAPISID/EJS → cookieless `IOS` → `TVHTML5`, with serialized `yt-dlp` fallback) + RAM head pre-warming for instant playback and seamless quality switching.
+- **Ultra-Fast In-Process Stream Resolution**: Multi-client cascade (`WEB_CREATOR` with full SAPISID/EJS → cookieless `IOS` → `TVHTML5`, with serialized `yt-dlp` fallback) + configurable RAM head pre-warming (`HEAD_CACHE_MAX_MB`) for instant playback and seamless quality switching.
+- **Slim Alpine Footprint & Bounded Memory (`v1.3.1`)**: Built on `node:22-alpine` (~half the Debian image size), with strict LRU caps + periodic TTL sweeps on every cache (continuations, comments, InnerTube clients, media head buffers), V8 heap cap (`NODE_OPTIONS`), and automatic host-RAM sizing in `install.sh` (`384m` / `32 MiB` head cache on ≤ 1 GiB VPS, `768m` / `64 MiB` on ≥ 2 GiB VPS) plus post-upgrade Docker image/build-cache pruning.
 - **Zero-SSH Cloud API OTA Updates (`bootstrap.mjs` + `POST /api/v1/system/upgrade`)**: Validates gzip tarballs, blocks path traversal, checks `package.json` dependency compatibility (returning HTTP 409 if container rebuild is required), runs `node --check` on every `.mjs` file before atomic swap into `/data/live-app`, hot-reloads in ~1–2 s, and auto-rolls back if a new version crashes within 8 seconds.
 - **Shared Co-Hosted Caddy + Cloudflare HTTPS**: Automatically configures Caddy 2 + Let's Encrypt (60-day auto-renewal, Cloudflare grey/orange cloud Automatic/Flexible/Full compatible). On VPS hosts already running another Caddy container on ports `80/443` (e.g. `qwitter-caddy`), `install.sh` detects the port owner and cleanly attaches your Qtube domain via zero-downtime Caddy reload without disrupting existing sites.
 - **QID Encrypted Credential Vault & Loginless Mode**: AES-256-GCM encrypted YouTube credential vault bound to your verified QID `sub` (`POST /api/v1/session/pull`, `GET /api/v1/qid/accounts`). All read/search/Shorts/stream APIs also work cleanly without YouTube sign-in.

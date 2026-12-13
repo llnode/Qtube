@@ -419,18 +419,56 @@ upsert_env() {
 upsert_env "BRIDGE_TOKEN" "$BRIDGE_TOKEN"
 upsert_env "BRIDGE_PORT" "$PORT"
 
+# Auto-tune memory & RAM head-cache caps based on host RAM (preserves existing custom overrides in .env)
+HOST_MEM_MB="2048"
+if [ -r /proc/meminfo ]; then
+  HOST_MEM_KB="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+  if printf '%s' "$HOST_MEM_KB" | grep -Eq '^[0-9]+$' && [ "$HOST_MEM_KB" -gt 0 ]; then
+    HOST_MEM_MB="$((HOST_MEM_KB / 1024))"
+  fi
+fi
+if [ "$HOST_MEM_MB" -le 1200 ]; then
+  DEFAULT_MEM_LIMIT="384m"
+  DEFAULT_NODE_OPTS="--max-old-space-size=224"
+  DEFAULT_HEAD_CACHE_MB="32"
+else
+  DEFAULT_MEM_LIMIT="768m"
+  DEFAULT_NODE_OPTS="--max-old-space-size=384"
+  DEFAULT_HEAD_CACHE_MB="64"
+fi
+if ! $SUDO grep -qE '^BRIDGE_MEM_LIMIT=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "BRIDGE_MEM_LIMIT" "$DEFAULT_MEM_LIMIT"
+fi
+if ! $SUDO grep -qE '^NODE_OPTIONS=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "NODE_OPTIONS" "$DEFAULT_NODE_OPTS"
+fi
+if ! $SUDO grep -qE '^HEAD_CACHE_MAX_MB=' "$ENV_FILE" 2>/dev/null; then
+  upsert_env "HEAD_CACHE_MAX_MB" "$DEFAULT_HEAD_CACHE_MB"
+fi
+ACTIVE_MEM_LIMIT="$($SUDO grep -E '^BRIDGE_MEM_LIMIT=' "$ENV_FILE" | head -n 1 | cut -d= -f2- || printf '%s' "$DEFAULT_MEM_LIMIT")"
+ACTIVE_HEAD_CACHE_MB="$($SUDO grep -E '^HEAD_CACHE_MAX_MB=' "$ENV_FILE" | head -n 1 | cut -d= -f2- || printf '%s' "$DEFAULT_HEAD_CACHE_MB")"
+log "宿主机内存约 ${HOST_MEM_MB} MiB，容器资源配额已生效（mem_limit=${ACTIVE_MEM_LIMIT}, head_cache=${ACTIVE_HEAD_CACHE_MB} MiB）。"
+
 PORT_CONFLICT_OWNER=""
 USE_OWN_CADDY="0"
+SHARED_DOMAIN_PREVERIFIED="0"
 if [ -n "$DOMAIN" ]; then
   PORT_CONFLICT_OWNER="$(detect_https_port_conflict || true)"
   if [ -n "$PORT_CONFLICT_OWNER" ]; then
     USE_OWN_CADDY="0"
-    warn "检测到端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用，跳过独立 qtube-caddy 容器以避免端口冲突。"
-    upsert_env "BRIDGE_DOMAIN" ""
-    if [ -n "$PUBLIC_IP" ]; then
-      upsert_env "PUBLIC_BASE_URL" "http://${PUBLIC_IP}:${PORT}"
+    if [ "$EXISTING_DOMAIN" = "$DOMAIN" ] && curl -fsS --max-time 3 "https://${DOMAIN}/api/v1/health" 2>/dev/null | grep -q '"qtube-bridge"'; then
+      SHARED_DOMAIN_PREVERIFIED="1"
+      log "检测到同机共享反代（${PORT_CONFLICT_OWNER}）已承载 https://${DOMAIN}，直接保持域名配置原地无感升级。"
+      upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
+      upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}"
     else
-      upsert_env "PUBLIC_BASE_URL" ""
+      warn "检测到端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用，跳过独立 qtube-caddy 容器以避免端口冲突。"
+      upsert_env "BRIDGE_DOMAIN" ""
+      if [ -n "$PUBLIC_IP" ]; then
+        upsert_env "PUBLIC_BASE_URL" "http://${PUBLIC_IP}:${PORT}"
+      else
+        upsert_env "PUBLIC_BASE_URL" ""
+      fi
     fi
     upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
   else
@@ -550,17 +588,19 @@ if [ -n "$DOMAIN" ]; then
 
     if [ "$SHARED_CADDY_OK" = "1" ]; then
       SERVER_URL="https://${DOMAIN}"
-      upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
-      upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}"
-      $COMPOSE_CMD -f docker-compose.yml up -d --no-build >/dev/null 2>&1 || true
-      # Refresh health json after container picks up updated BRIDGE_DOMAIN
-      for _ in $(seq 1 10); do
-        HEALTH_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
-        if printf '%s' "$HEALTH_JSON" | grep -q '"qtube-bridge"'; then
-          break
-        fi
-        sleep 1
-      done
+      if [ "$SHARED_DOMAIN_PREVERIFIED" != "1" ]; then
+        upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
+        upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}"
+        $COMPOSE_CMD -f docker-compose.yml up -d --no-build >/dev/null 2>&1 || true
+        # Refresh health json after container picks up updated BRIDGE_DOMAIN
+        for _ in $(seq 1 10); do
+          HEALTH_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
+          if printf '%s' "$HEALTH_JSON" | grep -q '"qtube-bridge"'; then
+            break
+          fi
+          sleep 1
+        done
+      fi
     else
       if [ "$UPGRADE_DOMAIN" = "1" ]; then
         fail "端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用，无法启动独立的 qtube-caddy；请在 ${PORT_CONFLICT_OWNER} 中为 ${DOMAIN} 添加反代指向 127.0.0.1:${PORT} 后重试，或继续使用 ${SERVER_URL}"

@@ -26,8 +26,9 @@ const FIRST_CHUNK_BYTES = 1024 * 1024;     // 1 MiB first chunk for fast TTFB + 
 const STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB steady-state chunk (well below YouTube's ~10 MiB throttle cap)
 const WARM_HEAD_BYTES = 512 * 1024;         // Default 512 KiB pre-warmed RAM head
 const WARM_HEAD_MAX_BYTES = 2 * 1024 * 1024; // Up to 2 MiB per Short for instant zero-stall swipe playback
-const HEAD_CACHE_MAX_ENTRIES = 80;          // Holds up to ~20-40 Shorts (video+audio pairs) simultaneously
-const HEAD_CACHE_MAX_BYTES = 80 * 1024 * 1024; // Hard 80 MiB RAM cap inside 1024m container
+const HEAD_CACHE_MAX_MB = Math.max(8, Math.min(256, Number(process.env.HEAD_CACHE_MAX_MB) || 64));
+const HEAD_CACHE_MAX_BYTES = HEAD_CACHE_MAX_MB * 1024 * 1024;
+const HEAD_CACHE_MAX_ENTRIES = Math.max(20, Math.min(160, Math.round(HEAD_CACHE_MAX_MB * 1.25)));
 const HEAD_CACHE_TTL_MS = 12 * 60_000;
 
 const headCache = new Map(); // key -> { at, totalSize, contentType, data: Buffer }
@@ -140,10 +141,23 @@ function putHeadCache(key, entry) {
   }
 }
 
+export function sweepExpiredHeadCache(now = Date.now()) {
+  let evicted = 0;
+  for (const [key, entry] of Array.from(headCache.entries())) {
+    if (!entry || now - entry.at >= HEAD_CACHE_TTL_MS) {
+      headCacheBytes = Math.max(0, headCacheBytes - (entry?.data?.length || 0));
+      headCache.delete(key);
+      evicted++;
+    }
+  }
+  return evicted;
+}
+
 export function getHeadCacheStats() {
   return {
     headCacheEntries: headCache.size,
-    headCacheMb: Math.round((headCacheBytes / (1024 * 1024)) * 10) / 10
+    headCacheMb: Math.round((headCacheBytes / (1024 * 1024)) * 10) / 10,
+    headCacheMaxMb: HEAD_CACHE_MAX_MB
   };
 }
 

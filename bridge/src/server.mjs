@@ -13,7 +13,7 @@ import {
 } from './otaUpdater.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.0';
+export const BRIDGE_VERSION = '1.3.1';
 const PORT = Number(process.env.PORT || 8788);
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -296,6 +296,7 @@ const server = http.createServer(async (req, res) => {
         });
 
         setTimeout(() => {
+          engine.shutdown();
           server.close(() => {});
           process.exit(OTA_RELOAD_EXIT_CODE);
         }, 250);
@@ -344,7 +345,7 @@ const server = http.createServer(async (req, res) => {
         httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         nodeRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
-        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade'],
+        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches'],
         vault: vault.getPublicSummary(st.signedIn),
         defaultAccountId: acctList.defaultAccountId,
         accountCount: acctList.accounts.length,
@@ -626,6 +627,7 @@ server.listen(PORT, BIND_HOST, () => {
 
 function gracefulShutdown() {
   console.log('[qtube-bridge] shutting down...');
+  engine.shutdown();
   server.close(() => {
     process.exit(0);
   });

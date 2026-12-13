@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
-import { warmMediaHead } from './mediaProxy.mjs';
+import { warmMediaHead, sweepExpiredHeadCache } from './mediaProxy.mjs';
 import { FastTvSolver } from './fastTvSolver.mjs';
 
 Log.setLevel(Log.Level.NONE);
@@ -14,7 +14,17 @@ const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const FEED_CACHE_TTL_MS = 90_000;
 const STREAM_CACHE_TTL_MS = 25 * 60_000;
 const WATCH_CACHE_TTL_MS = 5 * 60_000;
+const CONTINUATION_TTL_MS = 15 * 60_000;
+const COMMENT_META_TTL_MS = 30 * 60_000;
+const CACHE_SWEEP_INTERVAL_MS = 2 * 60_000;
 const MAX_CACHE_ENTRIES = 200;
+const MAX_INNERTUBE_CLIENTS = 4;
+const MAX_HOME_CONTINUATIONS = 16;
+const MAX_SHORTS_CONTINUATIONS = 8;
+const MAX_SEARCH_CONTINUATIONS = 16;
+const MAX_BROWSE_CONTINUATIONS = 24;
+const MAX_COMMENT_ACTION_ENTRIES = 600;
+const MAX_VIDEO_COMMENT_PARAMS = 120;
 
 function textOf(node) {
   if (!node) return '';
@@ -252,6 +262,65 @@ export class YouTubeEngine {
     this._loadCookies();
     this._detectYtDlp();
     this.fastTvSolver.warmup();
+    this.sweepTimer = setInterval(() => {
+      this.sweepExpiredCaches();
+    }, CACHE_SWEEP_INTERVAL_MS);
+    if (typeof this.sweepTimer.unref === 'function') {
+      this.sweepTimer.unref();
+    }
+  }
+
+  shutdown() {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+  }
+
+  _putBounded(map, key, value, maxSize) {
+    if (map.has(key)) {
+      map.delete(key);
+    }
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  }
+
+  _getUnexpired(map, key, ttlMs) {
+    const entry = map.get(key);
+    if (!entry) return null;
+    if (Date.now() - (entry.at || 0) >= ttlMs) {
+      map.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  sweepExpiredCaches(now = Date.now()) {
+    const evictOlder = (map, ttlMs) => {
+      let count = 0;
+      for (const [k, v] of Array.from(map.entries())) {
+        if (!v || now - (v.at || 0) >= ttlMs) {
+          map.delete(k);
+          count++;
+        }
+      }
+      return count;
+    };
+    const evicted =
+      evictOlder(this.feedCache, FEED_CACHE_TTL_MS) +
+      evictOlder(this.watchCache, WATCH_CACHE_TTL_MS) +
+      evictOlder(this.streamCache, STREAM_CACHE_TTL_MS) +
+      evictOlder(this.homeContinuations, CONTINUATION_TTL_MS) +
+      evictOlder(this.shortsContinuations, CONTINUATION_TTL_MS) +
+      evictOlder(this.searchContinuations, CONTINUATION_TTL_MS) +
+      evictOlder(this.browseContinuations, CONTINUATION_TTL_MS) +
+      evictOlder(this.commentActionCache, COMMENT_META_TTL_MS) +
+      evictOlder(this.videoCommentParams, COMMENT_META_TTL_MS) +
+      sweepExpiredHeadCache(now);
+    return evicted;
   }
 
   _loadCookies() {
@@ -357,11 +426,12 @@ export class YouTubeEngine {
     if (!videoId || !commentId) return;
     const key = `${videoId}:${commentId}`;
     const prev = this.commentActionCache.get(key) || {};
-    this.commentActionCache.set(key, { ...prev, ...entry, at: Date.now() });
-    while (this.commentActionCache.size > 600) {
-      const oldest = this.commentActionCache.keys().next().value;
-      this.commentActionCache.delete(oldest);
-    }
+    this._putBounded(
+      this.commentActionCache,
+      key,
+      { ...prev, ...entry, at: Date.now() },
+      MAX_COMMENT_ACTION_ENTRIES
+    );
   }
 
   _extractCommentsFromNextResponse(videoId, cData, isReplies = false) {
@@ -441,7 +511,7 @@ export class YouTubeEngine {
           const ccp = h?.createRenderer?.commentSimpleboxRenderer?.submitButton?.buttonRenderer?.serviceEndpoint
             ?.createCommentEndpoint?.createCommentParams || '';
           if (ccp) {
-            this.videoCommentParams.set(videoId, ccp);
+            this._putBounded(this.videoCommentParams, videoId, { value: ccp, at: Date.now() }, MAX_VIDEO_COMMENT_PARAMS);
             canComment = true;
           }
         } else if (item?.commentThreadRenderer) {
@@ -615,11 +685,11 @@ export class YouTubeEngine {
       throw new Error('SIGN_IN_REQUIRED');
     }
     const yt = await this._getClient('en', 'US');
-    let createCommentParams = this.videoCommentParams.get(videoId) || '';
+    let createCommentParams = this._getUnexpired(this.videoCommentParams, videoId, COMMENT_META_TTL_MS)?.value || '';
     if (!createCommentParams) {
       try {
         await this._fetchInitialComments(yt, videoId);
-        createCommentParams = this.videoCommentParams.get(videoId) || '';
+        createCommentParams = this._getUnexpired(this.videoCommentParams, videoId, COMMENT_META_TTL_MS)?.value || '';
       } catch (_) {}
     }
     let respData = null;
@@ -745,11 +815,11 @@ export class YouTubeEngine {
         this.clients.delete(key);
         throw err;
       });
-      this.clients.set(key, promise);
-      if (this.clients.size > 12) {
-        const firstKey = this.clients.keys().next().value;
-        this.clients.delete(firstKey);
-      }
+      this._putBounded(this.clients, key, promise, MAX_INNERTUBE_CLIENTS);
+    } else {
+      const existing = this.clients.get(key);
+      this.clients.delete(key);
+      this.clients.set(key, existing);
     }
     return this.clients.get(key);
   }
@@ -1001,13 +1071,13 @@ export class YouTubeEngine {
     const yt = await this._getClient(hl, gl);
     let feed = null;
     let labels = cached?.data?.labels ? [...cached.data.labels] : [];
-    const prevState = this.homeContinuations.get(cacheKey);
+    const prevState = this._getUnexpired(this.homeContinuations, cacheKey, CONTINUATION_TTL_MS);
 
     // Explicit pagination (more=1) OR pull-to-refresh continuation
     if ((more || refresh) && prevState?.feed?.has_continuation && prevState.page < (more ? 16 : 6)) {
       try {
         feed = await prevState.feed.getContinuation();
-        this.homeContinuations.set(cacheKey, { feed, page: prevState.page + 1 });
+        this._putBounded(this.homeContinuations, cacheKey, { feed, page: prevState.page + 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
       } catch (_) {
         feed = null;
       }
@@ -1043,7 +1113,7 @@ export class YouTubeEngine {
           }
         } catch (_) {}
       }
-      this.homeContinuations.set(cacheKey, { feed, page: more ? 2 : 1 });
+      this._putBounded(this.homeContinuations, cacheKey, { feed, page: more ? 2 : 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
     }
 
     this._collectRegularHomeCards(feed, seen, cards, 60);
@@ -1056,7 +1126,7 @@ export class YouTubeEngine {
         if (nextFeed) {
           feed = nextFeed;
           const curPage = this.homeContinuations.get(cacheKey)?.page || 1;
-          this.homeContinuations.set(cacheKey, { feed, page: curPage + 1 });
+          this._putBounded(this.homeContinuations, cacheKey, { feed, page: curPage + 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
           this._collectRegularHomeCards(feed, seen, cards, 60);
         }
       } catch (_) {}
@@ -1071,7 +1141,7 @@ export class YouTubeEngine {
           collectCardsFromArray(topicSearch.videos || topicSearch.results || [], seen, cards, false, 36);
           if (cards.length > 0 && topicSearch?.has_continuation) {
             feed = topicSearch;
-            this.homeContinuations.set(cacheKey, { feed: topicSearch, page: 1 });
+            this._putBounded(this.homeContinuations, cacheKey, { feed: topicSearch, page: 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
           }
         } catch (_) {}
       }
@@ -1084,7 +1154,7 @@ export class YouTubeEngine {
           }
           if (cards.length > 0 && trending?.has_continuation) {
             feed = trending;
-            this.homeContinuations.set(cacheKey, { feed: trending, page: 1 });
+            this._putBounded(this.homeContinuations, cacheKey, { feed: trending, page: 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
           }
         } catch (_) {}
       }
@@ -1094,7 +1164,7 @@ export class YouTubeEngine {
           collectCardsFromArray(explore.videos || explore.results || [], seen, cards, false, 36);
           if (cards.length > 0 && explore?.has_continuation) {
             feed = explore;
-            this.homeContinuations.set(cacheKey, { feed: explore, page: 1 });
+            this._putBounded(this.homeContinuations, cacheKey, { feed: explore, page: 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
           }
           officialChannel = true;
         } catch (_) {}
@@ -1130,17 +1200,17 @@ export class YouTubeEngine {
     const seen = new Set();
 
     // 1. Pull REAL personalized Shorts from the user's signed-in Home ShortsLockupView shelves across continuations!
-    let cursorState = this.shortsContinuations.get(cacheKey);
+    let cursorState = this._getUnexpired(this.shortsContinuations, cacheKey, CONTINUATION_TTL_MS);
     let feed = null;
     try {
       if ((more || refresh) && cursorState?.feed?.has_continuation && cursorState.page < 12) {
         feed = await cursorState.feed.getContinuation();
-        cursorState = { feed, page: cursorState.page + 1 };
-        this.shortsContinuations.set(cacheKey, cursorState);
+        cursorState = { feed, page: cursorState.page + 1, at: Date.now() };
+        this._putBounded(this.shortsContinuations, cacheKey, cursorState, MAX_SHORTS_CONTINUATIONS);
       } else {
         feed = await yt.getHomeFeed();
-        cursorState = { feed, page: 1 };
-        this.shortsContinuations.set(cacheKey, cursorState);
+        cursorState = { feed, page: 1, at: Date.now() };
+        this._putBounded(this.shortsContinuations, cacheKey, cursorState, MAX_SHORTS_CONTINUATIONS);
       }
       this._collectPersonalizedShortsFromFeed(feed, seen, cards, 36);
 
@@ -1148,8 +1218,8 @@ export class YouTubeEngine {
       for (let step = 0; step < 3 && cards.length < 18 && feed?.has_continuation; step++) {
         try {
           feed = await feed.getContinuation();
-          cursorState = { feed, page: (cursorState?.page || 1) + 1 };
-          this.shortsContinuations.set(cacheKey, cursorState);
+          cursorState = { feed, page: (cursorState?.page || 1) + 1, at: Date.now() };
+          this._putBounded(this.shortsContinuations, cacheKey, cursorState, MAX_SHORTS_CONTINUATIONS);
           this._collectPersonalizedShortsFromFeed(feed, seen, cards, 36);
         } catch (_) {
           break;
@@ -1243,11 +1313,11 @@ export class YouTubeEngine {
 
     const yt = await this._getClient(hl, gl);
     let res = null;
-    const prev = this.searchContinuations.get(cacheKey);
+    const prev = this._getUnexpired(this.searchContinuations, cacheKey, CONTINUATION_TTL_MS)?.value;
     if (more && prev?.has_continuation) {
       try {
         res = await prev.getContinuation();
-        this.searchContinuations.set(cacheKey, res);
+        this._putBounded(this.searchContinuations, cacheKey, { value: res, at: Date.now() }, MAX_SEARCH_CONTINUATIONS);
       } catch (_) {
         res = null;
       }
@@ -1258,7 +1328,7 @@ export class YouTubeEngine {
       else if (sp === 'EgIQAvABAQ==') opts.type = 'channel';
       else if (sp === 'EgIQA_ABAQ==') opts.type = 'playlist';
       res = await yt.search(query, opts);
-      this.searchContinuations.set(cacheKey, res);
+      this._putBounded(this.searchContinuations, cacheKey, { value: res, at: Date.now() }, MAX_SEARCH_CONTINUATIONS);
     }
     const cards = [];
     const seen = new Set();
@@ -1361,11 +1431,11 @@ export class YouTubeEngine {
     let hasMore = false;
 
     if (more && this.browseContinuations.has(cacheKey)) {
-      const prev = this.browseContinuations.get(cacheKey);
+      const prev = this._getUnexpired(this.browseContinuations, cacheKey, CONTINUATION_TTL_MS)?.value;
       if (prev?.has_continuation) {
         try {
           const next = await prev.getContinuation();
-          this.browseContinuations.set(cacheKey, next);
+          this._putBounded(this.browseContinuations, cacheKey, { value: next, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
           collectCardsFromArray(next.videos || this._extractFeedNodes(next), seen, cards, false, 48);
           hasMore = Boolean(next?.has_continuation);
           return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards, links: [], hasMore };
@@ -1378,7 +1448,7 @@ export class YouTubeEngine {
       title = 'Subscriptions';
       if (this.signedIn) {
         const sub = await yt.getSubscriptionsFeed();
-        this.browseContinuations.set(cacheKey, sub);
+        this._putBounded(this.browseContinuations, cacheKey, { value: sub, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
         collectCardsFromArray(sub.videos || this._extractFeedNodes(sub), seen, cards, false, 48);
         hasMore = Boolean(sub?.has_continuation);
       }
@@ -1386,7 +1456,7 @@ export class YouTubeEngine {
       title = 'History';
       if (this.signedIn) {
         const hist = await yt.getHistory();
-        this.browseContinuations.set(cacheKey, hist);
+        this._putBounded(this.browseContinuations, cacheKey, { value: hist, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
         collectCardsFromArray(hist.videos || this._extractFeedNodes(hist), seen, cards, false, 48);
         hasMore = Boolean(hist?.has_continuation);
       }
@@ -1426,7 +1496,7 @@ export class YouTubeEngine {
     } else if (cleanPath.startsWith('/playlist?list=')) {
       const listId = cleanPath.slice('/playlist?list='.length).split('&')[0];
       const pl = await yt.getPlaylist(listId);
-      this.browseContinuations.set(cacheKey, pl);
+      this._putBounded(this.browseContinuations, cacheKey, { value: pl, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
       title = textOf(pl.info?.title) || 'Playlist';
       subtitle = textOf(pl.info?.total_items || pl.info?.views);
       description = textOf(pl.info?.description);
@@ -1444,7 +1514,7 @@ export class YouTubeEngine {
         avatar = bestThumb(channel.metadata?.avatar || channel.header?.author?.thumbnails);
         try {
           const videosTab = await channel.getVideos();
-          this.browseContinuations.set(cacheKey, videosTab);
+          this._putBounded(this.browseContinuations, cacheKey, { value: videosTab, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
           collectCardsFromArray(videosTab.videos || [], seen, cards, false, 48);
           hasMore = Boolean(videosTab?.has_continuation);
         } catch (_) {
@@ -1906,6 +1976,11 @@ export class YouTubeEngine {
       feedCacheEntries: this.feedCache.size,
       watchCacheEntries: this.watchCache.size,
       streamCacheEntries: this.streamCache.size,
+      continuationCacheEntries:
+        this.homeContinuations.size +
+        this.shortsContinuations.size +
+        this.searchContinuations.size +
+        this.browseContinuations.size,
       lastError: this.lastError
     };
   }

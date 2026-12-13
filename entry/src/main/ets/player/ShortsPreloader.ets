@@ -88,35 +88,35 @@ export class ShortsPreloader {
       const isCellular = bearers.includes(connection.NetBearType.BEARER_CELLULAR);
 
       if (isWifiOrEth || (isNotMetered && !isCellular)) {
-        // Wi-Fi / Ethernet: sliding window of 10 Shorts (all 10 pre-resolved, VPS-warmed & local flash cached)
+        // Wi-Fi / Ethernet: sliding window of 10 Shorts (1 MiB RAM head per Short balances instant start & VPS RAM/traffic)
         return {
           tier: 'wifi',
           manifestWindow: 10,
           diskWindow: 10,
-          warmBytes: 1536 * 1024,
+          warmBytes: 1024 * 1024,
           maxDiskFileBytes: 10 * 1024 * 1024,
           concurrency: 2,
           diskCacheCapBytes: 96 * 1024 * 1024
         };
       }
       if (isCellular && downKbps > 0 && downKbps < 20000) {
-        // Weak / slow cellular: sliding window of 5 Shorts ahead
+        // Weak / slow cellular: sliding window of 5 Shorts ahead with lean 384 KiB RAM head
         return {
           tier: 'cellular-slow',
           manifestWindow: 5,
           diskWindow: 5,
-          warmBytes: 512 * 1024,
+          warmBytes: 384 * 1024,
           maxDiskFileBytes: 4 * 1024 * 1024,
           concurrency: 1,
           diskCacheCapBytes: 32 * 1024 * 1024
         };
       }
-      // Fast 5G/4G cellular: sliding window of 7 Shorts ahead
+      // Fast 5G/4G cellular: sliding window of 7 Shorts ahead with 512 KiB RAM head (cuts skipped-Short VPS egress by 50%)
       return {
         tier: 'cellular-fast',
         manifestWindow: 7,
         diskWindow: 7,
-        warmBytes: 1024 * 1024,
+        warmBytes: 512 * 1024,
         maxDiskFileBytes: 6 * 1024 * 1024,
         concurrency: 2,
         diskCacheCapBytes: 56 * 1024 * 1024
@@ -127,7 +127,7 @@ export class ShortsPreloader {
         tier: 'default',
         manifestWindow: 6,
         diskWindow: 6,
-        warmBytes: 1024 * 1024,
+        warmBytes: 512 * 1024,
         maxDiskFileBytes: 6 * 1024 * 1024,
         concurrency: 1,
         diskCacheCapBytes: 48 * 1024 * 1024

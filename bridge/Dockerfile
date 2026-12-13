@@ -1,16 +1,18 @@
-FROM node:22-slim
+FROM node:22-alpine
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apk add --no-cache \
     ca-certificates \
     curl \
     python3 \
+    tar \
     && curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod a+rx /usr/local/bin/yt-dlp \
-    && rm -rf /var/lib/apt/lists/*
+    && chmod a+rx /usr/local/bin/yt-dlp
 
 WORKDIR /app
 
 ENV NODE_ENV=production \
+    NODE_OPTIONS=--max-old-space-size=384 \
+    HEAD_CACHE_MAX_MB=64 \
     PORT=8788 \
     BIND_HOST=0.0.0.0 \
     DATA_DIR=/data
