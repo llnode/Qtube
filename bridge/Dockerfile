@@ -18,7 +18,7 @@ ENV NODE_ENV=production \
     DATA_DIR=/data
 
 COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund \
+RUN npm install --omit=dev --no-audit --no-fund --maxsockets=4 \
     && rm -rf /root/.npm /root/.cache
 
 COPY src ./src

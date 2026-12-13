@@ -165,6 +165,114 @@ ensure_curl_tar() {
 }
 ensure_curl_tar
 
+detect_host_mem_mb() {
+  local kb=""
+  if [ -r /proc/meminfo ]; then
+    kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+  fi
+  if printf '%s' "$kb" | grep -Eq '^[0-9]+$' && [ "$kb" -gt 0 ]; then
+    printf '%s' "$((kb / 1024))"
+  else
+    printf '2048'
+  fi
+}
+
+detect_host_swap_mb() {
+  local kb=""
+  if [ -r /proc/meminfo ]; then
+    kb="$(awk '/^SwapTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
+  fi
+  if printf '%s' "$kb" | grep -Eq '^[0-9]+$' && [ "$kb" -gt 0 ]; then
+    printf '%s' "$((kb / 1024))"
+  else
+    printf '0'
+  fi
+}
+
+ensure_low_mem_swap() {
+  local mem_mb="$1"
+  if [ "$mem_mb" -ge 900 ]; then
+    return 0
+  fi
+  local swap_mb=""
+  swap_mb="$(detect_host_swap_mb)"
+  if [ "$swap_mb" -ge 512 ]; then
+    log "检测到小内存主机（${mem_mb} MiB），已有 ${swap_mb} MiB Swap 保护，跳过自动创建。"
+    return 0
+  fi
+  if ! command -v mkswap >/dev/null 2>&1 || ! command -v swapon >/dev/null 2>&1; then
+    warn "检测到小内存主机（${mem_mb} MiB）且缺少 mkswap/swapon 工具，跳过自动创建 Swap；若构建 OOM 请先手动配置 1 GiB Swap。"
+    return 0
+  fi
+  local avail_mb=""
+  avail_mb="$(df -Pm / 2>/dev/null | awk 'NR==2 { print $4 }' || true)"
+  if ! printf '%s' "$avail_mb" | grep -Eq '^[0-9]+$' || [ "$avail_mb" -lt 2560 ]; then
+    warn "检测到小内存主机（${mem_mb} MiB），但根分区可用空间不足 2.5 GiB（当前 ${avail_mb:-0} MiB），为安全起见跳过自动创建 1 GiB Swap。"
+    return 0
+  fi
+  local swap_file="/swapfile"
+  if [ -e "$swap_file" ]; then
+    swap_file="/swapfile-qtube"
+  fi
+  if [ -e "$swap_file" ]; then
+    warn "检测到小内存主机（${mem_mb} MiB）且 ${swap_file} 已存在，跳过自动创建 Swap。"
+    return 0
+  fi
+  log "检测到小内存主机（${mem_mb} MiB，当前 Swap ${swap_mb} MiB），正在自动创建 1 GiB Swap（${swap_file}）以防构建及峰值 OOM…"
+  local fstype=""
+  fstype="$(df -PT / 2>/dev/null | awk 'NR==2 { print $2 }' || true)"
+  local used_fallocate="0"
+  local created="0"
+  if [ "$fstype" = "btrfs" ]; then
+    $SUDO truncate -s 0 "$swap_file" >/dev/null 2>&1 || true
+    $SUDO chattr +C "$swap_file" >/dev/null 2>&1 || true
+    if $SUDO dd if=/dev/zero of="$swap_file" bs=1M count=1024 >/dev/null 2>&1; then
+      created="1"
+    fi
+  elif command -v fallocate >/dev/null 2>&1 && $SUDO fallocate -l 1024M "$swap_file" >/dev/null 2>&1; then
+    created="1"
+    used_fallocate="1"
+  elif $SUDO dd if=/dev/zero of="$swap_file" bs=1M count=1024 >/dev/null 2>&1; then
+    created="1"
+  fi
+  if [ "$created" != "1" ]; then
+    $SUDO rm -f "$swap_file" >/dev/null 2>&1 || true
+    warn "自动创建 Swap 文件失败，已清理临时文件并继续安装。"
+    return 0
+  fi
+  $SUDO chmod 600 "$swap_file" >/dev/null 2>&1 || true
+  if ! $SUDO mkswap "$swap_file" >/dev/null 2>&1 || ! $SUDO swapon "$swap_file" >/dev/null 2>&1; then
+    if [ "$used_fallocate" = "1" ]; then
+      # Some filesystems reject fallocate swapfiles with holes; retry once with dd
+      $SUDO rm -f "$swap_file" >/dev/null 2>&1 || true
+      if $SUDO dd if=/dev/zero of="$swap_file" bs=1M count=1024 >/dev/null 2>&1 \
+        && $SUDO chmod 600 "$swap_file" >/dev/null 2>&1 \
+        && $SUDO mkswap "$swap_file" >/dev/null 2>&1 \
+        && $SUDO swapon "$swap_file" >/dev/null 2>&1; then
+        :
+      else
+        $SUDO rm -f "$swap_file" >/dev/null 2>&1 || true
+        warn "当前虚拟化环境不允许启用 Swap，已自动回滚并继续安装；若构建 OOM 请在 VPS 面板开启 Swap 或使用 ≥ 1 GB 内存。"
+        return 0
+      fi
+    else
+      $SUDO rm -f "$swap_file" >/dev/null 2>&1 || true
+      warn "当前虚拟化环境不允许启用 Swap，已自动回滚并继续安装；若构建 OOM 请在 VPS 面板开启 Swap 或使用 ≥ 1 GB 内存。"
+      return 0
+    fi
+  fi
+  if [ -f /etc/fstab ] && ! $SUDO grep -qF "${swap_file} " /etc/fstab 2>/dev/null; then
+    printf '%s none swap sw 0 0\n' "$swap_file" | $SUDO tee -a /etc/fstab >/dev/null
+  fi
+  if command -v sysctl >/dev/null 2>&1; then
+    $SUDO sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true
+  fi
+  log "✓ 已成功启用 1 GiB Swap（${swap_file}）并写入 /etc/fstab 开机自动挂载。"
+}
+
+HOST_MEM_MB="$(detect_host_mem_mb)"
+ensure_low_mem_swap "$HOST_MEM_MB"
+
 PUBLIC_IP="$(detect_public_ip)"
 log "检测到服务器 IP: ${PUBLIC_IP:-unknown}"
 
@@ -420,14 +528,11 @@ upsert_env "BRIDGE_TOKEN" "$BRIDGE_TOKEN"
 upsert_env "BRIDGE_PORT" "$PORT"
 
 # Auto-tune memory & RAM head-cache caps based on host RAM (preserves existing custom overrides in .env)
-HOST_MEM_MB="2048"
-if [ -r /proc/meminfo ]; then
-  HOST_MEM_KB="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || true)"
-  if printf '%s' "$HOST_MEM_KB" | grep -Eq '^[0-9]+$' && [ "$HOST_MEM_KB" -gt 0 ]; then
-    HOST_MEM_MB="$((HOST_MEM_KB / 1024))"
-  fi
-fi
-if [ "$HOST_MEM_MB" -le 1200 ]; then
+if [ "$HOST_MEM_MB" -le 640 ]; then
+  DEFAULT_MEM_LIMIT="288m"
+  DEFAULT_NODE_OPTS="--max-old-space-size=160"
+  DEFAULT_HEAD_CACHE_MB="12"
+elif [ "$HOST_MEM_MB" -le 1200 ]; then
   DEFAULT_MEM_LIMIT="384m"
   DEFAULT_NODE_OPTS="--max-old-space-size=224"
   DEFAULT_HEAD_CACHE_MB="32"
