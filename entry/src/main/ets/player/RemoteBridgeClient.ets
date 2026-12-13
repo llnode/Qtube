@@ -237,7 +237,9 @@ function parseCard(raw: JsonObj, cfg: BridgeConfig): HomeCard | undefined {
   if (!id || !title) {
     return undefined;
   }
-  const browsePath = asStr(raw['browsePath']);
+  const rawBrowsePath = asStr(raw['browsePath']);
+  // Video cards carry an 11-char YouTube video ID and must never be routed as browse/channel cards.
+  const browsePath = /^[A-Za-z0-9_-]{11}$/.test(id) ? '' : rawBrowsePath;
   return {
     id,
     title,

@@ -14,6 +14,7 @@ import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeCli
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 
 const BROWSE_ORIGIN = 'https://www.youtube.com';
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const TEXT = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
 const CARD_GAP = 10;
@@ -465,8 +466,9 @@ export struct NativeBrowsePage {
         if (this.generation !== generation || this.inBackground) {
           return;
         }
-        const known = new Set(before.cards.map(card => card.browsePath || card.id));
-        const additional = next.cards.filter(card => !known.has(card.browsePath || card.id));
+        const cardKey = (card: HomeCard): string => VIDEO_ID_RE.test(card.id) ? card.id : (card.browsePath || card.id);
+        const known = new Set(before.cards.map(card => cardKey(card)));
+        const additional = next.cards.filter(card => !known.has(cardKey(card)));
         if (additional.length > 0) {
           const snapshot: BrowseSnapshot = {
             title: before.title,
@@ -547,7 +549,9 @@ export struct NativeBrowsePage {
   }
 
   private openCard(card: HomeCard): void {
-    if (card.browsePath && isNativeBrowsePath(card.browsePath)) {
+    // Video cards always carry an 11-char YouTube video ID and must play directly,
+    // even if a cached or legacy payload attached the author's channel path to browsePath.
+    if (!VIDEO_ID_RE.test(card.id) && card.browsePath && isNativeBrowsePath(card.browsePath)) {
       this.onBrowse(card.browsePath, card.title);
     } else {
       this.onVideo(card);

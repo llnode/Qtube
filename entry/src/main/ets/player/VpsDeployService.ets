@@ -6,7 +6,7 @@ export const STANDALONE_INSTALL_SCRIPT_URL: string =
   'https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh';
 
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.1';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.2';
 
 export const VPS_INSTALLER_ROUTE: string = 'vps-installer';
 export const VPS_UPGRADE_DOMAIN_ROUTE: string = 'vps-upgrade-domain';

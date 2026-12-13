@@ -187,8 +187,7 @@ function extractCard(item, forceShorts = false) {
     stats,
     image,
     duration: isLive ? 'LIVE' : (shorts ? 'Shorts' : duration),
-    shorts,
-    browsePath: channelPathFromAuthor(item.author) || undefined
+    shorts
   };
 }
 
