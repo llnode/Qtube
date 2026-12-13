@@ -216,6 +216,78 @@ export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WAR
   }
 }
 
+const MAX_LIVE_HLS_SEGMENTS = 18;
+
+function trimLiveDvrPlaylist(lines) {
+  const hasEndlist = lines.some(l => l.trim().startsWith('#EXT-X-ENDLIST'));
+  const extinfIndices = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim().startsWith('#EXTINF:')) {
+      extinfIndices.push(i);
+    }
+  }
+  if (hasEndlist || extinfIndices.length <= MAX_LIVE_HLS_SEGMENTS + 6) {
+    return lines;
+  }
+  // Keep only the latest MAX_LIVE_HLS_SEGMENTS segments so 4-hour DVR live playlists shrink from ~5 MB to ~25 KB.
+  const firstSegLine = extinfIndices[0];
+  const keepFromSeg = extinfIndices.length - MAX_LIVE_HLS_SEGMENTS;
+  let keepFromLine = extinfIndices[keepFromSeg];
+  // Include any per-segment tags immediately preceding the kept #EXTINF (e.g., #EXT-X-PROGRAM-DATE-TIME / #EXT-X-DISCONTINUITY)
+  while (keepFromLine > firstSegLine) {
+    const prev = lines[keepFromLine - 1].trim();
+    if (prev.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || prev.startsWith('#EXT-X-DISCONTINUITY') || prev.startsWith('#EXT-X-KEY:')) {
+      keepFromLine--;
+    } else {
+      break;
+    }
+  }
+
+  let droppedDiscontinuities = 0;
+  let lastInitMapLine = '';
+  let lastKeyLine = '';
+  for (let i = firstSegLine; i < keepFromLine; i++) {
+    const t = lines[i].trim();
+    if (t === '#EXT-X-DISCONTINUITY') {
+      droppedDiscontinuities++;
+    } else if (t.startsWith('#EXT-X-MAP:')) {
+      lastInitMapLine = lines[i];
+    } else if (t.startsWith('#EXT-X-KEY:')) {
+      lastKeyLine = lines[i];
+    }
+  }
+
+  const headerLines = [];
+  let hasDiscSeq = false;
+  for (let i = 0; i < firstSegLine; i++) {
+    const line = lines[i];
+    const t = line.trim();
+    if (t.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const baseSeq = Number.parseInt(t.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10) || 0;
+      headerLines.push(`#EXT-X-MEDIA-SEQUENCE:${baseSeq + keepFromSeg}`);
+    } else if (t.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+      hasDiscSeq = true;
+      const baseDisc = Number.parseInt(t.slice('#EXT-X-DISCONTINUITY-SEQUENCE:'.length), 10) || 0;
+      headerLines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${baseDisc + droppedDiscontinuities}`);
+    } else if (t.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || t === '#EXT-X-DISCONTINUITY') {
+      // Skip initial-segment tags belonging to dropped segments
+      if (t === '#EXT-X-DISCONTINUITY') droppedDiscontinuities++;
+    } else {
+      headerLines.push(line);
+    }
+  }
+  if (!hasDiscSeq && droppedDiscontinuities > 0) {
+    headerLines.push(`#EXT-X-DISCONTINUITY-SEQUENCE:${droppedDiscontinuities}`);
+  }
+  if (lastInitMapLine && !headerLines.some(l => l.trim().startsWith('#EXT-X-MAP:'))) {
+    headerLines.push(lastInitMapLine);
+  }
+  if (lastKeyLine && !lines.slice(keepFromLine, keepFromLine + 3).some(l => l.trim().startsWith('#EXT-X-KEY:'))) {
+    headerLines.push(lastKeyLine);
+  }
+  return headerLines.concat(lines.slice(keepFromLine));
+}
+
 function rewriteHlsPlaylist(body, baseUrl, proxyOrigin, token) {
   const wrap = (rawRef) => {
     let resolved;
@@ -229,8 +301,8 @@ function rewriteHlsPlaylist(body, baseUrl, proxyOrigin, token) {
     }
     return `${proxyOrigin}/api/v1/media/proxy?url=${encodeURIComponent(resolved)}&token=${encodeURIComponent(token)}`;
   };
-  return body
-    .split(/\r?\n/)
+  const trimmedLines = trimLiveDvrPlaylist(body.split(/\r?\n/));
+  return trimmedLines
     .map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
@@ -474,9 +546,13 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
 
   const baseHeaders = buildUpstreamHeaders(targetUrl, cookieHeader);
 
-  // Use transparent bounded chunked-range streaming for googlevideo.com /videoplayback URLs
-  // to avoid YouTube's HTTP 403 on open-ended Range (bytes=0-) requests from ffmpeg/libmpv.
-  if (targetUrl.includes('googlevideo.com/videoplayback')) {
+  // Use transparent bounded chunked-range streaming ONLY for VOD googlevideo.com /videoplayback? URLs
+  // (NOT live HLS .ts/.m3u8 segments whose path is /videoplayback/id/.../file/seg.ts).
+  const isLiveHlsAsset = targetUrl.includes('/file/seg.ts') ||
+    targetUrl.includes('/playlist/index.m3u8') ||
+    targetUrl.includes('/source/yt_live_broadcast/') ||
+    targetUrl.includes('.m3u8');
+  if (targetUrl.includes('googlevideo.com/videoplayback?') && !isLiveHlsAsset) {
     return await handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders);
   }
 

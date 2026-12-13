@@ -417,6 +417,7 @@ export class YouTubeEngine {
     this.iosClientPromise = null;
     this.feedCache = new Map();
     this.homeContinuations = new Map();
+    this.homeLabelsByLocale = new Map();
     this.shortsContinuations = new Map();
     this.searchContinuations = new Map();
     this.browseContinuations = new Map();
@@ -475,6 +476,7 @@ export class YouTubeEngine {
 
   sweepExpiredCaches(now = Date.now()) {
     const evictOlder = (map, ttlMs) => {
+      if (!map) return 0;
       let count = 0;
       for (const [k, v] of Array.from(map.entries())) {
         if (!v || now - (v.at || 0) >= ttlMs) {
@@ -489,6 +491,7 @@ export class YouTubeEngine {
       evictOlder(this.watchCache, WATCH_CACHE_TTL_MS) +
       evictOlder(this.streamCache, STREAM_CACHE_TTL_MS) +
       evictOlder(this.homeContinuations, CONTINUATION_TTL_MS) +
+      evictOlder(this.homeLabelsByLocale, COMMENT_META_TTL_MS) +
       evictOlder(this.shortsContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.searchContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.browseContinuations, CONTINUATION_TTL_MS) +
@@ -539,6 +542,7 @@ export class YouTubeEngine {
     this.clients.clear();
     this.feedCache.clear();
     this.homeContinuations.clear();
+    this.homeLabelsByLocale.clear();
     this.shortsContinuations.clear();
     this.searchContinuations.clear();
     this.browseContinuations.clear();
@@ -557,6 +561,7 @@ export class YouTubeEngine {
     this.clients.clear();
     this.feedCache.clear();
     this.homeContinuations.clear();
+    this.homeLabelsByLocale.clear();
     this.shortsContinuations.clear();
     this.searchContinuations.clear();
     this.browseContinuations.clear();
@@ -1245,24 +1250,48 @@ export class YouTubeEngine {
     return filtered;
   }
 
+  _extractFeedLabels(feed) {
+    let raw = [];
+    try {
+      if (Array.isArray(feed?.filters) && feed.filters.length > 0) {
+        raw = feed.filters;
+      } else if (Array.isArray(feed?.header?.contents)) {
+        raw = feed.header.contents.map(c => textOf(c?.text || c?.label || c)).filter(Boolean);
+      }
+    } catch (_) {}
+    return this._cleanHomeLabels(raw);
+  }
+
   async getHomeFeed({ hl = 'en', gl = 'US', chip = '', refresh = false, more = false } = {}) {
     const normChip = /^(all|全部)$/i.test(String(chip || '').trim()) ? '' : String(chip || '').trim();
+    const localeKey = `${hl}|${gl}`;
     const cacheKey = `home|${hl}|${gl}|${normChip}`;
     const cached = this.feedCache.get(cacheKey);
+    const savedLocaleLabels = this._getUnexpired(this.homeLabelsByLocale, localeKey, COMMENT_META_TTL_MS)?.labels || [];
     if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
-      return { ...cached.data, fromCache: true };
+      const cachedLabels = cached.data?.labels?.length ? cached.data.labels : savedLocaleLabels;
+      if (cachedLabels.length > 0) {
+        return { ...cached.data, labels: cachedLabels, fromCache: true };
+      }
     }
 
     const yt = await this._getClient(hl, gl);
     let feed = null;
-    let labels = cached?.data?.labels ? [...cached.data.labels] : [];
     const prevState = this._getUnexpired(this.homeContinuations, cacheKey, CONTINUATION_TTL_MS);
+    let labels = (cached?.data?.labels?.length ? [...cached.data.labels] : null)
+      || (prevState?.labels?.length ? [...prevState.labels] : null)
+      || (savedLocaleLabels.length ? [...savedLocaleLabels] : []);
 
     // Explicit pagination (more=1) OR pull-to-refresh continuation
-    if ((more || refresh) && prevState?.feed?.has_continuation && prevState.page < (more ? 16 : 6)) {
+    // Never take the refresh continuation shortcut when category labels are missing,
+    // so Home always returns the top category chips bar.
+    const canUseContinuation = prevState?.feed?.has_continuation &&
+      prevState.page < (more ? 16 : 6) &&
+      (more || labels.length > 0);
+    if ((more || refresh) && canUseContinuation) {
       try {
         feed = await prevState.feed.getContinuation();
-        this._putBounded(this.homeContinuations, cacheKey, { feed, page: prevState.page + 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
+        this._putBounded(this.homeContinuations, cacheKey, { feed, page: prevState.page + 1, labels, at: Date.now() }, MAX_HOME_CONTINUATIONS);
       } catch (_) {
         feed = null;
       }
@@ -1273,10 +1302,10 @@ export class YouTubeEngine {
 
     if (!feed) {
       feed = await yt.getHomeFeed();
-      try {
-        labels = this._cleanHomeLabels(feed.filters);
-      } catch (_) {
-        labels = [];
+      const freshLabels = this._extractFeedLabels(feed);
+      if (freshLabels.length > 0) {
+        labels = freshLabels;
+        this._putBounded(this.homeLabelsByLocale, localeKey, { labels: freshLabels, at: Date.now() }, MAX_HOME_CONTINUATIONS);
       }
       if (normChip && typeof feed.applyFilter === 'function') {
         const matchedChip = labels.find(l => l === normChip) ||
@@ -1298,7 +1327,7 @@ export class YouTubeEngine {
           }
         } catch (_) {}
       }
-      this._putBounded(this.homeContinuations, cacheKey, { feed, page: more ? 2 : 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
+      this._putBounded(this.homeContinuations, cacheKey, { feed, page: more ? 2 : 1, labels, at: Date.now() }, MAX_HOME_CONTINUATIONS);
     }
 
     this._collectRegularHomeCards(feed, seen, cards, 60);
@@ -1311,7 +1340,7 @@ export class YouTubeEngine {
         if (nextFeed) {
           feed = nextFeed;
           const curPage = this.homeContinuations.get(cacheKey)?.page || 1;
-          this._putBounded(this.homeContinuations, cacheKey, { feed, page: curPage + 1, at: Date.now() }, MAX_HOME_CONTINUATIONS);
+          this._putBounded(this.homeContinuations, cacheKey, { feed, page: curPage + 1, labels, at: Date.now() }, MAX_HOME_CONTINUATIONS);
           this._collectRegularHomeCards(feed, seen, cards, 60);
         }
       } catch (_) {}

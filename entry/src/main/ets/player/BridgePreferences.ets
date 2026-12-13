@@ -129,6 +129,34 @@ export function isBridgeActiveNow(): boolean {
   return isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token);
 }
 
+/**
+ * True whenever the Zero-WebView native API fast-path should drive feeds, search, browse,
+ * watch details, comments, interactions, direct stream resolution, and Shorts preloading:
+ * - Cloud Bridge Mode (`isBridgeActiveNow() === true`): routes through private VPS `qtube-bridge`.
+ * - Local Native Mode (`isBridgeActiveNow() === false`): routes directly via local ArkTS
+ *   InnerTube HTTP + direct stream solver (0 hidden scraping WebViews, with automatic fallback).
+ */
+export function isNativeApiMode(): boolean {
+  return true;
+}
+
+export function resolveDirectYouTubeUserAgent(rawUrl: string): string {
+  const u = rawUrl || '';
+  if (u.includes('c=VISIONOS') || u.includes('c%3DVISIONOS')) {
+    return 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)';
+  }
+  if (u.includes('c=IOS') || u.includes('c%3DIOS')) {
+    return 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+  }
+  if (u.includes('c=ANDROID_VR') || u.includes('c%3DANDROID_VR')) {
+    return 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+  }
+  if (u.includes('c=TVHTML5') || u.includes('c%3DTVHTML5')) {
+    return 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
+  }
+  return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+}
+
 function publishConfigToStorage(cfg: BridgeConfig): void {
   AppStorage.setOrCreate(BRIDGE_ENABLED_KEY, cfg.enabled);
   AppStorage.setOrCreate(BRIDGE_URL_KEY, cfg.serverUrl);

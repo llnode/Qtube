@@ -8,8 +8,9 @@ Qtube 是面向 **HarmonyOS NEXT（API 24–26）** 手机、平板、智慧屏/
 
 ## 核心特性
 
-### 1. 超级功能：双引擎模式（本地直连 + 私人云端中继 VPS）
-- **0 后台 WebView**：启用私人云端中继（配套 [`qtube-bridge v1.3.3`](bridge/README.md)，基于 `node:22-alpine` 精简镜像，支持 512 MB 起步 VPS 自适应内存配额、自动 Swap 保护与同 QID 多终端子令牌授权）后，首页推荐、分类切换、Shorts、搜索联想与结果、频道/订阅/历史/播放列表、评论与回复、点赞/点踩/订阅/发评及视频流全部走自有 VPS，手机端无需常驻代理与隐藏网页进程。
+### 1. 超级功能：双引擎模式（本地原生极速引擎 + 私人云端中继 VPS）
+- **本地原生极速引擎（0 后台 WebView）**：不启用云端 VPS 时同样 0 后台抓取网页，端侧 ArkTS 原生 InnerTube HTTP（完整支持首页/分类/Shorts/搜索/订阅/频道/评论/互动与下拉翻页）+ 端侧 `WEB_CREATOR + libqtube_live_solver.so`（EJS）与 `IOS / VISIONOS / ANDROID_VR / TVHTML5` 多客户端直连解析 + 本地 `127.0.0.1` 有界分片回环代理（含直播 HLS 裁剪与 12 MB RAM 首片缓存），无 VPS 亦可获得极速秒开与 Shorts 滑动窗口预加载体验。
+- **私人云端中继 VPS**：启用私人云端中继（配套 [`qtube-bridge v1.3.6`](bridge/README.md)，基于 `node:22-alpine` 精简镜像，支持 512 MB 起步 VPS 自适应内存配额、自动 Swap 保护、同 QID 多终端子令牌授权、频道详情页与直播 HLS 毫秒级解析）后，首页推荐、分类切换、Shorts、搜索联想与结果、频道/订阅/历史/播放列表、评论与回复、点赞/点踩/订阅/发评及点播/直播流全部走自有 VPS，手机端无需常驻代理。
 - **极速秒开流解析与首片内存预热**：服务端内置多客户端直连解析链（登录态 `WEB_CREATOR` + 免登录 `IOS` + `TVHTML5`，最后串行兜底 `yt-dlp`）与流式 HTTP Range / HLS 代理、RAM 首片预热，普通视频与首条 Shorts 冷启动毫秒级起播，清晰度切换无缝不断流。
 - **从 0 引导一键部署 + 自动 HTTPS + 同机共享 Caddy**：内置原生 libssh2 图形化 5 步部署向导，支持一键安装 Docker、DNS 解析检测、自动签发与 60 天轮换 Let's Encrypt 证书（全面兼容 Cloudflare 灰云/橙云及自动/灵活/完全模式），并支持自动增量接入同机已有 Caddy（与 Qwitter 同机共存零端口冲突）。
 - **免 SSH 云端 API 热更新（OTA）**：`qtube-bridge v1.3.0+` 内置 `bootstrap.mjs` 守护与 `POST /api/v1/system/upgrade`，App 更新打开后自动检测版本并通过加密接口推送代码包，完成路径安全检查、依赖校验、全量语法预检与 ~2 秒无感热重启（异常 8 秒内自动回滚）。

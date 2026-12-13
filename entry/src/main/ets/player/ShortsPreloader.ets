@@ -1,7 +1,7 @@
 import { connection, http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { isBridgeActiveNow, readBridgeConfigFromStorage } from './BridgePreferences';
+import { isNativeApiMode, readBridgeConfigFromStorage, resolveDirectYouTubeUserAgent } from './BridgePreferences';
 import { BridgeStreamManifest, RemoteBridgeClient } from './RemoteBridgeClient';
 
 export interface ShortsPreloadProfile {
@@ -244,7 +244,7 @@ export class ShortsPreloader {
    */
   static warmManifestsOnly(rawIds: string[], skipActiveId: string = '', limit: number = 2,
     warmBytes: number = 256 * 1024): void {
-    if (!isBridgeActiveNow() || limit <= 0) {
+    if (!isNativeApiMode() || limit <= 0) {
       return;
     }
     const targets: string[] = [];
@@ -271,7 +271,7 @@ export class ShortsPreloader {
   }
 
   static preloadIds(rawIds: string[], skipActiveId: string = ''): void {
-    if (ShortsPreloader.paused || !isBridgeActiveNow()) {
+    if (ShortsPreloader.paused || !isNativeApiMode()) {
       return;
     }
     const profile = ShortsPreloader.getProfile();
@@ -515,8 +515,13 @@ export class ShortsPreloader {
         }
       });
 
+      const reqHeaders: Record<string, string> = {};
+      if (url.includes('googlevideo.com')) {
+        reqHeaders['User-Agent'] = resolveDirectYouTubeUserAgent(url);
+      }
       const status = await client.requestInStream(url, {
         method: http.RequestMethod.GET,
+        header: Object.keys(reqHeaders).length > 0 ? reqHeaders : undefined,
         connectTimeout: 8000,
         readTimeout: 20000
       });

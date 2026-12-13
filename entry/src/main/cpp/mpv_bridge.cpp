@@ -247,6 +247,55 @@ bool IsPrivateCachePath(const std::string& path)
     return path.rfind("/data/storage/", 0) == 0 && path.find("/../") == std::string::npos;
 }
 
+bool IsDirectGoogleVideoUrl(const std::string& url)
+{
+    if (url.rfind("https://", 0) != 0) {
+        return false;
+    }
+    const auto slash = url.find('/', 8);
+    if (slash == std::string::npos || slash <= 8) {
+        return false;
+    }
+    auto host = url.substr(8, slash - 8);
+    const auto colon = host.find(':');
+    if (colon != std::string::npos) {
+        const auto port = host.substr(colon + 1);
+        if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos) {
+            return false;
+        }
+        host = host.substr(0, colon);
+    }
+    for (auto& ch : host) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (host.empty() || host[0] == '.' || host.find("..") != std::string::npos ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != std::string::npos) {
+        return false;
+    }
+    constexpr char suffix[] = ".googlevideo.com";
+    constexpr size_t suffixLen = sizeof(suffix) - 1;
+    return host.size() > suffixLen && host.compare(host.size() - suffixLen, suffixLen, suffix) == 0;
+}
+
+const char* DirectGoogleVideoUserAgent(const std::string& url)
+{
+    if (url.find("c=VISIONOS") != std::string::npos || url.find("c%3DVISIONOS") != std::string::npos) {
+        return "com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)";
+    }
+    if (url.find("c=IOS") != std::string::npos || url.find("c%3DIOS") != std::string::npos) {
+        return "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    }
+    if (url.find("c=ANDROID_VR") != std::string::npos || url.find("c%3DANDROID_VR") != std::string::npos) {
+        return "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    }
+    if (url.find("c=TVHTML5") != std::string::npos || url.find("c%3DTVHTML5") != std::string::npos) {
+        return "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
+    }
+    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+}
+
 const char* HwDecCodecsWhitelist()
 {
     static const std::string list = [] {
@@ -290,8 +339,11 @@ napi_value Create(napi_env env, napi_callback_info info)
     const bool dvrHls = url.size() >= 9 && url.compare(url.size() - 9, 9, "/dvr.m3u8") == 0;
     const bool isBridgeUrl = (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
         (url.find("/api/v1/media/proxy?") != std::string::npos || url.find("/api/v1/stream/") != std::string::npos);
+    const bool isLocalProxyUrl = url.rfind("http://127.0.0.1:", 0) == 0 &&
+        url.find("/yt?k=") != std::string::npos;
+    const bool isDirectYouTube = IsDirectGoogleVideoUrl(url);
     const bool isShortsCache = IsPrivateShortsCache(url);
-    if ((url.rfind("http://127.0.0.1:", 0) != 0 && !isBridgeUrl && !IsPrivateDownload(url) && !isShortsCache) || surface.empty() ||
+    if ((url.rfind("http://127.0.0.1:", 0) != 0 && !isBridgeUrl && !isDirectYouTube && !IsPrivateDownload(url) && !isShortsCache) || surface.empty() ||
         surface.find_first_not_of("0123456789") != std::string::npos) {
         return Number(env, 0);
     }
@@ -373,25 +425,39 @@ napi_value Create(napi_env env, napi_callback_info info)
                     name, mpv.error(result));
             }
         }
-    } else if (isBridgeUrl) {
-        // Bridge serves clean MP4/M4A/HLS proxy streams; smaller probe cuts startup latency dramatically
-        // and HTTP reconnect keeps mobile playback smooth across brief network hiccups.
+    } else if (isBridgeUrl || isLocalProxyUrl || isDirectYouTube) {
+        // Bridge proxy and local native YouTube streams serve clean MP4/M4A/HLS;
+        // smaller probe cuts startup latency dramatically and HTTP reconnect keeps playback smooth.
+        const bool isProxyLiveHls = url.find("&hls=1") != std::string::npos ||
+            url.find("hls_variant") != std::string::npos ||
+            url.find("hls_playlist") != std::string::npos ||
+            url.find(".m3u8") != std::string::npos;
         mpv.option(handle, "cache", "yes");
         mpv.option(handle, "cache-secs", "15");
         mpv.option(handle, "demuxer-readahead-secs", "10");
         mpv.option(handle, "demuxer-max-bytes", "48MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "12MiB");
-        mpv.option(handle, "demuxer-lavf-probesize", "262144");
-        mpv.option(handle, "demuxer-lavf-analyzeduration", "0.5");
-        mpv.option(handle, "demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
+        mpv.option(handle, "demuxer-lavf-probesize", isProxyLiveHls ? "524288" : "262144");
+        mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyLiveHls ? "1.0" : "0.5");
+        mpv.option(handle, "demuxer-lavf-o", isProxyLiveHls
+            ? "live_start_index=-3,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2"
+            : "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
         mpv.option(handle, "network-timeout", "15");
+        if (isDirectYouTube) {
+            mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(url));
+        }
     } else if (isShortsCache) {
         mpv.option(handle, "demuxer-lavf-probesize", "262144");
         mpv.option(handle, "demuxer-lavf-analyzeduration", "0.3");
         mpv.option(handle, "demuxer-max-bytes", "32MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "8MiB");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
+        if (IsDirectGoogleVideoUrl(audioUrl)) {
+            mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(audioUrl));
+            mpv.option(handle, "demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
+            mpv.option(handle, "network-timeout", "15");
+        }
     } else {
         mpv.option(handle, "demuxer-max-bytes", "64MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "16MiB");
@@ -868,8 +934,16 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     const auto audioUrl = String(env, args[2]);
     const bool isBridgeUrl = (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
         (url.find("/api/v1/media/proxy?") != std::string::npos || url.find("/api/v1/stream/") != std::string::npos);
-    if (!isBridgeUrl && !IsPrivateShortsCache(url) && url.rfind("http://127.0.0.1:", 0) != 0) {
+    const bool isLocalProxyUrl = url.rfind("http://127.0.0.1:", 0) == 0 &&
+        url.find("/yt?k=") != std::string::npos;
+    const bool isDirectYouTube = IsDirectGoogleVideoUrl(url);
+    if (!isBridgeUrl && !isDirectYouTube && !IsPrivateShortsCache(url) && url.rfind("http://127.0.0.1:", 0) != 0) {
         return Boolean(env, false);
+    }
+    const bool isDirectAudio = IsDirectGoogleVideoUrl(audioUrl);
+    if (isDirectYouTube || isDirectAudio) {
+        const char* ua = DirectGoogleVideoUserAgent(isDirectYouTube ? url : audioUrl);
+        mpv.propertySync(it->second.handle, "user-agent", MPV_FORMAT_STRING, &ua);
     }
     it->second.started = false;
     it->second.replacingMedia = true;

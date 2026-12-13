@@ -29,7 +29,7 @@ import { HttpError } from '../player/sabr/upstream/network/HttpDownloader';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { LiveHlsSource } from '../player/LiveHlsSource';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
-import { buildBridgeMediaProxyUrl, isBridgeActiveNow, readBridgeConfigFromStorage } from '../player/BridgePreferences';
+import { buildBridgeMediaProxyUrl, isBridgeActiveNow, isNativeApiMode, readBridgeConfigFromStorage } from '../player/BridgePreferences';
 import { BridgeStreamFormat, BridgeStreamManifest, parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
@@ -508,7 +508,7 @@ export struct WatchPage {
   private mediaArtwork?: image.PixelMap;
 
   private shouldUseBridgeMedia(): boolean {
-    return !this.params?.localPath && isBridgeActiveNow() && readBridgeConfigFromStorage().proxyMedia;
+    return !this.params?.localPath && isNativeApiMode() && (!isBridgeActiveNow() || readBridgeConfigFromStorage().proxyMedia);
   }
 
   private wrapBridgeImage(url: string): string {
@@ -550,7 +550,7 @@ export struct WatchPage {
     // Do NOT auto-mount detailsController for Shorts (prevents a 2nd heavy YouTube watch WebView
     // per swipe); Shorts mounts details lazily on Comments/Like/Subscribe tap.
     if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.detailsMounted && !this.inBackground) {
-      if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.bridgeFallbackWeb) {
         const gen = this.generation;
         const vid = this.params.id;
         this.detailsFetching = true;
@@ -961,7 +961,7 @@ export struct WatchPage {
     if (this.params?.localPath || this.playerError || this.embeddingBlocked) {
       return false;
     }
-    if ((this.bridgeActive && !this.bridgeFallbackWeb) || this.bridgeManifest !== undefined) {
+    if ((this.shouldUseBridgeMedia() && !this.bridgeFallbackWeb) || this.bridgeManifest !== undefined) {
       return false;
     }
     if (!this.usesNativePlayback()) {
@@ -1402,7 +1402,7 @@ export struct WatchPage {
     }
     this.commentsOpen = true;
     this.replyParent = undefined;
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb && this.params?.id) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb && this.params?.id) {
       if (this.detailsReady && this.comments.length > 0) {
         this.commentsBusy = false;
         this.commentsRetry = false;
@@ -1444,7 +1444,7 @@ export struct WatchPage {
     this.repliesHasMore = false;
     this.bridgeRepliesContinuation = '';
     this.replyParent = parent;
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb && this.params?.id) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb && this.params?.id) {
       this.loadBridgeReplies(this.params.id, parent, true);
       return;
     }
@@ -1539,7 +1539,7 @@ export struct WatchPage {
     if (!message || this.commentActionBusy || !videoId) {
       return;
     }
-    if (!isBridgeActiveNow() || this.bridgeFallbackWeb) {
+    if (!isNativeApiMode() || this.bridgeFallbackWeb) {
       return;
     }
     const generation = this.commentGeneration;
@@ -1600,7 +1600,7 @@ export struct WatchPage {
     if (!this.commentsOpen || this.commentsBusy || !this.params?.id || this.inBackground) {
       return;
     }
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
       if (this.replyParent) {
         this.loadBridgeReplies(this.params.id, this.replyParent, this.replies.length === 0);
       } else {
@@ -1685,7 +1685,7 @@ export struct WatchPage {
     if (!videoId || this.commentActionBusy) {
       return;
     }
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
       const generation = this.commentGeneration;
       this.commentActionBusy = true;
       this.commentFeedback = '';
@@ -1815,7 +1815,7 @@ export struct WatchPage {
     if (!recipient || !message || this.commentActionBusy || !videoId) {
       return;
     }
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
       const generation = this.commentGeneration;
       this.commentActionBusy = true;
       this.commentFeedback = '';
@@ -1889,7 +1889,7 @@ export struct WatchPage {
       (action === 'dislike' ? tr('登录 YouTube 后可点踩。', this.uiLocale) : tr('登录 YouTube 后可点赞。', this.uiLocale));
     const failedMessage = action === 'subscribe' ? tr('YouTube 暂时无法处理订阅。', this.uiLocale) :
       (action === 'dislike' ? tr('YouTube 暂时无法处理点踩。', this.uiLocale) : tr('YouTube 暂时无法处理点赞。', this.uiLocale));
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
       const detailGen = this.detailGeneration;
       this.feedback = '';
       this.likeBusy = true;
@@ -2452,7 +2452,7 @@ export struct WatchPage {
     }
     if (!this.sourceAttached) {
       // Ensure the source WebView actually mounts when a fallback enters openLink while Bridge was active.
-      if (this.bridgeActive && !this.bridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.bridgeFallbackWeb) {
         this.bridgeFallbackWeb = true;
       }
       this.pendingOpenLink = { id, start, autoplay, keepAudio };
@@ -2787,7 +2787,7 @@ export struct WatchPage {
       this.detailsRenderRetries = 0;
       this.syncShortsWindow();
       if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.standby &&
-        (!this.bridgeActive || this.bridgeFallbackWeb)) {
+        (!isNativeApiMode() || this.bridgeFallbackWeb)) {
         if (!this.detailsMounted) {
           clearTimeout(this.detailsMountTimer);
           this.detailsMountTimer = setTimeout(() => this.mountDetails(), DETAILS_STARTUP_TIMEOUT_MS);
@@ -2820,7 +2820,7 @@ export struct WatchPage {
         this.ensurePlaybackPolling();
       } else if (!this.params?.localPath && !this.sourceAttached && !this.standby &&
         !this.nativeControl?.isActive() && !this.sabrSource && !this.liveHlsRelay && !this.bridgeManifest &&
-        (!this.bridgeActive || this.bridgeFallbackWeb) &&
+        (!this.shouldUseBridgeMedia() || this.bridgeFallbackWeb) &&
         !this.playerError && !this.embeddingBlocked && this.params?.id) {
         this.sourceRenderRetries = 0;
         this.controller = new webview.WebviewController();
@@ -2991,7 +2991,7 @@ export struct WatchPage {
         } else {
           this.playbackStarted = true;
           this.onPlaybackReady(this.params?.id ?? this.initialVideo.id);
-          if (!this.initialVideo.shorts && (!this.bridgeActive || this.bridgeFallbackWeb)) {
+          if (!this.initialVideo.shorts && (!isNativeApiMode() || this.bridgeFallbackWeb)) {
             this.mountDetails();
           }
         }
@@ -3631,7 +3631,7 @@ export struct WatchPage {
     const next = this.related.find(video => video.id !== current);
     if (!next) {
       // In background audio mode with Cloud Bridge, fetch related videos on demand if they weren't loaded yet.
-      if (current && isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      if (current && isNativeApiMode() && !this.bridgeFallbackWeb) {
         const gen = this.generation;
         this.nextStarted = true;
         this.loadDetailsViaBridge(gen, current).then((ok: boolean) => {
@@ -3741,7 +3741,7 @@ export struct WatchPage {
       if (generation !== this.generation || epoch !== this.pollEpoch) {
         return;
       }
-      const bridgeMode = this.bridgeManifest !== undefined || (this.bridgeActive && !this.bridgeFallbackWeb);
+      const bridgeMode = this.bridgeManifest !== undefined || (this.shouldUseBridgeMedia() && !this.bridgeFallbackWeb);
       const startupMetadataNeeded = !bridgeMode && !this.inBackground && !this.sourceWebSleeping &&
         !this.sabrSource && !this.liveHlsRelay &&
         now - this.playerOpeningAt < 15000 &&
@@ -5531,7 +5531,7 @@ export struct WatchPage {
     }
     // Fetch details/related for non-Shorts even when in background System PiP so "Next" stays populated.
     if (!video.localPath && !video.shorts) {
-      if (isBridgeActiveNow()) {
+      if (isNativeApiMode()) {
         const gen = this.generation;
         this.detailsFetching = true;
         this.loadDetailsViaBridge(gen, video.id).then((ok: boolean) => {
@@ -6064,7 +6064,7 @@ export struct WatchPage {
             })
           }, (rev: number) => rev.toString())
         }
-        if (!this.params?.localPath && (!this.bridgeActive || this.bridgeFallbackWeb)) {
+        if (!this.params?.localPath && (!this.shouldUseBridgeMedia() || this.bridgeFallbackWeb)) {
         ForEach([this.sourceWebRevision], (rev: number) => {
         Web({ src: 'about:blank', controller: this.controller })
           .mediaOptions(this.usesNativePlayback() ?
@@ -7185,7 +7185,7 @@ export struct WatchPage {
       }
       if (this.replyDraftTo) {
         this.replyComposer()
-      } else if (!this.replyParent && isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      } else if (!this.replyParent && isNativeApiMode() && !this.bridgeFallbackWeb) {
         this.commentComposer()
       }
     }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))

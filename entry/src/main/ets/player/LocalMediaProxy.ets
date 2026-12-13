@@ -1,0 +1,938 @@
+import { http, socket } from '@kit.NetworkKit';
+import { url as arkUrl, util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+const TAG = 'QtubeLocalProxy';
+const MAX_ENTRIES = 320;
+const ENTRY_TTL_MS = 35 * 60 * 1000;
+const MAX_CONNECTIONS = 32;
+const FIRST_CHUNK_BYTES = 512 * 1024;
+const NEXT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_HEAD_CACHE_PER_ENTRY = 512 * 1024;
+const MAX_TOTAL_HEAD_CACHE_BYTES = 12 * 1024 * 1024;
+const HEADER_IDLE_TIMEOUT_MS = 10000;
+const MAX_LIVE_HLS_SEGMENTS = 18;
+const YT_ORIGIN = 'https://www.youtube.com';
+
+interface LocalProxyEntry {
+  token: string;
+  upstreamUrl: string;
+  userAgent: string;
+  cookieHeader: string;
+  sendWebOrigin: boolean;
+  isHls: boolean;
+  isSegment: boolean;
+  contentLength: number;
+  mimeType: string;
+  createdAt: number;
+  headBytes?: Uint8Array;
+}
+
+interface ParsedRange {
+  hasRange: boolean;
+  start: number;
+  end: number; // -1 means open-ended
+}
+
+interface ParsedHttpReq {
+  method: string;
+  token: string;
+  range: ParsedRange;
+}
+
+function decodeAscii(bytes: Uint8Array): string {
+  let out = '';
+  const step = 1024;
+  for (let i = 0; i < bytes.length; i += step) {
+    const end = Math.min(bytes.length, i + step);
+    let piece = '';
+    for (let j = i; j < end; j++) {
+      piece += String.fromCharCode(bytes[j]);
+    }
+    out += piece;
+  }
+  return out;
+}
+
+function parseRangeHeader(raw: string): ParsedRange {
+  const m = /bytes=(\d*)-(\d*)/i.exec(raw || '');
+  if (!m) {
+    return { hasRange: false, start: 0, end: -1 };
+  }
+  const s = m[1] ? Number.parseInt(m[1], 10) : 0;
+  const e = m[2] ? Number.parseInt(m[2], 10) : -1;
+  if (!Number.isFinite(s) || s < 0) {
+    return { hasRange: false, start: 0, end: -1 };
+  }
+  return {
+    hasRange: true,
+    start: s,
+    end: Number.isFinite(e) && e >= s ? e : -1
+  };
+}
+
+function parseHttpRequest(rawHeader: string): ParsedHttpReq | undefined {
+  const lines = rawHeader.split('\r\n');
+  if (lines.length === 0) return undefined;
+  const first = lines[0].trim().split(' ');
+  if (first.length < 2) return undefined;
+  const method = first[0].toUpperCase();
+  const target = first[1];
+  let token = '';
+  const qIdx = target.indexOf('?');
+  if (qIdx >= 0) {
+    const qs = target.slice(qIdx + 1).split('&');
+    for (let i = 0; i < qs.length; i++) {
+      const kv = qs[i];
+      const eq = kv.indexOf('=');
+      if (eq > 0 && kv.slice(0, eq) === 'k') {
+        token = decodeURIComponent(kv.slice(eq + 1));
+        break;
+      }
+    }
+  }
+  let rangeRaw = '';
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    if (line.slice(0, colon).trim().toLowerCase() === 'range') {
+      rangeRaw = line.slice(colon + 1).trim();
+      break;
+    }
+  }
+  return {
+    method,
+    token,
+    range: parseRangeHeader(rangeRaw)
+  };
+}
+
+function parseTotalFromHeaders(headers: Object | undefined): number {
+  if (!headers || typeof headers !== 'object') return 0;
+  const rec = headers as Record<string, Object | null | undefined>;
+  const keys = Object.keys(rec);
+  let contentRange = '';
+  let contentLength = '';
+  for (let i = 0; i < keys.length; i++) {
+    const low = keys[i].toLowerCase();
+    const val = rec[keys[i]];
+    const strVal = typeof val === 'string' ? val : (Array.isArray(val) && val.length > 0 ? String(val[0]) : '');
+    if (low === 'content-range') {
+      contentRange = strVal;
+    } else if (low === 'content-length') {
+      contentLength = strVal;
+    }
+  }
+  if (contentRange) {
+    const m = /\/(\d+)\s*$/.exec(contentRange);
+    if (m) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  if (contentLength) {
+    const n = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+function cleanMimeType(raw: string): string {
+  const semi = (raw || '').indexOf(';');
+  const base = (semi >= 0 ? raw.slice(0, semi) : raw || '').trim().toLowerCase();
+  if (base.startsWith('video/') || base.startsWith('audio/')) {
+    return base;
+  }
+  return 'application/octet-stream';
+}
+
+function isAllowedGoogleVideoHost(rawUrl: string): boolean {
+  const u = (rawUrl || '').trim();
+  if (!u.startsWith('https://')) return false;
+  const slash = u.indexOf('/', 8);
+  if (slash <= 8) return false;
+  let host = u.slice(8, slash);
+  const colon = host.indexOf(':');
+  if (colon >= 0) {
+    const port = host.slice(colon + 1);
+    if (!/^\d+$/.test(port)) return false;
+    host = host.slice(0, colon);
+  }
+  host = host.toLowerCase();
+  if (!host || host.startsWith('.') || host.includes('..') || !/^[a-z0-9.-]+$/.test(host)) {
+    return false;
+  }
+  return host.endsWith('.googlevideo.com') && host.length > '.googlevideo.com'.length;
+}
+
+function buildEntryHeaders(entry: LocalProxyEntry, rangeValue: string = ''): Record<string, string> {
+  const headers: Record<string, string> = {};
+  headers['User-Agent'] = entry.userAgent;
+  headers['Accept'] = '*/*';
+  headers['Accept-Encoding'] = 'identity';
+  if (entry.sendWebOrigin) {
+    headers['Origin'] = YT_ORIGIN;
+    headers['Referer'] = YT_ORIGIN + '/';
+    if (entry.cookieHeader) {
+      headers['Cookie'] = entry.cookieHeader;
+    }
+  }
+  if (rangeValue) {
+    headers['Range'] = rangeValue;
+  }
+  return headers;
+}
+
+function trimLiveDvrLines(lines: string[]): string[] {
+  let hasEndlist = false;
+  const extinfIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (t.startsWith('#EXT-X-ENDLIST')) hasEndlist = true;
+    else if (t.startsWith('#EXTINF:')) extinfIndices.push(i);
+  }
+  if (hasEndlist || extinfIndices.length <= MAX_LIVE_HLS_SEGMENTS + 6) {
+    return lines;
+  }
+  const firstSegLine = extinfIndices[0];
+  const keepFromSeg = extinfIndices.length - MAX_LIVE_HLS_SEGMENTS;
+  let keepFromLine = extinfIndices[keepFromSeg];
+  while (keepFromLine > firstSegLine) {
+    const prev = lines[keepFromLine - 1].trim();
+    if (prev.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || prev.startsWith('#EXT-X-DISCONTINUITY') || prev.startsWith('#EXT-X-KEY:')) {
+      keepFromLine--;
+    } else {
+      break;
+    }
+  }
+
+  let droppedDisc = 0;
+  let lastInitMap = '';
+  let lastKey = '';
+  for (let i = firstSegLine; i < keepFromLine; i++) {
+    const t = lines[i].trim();
+    if (t === '#EXT-X-DISCONTINUITY') droppedDisc++;
+    else if (t.startsWith('#EXT-X-MAP:')) lastInitMap = lines[i];
+    else if (t.startsWith('#EXT-X-KEY:')) lastKey = lines[i];
+  }
+
+  const headerLines: string[] = [];
+  let hasDiscSeq = false;
+  for (let i = 0; i < firstSegLine; i++) {
+    const line = lines[i];
+    const t = line.trim();
+    if (t.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const baseSeq = Number.parseInt(t.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10) || 0;
+      headerLines.push('#EXT-X-MEDIA-SEQUENCE:' + (baseSeq + keepFromSeg).toString());
+    } else if (t.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+      hasDiscSeq = true;
+      const baseDisc = Number.parseInt(t.slice('#EXT-X-DISCONTINUITY-SEQUENCE:'.length), 10) || 0;
+      headerLines.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + (baseDisc + droppedDisc).toString());
+    } else if (t.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || t === '#EXT-X-DISCONTINUITY') {
+      if (t === '#EXT-X-DISCONTINUITY') droppedDisc++;
+    } else {
+      headerLines.push(line);
+    }
+  }
+  if (!hasDiscSeq && droppedDisc > 0) {
+    headerLines.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + droppedDisc.toString());
+  }
+  if (lastInitMap && !headerLines.some(l => l.trim().startsWith('#EXT-X-MAP:'))) {
+    headerLines.push(lastInitMap);
+  }
+  if (lastKey && !lines.slice(keepFromLine, keepFromLine + 3).some(l => l.trim().startsWith('#EXT-X-KEY:'))) {
+    headerLines.push(lastKey);
+  }
+  return headerLines.concat(lines.slice(keepFromLine));
+}
+
+/**
+ * Local loopback HTTP/1.1 proxy for direct YouTube googlevideo.com streams (VOD & Live HLS).
+ *
+ * - VOD MP4/M4A: translates libmpv's open-ended `Range: bytes=0-` into bounded 512 KB -> 2 MB
+ *   chunks with client-matched User-Agent / Cookie / Origin and a bounded 12 MB RAM head cache.
+ * - Live HLS: trims 4-hour DVR playlists to the latest 18 segments (~25 KB vs ~4.7 MB) and
+ *   streams `.ts` segments cleanly without Range headers.
+ */
+export class LocalMediaProxy {
+  private static server?: socket.TCPSocketServer;
+  private static port: number = 0;
+  private static listenPromise?: Promise<number>;
+  private static encoder: util.TextEncoder = new util.TextEncoder();
+  private static entries: Map<string, LocalProxyEntry> = new Map();
+  private static urlToToken: Map<string, string> = new Map();
+  private static tokenSeq: number = 0;
+  private static activeConnections: number = 0;
+  private static totalHeadBytes: number = 0;
+
+  static clearCache(): void {
+    LocalMediaProxy.entries.clear();
+    LocalMediaProxy.urlToToken.clear();
+    LocalMediaProxy.totalHeadBytes = 0;
+  }
+
+  static async ensureListening(): Promise<number> {
+    if (LocalMediaProxy.port > 0 && LocalMediaProxy.server) {
+      return LocalMediaProxy.port;
+    }
+    if (!LocalMediaProxy.listenPromise) {
+      LocalMediaProxy.listenPromise = (async (): Promise<number> => {
+        const srv = socket.constructTCPSocketServerInstance();
+        try {
+          srv.on('connect', (conn: socket.TCPSocketConnection) => {
+            LocalMediaProxy.handleConnection(conn);
+          });
+          await srv.listen({ address: '127.0.0.1', family: 1, port: 0 });
+          const bound = await srv.getLocalAddress();
+          const port = bound.port ?? 0;
+          if (port <= 0) {
+            throw new Error('LocalMediaProxy failed to bind loopback port');
+          }
+          LocalMediaProxy.server = srv;
+          LocalMediaProxy.port = port;
+          hilog.warn(0x0, TAG, 'Loopback media proxy listening on 127.0.0.1:%{public}d', port);
+          return port;
+        } catch (err) {
+          srv.close().catch(() => {});
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      })().catch((err: Error) => {
+        LocalMediaProxy.listenPromise = undefined;
+        LocalMediaProxy.server = undefined;
+        LocalMediaProxy.port = 0;
+        throw err;
+      });
+    }
+    return await LocalMediaProxy.listenPromise;
+  }
+
+  private static registerInternal(
+    port: number,
+    upstreamUrl: string,
+    userAgent: string,
+    contentLength: number,
+    mimeType: string,
+    cookieHeader: string,
+    sendWebOrigin: boolean,
+    isHls: boolean,
+    isSegment: boolean
+  ): string {
+    const existingTok = LocalMediaProxy.urlToToken.get(upstreamUrl);
+    if (existingTok) {
+      const existing = LocalMediaProxy.entries.get(existingTok);
+      if (existing && Date.now() - existing.createdAt < ENTRY_TTL_MS) {
+        if (contentLength > 0 && existing.contentLength <= 0) {
+          existing.contentLength = contentLength;
+        }
+        return 'http://127.0.0.1:' + port.toString() + '/yt?k=' + existingTok + (isHls ? '&hls=1' : '');
+      }
+      LocalMediaProxy.deleteEntry(existingTok);
+    }
+
+    const token = 'yt_' + (++LocalMediaProxy.tokenSeq).toString(36);
+    const entry: LocalProxyEntry = {
+      token,
+      upstreamUrl,
+      userAgent,
+      cookieHeader,
+      sendWebOrigin,
+      isHls,
+      isSegment,
+      contentLength: contentLength > 0 ? Math.floor(contentLength) : 0,
+      mimeType: isHls ? 'application/vnd.apple.mpegurl' : cleanMimeType(mimeType),
+      createdAt: Date.now()
+    };
+    LocalMediaProxy.entries.set(token, entry);
+    LocalMediaProxy.urlToToken.set(upstreamUrl, token);
+    LocalMediaProxy.evictEntriesIfNeeded();
+    return 'http://127.0.0.1:' + port.toString() + '/yt?k=' + token + (isHls ? '&hls=1' : '');
+  }
+
+  static async registerStream(
+    upstreamUrl: string,
+    userAgent: string,
+    contentLength: number = 0,
+    mimeType: string = '',
+    cookieHeader: string = '',
+    sendWebOrigin: boolean = false
+  ): Promise<string> {
+    if (!upstreamUrl || !upstreamUrl.startsWith('https://')) {
+      return upstreamUrl;
+    }
+    const port = await LocalMediaProxy.ensureListening();
+    return LocalMediaProxy.registerInternal(
+      port, upstreamUrl, userAgent, contentLength, mimeType, cookieHeader, sendWebOrigin, false, false
+    );
+  }
+
+  static async registerHlsStream(
+    upstreamUrl: string,
+    userAgent: string,
+    cookieHeader: string = '',
+    sendWebOrigin: boolean = false
+  ): Promise<string> {
+    if (!upstreamUrl || !upstreamUrl.startsWith('https://')) {
+      return upstreamUrl;
+    }
+    const port = await LocalMediaProxy.ensureListening();
+    return LocalMediaProxy.registerInternal(
+      port, upstreamUrl, userAgent, 0, 'application/vnd.apple.mpegurl', cookieHeader, sendWebOrigin, true, false
+    );
+  }
+
+  static async warmHeadByProxyUrl(proxyUrl: string, bytes: number = 262144): Promise<void> {
+    const qIdx = (proxyUrl || '').indexOf('?k=');
+    if (qIdx < 0) return;
+    const token = decodeURIComponent(proxyUrl.slice(qIdx + 3).split('&')[0]);
+    const entry = LocalMediaProxy.entries.get(token);
+    if (!entry || entry.isHls || entry.isSegment || entry.headBytes || Date.now() - entry.createdAt >= ENTRY_TTL_MS) {
+      return;
+    }
+    const want = Math.max(65536, Math.min(MAX_HEAD_CACHE_PER_ENTRY, bytes));
+    const endByte = entry.contentLength > 0 ? Math.min(entry.contentLength - 1, want - 1) : (want - 1);
+    const req = http.createHttp();
+    try {
+      const headers = buildEntryHeaders(entry, 'bytes=0-' + endByte.toString());
+      const resp = await req.request(entry.upstreamUrl, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
+        connectTimeout: 6000,
+        readTimeout: 10000
+      });
+      if ((resp.responseCode === 206 || resp.responseCode === 200) && resp.result instanceof ArrayBuffer && resp.result.byteLength > 0) {
+        if (entry.contentLength <= 0) {
+          const total = parseTotalFromHeaders(resp.header);
+          if (total > 0) entry.contentLength = total;
+        }
+        LocalMediaProxy.storeHeadBytes(entry, new Uint8Array(resp.result.slice(0)));
+      }
+    } catch (_) {
+    } finally {
+      req.destroy();
+    }
+  }
+
+  private static deleteEntry(token: string): void {
+    const e = LocalMediaProxy.entries.get(token);
+    if (!e) return;
+    if (e.headBytes) {
+      LocalMediaProxy.totalHeadBytes = Math.max(0, LocalMediaProxy.totalHeadBytes - e.headBytes.byteLength);
+      e.headBytes = undefined;
+    }
+    LocalMediaProxy.entries.delete(token);
+    if (LocalMediaProxy.urlToToken.get(e.upstreamUrl) === token) {
+      LocalMediaProxy.urlToToken.delete(e.upstreamUrl);
+    }
+  }
+
+  private static evictEntriesIfNeeded(): void {
+    const now = Date.now();
+    const expired: string[] = [];
+    LocalMediaProxy.entries.forEach((e: LocalProxyEntry, tok: string) => {
+      if (now - e.createdAt >= ENTRY_TTL_MS) {
+        expired.push(tok);
+      }
+    });
+    for (let i = 0; i < expired.length; i++) {
+      LocalMediaProxy.deleteEntry(expired[i]);
+    }
+    while (LocalMediaProxy.entries.size > MAX_ENTRIES) {
+      const oldest = LocalMediaProxy.entries.keys().next().value as string | undefined;
+      if (!oldest) break;
+      LocalMediaProxy.deleteEntry(oldest);
+    }
+  }
+
+  private static storeHeadBytes(entry: LocalProxyEntry, data: Uint8Array): void {
+    if (data.byteLength <= 0 || data.byteLength > MAX_HEAD_CACHE_PER_ENTRY) {
+      return;
+    }
+    if (entry.headBytes) {
+      if (entry.headBytes.byteLength >= data.byteLength) {
+        return;
+      }
+      LocalMediaProxy.totalHeadBytes = Math.max(0, LocalMediaProxy.totalHeadBytes - entry.headBytes.byteLength);
+    }
+    if (LocalMediaProxy.totalHeadBytes + data.byteLength > MAX_TOTAL_HEAD_CACHE_BYTES) {
+      LocalMediaProxy.entries.forEach((other: LocalProxyEntry) => {
+        if (LocalMediaProxy.totalHeadBytes + data.byteLength <= MAX_TOTAL_HEAD_CACHE_BYTES) {
+          return;
+        }
+        if (other !== entry && other.headBytes) {
+          LocalMediaProxy.totalHeadBytes = Math.max(0, LocalMediaProxy.totalHeadBytes - other.headBytes.byteLength);
+          other.headBytes = undefined;
+        }
+      });
+    }
+    entry.headBytes = data;
+    LocalMediaProxy.totalHeadBytes += data.byteLength;
+  }
+
+  private static async probeEntryLength(entry: LocalProxyEntry): Promise<number> {
+    if (entry.contentLength > 0) {
+      return entry.contentLength;
+    }
+    const req = http.createHttp();
+    try {
+      const headers = buildEntryHeaders(entry, 'bytes=0-65535');
+      const resp = await req.request(entry.upstreamUrl, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
+        connectTimeout: 6000,
+        readTimeout: 10000
+      });
+      if (resp.responseCode === 206 || resp.responseCode === 200) {
+        const total = parseTotalFromHeaders(resp.header);
+        if (total > 0) {
+          entry.contentLength = total;
+        }
+        if (resp.result instanceof ArrayBuffer && resp.result.byteLength > 0) {
+          LocalMediaProxy.storeHeadBytes(entry, new Uint8Array(resp.result.slice(0)));
+        }
+        return entry.contentLength;
+      }
+      hilog.warn(0x0, TAG, 'Probe HTTP %{public}d for token=%{public}s', resp.responseCode, entry.token);
+      return 0;
+    } catch (err) {
+      hilog.warn(0x0, TAG, 'Probe error token=%{public}s: %{public}s', entry.token, String((err as Error)?.message || err));
+      return 0;
+    } finally {
+      req.destroy();
+    }
+  }
+
+  private static sendText(conn: socket.TCPSocketConnection, text: string): Promise<void> {
+    const encoded = LocalMediaProxy.encoder.encodeInto(text);
+    const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+    return conn.send({ data: buf });
+  }
+
+  private static handleConnection(conn: socket.TCPSocketConnection): void {
+    if (LocalMediaProxy.activeConnections >= MAX_CONNECTIONS) {
+      conn.close().catch(() => {});
+      return;
+    }
+    LocalMediaProxy.activeConnections++;
+    let headerBuf = '';
+    let dispatched = false;
+    let aborted = false;
+    let cleaned = false;
+    let activeHttp: http.HttpRequest | undefined = undefined;
+    let headerTimer = -1;
+
+    const clearHeaderTimer = (): void => {
+      if (headerTimer >= 0) {
+        clearTimeout(headerTimer);
+        headerTimer = -1;
+      }
+    };
+
+    const abortAndClose = (): void => {
+      aborted = true;
+      if (activeHttp) {
+        try {
+          activeHttp.off('headersReceive');
+          activeHttp.off('dataReceive');
+          activeHttp.destroy();
+        } catch (_) {}
+        activeHttp = undefined;
+      }
+      if (!cleaned) {
+        cleaned = true;
+        clearHeaderTimer();
+        LocalMediaProxy.activeConnections = Math.max(0, LocalMediaProxy.activeConnections - 1);
+        try {
+          conn.off('message');
+          conn.off('close');
+          conn.off('error');
+        } catch (_) {}
+        conn.close().catch(() => {});
+      }
+    };
+
+    headerTimer = setTimeout(() => {
+      if (!dispatched) {
+        abortAndClose();
+      }
+    }, HEADER_IDLE_TIMEOUT_MS);
+
+    conn.on('close', () => {
+      abortAndClose();
+    });
+    conn.on('error', () => {
+      abortAndClose();
+    });
+
+    conn.on('message', (value: socket.SocketMessageInfo) => {
+      if (dispatched || aborted) {
+        return;
+      }
+      if (value.message && value.message.byteLength > 0) {
+        headerBuf += decodeAscii(new Uint8Array(value.message));
+      }
+      const sep = headerBuf.indexOf('\r\n\r\n');
+      if (sep < 0) {
+        if (headerBuf.length > 16384) {
+          abortAndClose();
+        }
+        return;
+      }
+      dispatched = true;
+      clearHeaderTimer();
+      const parsed = parseHttpRequest(headerBuf.slice(0, sep));
+      headerBuf = '';
+      if (!parsed || !parsed.token || (parsed.method !== 'GET' && parsed.method !== 'HEAD')) {
+        LocalMediaProxy.sendText(conn, 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+          .catch(() => {})
+          .finally(() => abortAndClose());
+        return;
+      }
+      const entry = LocalMediaProxy.entries.get(parsed.token);
+      if (!entry || Date.now() - entry.createdAt >= ENTRY_TTL_MS) {
+        LocalMediaProxy.sendText(conn, 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+          .catch(() => {})
+          .finally(() => abortAndClose());
+        return;
+      }
+
+      const work = entry.isHls
+        ? LocalMediaProxy.serveHlsPlaylist(conn, entry, parsed, () => aborted, (req) => { activeHttp = req; })
+        : (entry.isSegment
+          ? LocalMediaProxy.serveLiveSegment(conn, entry, parsed, () => aborted, (req) => { activeHttp = req; })
+          : LocalMediaProxy.serveVodEntry(conn, entry, parsed, () => aborted, (req) => { activeHttp = req; }));
+
+      work.catch((err: Error) => {
+        if (!aborted) {
+          hilog.warn(0x0, TAG, 'Serve error token=%{public}s: %{public}s', entry.token, String(err?.message || err));
+        }
+      }).finally(() => {
+        abortAndClose();
+      });
+    });
+  }
+
+  private static async serveHlsPlaylist(
+    conn: socket.TCPSocketConnection,
+    entry: LocalProxyEntry,
+    reqInfo: ParsedHttpReq,
+    isAborted: () => boolean,
+    setActiveHttp: (req: http.HttpRequest | undefined) => void
+  ): Promise<void> {
+    const client = http.createHttp();
+    setActiveHttp(client);
+    try {
+      const headers = buildEntryHeaders(entry);
+      const resp = await client.request(entry.upstreamUrl, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
+        connectTimeout: 8000,
+        readTimeout: 12000
+      });
+      if (isAborted()) return;
+      if (resp.responseCode < 200 || resp.responseCode >= 300 || typeof resp.result !== 'string') {
+        hilog.warn(0x0, TAG, 'HLS playlist HTTP %{public}d token=%{public}s', resp.responseCode, entry.token);
+        await LocalMediaProxy.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
+        return;
+      }
+      const port = LocalMediaProxy.port;
+      const wrapRef = (rawRef: string): string => {
+        let resolved = rawRef.trim();
+        try {
+          resolved = arkUrl.URL.parseURL(resolved, entry.upstreamUrl).href;
+        } catch (_) {
+          return rawRef;
+        }
+        if (!isAllowedGoogleVideoHost(resolved)) {
+          return rawRef;
+        }
+        const childIsHls = resolved.includes('.m3u8') || resolved.includes('/hls_playlist/') || resolved.includes('/hls_variant/');
+        return LocalMediaProxy.registerInternal(
+          port,
+          resolved,
+          entry.userAgent,
+          0,
+          childIsHls ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
+          entry.cookieHeader,
+          entry.sendWebOrigin,
+          childIsHls,
+          !childIsHls
+        );
+      };
+
+      const rawLines = resp.result.split(/\r?\n/);
+      const trimmedLines = trimLiveDvrLines(rawLines);
+      const outLines: string[] = [];
+      for (let i = 0; i < trimmedLines.length; i++) {
+        const line = trimmedLines[i];
+        const t = line.trim();
+        if (!t) {
+          outLines.push(line);
+        } else if (t.startsWith('#')) {
+          outLines.push(line.replace(/URI="([^"]+)"/g, (_m: string, uri: string): string => 'URI="' + wrapRef(uri) + '"'));
+        } else {
+          outLines.push(wrapRef(t));
+        }
+      }
+      const bodyStr = outLines.join('\n') + '\n';
+      const bodyBytes = LocalMediaProxy.encoder.encodeInto(bodyStr);
+      const headStr = 'HTTP/1.1 200 OK\r\n' +
+        'Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n' +
+        'Content-Length: ' + bodyBytes.byteLength.toString() + '\r\n' +
+        'Cache-Control: no-cache\r\n' +
+        'Connection: close\r\n\r\n';
+      await LocalMediaProxy.sendText(conn, headStr);
+      if (reqInfo.method !== 'HEAD' && !isAborted()) {
+        await conn.send({ data: bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength) });
+      }
+    } finally {
+      setActiveHttp(undefined);
+      try {
+        client.destroy();
+      } catch (_) {}
+    }
+  }
+
+  private static async serveLiveSegment(
+    conn: socket.TCPSocketConnection,
+    entry: LocalProxyEntry,
+    reqInfo: ParsedHttpReq,
+    isAborted: () => boolean,
+    setActiveHttp: (req: http.HttpRequest | undefined) => void
+  ): Promise<void> {
+    const client = http.createHttp();
+    setActiveHttp(client);
+    try {
+      const headers = buildEntryHeaders(entry);
+      const resp = await client.request(entry.upstreamUrl, {
+        method: reqInfo.method === 'HEAD' ? http.RequestMethod.HEAD : http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
+        connectTimeout: 8000,
+        readTimeout: 15000
+      });
+      if (isAborted()) return;
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        hilog.warn(0x0, TAG, 'Live seg HTTP %{public}d token=%{public}s', resp.responseCode, entry.token);
+        await LocalMediaProxy.sendText(conn, 'HTTP/1.1 ' + resp.responseCode.toString() + ' Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
+        return;
+      }
+      const dataBuf = resp.result instanceof ArrayBuffer ? resp.result : new ArrayBuffer(0);
+      const headStr = 'HTTP/1.1 200 OK\r\n' +
+        'Content-Type: video/mp2t\r\n' +
+        'Content-Length: ' + dataBuf.byteLength.toString() + '\r\n' +
+        'Connection: close\r\n\r\n';
+      await LocalMediaProxy.sendText(conn, headStr);
+      if (reqInfo.method !== 'HEAD' && dataBuf.byteLength > 0 && !isAborted()) {
+        await conn.send({ data: dataBuf });
+      }
+    } finally {
+      setActiveHttp(undefined);
+      try {
+        client.destroy();
+      } catch (_) {}
+    }
+  }
+
+  private static async serveVodEntry(
+    conn: socket.TCPSocketConnection,
+    entry: LocalProxyEntry,
+    reqInfo: ParsedHttpReq,
+    isAborted: () => boolean,
+    setActiveHttp: (req: http.HttpRequest | undefined) => void
+  ): Promise<void> {
+    let totalSize = entry.contentLength;
+    if (totalSize <= 0) {
+      totalSize = await LocalMediaProxy.probeEntryLength(entry);
+    }
+    if (isAborted()) return;
+
+    if (totalSize <= 0) {
+      await LocalMediaProxy.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
+      return;
+    }
+
+    const reqStart = reqInfo.range.hasRange ? reqInfo.range.start : 0;
+    const reqEnd = reqInfo.range.hasRange && reqInfo.range.end >= 0
+      ? Math.min(reqInfo.range.end, totalSize - 1)
+      : (totalSize - 1);
+
+    if (reqStart >= totalSize || reqStart > reqEnd) {
+      await LocalMediaProxy.sendText(
+        conn,
+        'HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */' + totalSize.toString() + '\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+      ).catch(() => {});
+      return;
+    }
+
+    const bodyLen = reqEnd - reqStart + 1;
+    const statusLine = reqInfo.range.hasRange ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
+    let respHead = statusLine + '\r\n' +
+      'Content-Type: ' + entry.mimeType + '\r\n' +
+      'Accept-Ranges: bytes\r\n' +
+      'Content-Length: ' + bodyLen.toString() + '\r\n';
+    if (reqInfo.range.hasRange) {
+      respHead += 'Content-Range: bytes ' + reqStart.toString() + '-' + reqEnd.toString() + '/' + totalSize.toString() + '\r\n';
+    }
+    respHead += 'Connection: close\r\n\r\n';
+
+    if (reqInfo.method === 'HEAD') {
+      await LocalMediaProxy.sendText(conn, respHead).catch(() => {});
+      return;
+    }
+
+    let responseHeadSent = false;
+    let cursor = reqStart;
+
+    if (entry.headBytes && cursor < entry.headBytes.byteLength) {
+      try {
+        await LocalMediaProxy.sendText(conn, respHead);
+        responseHeadSent = true;
+      } catch (_) {
+        return;
+      }
+      const availEnd = Math.min(reqEnd, entry.headBytes.byteLength - 1);
+      const slice = entry.headBytes.slice(cursor, availEnd + 1);
+      try {
+        await conn.send({ data: slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) });
+      } catch (_) {
+        return;
+      }
+      cursor = availEnd + 1;
+    }
+
+    let chunkIndex = 0;
+    while (cursor <= reqEnd && !isAborted()) {
+      const chunkSize = chunkIndex === 0 ? FIRST_CHUNK_BYTES : NEXT_CHUNK_BYTES;
+      const chunkEnd = Math.min(reqEnd, cursor + chunkSize - 1);
+      const expectedChunkBytes = chunkEnd - cursor + 1;
+      const captureHead = cursor === 0 && !entry.headBytes && expectedChunkBytes <= MAX_HEAD_CACHE_PER_ENTRY;
+      const headChunks: Uint8Array[] = [];
+      let headLen = 0;
+
+      let sentInChunk = 0;
+      let sendFailed = false;
+      let writeChain: Promise<void> = Promise.resolve();
+      let httpStatus = 0;
+
+      const fetchOneChunk = async (): Promise<boolean> => {
+        sentInChunk = 0;
+        sendFailed = false;
+        let badContent = false;
+        writeChain = Promise.resolve();
+        headChunks.length = 0;
+        headLen = 0;
+
+        const client = http.createHttp();
+        setActiveHttp(client);
+        try {
+          client.on('headersReceive', (hdrs: Object) => {
+            if (!hdrs || typeof hdrs !== 'object') return;
+            const rec = hdrs as Record<string, Object | null | undefined>;
+            const keys = Object.keys(rec);
+            for (let i = 0; i < keys.length; i++) {
+              if (keys[i].toLowerCase() === 'content-type') {
+                const v = String(rec[keys[i]] || '').toLowerCase();
+                if (v.startsWith('text/') || v.startsWith('application/json')) {
+                  badContent = true;
+                  try {
+                    client.destroy();
+                  } catch (_) {}
+                }
+                break;
+              }
+            }
+          });
+          client.on('dataReceive', (data: ArrayBuffer) => {
+            if (isAborted() || sendFailed || badContent || !data || data.byteLength === 0) {
+              return;
+            }
+            const copy = data.slice(0);
+            sentInChunk += copy.byteLength;
+            if (captureHead && headLen + copy.byteLength <= MAX_HEAD_CACHE_PER_ENTRY) {
+              headChunks.push(new Uint8Array(copy));
+              headLen += copy.byteLength;
+            }
+            const needHead = !responseHeadSent;
+            if (needHead) {
+              responseHeadSent = true;
+            }
+            writeChain = writeChain.then((): Promise<void> => {
+              if (isAborted() || sendFailed || badContent) {
+                return Promise.resolve();
+              }
+              const sendPayload = (): Promise<void> => conn.send({ data: copy }).catch(() => {
+                sendFailed = true;
+              });
+              if (needHead) {
+                return LocalMediaProxy.sendText(conn, respHead).then(sendPayload).catch(() => {
+                  sendFailed = true;
+                });
+              }
+              return sendPayload();
+            });
+          });
+
+          const headers = buildEntryHeaders(entry, 'bytes=' + cursor.toString() + '-' + chunkEnd.toString());
+          httpStatus = await client.requestInStream(entry.upstreamUrl, {
+            method: http.RequestMethod.GET,
+            header: headers,
+            connectTimeout: 8000,
+            readTimeout: 20000
+          });
+          await writeChain;
+          return !sendFailed && !badContent && !isAborted() && (httpStatus === 206 || httpStatus === 200) && sentInChunk > 0;
+        } catch (err) {
+          if (!isAborted()) {
+            hilog.warn(0x0, TAG, 'Chunk err token=%{public}s range=%{public}d-%{public}d: %{public}s',
+              entry.token, cursor, chunkEnd, String((err as Error)?.message || err));
+          }
+          return false;
+        } finally {
+          setActiveHttp(undefined);
+          try {
+            client.off('headersReceive');
+            client.off('dataReceive');
+            client.destroy();
+          } catch (_) {}
+        }
+      };
+
+      let ok = await fetchOneChunk();
+      if (!ok && !isAborted() && !sendFailed && sentInChunk === 0 && httpStatus !== 403) {
+        ok = await fetchOneChunk();
+      }
+      if (!ok) {
+        if (!isAborted() && !sendFailed) {
+          hilog.warn(0x0, TAG, 'Upstream chunk failed token=%{public}s http=%{public}d range=%{public}d-%{public}d sent=%{public}d',
+            entry.token, httpStatus, cursor, chunkEnd, sentInChunk);
+          if (!responseHeadSent) {
+            const errCode = httpStatus === 403 ? '403 Forbidden' : '502 Bad Gateway';
+            await LocalMediaProxy.sendText(conn, 'HTTP/1.1 ' + errCode + '\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
+          }
+        }
+        return;
+      }
+
+      if (captureHead && headLen > 0) {
+        const merged = new Uint8Array(headLen);
+        let off = 0;
+        for (let i = 0; i < headChunks.length; i++) {
+          merged.set(headChunks[i], off);
+          off += headChunks[i].byteLength;
+        }
+        LocalMediaProxy.storeHeadBytes(entry, merged);
+      }
+
+      cursor += sentInChunk;
+      chunkIndex++;
+    }
+  }
+}

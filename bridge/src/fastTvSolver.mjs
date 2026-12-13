@@ -246,11 +246,37 @@ export class FastTvSolver {
     return resolved;
   }
 
+  _decipherHlsUrl(rawUrl, preprocessedPlayer) {
+    if (!rawUrl || !preprocessedPlayer || !this.jsc) {
+      return rawUrl;
+    }
+    const m = /([/?&]n[/=])([^/?&#]+)/.exec(rawUrl);
+    if (!m || !m[2]) {
+      return rawUrl;
+    }
+    let challenge = m[2];
+    try {
+      challenge = decodeURIComponent(challenge);
+    } catch (_) {}
+    try {
+      const out = this.jsc({
+        type: 'preprocessed',
+        preprocessed_player: preprocessedPlayer,
+        requests: [{ type: 'n', challenges: [challenge] }]
+      });
+      const decoded = out?.responses?.[0]?.data?.[challenge];
+      if (decoded && decoded !== challenge && /^[\x21-\x7e]+$/.test(decoded)) {
+        return rawUrl.replace(/([/?&]n[/=])[^/?&#]+/, `$1${encodeURIComponent(decoded)}`);
+      }
+    } catch (_) {}
+    return rawUrl;
+  }
+
   _buildStreamResult(videoId, data, cappedHeight, resolvedBy, state) {
     const sd = data.streamingData || {};
     const vdInfo = data.videoDetails || {};
     const isLive = Boolean(vdInfo.isLive || (vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0));
-    const hlsUrl = isLive ? String(sd.hlsManifestUrl || '') : '';
+    const hlsUrl = isLive ? this._decipherHlsUrl(String(sd.hlsManifestUrl || ''), state?.preprocessedPlayer || '') : '';
 
     const adaptive = this._decipherFormats(Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [], state?.preprocessedPlayer || '');
     const muxed = this._decipherFormats(Array.isArray(sd.formats) ? sd.formats : [], state?.preprocessedPlayer || '');

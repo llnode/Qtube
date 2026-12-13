@@ -234,15 +234,29 @@ export class QtubeQidService {
     return applied;
   }
 
+  private static webEngineCookieWarmed: boolean = false;
+
   static readLocalYouTubeCookies(): string {
-    try {
+    const readOnce = (): string => {
       const www = webview.WebCookieManager.fetchCookieSync('https://www.youtube.com') || '';
       if (www && /(?:SAPISID|__Secure-3PAPISID|SID)=/.test(www)) {
         return www;
       }
       const mobile = webview.WebCookieManager.fetchCookieSync('https://m.youtube.com') || '';
       return mobile || www;
+    };
+    try {
+      return readOnce();
     } catch (_) {
+      if (!QtubeQidService.webEngineCookieWarmed) {
+        QtubeQidService.webEngineCookieWarmed = true;
+        try {
+          webview.WebviewController.initializeWebEngine();
+          return readOnce();
+        } catch (_e2) {
+          return '';
+        }
+      }
       return '';
     }
   }

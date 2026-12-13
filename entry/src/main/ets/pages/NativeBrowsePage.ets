@@ -9,7 +9,7 @@ import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADV
   from '../feed/NativeBrowseData';
 import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { PlaybackProgress } from '../player/PlaybackProgress';
-import { isBridgeActiveNow } from '../player/BridgePreferences';
+import { isNativeApiMode } from '../player/BridgePreferences';
 import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 
@@ -156,7 +156,7 @@ export struct NativeBrowsePage {
         }
       }).catch(() => {});
     }
-    if (isBridgeActiveNow() && !this.inBackground) {
+    if (isNativeApiMode() && !this.inBackground) {
       this.refresh(false);
     }
   }
@@ -192,7 +192,7 @@ export struct NativeBrowsePage {
       }
     } else {
       this.renderRetries = 0;
-      if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.bridgeFallbackWeb) {
         if ((!this.snapshot || this.pendingRefresh) && !this.busy) {
           this.refresh(this.pendingForceNetwork);
         }
@@ -302,7 +302,7 @@ export struct NativeBrowsePage {
       this.finish();
       return;
     }
-    if (isBridgeActiveNow()) {
+    if (isNativeApiMode()) {
       this.pendingRefresh = false;
       this.pendingForceNetwork = false;
       const generation = ++this.generation;
@@ -444,7 +444,7 @@ export struct NativeBrowsePage {
     if (!before || this.inBackground || this.busy || this.paging || this.noMore || !before.cards.length) {
       return;
     }
-    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
       const generation = this.generation;
       const pagingSeq = ++this.pagingSeq;
       this.paging = true;
@@ -823,7 +823,7 @@ export struct NativeBrowsePage {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      if (!this.bridgeActive || this.bridgeFallbackWeb) {
+      if (!isNativeApiMode() || this.bridgeFallbackWeb) {
       ForEach([this.webRevision], (rev: number) => {
         Web({ src: 'about:blank', controller: this.web })
           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })

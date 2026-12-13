@@ -9,6 +9,8 @@ import {
   normalizeBridgeUrl,
   readBridgeConfigFromStorage
 } from './BridgePreferences';
+import { LocalInnerTubeClient } from './LocalInnerTubeClient';
+import { LocalStreamSolver } from './LocalStreamSolver';
 
 type JsonObj = Record<string, Object | null | undefined>;
 
@@ -475,11 +477,16 @@ export class RemoteBridgeClient {
 
   static clearStreamManifestCache(): void {
     RemoteBridgeClient.streamManifestCache.clear();
+    LocalStreamSolver.clearCaches();
+    LocalInnerTubeClient.clearCaches();
   }
 
   static getCachedStreamManifest(videoId: string, maxHeight?: number): BridgeStreamManifest | undefined {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return LocalStreamSolver.getCachedManifest(videoId, targetHeight);
+    }
     const key = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
     const entry = RemoteBridgeClient.streamManifestCache.get(key);
     if (!entry) {
@@ -1126,6 +1133,9 @@ export class RemoteBridgeClient {
 
   static async fetchHomeFeed(hl: string, gl: string, chip: string = '', refresh: boolean = false, more: boolean = false): Promise<HomeSnapshot> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchHomeFeed(hl, gl, chip, refresh, more);
+    }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') +
       '&gl=' + encodeURIComponent(gl || 'US') +
       (chip ? '&chip=' + encodeURIComponent(chip) : '') +
@@ -1146,6 +1156,9 @@ export class RemoteBridgeClient {
 
   static async fetchShortsFeedPage(hl: string, gl: string, refresh: boolean = false, more: boolean = false): Promise<BridgeShortsPageResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchShortsFeedPage(hl, gl, refresh, more);
+    }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') +
       '&gl=' + encodeURIComponent(gl || 'US') +
       (refresh ? '&refresh=1' : '') +
@@ -1165,6 +1178,9 @@ export class RemoteBridgeClient {
 
   static async fetchSearchSuggestions(query: string, hl: string, gl: string): Promise<string[]> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchSearchSuggestions(query, hl, gl);
+    }
     const qs = '?q=' + encodeURIComponent(query) +
       '&hl=' + encodeURIComponent(hl || 'en') +
       '&gl=' + encodeURIComponent(gl || 'US');
@@ -1178,6 +1194,9 @@ export class RemoteBridgeClient {
 
   static async fetchSearch(query: string, sp: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchSearch(query, sp, hl, gl, more);
+    }
     const qs = '?q=' + encodeURIComponent(query) +
       (sp ? '&sp=' + encodeURIComponent(sp) : '') +
       '&hl=' + encodeURIComponent(hl || 'en') +
@@ -1201,6 +1220,9 @@ export class RemoteBridgeClient {
 
   static async fetchBrowse(browsePath: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchBrowse(browsePath, hl, gl, more);
+    }
     const qs = '?path=' + encodeURIComponent(browsePath) +
       '&hl=' + encodeURIComponent(hl || 'en') +
       '&gl=' + encodeURIComponent(gl || 'US') +
@@ -1228,6 +1250,9 @@ export class RemoteBridgeClient {
 
   static async fetchWatchDetailsExtended(videoId: string, hl: string, gl: string): Promise<BridgeWatchDetailsResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchWatchDetailsExtended(videoId, hl, gl);
+    }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') + '&gl=' + encodeURIComponent(gl || 'US');
     const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + qs, http.RequestMethod.GET, undefined, 16000);
     const details: WatchDetails = {
@@ -1260,6 +1285,9 @@ export class RemoteBridgeClient {
 
   static async fetchCommentsPage(videoId: string, continuation: string, hl: string, gl: string): Promise<BridgeCommentsPageResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchCommentsPage(videoId, continuation, hl, gl);
+    }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') +
       '&gl=' + encodeURIComponent(gl || 'US') +
       (continuation ? '&continuation=' + encodeURIComponent(continuation) : '');
@@ -1275,6 +1303,9 @@ export class RemoteBridgeClient {
 
   static async fetchRepliesPage(videoId: string, commentId: string, continuation: string, hl: string, gl: string): Promise<BridgeRepliesPageResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.fetchRepliesPage(videoId, commentId, continuation, hl, gl);
+    }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') +
       '&gl=' + encodeURIComponent(gl || 'US') +
       (commentId ? '&commentId=' + encodeURIComponent(commentId) : '') +
@@ -1289,6 +1320,9 @@ export class RemoteBridgeClient {
 
   static async interactRating(videoId: string, action: string): Promise<BridgeRatingResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.interactRating(videoId, action);
+    }
     const data = await RemoteBridgeClient.requestJson(
       cfg.serverUrl,
       cfg.token,
@@ -1306,6 +1340,9 @@ export class RemoteBridgeClient {
 
   static async interactSubscribe(channelId: string, videoId: string, channelPath: string, subscribed: boolean): Promise<BridgeSubscribeResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.interactSubscribe(channelId, videoId, channelPath, subscribed);
+    }
     const data = await RemoteBridgeClient.requestJson(
       cfg.serverUrl,
       cfg.token,
@@ -1323,6 +1360,9 @@ export class RemoteBridgeClient {
 
   static async interactComment(videoId: string, text: string): Promise<BridgeCommentPostResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.interactComment(videoId, text);
+    }
     const data = await RemoteBridgeClient.requestJson(
       cfg.serverUrl,
       cfg.token,
@@ -1340,6 +1380,9 @@ export class RemoteBridgeClient {
 
   static async interactCommentReply(videoId: string, commentId: string, text: string): Promise<BridgeCommentPostResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.interactCommentReply(videoId, commentId, text);
+    }
     const data = await RemoteBridgeClient.requestJson(
       cfg.serverUrl,
       cfg.token,
@@ -1357,6 +1400,9 @@ export class RemoteBridgeClient {
 
   static async interactCommentAction(videoId: string, commentId: string, action: string): Promise<BridgeRatingResult> {
     const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.interactCommentAction(videoId, commentId, action);
+    }
     const data = await RemoteBridgeClient.requestJson(
       cfg.serverUrl,
       cfg.token,
@@ -1375,6 +1421,9 @@ export class RemoteBridgeClient {
   static async fetchStreamManifest(videoId: string, maxHeight?: number): Promise<BridgeStreamManifest> {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalStreamSolver.resolveStream(videoId, targetHeight, false);
+    }
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
     const cached = RemoteBridgeClient.getCachedStreamManifest(videoId, targetHeight);
     if (cached) {
@@ -1427,6 +1476,11 @@ export class RemoteBridgeClient {
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
     const result = new Map<string, BridgeStreamManifest>();
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      const localMap = await LocalStreamSolver.preloadBatch(ids, targetHeight);
+      const lKeys = Object.keys(localMap);
+      for (let i = 0; i < lKeys.length; i++) {
+        result.set(lKeys[i], localMap[lKeys[i]]);
+      }
       return result;
     }
     const missing: string[] = [];

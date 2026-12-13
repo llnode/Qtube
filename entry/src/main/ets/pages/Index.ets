@@ -34,6 +34,7 @@ import {
   BRIDGE_SSH_USER_KEY,
   BridgePreferences,
   isBridgeActiveNow,
+  isNativeApiMode,
   normalizeBridgeUrl,
   readBridgeConfigFromStorage
 } from '../player/BridgePreferences';
@@ -45,6 +46,7 @@ import {
   RemoteBridgeClient
 } from '../player/RemoteBridgeClient';
 import { ShortsPreloader } from '../player/ShortsPreloader';
+import { LocalStreamSolver } from '../player/LocalStreamSolver';
 import { MAX_SHORTS_PROGRESS_CACHE, ShortsProgressCache } from '../player/ShortsProgressCache';
 import {
   BUNDLED_BRIDGE_API_VERSION,
@@ -488,7 +490,10 @@ struct Index {
     }).catch(() => {});
     const context = this.getUIContext().getHostContext();
     if (context) {
-      ShortsPreloader.init((context as common.UIAbilityContext).cacheDir);
+      const cdir = (context as common.UIAbilityContext).cacheDir;
+      ShortsPreloader.init(cdir);
+      LocalStreamSolver.initCacheDir(cdir);
+      LocalStreamSolver.prewarmInBackground();
       initializeUiLanguage(context as common.UIAbilityContext).catch(() => {});
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
@@ -630,7 +635,7 @@ struct Index {
       } else {
         WebPowerCoordinator.release('shorts-list', true);
       }
-      const keepBridgeShortsQueue = Boolean(this.watchParams?.shorts && isBridgeActiveNow() && !this.shortsBridgeFallbackWeb);
+      const keepBridgeShortsQueue = Boolean(this.watchParams?.shorts && isNativeApiMode() && !this.shortsBridgeFallbackWeb);
       if (!keepBridgeShortsQueue) {
         this.shortsGeneration++;
         this.shortsBusy = false;
@@ -679,12 +684,12 @@ struct Index {
           this.shortsForegroundWarmupTimer = -1;
           if (!this.inBackground && this.watchParams?.shorts) {
             this.queueShortWarmup();
-            if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+            if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
               this.preloadUpcomingShorts();
             }
           }
         }, 450);
-        if (!isBridgeActiveNow() || this.shortsBridgeFallbackWeb) {
+        if (!isNativeApiMode() || this.shortsBridgeFallbackWeb) {
           if (!this.shortsAttached) {
             this.shortsWeb = new webview.WebviewController();
             this.shortsWebRevision++;
@@ -695,7 +700,7 @@ struct Index {
           }
         }
       } else if (this.activeTab === 1 && !this.shortsListLoading) {
-        if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+        if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
           if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
             this.loadShortsList();
           }
@@ -769,7 +774,7 @@ struct Index {
         }
       }
       this.showShort(params, 0, false);
-      if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
         this.seedBridgeShortsQueue(params.id);
       } else if (this.shortsAttached) {
         this.loadShorts();
@@ -1118,7 +1123,7 @@ struct Index {
     this.activeTab = index;
     if (index === 1) {
       this.loadShortsCache();
-      if (isBridgeActiveNow()) {
+      if (isNativeApiMode()) {
         if (this.shortsCards.length < SHORTS_INITIAL_COUNT || Date.now() - this.shortsBridgeLoadedAt > 5 * 60 * 1000) {
           this.loadShortsList(false, false);
         }
@@ -1160,7 +1165,7 @@ struct Index {
   }
 
   private preloadUpcomingShorts(): void {
-    if (!isBridgeActiveNow() || this.shortsBridgeFallbackWeb) {
+    if (!isNativeApiMode() || this.shortsBridgeFallbackWeb) {
       return;
     }
     if (this.inBackground) {
@@ -1220,7 +1225,7 @@ struct Index {
   }
 
   private async replenishBridgeShorts(generation: number, advanceAfter: boolean = false): Promise<void> {
-    if (!isBridgeActiveNow() || this.shortsBridgeFallbackWeb || !this.watchParams?.shorts) {
+    if (!isNativeApiMode() || this.shortsBridgeFallbackWeb || !this.watchParams?.shorts) {
       if (advanceAfter && generation === this.shortsGeneration) {
         this.shortsBusy = false;
       }
@@ -1311,7 +1316,7 @@ struct Index {
     if (!this.watchParams?.shorts || this.inBackground) {
       return;
     }
-    if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
       if (this.unplayedShortCount() < 5) {
         this.replenishBridgeShorts(this.shortsGeneration);
       }
@@ -1486,12 +1491,12 @@ struct Index {
     const queued = this.shortsHistory[index];
     if (queued) {
       this.activateShort(queued, index);
-      if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
         this.preloadUpcomingShorts();
       }
       return true;
     }
-    if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
       this.shortsBusy = true;
       this.shortsError = false;
       this.replenishBridgeShorts(++this.shortsGeneration, true);
@@ -1677,7 +1682,7 @@ struct Index {
 
   private queueShortWarmup(): void {
     const allowWarmup = AppStorage.get<string>('qtubeMseSource') === 'rolling' ||
-      (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb);
+      (isNativeApiMode() && !this.shortsBridgeFallbackWeb);
     if (!this.inBackground && !this.watchMinimized && !this.watchSystemPip && !this.shortsSliding &&
       this.watchParams?.shorts && this.watchParams.id === this.shortReadyId && allowWarmup) {
       const next = this.shortsHistory[this.nextShortForwardIndex()];
@@ -1766,7 +1771,7 @@ struct Index {
             .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: 5, bottom: this.feedBottomReserve(24) })
             .scrollBar(BarState.Off)
             .onReachEnd(() => {
-              if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+              if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
                 if (this.shortsCards.length > 0 && this.shortsHasMore) {
                   this.loadShortsList(false, true);
                 }
@@ -1861,7 +1866,7 @@ struct Index {
     }
   }
 
-  private async loadShortsList(refresh: boolean = false, more: boolean = false): Promise<void> {
+  private async loadShortsList(refresh: boolean = false, more: boolean = false, skipApiFallback: boolean = false): Promise<void> {
     if (this.inBackground || this.activeTab !== 1 || this.watchParams?.shorts ||
       (this.shortsListLoading && (!refresh || this.shortsListRefreshActive))) {
       if (refresh && !this.shortsListRefreshActive) {
@@ -1869,7 +1874,7 @@ struct Index {
       }
       return;
     }
-    if (isBridgeActiveNow()) {
+    if (isNativeApiMode() && !skipApiFallback) {
       if (refresh) {
         this.shortsHasMore = true;
       }
@@ -2006,7 +2011,7 @@ struct Index {
     if (!this.watchParams?.shorts || this.inBackground) {
       return;
     }
-    if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
       this.preloadUpcomingShorts();
       return;
     }
@@ -2122,7 +2127,7 @@ struct Index {
     if (AppStorage.get<boolean>('videoLinkCacheOnly') === true || this.inBackground) {
       this.homeLoading = false;
       this.homeFetching = false;
-    } else if (isBridgeActiveNow()) {
+    } else if (isNativeApiMode()) {
       this.homeBridgeFallbackWeb = false;
       this.homeFetching = true;
       this.refreshHomeViaBridge(generation, false).then((ok: boolean) => {
@@ -2195,7 +2200,7 @@ struct Index {
     }
     if (generation === this.homeGeneration && !this.inBackground) {
       this.homeFetching = true;
-      if (isBridgeActiveNow()) {
+      if (isNativeApiMode()) {
         this.homeBridgeFallbackWeb = false;
         this.refreshHomeViaBridge(generation, false).then((ok: boolean) => {
           if (!ok && generation === this.homeGeneration && !this.inBackground) {
@@ -2288,7 +2293,7 @@ struct Index {
     this.homeNotice = '';
     this.homeFallback = false;
     this.chipAppliedAt = 0;
-    if (isBridgeActiveNow()) {
+    if (isNativeApiMode()) {
       this.homeBridgeFallbackWeb = false;
       this.refreshHomeViaBridge(generation, true).then((ok: boolean) => {
         if (!ok && generation === this.homeGeneration && !this.inBackground) {
@@ -2417,7 +2422,7 @@ struct Index {
       this.homeFetching || this.exhaustedHome || this.homeSourceKey !== this.homeKey) {
       return;
     }
-    if (isBridgeActiveNow() && !this.homeBridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.homeBridgeFallbackWeb) {
       const generation = this.homeGeneration;
       const category = this.homeKey;
       const chip = this.requestedChip;
@@ -2538,7 +2543,7 @@ struct Index {
           this.shortsProgress = new PlaybackProgress(context);
         }
       }
-      if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
         this.seedBridgeShortsQueue(card.id);
         this.showShort(short, 0, false);
         return;
@@ -3055,6 +3060,9 @@ struct Index {
       if (result === 'true' && paths[paths.length - 1] === LOGIN_ROUTE && !this.signingInFinish) {
         this.signingInFinish = true;
         await webview.WebCookieManager.saveCookieAsync().catch(() => {});
+        RemoteBridgeClient.clearStreamManifestCache();
+        ShortsPreloader.clearAll();
+        LocalStreamSolver.prewarmInBackground();
         await this.homeCache?.clearAll().catch(() => {});
         this.loginRevision++;
         this.appearanceRoutes.pop(!IS_PC_DEVICE);
@@ -3067,9 +3075,15 @@ struct Index {
         this.publicFallback = false;
         this.refreshNativeHome();
         this.shortsCards = [];
+        this.shortsHasMore = true;
+        this.shortsBridgeLoadedAt = 0;
         this.syncShortsDataSource();
         if (this.activeTab === 1) {
-          this.resetShortsRefreshWeb();
+          if (isNativeApiMode()) {
+            this.loadShortsList(true, false);
+          } else {
+            this.resetShortsRefreshWeb();
+          }
         }
         // Automatically sync freshly obtained local YouTube login cookies to the configured private server.
         if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16) {
@@ -5411,9 +5425,9 @@ struct Index {
               Text('Qtube').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
               Text(tr('应用版本', this.uiLocale) + ' v' + this.appVersion).fontSize(12.5).fontColor(MUTED)
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Text(this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('双引擎 VPS', 'Cloud Bridge') : this.l10n('本地引擎', 'Local Engine'))
+            Text(this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('双引擎 VPS', 'Cloud Bridge') : this.l10n('本地原生引擎', 'Local Native'))
               .fontSize(11.5).fontWeight(FontWeight.Medium)
-              .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#0A59F7' : MUTED)
+              .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#0A59F7' : '#10B981')
               .padding({ left: 10, right: 10, top: 6, bottom: 6 })
               .backgroundColor(LIGHT).borderRadius(12)
           }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
@@ -5526,7 +5540,7 @@ struct Index {
   @Builder
   homeFeed() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.homeBooted && (!this.bridgeActive || this.homeBridgeFallbackWeb)) {
+      if (this.homeBooted && (!isNativeApiMode() || this.homeBridgeFallbackWeb)) {
         ForEach([this.homeWebRevision], (revision: number) => {
           Web({ src: youtubeLocalizedUrl(YOUTUBE_HOME + '/'), controller: this.homeWeb })
             .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
@@ -5810,7 +5824,7 @@ struct Index {
   @Builder
   contentLayer() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (this.activeTab === 1 && !this.watchParams?.shorts && (!this.bridgeActive || this.shortsBridgeFallbackWeb)) {
+      if (this.activeTab === 1 && !this.watchParams?.shorts && (!isNativeApiMode() || this.shortsBridgeFallbackWeb)) {
         ForEach([this.shortsRefreshWebRevision], (revision: number) => {
           Web({ src: 'about:blank', controller: this.shortsRefreshWeb })
             .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
@@ -5829,7 +5843,7 @@ struct Index {
               if (!this.inBackground && (this.pendingShortsListRefresh || this.shortsCards.length < SHORTS_INITIAL_COUNT)) {
                 const forceRefresh = this.pendingShortsListRefresh;
                 this.pendingShortsListRefresh = false;
-                this.loadShortsList(forceRefresh);
+                this.loadShortsList(forceRefresh, false, true);
               } else {
                 WebPowerCoordinator.sleepController(this.shortsRefreshWeb, 'shorts-list', true);
               }
@@ -5872,7 +5886,7 @@ struct Index {
             .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
         }, (revision: number) => revision.toString())
       }
-      if (this.watchParams?.shorts && (!this.bridgeActive || this.shortsBridgeFallbackWeb)) {
+      if (this.watchParams?.shorts && (!isNativeApiMode() || this.shortsBridgeFallbackWeb)) {
         ForEach([this.shortsWebRevision], (revision: number) => {
           Web({ src: 'about:blank', controller: this.shortsWeb })
             .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
