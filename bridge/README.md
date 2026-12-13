@@ -1,0 +1,53 @@
+# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.0)
+
+Self-hosted personal YouTube relay bridge for **Qtube (HarmonyOS)**.
+Runs a lightweight Node 22 + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.
+
+## Highlights
+
+- **Ultra-Fast In-Process Stream Resolution**: Multi-client cascade (`WEB_CREATOR` with full SAPISID/EJS → cookieless `IOS` → `TVHTML5`, with serialized `yt-dlp` fallback) + RAM head pre-warming for instant playback and seamless quality switching.
+- **Zero-SSH Cloud API OTA Updates (`bootstrap.mjs` + `POST /api/v1/system/upgrade`)**: Validates gzip tarballs, blocks path traversal, checks `package.json` dependency compatibility (returning HTTP 409 if container rebuild is required), runs `node --check` on every `.mjs` file before atomic swap into `/data/live-app`, hot-reloads in ~1–2 s, and auto-rolls back if a new version crashes within 8 seconds.
+- **Shared Co-Hosted Caddy + Cloudflare HTTPS**: Automatically configures Caddy 2 + Let's Encrypt (60-day auto-renewal, Cloudflare grey/orange cloud Automatic/Flexible/Full compatible). On VPS hosts already running another Caddy container on ports `80/443` (e.g. `qwitter-caddy`), `install.sh` detects the port owner and cleanly attaches your Qtube domain via zero-downtime Caddy reload without disrupting existing sites.
+- **QID Encrypted Credential Vault & Loginless Mode**: AES-256-GCM encrypted YouTube credential vault bound to your verified QID `sub` (`POST /api/v1/session/pull`, `GET /api/v1/qid/accounts`). All read/search/Shorts/stream APIs also work cleanly without YouTube sign-in.
+
+## Quick Deployment & Lossless Upgrades
+
+```bash
+# 1. Custom Domain + Automatic HTTPS (Caddy 2 + Let's Encrypt, Cloudflare & co-hosted Caddy compatible)
+curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com
+
+# 2. IP-only mode on port 8788 (interactive prompt allows adding a domain)
+curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash
+
+# 3. Upgrade an existing IP-only VPS to Domain + HTTPS (preserves token, cookies & QID vault)
+curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com --upgrade-domain
+
+# 4. In-place lossless API upgrade (preserves domain, HTTPS, token, cookies & QID vault)
+curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service
+```
+
+Default HTTP port is `8788` (coexists cleanly with `qwitter-bridge` on `8787`).
+
+## Key API Endpoints
+
+Authenticated routes accept `Authorization: Bearer <BRIDGE_TOKEN>` or `X-Bridge-Token: <BRIDGE_TOKEN>` (except public `/api/v1/health` and QID-authenticated `/api/v1/qid/accounts`, `/api/v1/session/pull`, `/api/v1/vault/credentials`).
+
+- **Health, Version & Zero-SSH OTA**
+  - `GET /health` / `GET /api/v1/health` — Public health, `version`, `otaCapable`, `otaActive`, `domain`, `httpsConfigured`
+  - `GET /api/v1/version` — Authenticated version, OTA capability & upgrade info
+  - `GET /api/v1/status` — Service version, OTA status, memory, `yt-dlp` version, login, accounts, QID vault & head-cache stats
+  - `POST /api/v1/system/upgrade` — Zero-SSH Cloud API OTA upgrade (`Content-Type: application/gzip`, JSON `{ bundleBase64 }`, or `{ source: "github" }`)
+- **QID Cloud Vault & Session Sync**
+  - `GET /api/v1/qid/accounts` — QID-authenticated cloud account list (verified against QID JWKS / `userinfo` & bound `sub`, or `BRIDGE_TOKEN`)
+  - `POST /api/v1/session/sync` / `POST /api/v1/session/pull` / `GET /api/v1/vault/credentials` / `POST /api/v1/vault/bind-qid` / `POST /api/v1/vault/unbind-qid` / `POST /api/v1/session/logout`
+- **Feeds, Search, Browse & Watch**
+  - `GET /api/v1/feed/home?hl=&gl=&chip=&refresh=&more=` — Home feed (`All` default, `Custom feed` filtered), category chips & infinite pagination (signed-in & guest)
+  - `GET /api/v1/feed/shorts?hl=&gl=&refresh=&more=` — Personalized Shorts feed & infinite pagination (signed-in & guest)
+  - `GET /api/v1/search/suggest?q=&hl=&gl=` / `GET /api/v1/search?q=&sp=&hl=&gl=&more=`
+  - `GET /api/v1/browse?path=&hl=&gl=&more=` — Channels, playlists, subscriptions, history & library
+  - `GET /api/v1/watch/:id`, `/comments`, `/replies`
+- **Bidirectional Interactions**
+  - `POST /api/v1/interact/rating` / `subscribe` / `comment` / `comment/reply` / `comment/action`
+- **Streams & Media Proxy**
+  - `GET /api/v1/stream/:id?maxHeight=1080` / `GET /api/v1/stream/:id/master.m3u8` / `POST /api/v1/stream/preload`
+  - `GET /api/v1/media/proxy?url=...&token=...` — Strict `*.googlevideo.com` / `*.ytimg.com` / `*.ggpht.com` / `*.googleusercontent.com` allowlist with HTTP Range & HLS `.m3u8` rewriting

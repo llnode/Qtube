@@ -29,6 +29,9 @@ import { HttpError } from '../player/sabr/upstream/network/HttpDownloader';
 import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { LiveHlsSource } from '../player/LiveHlsSource';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
+import { buildBridgeMediaProxyUrl, isBridgeActiveNow, readBridgeConfigFromStorage } from '../player/BridgePreferences';
+import { BridgeStreamFormat, BridgeStreamManifest, parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
+import { ShortsPreloader } from '../player/ShortsPreloader';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
@@ -226,6 +229,8 @@ window.videoLinkPlayer = {
 @Component
 export struct WatchPage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeBridgeActive') bridgeActive: boolean = false;
+  @State private bridgeFallbackWeb: boolean = false;
   @Prop initialVideo: WatchParams;
   @Prop shortsCounts: ShortsCounts | undefined = undefined;
   @Prop @Watch('standbyChanged') standby: boolean = false;
@@ -254,9 +259,12 @@ export struct WatchPage {
   private miniDragEndedAt: number = 0;
   private backgroundVideoOffAt: number = 0;
   private backgroundSabrTried: boolean = false;
+  private backgroundSkipFailures: number = 0;
+  private lastReportedShortId: string = '';
+  private lastReportedShortPos: number = -1;
   onVideoAspect: (aspect: number) => void = () => {};
   onPlaybackReady: (id: string) => void = () => {};
-  onShortProgress: (id: string, seconds: number) => void = () => {};
+  onShortProgress: (id: string, seconds: number, duration?: number, completed?: boolean, explicit?: boolean) => void = () => {};
   onOpenChannel: (path: string, title: string) => void = () => {};
   @State title: string = 'YouTube';
   @StorageProp('qtubeInBackground') @Watch('backgroundChanged') inBackground: boolean = false;
@@ -355,6 +363,7 @@ export struct WatchPage {
   @State repliesHasMore: boolean = false;
   @State replyDraftTo: WebComment | undefined = undefined;
   @State replyDraft: string = '';
+  @State commentDraft: string = '';
   @State commentFeedback: string = '';
   @State commentActionBusy: boolean = false;
   @State commentsBusy: boolean = false;
@@ -467,6 +476,15 @@ export struct WatchPage {
   private retriedNativePlayback: boolean = false;
   private webRecoveryUntil: number = 0;
   private nativeSurfaceId: string = '';
+  private bridgeManifest?: BridgeStreamManifest;
+  private activeBridgeVideoUrl: string = '';
+  private activeBridgeAudioUrl: string = '';
+  private bridgeInitialStartedGen: number = -1;
+  private bridgeChannelId: string = '';
+  private bridgeCommentsContinuation: string = '';
+  private bridgeRepliesContinuation: string = '';
+  private bridgeCanComment: boolean = false;
+  private bridgeSignedIn: boolean = false;
   private nativeSurfaceWidth: number = 0;
   private nativeSurfaceHeight: number = 0;
   private nativePip?: PiPWindow.PiPController;
@@ -489,6 +507,18 @@ export struct WatchPage {
   private artworkUrl: string = '';
   private mediaArtwork?: image.PixelMap;
 
+  private shouldUseBridgeMedia(): boolean {
+    return !this.params?.localPath && isBridgeActiveNow() && readBridgeConfigFromStorage().proxyMedia;
+  }
+
+  private wrapBridgeImage(url: string): string {
+    if (!url || !isBridgeActiveNow()) {
+      return url;
+    }
+    const cfg = readBridgeConfigFromStorage();
+    return buildBridgeMediaProxyUrl(url, cfg.serverUrl, cfg.token, cfg.proxyMedia);
+  }
+
   aboutToAppear(): void {
     this.surfaceAssetId = this.initialVideo.id;
     if (this.initialVideo.shorts) {
@@ -509,14 +539,30 @@ export struct WatchPage {
     if (this.params?.kids) {
       this.origin = 'https://www.youtube-nocookie.com';
     }
+    if (this.shouldUseBridgeMedia() && !(this.inBackground && this.standby)) {
+      this.bridgeFallbackWeb = false;
+      this.bridgeInitialStartedGen = this.generation;
+      this.openInitialVideo();
+    }
   }
 
   private activatePlaybackContext(): void {
     // Do NOT auto-mount detailsController for Shorts (prevents a 2nd heavy YouTube watch WebView
     // per swipe); Shorts mounts details lazily on Comments/Like/Subscribe tap.
     if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.detailsMounted && !this.inBackground) {
-      clearTimeout(this.detailsMountTimer);
-      this.detailsMountTimer = setTimeout(() => this.mountDetails(), DETAILS_STARTUP_TIMEOUT_MS);
+      if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+        const gen = this.generation;
+        const vid = this.params.id;
+        this.detailsFetching = true;
+        this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
+          if (!ok && gen === this.generation && this.params?.id === vid && !this.detailsMounted && !this.inBackground) {
+            this.mountDetails();
+          }
+        });
+      } else {
+        clearTimeout(this.detailsMountTimer);
+        this.detailsMountTimer = setTimeout(() => this.mountDetails(), DETAILS_STARTUP_TIMEOUT_MS);
+      }
     }
     this.navigation.owner = this.watchOwnerId;
     this.navigation.back = () => this.handleBack();
@@ -616,6 +662,29 @@ export struct WatchPage {
       this.openLocalVideo(0, true);
       return;
     }
+    if (this.bridgeManifest && this.activeBridgeVideoUrl) {
+      this.cancelQualityStage();
+      this.requestedStart = 0;
+      this.requestedAutoplay = true;
+      this.relayTimelineBase = 0;
+      this.playbackTime = 0;
+      this.isPaused = false;
+      if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive() && this.nativeControl.seek(0)) {
+        this.setNativePlaying(true);
+        this.ensurePlaybackPolling();
+        return;
+      }
+      const previous = this.nativeControl;
+      this.nativeControl = undefined;
+      this.nativeVisible = false;
+      previous?.release();
+      this.flipSurfaceIfSafe();
+      this.usingFragments = this.startSurfacePlayback(this.generation, this.activeBridgeVideoUrl, false, false, undefined, this.activeBridgeAudioUrl);
+      if (this.usingFragments) {
+        this.ensurePlaybackPolling();
+        return;
+      }
+    }
     if (this.sabrSource && this.sabrManifestUrl) {
       this.cancelQualityStage();
       const previous = this.nativeControl;
@@ -696,6 +765,24 @@ export struct WatchPage {
     }
   }
 
+  private reportShortProgress(id: string | undefined, seconds: number, completed: boolean = false,
+    explicit: boolean = false): void {
+    if (!this.initialVideo.shorts || !id || !Number.isFinite(seconds) || seconds < 0) {
+      return;
+    }
+    if (!completed && !explicit && seconds < 0.35) {
+      return;
+    }
+    const rounded = completed ? 0 : Math.round(seconds * 100) / 100;
+    if (!completed && !explicit && id === this.lastReportedShortId &&
+      Math.abs(rounded - this.lastReportedShortPos) < 0.4) {
+      return;
+    }
+    this.lastReportedShortId = id;
+    this.lastReportedShortPos = rounded;
+    this.onShortProgress(id, rounded, this.duration, completed, explicit);
+  }
+
   private standbyChanged(): void {
     this.hideShortControls();
     if (this.standby) {
@@ -728,8 +815,11 @@ export struct WatchPage {
       this.artworkUrl = '';
       this.releaseMediaArtwork();
       if (this.nativeVisible && native?.isActive()) {
-        const completed = this.nativeCompleted || (native instanceof MpvControlPlayer && native.isCompleted());
-        this.onShortProgress(this.params?.id ?? this.initialVideo.id, completed ? 0 : native.currentTime());
+        if (this.playbackStarted) {
+          const completed = this.nativeCompleted || (native instanceof MpvControlPlayer && native.isCompleted());
+          this.reportShortProgress(this.params?.id ?? this.initialVideo.id, completed ? 0 : native.currentTime(),
+            completed, completed);
+        }
         native.setPlayingFromSession(false);
         if (native instanceof MpvControlPlayer) {
           native.setBackgroundPlayback(undefined);
@@ -762,6 +852,12 @@ export struct WatchPage {
         this.replayNativePlayback();
         return;
       }
+      if (this.initialVideo.shorts && !this.playbackStarted && this.shortResume >= 0.5 &&
+        Math.abs(native.currentTime() - this.shortResume) > 0.75) {
+        native.seek(this.shortResume);
+        this.requestedStart = this.shortResume;
+        this.playbackTime = this.shortResume;
+      }
       const now = Date.now();
       this.nativeProgressAt = now;
       this.nativeStartAt = now;
@@ -770,13 +866,16 @@ export struct WatchPage {
       this.setNativePlaying(true);
       this.publishMediaPresentation();
       if (this.nativeVisible) {
+        this.playbackStarted = true;
         this.onPlaybackReady(this.params?.id ?? this.initialVideo.id);
         hilog.info(0, 'QtubeShorts', 'Promoted buffered media');
       }
     } else if (this.playerError) {
       this.retryCurrentVideo();
-    } else if (wasStopped || (!this.sabrSource && !this.liveHlsRelay && !this.relay)) {
-      if (this.sourceAttached || this.params?.localPath) {
+    } else if (wasStopped || (this.bridgeInitialStartedGen !== this.generation &&
+      !this.sabrSource && !this.liveHlsRelay && !this.relay && !this.bridgeManifest)) {
+      if (this.sourceAttached || this.params?.localPath || (this.shouldUseBridgeMedia() && !this.bridgeFallbackWeb)) {
+        this.bridgeInitialStartedGen = this.generation;
         this.openInitialVideo();
       } else {
         this.controller = new webview.WebviewController();
@@ -860,6 +959,9 @@ export struct WatchPage {
 
   private needsSourceWeb(): boolean {
     if (this.params?.localPath || this.playerError || this.embeddingBlocked) {
+      return false;
+    }
+    if ((this.bridgeActive && !this.bridgeFallbackWeb) || this.bridgeManifest !== undefined) {
       return false;
     }
     if (!this.usesNativePlayback()) {
@@ -958,6 +1060,9 @@ export struct WatchPage {
     } else {
       this.isPlaying = false;
       this.saveCheckpoint(true);
+      if (this.initialVideo.shorts && !this.standby && this.nativeVisible && this.playbackStarted) {
+        this.reportShortProgress(this.params?.id ?? this.initialVideo.id, native.currentTime());
+      }
     }
     native.setPlayingFromSession(playing);
     this.syncSourceWebPower();
@@ -995,9 +1100,10 @@ export struct WatchPage {
     this.restoringFromPip = false;
     this.stopLiveChat();
     this.videoDownload?.cancel();
-    if (this.initialVideo.shorts && this.nativeVisible && this.nativeControl?.isActive()) {
+    if (this.initialVideo.shorts && this.nativeVisible && this.playbackStarted && this.nativeControl?.isActive()) {
       const completed = this.nativeCompleted || (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isCompleted());
-      this.onShortProgress(this.params?.id ?? this.initialVideo.id, completed ? 0 : this.nativeControl.currentTime());
+      this.reportShortProgress(this.params?.id ?? this.initialVideo.id,
+        completed ? 0 : this.nativeControl.currentTime(), completed, completed);
     }
     this.saveCheckpoint(true);
     this.stopPlayerPolling();
@@ -1047,7 +1153,8 @@ export struct WatchPage {
 
   private updateMediaArtwork(): void {
     const url = this.channelAvatar;
-    if (/^https:\/\/(?:yt[1-4]\.(?:ggpht\.com|googleusercontent\.com)|lh3\.googleusercontent\.com)\//i.test(url) &&
+    if ((/^https:\/\/(?:yt[1-4]\.(?:ggpht\.com|googleusercontent\.com)|lh3\.googleusercontent\.com)\//i.test(url) ||
+      url.includes('/api/v1/media/proxy?')) &&
       url !== this.artworkUrl) {
       this.artworkUrl = url;
       const previous = this.mediaArtwork;
@@ -1288,13 +1395,37 @@ export struct WatchPage {
   }
 
   private openComments(): void {
-    this.mountDetails();
     if (this.liveChat || this.isLiveStream) {
+      this.mountDetails();
       this.openLiveChat();
       return;
     }
     this.commentsOpen = true;
     this.replyParent = undefined;
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb && this.params?.id) {
+      if (this.detailsReady && this.comments.length > 0) {
+        this.commentsBusy = false;
+        this.commentsRetry = false;
+        return;
+      }
+      const gen = this.generation;
+      const vid = this.params.id;
+      this.commentsBusy = true;
+      this.commentsRetry = false;
+      this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
+        if (gen !== this.generation || this.params?.id !== vid || !this.commentsOpen) {
+          return;
+        }
+        if (ok) {
+          this.commentsBusy = false;
+          return;
+        }
+        this.mountDetails();
+        this.restoreComments();
+      });
+      return;
+    }
+    this.mountDetails();
     this.restoreComments();
   }
 
@@ -1311,7 +1442,12 @@ export struct WatchPage {
     this.stopComments();
     this.replies = [];
     this.repliesHasMore = false;
+    this.bridgeRepliesContinuation = '';
     this.replyParent = parent;
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb && this.params?.id) {
+      this.loadBridgeReplies(this.params.id, parent, true);
+      return;
+    }
     this.restoreComments(parent);
   }
 
@@ -1320,9 +1456,118 @@ export struct WatchPage {
     this.cancelReply();
     this.commentFeedback = '';
     this.replyParent = undefined;
+    this.bridgeRepliesContinuation = '';
     this.commentsRetry = false;
     if (this.comments.length < COMMENT_PAGE_SIZE && !this.commentNotice) {
       this.loadCommentPage(COMMENT_PAGE_SIZE);
+    }
+  }
+
+  private async loadBridgeComments(id: string, reset: boolean): Promise<void> {
+    const generation = ++this.commentGeneration;
+    this.commentsBusy = true;
+    this.commentsRetry = false;
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const cont = reset ? '' : this.bridgeCommentsContinuation;
+      if (!reset && !cont) {
+        this.commentsHasMore = false;
+        return;
+      }
+      const res = await RemoteBridgeClient.fetchCommentsPage(id, cont, locale.hl, locale.gl);
+      if (generation !== this.commentGeneration || this.params?.id !== id) {
+        return;
+      }
+      if (res.commentCount) {
+        this.commentCount = res.commentCount;
+      }
+      this.bridgeCommentsContinuation = res.continuation;
+      this.commentsHasMore = res.hasMore;
+      this.bridgeCanComment = res.canComment;
+      if (reset) {
+        this.comments = res.comments;
+      } else {
+        const seen = new Set(this.comments.map(c => c.id));
+        const fresh = res.comments.filter(c => c.id && !seen.has(c.id));
+        this.comments = this.comments.concat(fresh);
+      }
+    } catch (_) {
+      if (generation === this.commentGeneration) {
+        this.commentsRetry = true;
+      }
+    } finally {
+      if (generation === this.commentGeneration) {
+        this.commentsBusy = false;
+      }
+    }
+  }
+
+  private async loadBridgeReplies(id: string, parent: WebComment, reset: boolean): Promise<void> {
+    const generation = ++this.commentGeneration;
+    this.commentsBusy = true;
+    this.commentsRetry = false;
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const cont = reset ? '' : this.bridgeRepliesContinuation;
+      const res = await RemoteBridgeClient.fetchRepliesPage(id, parent.id, cont, locale.hl, locale.gl);
+      if (generation !== this.commentGeneration || this.params?.id !== id || this.replyParent?.id !== parent.id) {
+        return;
+      }
+      this.bridgeRepliesContinuation = res.continuation;
+      this.repliesHasMore = res.hasMore;
+      if (reset) {
+        this.replies = res.replies;
+      } else {
+        const seen = new Set(this.replies.map(r => r.id));
+        const fresh = res.replies.filter(r => r.id && !seen.has(r.id));
+        this.replies = this.replies.concat(fresh);
+      }
+    } catch (_) {
+      if (generation === this.commentGeneration) {
+        this.commentsRetry = true;
+      }
+    } finally {
+      if (generation === this.commentGeneration) {
+        this.commentsBusy = false;
+      }
+    }
+  }
+
+  private async submitComment(): Promise<void> {
+    const message = this.commentDraft.trim();
+    const videoId = this.params?.id;
+    if (!message || this.commentActionBusy || !videoId) {
+      return;
+    }
+    if (!isBridgeActiveNow() || this.bridgeFallbackWeb) {
+      return;
+    }
+    const generation = this.commentGeneration;
+    this.commentActionBusy = true;
+    this.commentFeedback = '';
+    try {
+      const res = await RemoteBridgeClient.interactComment(videoId, message);
+      if (generation !== this.commentGeneration || this.params?.id !== videoId) {
+        return;
+      }
+      if (res.ok) {
+        this.commentDraft = '';
+        this.commentFeedback = tr('已提交给 YouTube', this.uiLocale);
+        if (res.comment) {
+          this.comments = [res.comment].concat(this.comments);
+        }
+      } else {
+        this.commentFeedback = tr('暂时无法发送回复，草稿已保留', this.uiLocale);
+      }
+    } catch (err) {
+      if (generation === this.commentGeneration) {
+        const em = String((err as Error)?.message || err);
+        this.commentFeedback = em.includes('SIGN_IN_REQUIRED')
+          ? tr('登录 YouTube 后可回复', this.uiLocale)
+          : tr('暂时无法发送回复，草稿已保留', this.uiLocale);
+      }
+    } finally {
+      this.commentActionBusy = false;
     }
   }
 
@@ -1353,6 +1598,14 @@ export struct WatchPage {
 
   private loadCommentPage(target: number): void {
     if (!this.commentsOpen || this.commentsBusy || !this.params?.id || this.inBackground) {
+      return;
+    }
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      if (this.replyParent) {
+        this.loadBridgeReplies(this.params.id, this.replyParent, this.replies.length === 0);
+      } else {
+        this.loadBridgeComments(this.params.id, this.comments.length === 0);
+      }
       return;
     }
     if (!this.detailsMounted) {
@@ -1430,6 +1683,51 @@ export struct WatchPage {
   private async reactToComment(comment: WebComment, action: string): Promise<void> {
     const videoId = this.params?.id;
     if (!videoId || this.commentActionBusy) {
+      return;
+    }
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      const generation = this.commentGeneration;
+      this.commentActionBusy = true;
+      this.commentFeedback = '';
+      const serverAction = action === 'dislike'
+        ? (comment.disliked ? 'undislike' : 'dislike')
+        : (comment.liked ? 'unlike' : 'like');
+      try {
+        const res = await RemoteBridgeClient.interactCommentAction(videoId, comment.id, serverAction);
+        if (generation !== this.commentGeneration || this.params?.id !== videoId) {
+          return;
+        }
+        const applyVote = (item: WebComment): WebComment => {
+          if (item.id !== comment.id) {
+            return item;
+          }
+          return {
+            id: item.id,
+            avatar: item.avatar,
+            repliesLabel: item.repliesLabel,
+            liked: res.liked,
+            disliked: res.disliked,
+            author: item.author,
+            message: item.message,
+            date: item.date,
+            likes: item.likes
+          };
+        };
+        this.comments = this.comments.map(applyVote);
+        this.replies = this.replies.map(applyVote);
+        if (this.replyParent?.id === comment.id) {
+          this.replyParent = applyVote(this.replyParent);
+        }
+      } catch (err) {
+        if (generation === this.commentGeneration) {
+          const em = String((err as Error)?.message || err);
+          this.commentFeedback = em.includes('SIGN_IN_REQUIRED')
+            ? tr('登录 YouTube 后可互动', this.uiLocale)
+            : tr('暂时无法操作这条评论', this.uiLocale);
+        }
+      } finally {
+        this.commentActionBusy = false;
+      }
       return;
     }
     if (!this.detailsReady) {
@@ -1517,6 +1815,37 @@ export struct WatchPage {
     if (!recipient || !message || this.commentActionBusy || !videoId) {
       return;
     }
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      const generation = this.commentGeneration;
+      this.commentActionBusy = true;
+      this.commentFeedback = '';
+      try {
+        const targetId = this.replyParent?.id || recipient.id;
+        const res = await RemoteBridgeClient.interactCommentReply(videoId, targetId, message);
+        if (generation !== this.commentGeneration || this.params?.id !== videoId) {
+          return;
+        }
+        if (res.ok) {
+          this.cancelReply();
+          this.commentFeedback = tr('已提交给 YouTube', this.uiLocale);
+          if (res.comment) {
+            this.replies = this.replies.concat([res.comment]);
+          }
+        } else {
+          this.commentFeedback = tr('暂时无法发送回复，草稿已保留', this.uiLocale);
+        }
+      } catch (err) {
+        if (generation === this.commentGeneration) {
+          const em = String((err as Error)?.message || err);
+          this.commentFeedback = em.includes('SIGN_IN_REQUIRED')
+            ? tr('登录 YouTube 后可回复', this.uiLocale)
+            : tr('暂时无法发送回复，草稿已保留', this.uiLocale);
+        }
+      } finally {
+        this.commentActionBusy = false;
+      }
+      return;
+    }
     if (!this.detailsReady) {
       this.mountDetails();
       this.commentFeedback = tr('正在连接 YouTube，请稍后再试。', this.uiLocale);
@@ -1556,18 +1885,51 @@ export struct WatchPage {
     if (this.likeBusy || !videoId) {
       return;
     }
+    const signInMessage = action === 'subscribe' ? tr('登录 YouTube 后可订阅。', this.uiLocale) :
+      (action === 'dislike' ? tr('登录 YouTube 后可点踩。', this.uiLocale) : tr('登录 YouTube 后可点赞。', this.uiLocale));
+    const failedMessage = action === 'subscribe' ? tr('YouTube 暂时无法处理订阅。', this.uiLocale) :
+      (action === 'dislike' ? tr('YouTube 暂时无法处理点踩。', this.uiLocale) : tr('YouTube 暂时无法处理点赞。', this.uiLocale));
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      const detailGen = this.detailGeneration;
+      this.feedback = '';
+      this.likeBusy = true;
+      try {
+        if (action === 'subscribe') {
+          const res = await RemoteBridgeClient.interactSubscribe(this.bridgeChannelId, videoId, this.channelPath, !this.subscribed);
+          if (this.params?.id === videoId && this.detailGeneration === detailGen) {
+            this.subscribed = res.subscribed;
+            if (res.channelId) {
+              this.bridgeChannelId = res.channelId;
+            }
+          }
+        } else {
+          const targetRating = action === 'dislike'
+            ? (this.disliked ? 'remove' : 'dislike')
+            : (this.liked ? 'remove' : 'like');
+          const res = await RemoteBridgeClient.interactRating(videoId, targetRating);
+          if (this.params?.id === videoId && this.detailGeneration === detailGen) {
+            this.liked = res.liked;
+            this.disliked = res.disliked;
+          }
+        }
+      } catch (err) {
+        if (this.params?.id === videoId && this.detailGeneration === detailGen) {
+          const em = String((err as Error)?.message || err);
+          this.feedback = em.includes('SIGN_IN_REQUIRED') ? signInMessage : failedMessage;
+        }
+      } finally {
+        this.likeBusy = false;
+      }
+      return;
+    }
     if (!this.detailsReady) {
       this.mountDetails();
       this.feedback = tr('正在连接 YouTube，请稍后再试。', this.uiLocale);
       return;
     }
     const detailGen = this.detailGeneration;
-    const signInMessage = action === 'subscribe' ? tr('登录 YouTube 后可订阅。', this.uiLocale) :
-      (action === 'dislike' ? tr('登录 YouTube 后可点踩。', this.uiLocale) : tr('登录 YouTube 后可点赞。', this.uiLocale));
     const unconfirmedMessage = action === 'subscribe' ? tr('YouTube 暂未确认订阅状态。', this.uiLocale) :
       (action === 'dislike' ? tr('YouTube 暂未确认点踩状态。', this.uiLocale) : tr('YouTube 暂未确认点赞状态。', this.uiLocale));
-    const failedMessage = action === 'subscribe' ? tr('YouTube 暂时无法处理订阅。', this.uiLocale) :
-      (action === 'dislike' ? tr('YouTube 暂时无法处理点踩。', this.uiLocale) : tr('YouTube 暂时无法处理点赞。', this.uiLocale));
     this.feedback = '';
     this.likeBusy = true;
     this.detailsActionsActive++;
@@ -1673,7 +2035,7 @@ export struct WatchPage {
     AppStorage.setOrCreate('qtubeContinuePosition', Math.max(0, Math.floor(Number.isFinite(pos) ? pos : 0)));
   }
 
-  private async openInitialVideo(shortPosition: number = this.shortResume): Promise<void> {
+  private async openInitialVideo(shortPosition: number = this.shortResume, reuseMpv?: MpvControlPlayer): Promise<void> {
     const id = this.params?.id || '';
     const generation = this.generation;
     this.playbackOpenAt = Date.now();
@@ -1682,6 +2044,16 @@ export struct WatchPage {
       AppStorage.setOrCreate('qtubeContinueVideoId', '');
     }
     const isShorts = this.params?.shorts === true;
+    const useBridge = this.shouldUseBridgeMedia();
+    const bridgeCfg = useBridge ? readBridgeConfigFromStorage() : undefined;
+    // Start Bridge stream fetch immediately in parallel with local resume-progress lookup to shave startup latency.
+    const bridgeManifestPromise: Promise<BridgeStreamManifest | undefined> | undefined =
+      (useBridge && id && bridgeCfg)
+        ? RemoteBridgeClient.fetchStreamManifest(id, bridgeCfg.maxHeight).catch((err: Error) => {
+            hilog.warn(0x0, 'QtubeBridge', 'Prefetch manifest error for %{public}s: %{public}s', id, String(err?.message || err));
+            return undefined;
+          })
+        : undefined;
     let start = isShorts ? shortPosition : 0;
     const continuedStart = this.params?.startPosition;
     if (typeof continuedStart === 'number' && Number.isFinite(continuedStart) && continuedStart >= 0) {
@@ -1704,7 +2076,222 @@ export struct WatchPage {
     }
     if (generation === this.generation) {
       this.syncContinueState(start);
-      this.openLink(id, start);
+      if (useBridge) {
+        this.bridgeFallbackWeb = false;
+        this.bridgeInitialStartedGen = generation;
+        this.openBridgePlayback(generation, id, start, bridgeManifestPromise, reuseMpv).then((ok: boolean) => {
+          if (!ok && generation === this.generation && (!this.nativeControl?.isActive() || this.nativeControl === reuseMpv)) {
+            if (this.initialVideo.shorts && (this.inBackground || this.systemPip) && this.backgroundSkipFailures < 2) {
+              this.backgroundSkipFailures++;
+              hilog.warn(0x0, 'QtubeBridge', 'Background/PiP Short %{public}s failed; skipping to next Short (attempt=%{public}d)',
+                id, this.backgroundSkipFailures);
+              if (this.onNextShort()) {
+                return;
+              }
+            }
+            hilog.warn(0x0, 'QtubeBridge', 'Falling back to local engine for %{public}s', id);
+            this.bridgeFallbackWeb = true;
+            this.openLink(id, start);
+          }
+        });
+      } else {
+        this.bridgeFallbackWeb = true;
+        this.openLink(id, start);
+      }
+    }
+  }
+
+  private async openBridgePlayback(generation: number, id: string, start: number,
+    prefetchedManifest?: Promise<BridgeStreamManifest | undefined>, reuseMpv?: MpvControlPlayer): Promise<boolean> {
+    if (!id) {
+      return false;
+    }
+    const t0 = Date.now();
+    if (this.params?.shorts && !this.standby) {
+      ShortsPreloader.prioritize(id);
+    }
+    try {
+      const cfg = readBridgeConfigFromStorage();
+      const manifest = prefetchedManifest
+        ? (await prefetchedManifest) ?? (await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight))
+        : await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight);
+      const canReuse = reuseMpv !== undefined && this.nativeControl === reuseMpv && reuseMpv.isActive();
+      if (generation !== this.generation || (!canReuse && this.nativeControl?.isActive())) {
+        return true;
+      }
+      const fetchMs = Date.now() - t0;
+      if (manifest.title && (!this.title || this.title === 'YouTube')) {
+        this.title = manifest.title;
+      }
+      if (manifest.channel && !this.channel) {
+        this.channel = manifest.channel;
+      }
+      if (manifest.durationSec > 0) {
+        this.duration = manifest.durationSec;
+      }
+      if (manifest.aspect > 0) {
+        this.videoAspect = manifest.aspect;
+        this.videoAspectKnown = true;
+        this.onVideoAspect(manifest.aspect);
+      }
+      this.isLiveStream = manifest.isLive;
+      this.requestedStart = start;
+      this.relayTimelineBase = 0;
+      this.playerOpeningAt = Date.now();
+
+      let primaryUrl = '';
+      let audioUrl = '';
+      if (manifest.isLive && manifest.hlsUrl) {
+        primaryUrl = manifest.hlsUrl;
+      } else if (manifest.videoUrl && manifest.audioUrl) {
+        primaryUrl = manifest.videoUrl;
+        audioUrl = manifest.audioUrl;
+      } else if (manifest.muxedUrl) {
+        primaryUrl = manifest.muxedUrl;
+      } else if (manifest.playUrl) {
+        primaryUrl = manifest.playUrl;
+      }
+      if (!primaryUrl) {
+        hilog.warn(0x0, 'QtubeBridge', 'No playable URL in manifest for %{public}s', id);
+        return false;
+      }
+      let usedLocalPreload = false;
+      if (this.params?.shorts && !manifest.isLive) {
+        const localPreload = ShortsPreloader.getReadyLocalFiles(id, Boolean(audioUrl));
+        if (localPreload) {
+          primaryUrl = localPreload.videoPath;
+          audioUrl = localPreload.audioPath;
+          usedLocalPreload = true;
+        }
+      }
+      // Wait briefly for XComponent surface ID on cold Watch open so MPV attaches cleanly on first try.
+      const surfaceDeadline = Date.now() + 1500;
+      while (!(this.alternateSurfaceActive ? this.alternateSurfaceId : this.nativeSurfaceId) &&
+        Date.now() < surfaceDeadline && generation === this.generation) {
+        await new Promise<void>(resolve => { setTimeout(resolve, 25); });
+      }
+      const stillReusable = reuseMpv !== undefined && this.nativeControl === reuseMpv && reuseMpv.isActive();
+      if (generation !== this.generation || (!stillReusable && this.nativeControl?.isActive())) {
+        return true;
+      }
+      const activeSurface = this.alternateSurfaceActive ? this.alternateSurfaceId : this.nativeSurfaceId;
+      if (!activeSurface) {
+        hilog.warn(0x0, 'QtubeBridge', 'XComponent surface unavailable after 1500ms for %{public}s', id);
+        return false;
+      }
+      this.bridgeManifest = manifest;
+      this.activeBridgeVideoUrl = primaryUrl;
+      this.activeBridgeAudioUrl = audioUrl;
+      let started = false;
+      if (stillReusable && reuseMpv && !manifest.isLive) {
+        const wantVideo = !(this.inBackground && !this.systemPip && !this.standby);
+        if (reuseMpv.isVideoOutputEnabled() !== wantVideo) {
+          reuseMpv.setVideoOutput(wantVideo);
+        }
+        if (!wantVideo && !this.backgroundVideoOffAt) {
+          this.backgroundVideoOffAt = Date.now();
+        }
+        this.nativeCompleted = false;
+        this.nativeStartAt = Date.now();
+        this.nativeProgressAt = this.nativeStartAt;
+        this.lastNativeProgress = start;
+        reuseMpv.setSuppressTimelineReport(false);
+        if (reuseMpv.replaceMedia(primaryUrl, audioUrl, start, this.requestedAutoplay && !this.standby)) {
+          this.attachNativeMpvHandlers(generation, reuseMpv, this.initialVideo.shorts ? 'short' : 'video', false, false);
+          if (this.rate > 0 && this.rate !== 1) {
+            reuseMpv.setSpeed(this.rate);
+          }
+          this.applyVideoFraming();
+          this.publishMediaPresentation();
+          this.syncPipControls();
+          started = true;
+        }
+      }
+      if (!started) {
+        started = this.startSurfacePlayback(generation, primaryUrl, false, false, undefined, audioUrl);
+      }
+      if (started) {
+        this.initialQualityPending = false;
+        this.usingFragments = true;
+        this.playerReady = true;
+        this.isPlaying = this.requestedAutoplay && !this.standby;
+        this.isPaused = !this.isPlaying;
+        this.isWaitingToPlay = !this.nativeVisible && this.isPlaying;
+        this.playerError = '';
+        if (manifest.height > 0) {
+          this.nativeVideoHeight = manifest.height;
+        }
+        if (manifest.formats.length > 0) {
+          const choices: SettingChoice[] = [];
+          const seenLabels = new Set<string>();
+          for (let i = 0; i < manifest.formats.length; i++) {
+            const fmt = manifest.formats[i];
+            const val = fmt.height.toString() + 'p';
+            if (!seenLabels.has(val)) {
+              seenLabels.add(val);
+              choices.push({ label: fmt.label || val, value: val });
+            }
+          }
+          this.supportedQualities = choices;
+        }
+        this.ensurePlaybackPolling();
+        this.syncSourceWebPower(true);
+        hilog.warn(0x0, 'QtubeBridge', 'Bridge stream started id=%{public}s h=%{public}d fetch=%{public}dms cache=%{public}s local=%{public}s audio=%{public}s standby=%{public}s',
+          id, manifest.height, fetchMs, manifest.fromCache ? 'hit' : 'miss', usedLocalPreload ? 'disk' : 'net', audioUrl ? 'separate' : 'muxed', this.standby ? '1' : '0');
+        return true;
+      }
+      this.bridgeManifest = undefined;
+      this.activeBridgeVideoUrl = '';
+      this.activeBridgeAudioUrl = '';
+      hilog.warn(0x0, 'QtubeBridge', 'startSurfacePlayback returned false for %{public}s', id);
+      return false;
+    } catch (err) {
+      this.bridgeManifest = undefined;
+      this.activeBridgeVideoUrl = '';
+      this.activeBridgeAudioUrl = '';
+      hilog.warn(0x0, 'QtubeBridge', 'Bridge stream fallback for %{public}s after %{public}dms: %{public}s',
+        id, Date.now() - t0, String((err as Error)?.message || err));
+      return false;
+    }
+  }
+
+  private async loadDetailsViaBridge(generation: number, id: string): Promise<boolean> {
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const ext = await RemoteBridgeClient.fetchWatchDetailsExtended(id, locale.hl, locale.gl);
+      if (generation !== this.generation || this.params?.id !== id) {
+        return true;
+      }
+      const details = ext.details;
+      if (details.title) this.title = details.title;
+      if (details.channel) this.channel = details.channel;
+      if (details.channelAvatar) this.channelAvatar = details.channelAvatar;
+      if (details.channelPath) this.channelPath = details.channelPath;
+      if (details.description) this.description = details.description;
+      if (details.views) this.views = details.views;
+      if (details.likes) this.likes = details.likes;
+      this.liked = details.liked;
+      this.disliked = details.disliked;
+      this.subscribed = details.subscribed;
+      this.liveChat = details.liveChat;
+      if (details.related.length > 0) this.related = details.related;
+      if (details.commentCount) this.commentCount = details.commentCount;
+      if (details.comments.length > 0) this.comments = details.comments;
+      this.bridgeChannelId = ext.channelId;
+      this.bridgeCommentsContinuation = ext.commentsContinuation;
+      this.commentsHasMore = ext.commentsHasMore;
+      this.bridgeCanComment = ext.canComment;
+      this.bridgeSignedIn = ext.signedIn;
+      this.detailsReady = true;
+      this.detailsLoadedId = id;
+      this.detailsFetching = false;
+      this.backgroundPlayback?.setAsset(id, this.title);
+      this.updateMediaArtwork();
+      return true;
+    } catch (err) {
+      hilog.warn(0x0, 'QtubeBridge', 'Bridge details fallback for %{public}s: %{public}s',
+        id, String((err as Error)?.message || err));
+      return false;
     }
   }
 
@@ -1864,6 +2451,10 @@ export struct WatchPage {
       return;
     }
     if (!this.sourceAttached) {
+      // Ensure the source WebView actually mounts when a fallback enters openLink while Bridge was active.
+      if (this.bridgeActive && !this.bridgeFallbackWeb) {
+        this.bridgeFallbackWeb = true;
+      }
       this.pendingOpenLink = { id, start, autoplay, keepAudio };
       this.stopPlayerPolling();
       this.closeRelay(this.systemPip && this.nativePip !== undefined);
@@ -1972,7 +2563,23 @@ export struct WatchPage {
     this.embedDenied = false;
     this.nativeCompleted = false;
     const start = this.isLiveStream ? 0 : Math.max(0, this.playbackTime);
-    this.openLink(this.params?.id || '', start, true);
+    const id = this.params?.id || '';
+    if (id && this.shouldUseBridgeMedia()) {
+      this.bridgeFallbackWeb = false;
+      this.bridgeManifest = undefined;
+      this.activeBridgeVideoUrl = '';
+      this.activeBridgeAudioUrl = '';
+      this.playerError = '';
+      this.bridgeInitialStartedGen = this.generation;
+      this.openBridgePlayback(this.generation, id, start).then((ok: boolean) => {
+        if (!ok && !this.nativeControl?.isActive()) {
+          this.bridgeFallbackWeb = true;
+          this.openLink(id, start, true);
+        }
+      });
+      return;
+    }
+    this.openLink(id, start, true);
   }
 
   private loadDirectPlayer(id: string, appOrigin: string, start: number, autoplay: boolean): void {
@@ -2062,9 +2669,47 @@ export struct WatchPage {
     const offMs = this.backgroundVideoOffAt ? Date.now() - this.backgroundVideoOffAt : 0;
     this.backgroundVideoOffAt = 0;
     if (!native.isVideoOutputEnabled()) {
-      // If system PiP is active, stageQuality() is disallowed; re-enable video directly so PiP isn't stuck black.
-      if (this.systemPip) {
+      // If system PiP is active, stream hasn't started yet, or is completing a transition, re-enable video directly.
+      if (this.systemPip || !native.isReady() || native.isCompleted()) {
         native.setVideoOutput(true);
+        return;
+      }
+      // Fast Shorts foreground recovery: for Cloud Bridge or local cached Shorts, restore video
+      // directly on the live libmpv instance (~50-250ms) instead of spawning a 2nd Vulkan player
+      // and running the 1.5-5.5s speed-catchup loop.
+      if (this.initialVideo.shorts && (this.bridgeManifest !== undefined || this.params?.localPath)) {
+        this.cancelQualityStage();
+        native.syncNow();
+        const pos = Math.max(0, native.currentTime());
+        const id = this.params?.id || '';
+        const localPreload = (!this.params?.localPath && id && !this.isLiveStream)
+          ? ShortsPreloader.getReadyLocalFiles(id, Boolean(this.activeBridgeAudioUrl))
+          : undefined;
+        if (localPreload && this.activeBridgeVideoUrl !== localPreload.videoPath) {
+          this.activeBridgeVideoUrl = localPreload.videoPath;
+          this.activeBridgeAudioUrl = localPreload.audioPath;
+          native.setVideoOutput(true);
+          if (native.replaceMedia(localPreload.videoPath, localPreload.audioPath, pos, native.shouldPlay())) {
+            this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
+            this.applyVideoFraming();
+            this.nativeProgressAt = Date.now();
+            this.lastNativeProgress = pos;
+            hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore from local cache at %{public}d ms (off=%{public}d ms)',
+              Math.round(pos * 1000), offMs);
+            return;
+          }
+        }
+        native.setVideoOutput(true);
+        if (!native.seek(pos) && this.activeBridgeVideoUrl) {
+          if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, pos, native.shouldPlay())) {
+            this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
+          }
+        }
+        this.applyVideoFraming();
+        this.nativeProgressAt = Date.now();
+        this.lastNativeProgress = pos;
+        hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore in-place at %{public}d ms (off=%{public}d ms)',
+          Math.round(pos * 1000), offMs);
         return;
       }
       // Never toggle vid=auto on a running vid=no HLS/DASH libmpv instance: mpv pauses audio
@@ -2123,6 +2768,11 @@ export struct WatchPage {
       }
       this.saveCheckpoint(true);
       const native = this.nativeControl;
+      if (this.initialVideo.shorts && !this.standby && this.nativeVisible && this.playbackStarted && native?.isActive()) {
+        const completed = this.nativeCompleted || (native instanceof MpvControlPlayer && native.isCompleted());
+        this.reportShortProgress(this.params?.id ?? this.initialVideo.id, completed ? 0 : native.currentTime(),
+          completed, completed);
+      }
       if (native instanceof MpvControlPlayer && native.isActive() && native.shouldPlay()) {
         this.backgroundPlayback?.update(true, this.title);
         this.backgroundPlayback?.confirmPlayback();
@@ -2136,7 +2786,8 @@ export struct WatchPage {
       this.backgroundHandoffRequested = false;
       this.detailsRenderRetries = 0;
       this.syncShortsWindow();
-      if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.standby) {
+      if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.standby &&
+        (!this.bridgeActive || this.bridgeFallbackWeb)) {
         if (!this.detailsMounted) {
           clearTimeout(this.detailsMountTimer);
           this.detailsMountTimer = setTimeout(() => this.mountDetails(), DETAILS_STARTUP_TIMEOUT_MS);
@@ -2158,11 +2809,18 @@ export struct WatchPage {
       }
       this.syncDetailsWebPower();
       this.syncSourceWebPower();
+      if (this.initialVideo.shorts && !this.standby && this.nativeCompleted && !this.nextStarted) {
+        if (!this.playNextRecommendation()) {
+          this.replayNativePlayback();
+        }
+        return;
+      }
       if (this.nativeControl?.isActive() && this.nativeControl.shouldPlay()) {
         this.pausePlayerPolling();
         this.ensurePlaybackPolling();
       } else if (!this.params?.localPath && !this.sourceAttached && !this.standby &&
-        !this.nativeControl?.isActive() && !this.sabrSource && !this.liveHlsRelay &&
+        !this.nativeControl?.isActive() && !this.sabrSource && !this.liveHlsRelay && !this.bridgeManifest &&
+        (!this.bridgeActive || this.bridgeFallbackWeb) &&
         !this.playerError && !this.embeddingBlocked && this.params?.id) {
         this.sourceRenderRetries = 0;
         this.controller = new webview.WebviewController();
@@ -2224,7 +2882,7 @@ export struct WatchPage {
   }
 
   private startSurfacePlayback(generation: number, manifest: string = '', sabr: boolean = false,
-    useTvHardware: boolean = false, prepared?: MpvControlPlayer): boolean {
+    useTvHardware: boolean = false, prepared?: MpvControlPlayer, audioUrl: string = ''): boolean {
     const source = manifest || this.params?.localPath || this.relayUrl;
     const surface = this.alternateSurfaceActive ? this.alternateSurfaceId : this.nativeSurfaceId;
     if (!surface || !source) {
@@ -2243,7 +2901,7 @@ export struct WatchPage {
     const native = prepared ?? new MpvControlPlayer(source, surface, this.requestedAutoplay && !this.standby,
       standaloneManifest ? 0 : this.relayTimelineBase, standaloneManifest || this.isLiveStream ? 0 : this.requestedStart,
       this.nativeSurfaceWidth, this.nativeSurfaceHeight, this.backgroundPlayback, useTvHardware, false,
-      sabr ? this.sabrSource?.outputFrameRateLimit() ?? 0 : 0, videoOutputEnabled, allowHardwareOverride);
+      sabr ? this.sabrSource?.outputFrameRateLimit() ?? 0 : 0, videoOutputEnabled, allowHardwareOverride, audioUrl);
     if (!native.isActive()) {
       native.release();
       return false;
@@ -2273,6 +2931,13 @@ export struct WatchPage {
       this.initialVideo.shorts ? 'short' : sabr ? 'dash' : 'video';
     this.nativeProgressAt = this.nativeStartAt;
     this.lastNativeProgress = this.relayTimelineBase;
+    this.attachNativeMpvHandlers(generation, native, sourceKind, standaloneManifest, sabr);
+    this.publishMediaPresentation();
+    return true;
+  }
+
+  private attachNativeMpvHandlers(generation: number, native: MpvControlPlayer, sourceKind: string,
+    standaloneManifest: boolean, sabr: boolean): void {
     native.setPlaybackStateHandler((playing: boolean) => {
       if (generation !== this.generation || this.nativeControl !== native) {
         return;
@@ -2294,6 +2959,9 @@ export struct WatchPage {
       } else {
         this.isPlaying = false;
         this.saveCheckpoint(true);
+        if (this.initialVideo.shorts && this.nativeVisible && this.playbackStarted) {
+          this.reportShortProgress(this.params?.id ?? this.initialVideo.id, native.currentTime());
+        }
         if (this.nativeVisible) {
           this.pausePlayerPolling();
         }
@@ -2313,6 +2981,7 @@ export struct WatchPage {
         }
         this.restartingAudioForSeek = false;
         this.sourceRenderRetries = 0;
+        this.backgroundSkipFailures = 0;
         this.nativeVisible = true;
         if (this.standby) {
           if (native.shouldPlay()) {
@@ -2320,8 +2989,9 @@ export struct WatchPage {
           }
           hilog.info(0, 'QtubeShorts', 'Next media buffered');
         } else {
+          this.playbackStarted = true;
           this.onPlaybackReady(this.params?.id ?? this.initialVideo.id);
-          if (!this.initialVideo.shorts) {
+          if (!this.initialVideo.shorts && (!this.bridgeActive || this.bridgeFallbackWeb)) {
             this.mountDetails();
           }
         }
@@ -2340,6 +3010,7 @@ export struct WatchPage {
           this.controlPlayer('window.qtubeCommitBackground?.(true)');
         }
         this.syncSourceWebPower();
+        this.syncPipControls();
         this.syncKeepScreenOn();
         if (this.standby) {
           this.pausePlayerPolling();
@@ -2390,13 +3061,28 @@ export struct WatchPage {
           this.playerOpeningAt = Date.now();
           this.syncSourceWebPower();
           hilog.warn(0x0, 'QtubeRelay', 'Live manifest failed; trying collected live media');
+        } else if (this.bridgeManifest !== undefined && this.params?.id) {
+          if (this.initialVideo.shorts && (this.inBackground || this.systemPip) &&
+            !this.nativeVisible && this.backgroundSkipFailures < 2) {
+            this.backgroundSkipFailures++;
+            hilog.warn(0x0, 'QtubeBridge', 'Background/PiP Short stream error; advancing to next Short (attempt=%{public}d)',
+              this.backgroundSkipFailures);
+            if (this.onNextShort()) {
+              return;
+            }
+          }
+          const resumeAt = this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime());
+          hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed at %{public}d s; falling back to local engine', Math.round(resumeAt));
+          this.bridgeManifest = undefined;
+          this.nativeControl = undefined;
+          this.usingFragments = false;
+          this.bridgeFallbackWeb = true;
+          this.openLink(this.params.id, resumeAt, !this.isPaused);
         } else {
           this.resumeStalledNativePlayback(this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime()));
         }
       }
     });
-    this.publishMediaPresentation();
-    return true;
   }
 
   private failNativePlayback(embedError: number = 0): void {
@@ -2460,6 +3146,8 @@ export struct WatchPage {
     const time = native.currentTime();
     const nearEnd = this.duration <= 0 || time + 1.5 >= this.duration ||
       this.relay?.isFinished() === true ||
+      (this.bridgeManifest !== undefined && (time + 3.0 >= this.duration ||
+        (this.initialVideo.shorts && time >= this.duration * 0.9))) ||
       (this.sabrSource !== undefined && time + 2.5 >= this.duration);
     if (!this.params?.localPath && !nearEnd) {
       this.resumeStalledNativePlayback(time);
@@ -2476,11 +3164,16 @@ export struct WatchPage {
     }
     this.saveCheckpoint(true);
     if (this.initialVideo.shorts) {
-      native.setPlayingFromSession(false);
-      this.isPlaying = false;
-      this.isPaused = true;
-      this.syncKeepScreenOn();
+      this.reportShortProgress(this.params?.id ?? this.initialVideo.id, 0, true, true);
+      if (this.inBackground || this.systemPip) {
+        // Keep the audioPlayback continuous task and AVSession active across background/PiP Short transitions.
+        this.backgroundPlayback?.update(true, this.title || 'YouTube', true);
+      }
       if (!this.playNextRecommendation()) {
+        native.setPlayingFromSession(false);
+        this.isPlaying = false;
+        this.isPaused = true;
+        this.syncKeepScreenOn();
         this.showVideoControls(true);
       }
     } else if (!this.playNextRecommendation()) {
@@ -2564,6 +3257,32 @@ export struct WatchPage {
     hilog.warn(0x0, 'QtubeRelay', 'Native stream stalled at %{public}d of %{public}d',
       Math.floor(time), Math.floor(this.duration));
     if (this.usesNativePlayback()) {
+      if (this.bridgeManifest !== undefined && this.params?.id) {
+        if (!this.retriedNativePlayback) {
+          this.retriedNativePlayback = true;
+          const vid = this.params.id;
+          const gen = this.generation;
+          const resumeAt = this.isLiveStream ? 0 : Math.max(0, time);
+          this.stopPlayerPolling();
+          this.closeRelay(this.systemPip && this.nativePip !== undefined);
+          this.bridgeManifest = undefined;
+          this.activeBridgeVideoUrl = '';
+          this.activeBridgeAudioUrl = '';
+          this.openBridgePlayback(gen, vid, resumeAt).then((ok: boolean) => {
+            if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+              this.bridgeFallbackWeb = true;
+              this.openLink(vid, resumeAt, this.requestedAutoplay);
+            }
+          });
+          return;
+        }
+        this.bridgeManifest = undefined;
+        this.activeBridgeVideoUrl = '';
+        this.activeBridgeAudioUrl = '';
+        this.bridgeFallbackWeb = true;
+        this.openLink(this.params.id, this.isLiveStream ? 0 : time, this.requestedAutoplay, false);
+        return;
+      }
       if (this.inBackground && !this.sabrSource && !this.backgroundSabrTried && this.handoffToBackgroundSabr(time)) {
         return;
       }
@@ -2614,6 +3333,34 @@ export struct WatchPage {
     this.closeRelay();
     hilog.info(0x0, 'QtubeRelay', 'Foreground handoff resumed at seconds=%{public}d', Math.floor(time));
     return true;
+  }
+
+  private closeRelayForReuse(): void {
+    this.readingFragmentsGen = -1;
+    this.sabrSource?.close();
+    this.sabrSource = undefined;
+    this.sabrManifestUrl = '';
+    this.sabrHardware = false;
+    this.cancelQualityStage();
+    this.liveContinuityBase = 0;
+    this.startupBootstrap = undefined;
+    this.sabrSampleStart = -1;
+    const relay = this.relay;
+    const liveRelay = this.liveHlsRelay;
+    const liveSource = this.liveHlsSource;
+    this.relay = undefined;
+    this.liveHlsRelay = undefined;
+    this.liveHlsSource = undefined;
+    this.liveHlsUrl = '';
+    this.liveDvrAvailable = false;
+    this.liveEdge = 0;
+    this.liveAtEdge = true;
+    this.liveDvrBase = 0;
+    this.relayUrl = '';
+    this.relayTimelineBase = 0;
+    relay?.close();
+    liveRelay?.close();
+    liveSource?.close();
   }
 
   private closeRelay(keepPip: boolean = false): void {
@@ -2883,11 +3630,33 @@ export struct WatchPage {
     const current = this.params?.id;
     const next = this.related.find(video => video.id !== current);
     if (!next) {
+      // In background audio mode with Cloud Bridge, fetch related videos on demand if they weren't loaded yet.
+      if (current && isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+        const gen = this.generation;
+        this.nextStarted = true;
+        this.loadDetailsViaBridge(gen, current).then((ok: boolean) => {
+          if (gen !== this.generation || this.params?.id !== current) {
+            return;
+          }
+          const fetchedNext = ok ? this.related.find(video => video.id !== current) : undefined;
+          if (fetchedNext) {
+            hilog.warn(0x0, 'QtubeBridge', 'Background auto-next fetched recommendation id=%{public}s', fetchedNext.id);
+            this.onOpenRelated({ id: fetchedNext.id, title: fetchedNext.title, kids: false }, this.systemPip || this.inBackground);
+          } else {
+            this.nextStarted = false;
+          }
+        }).catch(() => {
+          if (gen === this.generation) {
+            this.nextStarted = false;
+          }
+        });
+        return true;
+      }
       return false;
     }
     this.nextStarted = true;
-    hilog.info(0x0, 'QtubeRelay', 'Autoplaying next recommendation');
-    this.onOpenRelated({ id: next.id, title: next.title, kids: false }, this.systemPip);
+    hilog.info(0x0, 'QtubeRelay', 'Autoplaying next recommendation (bg=%{public}s)', this.inBackground ? '1' : '0');
+    this.onOpenRelated({ id: next.id, title: next.title, kids: false }, this.systemPip || this.inBackground);
     return true;
   }
 
@@ -2972,16 +3741,17 @@ export struct WatchPage {
       if (generation !== this.generation || epoch !== this.pollEpoch) {
         return;
       }
-      const startupMetadataNeeded = !this.inBackground && !this.sourceWebSleeping &&
+      const bridgeMode = this.bridgeManifest !== undefined || (this.bridgeActive && !this.bridgeFallbackWeb);
+      const startupMetadataNeeded = !bridgeMode && !this.inBackground && !this.sourceWebSleeping &&
         !this.sabrSource && !this.liveHlsRelay &&
         now - this.playerOpeningAt < 15000 &&
         (!this.startupBootstrap || this.supportedQualities.length === 0) &&
         (!this.nativeVisible || attempt % 4 === 0);
-      const skipWebStateRead = this.usesNativePlayback() && this.nativeVisible && this.nativeControl?.isActive() === true &&
+      const skipWebStateRead = bridgeMode || (this.usesNativePlayback() && this.nativeVisible && this.nativeControl?.isActive() === true &&
         !startupMetadataNeeded &&
         (this.sourceWebSleeping || this.sabrSource !== undefined || this.liveHlsRelay !== undefined ||
           this.relay?.isFinished() === true || !this.nativeControl.shouldPlay() ||
-          (!this.isLiveStream && this.duration > 0 && (this.inBackground || this.supportedQualities.length > 0)));
+          (!this.isLiveStream && this.duration > 0 && (this.inBackground || this.supportedQualities.length > 0))));
       if (!skipWebStateRead) {
         try {
           const sourceId = JSON.stringify(this.params?.id || '');
@@ -3073,7 +3843,7 @@ export struct WatchPage {
         if (this.nativeVisible) {
           this.sabrSource?.updatePosition(this.nativeControl.currentTime());
         }
-      } else if (!this.embeddedPlaybackFallback && (mode === 'rolling' || mode === 'audio')) {
+      } else if (!bridgeMode && !this.embeddedPlaybackFallback && (mode === 'rolling' || mode === 'audio')) {
         if ((!this.foregroundHandoffAt || this.inBackground) && !this.liveHlsRelay &&
           (!this.nativeVisible || !this.nativeControl?.isActive() || this.nativeControl.shouldPlay())) {
           if (this.relay?.isFinished() === true) {
@@ -3085,7 +3855,7 @@ export struct WatchPage {
               ((!sample?.adShowing ? sample?.duration : 0) || this.duration));
           }
         }
-      } else if (!this.embeddedPlaybackFallback && attempt % 4 === 0) {
+      } else if (!bridgeMode && !this.embeddedPlaybackFallback && attempt % 4 === 0) {
         this.tryFragmentPlayback(generation);
       }
       if (!this.usesNativePlayback() && this.preferAvc && !this.usingFragments && (sample?.error === 5 ||
@@ -3183,6 +3953,9 @@ export struct WatchPage {
           if (this.nativeVisible && native.isPlaying()) {
             this.recordWatch();
             this.saveCheckpoint();
+            if (this.initialVideo.shorts && !this.standby && this.playbackStarted) {
+              this.reportShortProgress(this.params?.id ?? this.initialVideo.id, currentClock);
+            }
           }
         } else {
           const openTimeout = this.liveHlsRelay ? 14000 : (this.previousQuality !== undefined ? 15000 : 8500);
@@ -3355,7 +4128,7 @@ export struct WatchPage {
   }
 
   private tryInitialQualityUpgrade(native: MpvControlPlayer): boolean {
-    if (!this.initialQualityPending || !this.nativeVisible || !native.isPlaying() || this.standby ||
+    if (this.bridgeManifest || !this.initialQualityPending || !this.nativeVisible || !native.isPlaying() || this.standby ||
       this.systemPip || this.inBackground || this.nativeVideoHeight <= 0) {
       return false;
     }
@@ -3419,7 +4192,7 @@ export struct WatchPage {
   private async stageQuality(generation: number, attempt: number, current: MpvControlPlayer, source: string,
     base: number, hardware: boolean, leadSeconds: number = 1.4, timeoutMs: number = 12000,
     syncTolerance: number = 0.12, explicitStart?: number, frameRateLimit: number = 0,
-    allowHardwareOverride?: boolean): Promise<MpvControlPlayer | undefined> {
+    allowHardwareOverride?: boolean, audioUrl: string = ''): Promise<MpvControlPlayer | undefined> {
     const surface = this.alternateSurfaceActive ? this.nativeSurfaceId : this.alternateSurfaceId;
     if (!surface || !this.qualityStageValid(generation, attempt, current)) {
       return undefined;
@@ -3433,7 +4206,7 @@ export struct WatchPage {
     }
     const candidate = new MpvControlPlayer(source, surface, playing, base, start,
       this.nativeSurfaceWidth, this.nativeSurfaceHeight, undefined, hardware, true, frameRateLimit, true,
-      allowHardwareOverride);
+      allowHardwareOverride, audioUrl);
     this.qualityCandidate = candidate;
     candidate.setCover(this.fullscreen ? this.fullscreenZoom >= 0 : this.shortsFitsWindow());
     candidate.setZoom(this.fullscreen ? Math.max(0, this.fullscreenZoom) : 0);
@@ -3468,7 +4241,7 @@ export struct WatchPage {
             candidate.setSpeed(Math.max(0.25, Math.min(3.0, targetRate * factor)));
           }
         }
-      }, 75);
+      }, 40);
     });
   }
 
@@ -3527,6 +4300,7 @@ export struct WatchPage {
         return;
       }
       let source = '';
+      let audioUrl = '';
       let base = 0;
       let hardware = false;
       let manifestArg = '';
@@ -3538,6 +4312,12 @@ export struct WatchPage {
         source = this.params.localPath;
         base = 0;
         lead = 0.4;
+      } else if (this.bridgeManifest && this.activeBridgeVideoUrl) {
+        source = this.activeBridgeVideoUrl;
+        audioUrl = this.activeBridgeAudioUrl;
+        manifestArg = this.activeBridgeVideoUrl;
+        base = 0;
+        lead = 0.45;
       } else if (this.liveHlsRelay && this.liveHlsUrl) {
         source = this.liveHlsUrl;
         manifestArg = this.liveHlsUrl;
@@ -3567,8 +4347,11 @@ export struct WatchPage {
       if (source) {
         const frameRateLimit = isSabr ? (this.sabrSource?.outputFrameRateLimit() ?? 0) : 0;
         const allowHardwareOverride = isSabr ? hardware : undefined;
-        const candidate = await this.stageQuality(generation, attempt, current, source, base, hardware, lead, 5500, 0.16,
-          explicitStart, frameRateLimit, allowHardwareOverride);
+        const restoreLead = this.initialVideo.shorts ? Math.min(lead, 0.35) : lead;
+        const restoreTimeout = this.initialVideo.shorts ? 2500 : 5500;
+        const restoreTolerance = this.initialVideo.shorts ? 0.25 : 0.16;
+        const candidate = await this.stageQuality(generation, attempt, current, source, base, hardware, restoreLead,
+          restoreTimeout, restoreTolerance, explicitStart, frameRateLimit, allowHardwareOverride, audioUrl);
         if (candidate && this.qualityStageValid(generation, attempt, current) &&
           this.promoteQuality(current, candidate, () => {})) {
           restored = true;
@@ -3610,6 +4393,9 @@ export struct WatchPage {
         Math.round(current.currentTime() * 1000));
       if (this.params?.localPath) {
         this.openLocalVideo(current.currentTime(), current.shouldPlay());
+      } else if (this.bridgeManifest && this.activeBridgeVideoUrl) {
+        current.setVideoOutput(true);
+        current.seek(Math.max(0, current.currentTime()));
       } else if (this.isLiveStream && this.liveHlsSource && this.liveHlsRelay) {
         this.seekLive(this.liveAtEdge ? this.liveEdge : this.playbackTime, this.liveAtEdge);
       } else if (this.params?.id) {
@@ -4219,13 +5005,20 @@ export struct WatchPage {
       return;
     }
     const target = Math.max(0, Math.min(value, Math.max(0, this.duration - 0.25)));
+    if (this.initialVideo.shorts && !this.standby) {
+      this.reportShortProgress(this.params?.id ?? this.initialVideo.id, target, false, true);
+    }
     if (this.nativeCompleted) {
       this.nativeCompleted = false;
       this.nextStarted = false;
       if (this.params?.localPath) {
         this.openLocalVideo(target, true);
       } else if (this.params?.id) {
-        this.openLink(this.params.id, target, true);
+        if (this.bridgeManifest !== undefined) {
+          this.openBridgePlayback(this.generation, this.params.id, target);
+        } else {
+          this.openLink(this.params.id, target, true);
+        }
       }
       this.syncContinueState(target);
       return;
@@ -4251,7 +5044,8 @@ export struct WatchPage {
       return;
     }
     if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive() &&
-      ((this.sabrSource !== undefined) || (this.relay?.containsTime(target) === true && target >= this.relayTimelineBase)) &&
+      ((this.bridgeManifest !== undefined) || (this.sabrSource !== undefined) ||
+        (this.relay?.containsTime(target) === true && target >= this.relayTimelineBase)) &&
       this.nativeControl.seek(target)) {
       hilog.info(0x0, TAG, 'Direct native seek to %{public}d ms', Math.round(target * 1000));
       this.cancelQualityStage();
@@ -4626,16 +5420,34 @@ export struct WatchPage {
   }
 
   private switchPipVideo(video: WatchParams, shortPosition: number): boolean {
-    if (!this.nativePip || !this.systemPip || this.standby || !!video.localPath !== !!this.params?.localPath ||
-      !!video.shorts !== !!this.params?.shorts) {
+    const canReuseInBackground = this.inBackground && !this.standby && !this.params?.localPath && !video.localPath;
+    if (((!this.nativePip || !this.systemPip) && !canReuseInBackground) || this.standby ||
+      !!video.localPath !== !!this.params?.localPath || !!video.shorts !== !!this.params?.shorts) {
       return false;
     }
     this.saveCheckpoint(true);
     this.stopPlayerPolling();
-    if (this.params?.shorts && this.nativeControl) {
-      this.onShortProgress(this.params.id, this.nativeControl.currentTime());
+    if (this.params?.shorts && this.nativeControl && this.playbackStarted) {
+      const completed = this.nativeCompleted || (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isCompleted());
+      this.reportShortProgress(this.params.id, completed ? 0 : this.nativeControl.currentTime(), completed, completed);
     }
-    this.closeRelay(true);
+    this.generation++;
+    const reusableMpv = this.shouldUseBridgeMedia() && !video.localPath &&
+      this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive()
+      ? this.nativeControl
+      : undefined;
+    if (reusableMpv) {
+      this.closeRelayForReuse();
+    } else {
+      this.closeRelay(true);
+      this.backgroundVideoOffAt = 0;
+    }
+    this.lastReportedShortId = '';
+    this.lastReportedShortPos = -1;
+    this.requestedAutoplay = true;
+    this.requestedStart = shortPosition;
+    this.playbackTime = shortPosition;
+    this.playbackStarted = false;
     this.videoDownload?.cancel();
     this.downloadMounted = false;
     this.videoDownload = undefined;
@@ -4674,6 +5486,16 @@ export struct WatchPage {
     this.descriptionOpen = false;
     this.feedback = '';
     this.supportedQualities = [];
+    this.bridgeManifest = undefined;
+    this.activeBridgeVideoUrl = '';
+    this.activeBridgeAudioUrl = '';
+    this.bridgeInitialStartedGen = -1;
+    this.bridgeChannelId = '';
+    this.bridgeCommentsContinuation = '';
+    this.bridgeRepliesContinuation = '';
+    this.bridgeCanComment = false;
+    this.bridgeSignedIn = false;
+    this.commentDraft = '';
     this.sabrOptions = [];
     this.sabrHdrFallback = false;
     this.embeddedPlaybackFallback = false;
@@ -4697,6 +5519,10 @@ export struct WatchPage {
     this.requestedQuality = '';
     this.previousQuality = undefined;
     this.backgroundPlayback?.setAsset(video.id, video.title);
+    if (this.inBackground) {
+      // Keep the HarmonyOS audioPlayback continuous task and AVSession alive across background auto-next transitions.
+      this.backgroundPlayback?.update(true, video.title || 'YouTube', true);
+    }
     this.syncPipControls();
     if (video.localPath) {
       this.channel = video.localChannel || '';
@@ -4705,7 +5531,15 @@ export struct WatchPage {
     }
     // Fetch details/related for non-Shorts even when in background System PiP so "Next" stays populated.
     if (!video.localPath && !video.shorts) {
-      if (this.detailsMounted && this.detailsAttached) {
+      if (isBridgeActiveNow()) {
+        const gen = this.generation;
+        this.detailsFetching = true;
+        this.loadDetailsViaBridge(gen, video.id).then((ok: boolean) => {
+          if (!ok && gen === this.generation && this.params?.id === video.id) {
+            this.mountDetails(true);
+          }
+        });
+      } else if (this.detailsMounted && this.detailsAttached) {
         try {
           this.detailsFetching = true;
           this.armDetailsFetchTimeout();
@@ -4734,7 +5568,7 @@ export struct WatchPage {
       this.detailsAttached = false;
       this.detailsSrcId = '';
     }
-    this.openInitialVideo(shortPosition);
+    this.openInitialVideo(shortPosition, reusableMpv);
     return true;
   }
 
@@ -5126,6 +5960,10 @@ export struct WatchPage {
           this.nativeSurfaceId = this.nativeSurface.getXComponentSurfaceId();
           if (this.params?.localPath) {
             this.openInitialVideo();
+          } else if (this.shouldUseBridgeMedia() && !this.bridgeFallbackWeb && !this.nativeControl?.isActive() &&
+            this.bridgeInitialStartedGen !== this.generation && !(this.inBackground && this.standby)) {
+            this.bridgeInitialStartedGen = this.generation;
+            this.openInitialVideo();
           } else if (this.usesNativePlayback() && !this.nativeControl?.isActive()) {
             if (this.liveManifest && !this.triedLiveManifest) {
               this.openLiveHls(this.generation);
@@ -5170,7 +6008,7 @@ export struct WatchPage {
       }
       Stack({ alignContent: Alignment.Center }) {
         if (this.initialVideo.shorts && !this.nativeVisible) {
-          Image('https://i.ytimg.com/vi/' + (this.params?.id ?? this.initialVideo.id) + '/hqdefault.jpg')
+          Image(this.wrapBridgeImage('https://i.ytimg.com/vi/' + (this.params?.id ?? this.initialVideo.id) + '/hqdefault.jpg'))
             .width('100%').height('100%').objectFit(this.shortsFitsWindow() ? ImageFit.Cover : ImageFit.Contain)
             .draggable(false).sourceSize({ width: 480, height: 360 })
             .zIndex(2).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
@@ -5226,7 +6064,7 @@ export struct WatchPage {
             })
           }, (rev: number) => rev.toString())
         }
-        if (!this.params?.localPath) {
+        if (!this.params?.localPath && (!this.bridgeActive || this.bridgeFallbackWeb)) {
         ForEach([this.sourceWebRevision], (rev: number) => {
         Web({ src: 'about:blank', controller: this.controller })
           .mediaOptions(this.usesNativePlayback() ?
@@ -5289,7 +6127,8 @@ export struct WatchPage {
             } else if (this.inBackground && this.standby) {
               this.standbyStopped = true;
               this.syncSourceWebPower(true);
-            } else {
+            } else if (!(this.shouldUseBridgeMedia() && !this.bridgeFallbackWeb &&
+              this.bridgeInitialStartedGen === this.generation)) {
               this.openInitialVideo();
             }
           })
@@ -5400,7 +6239,7 @@ export struct WatchPage {
           }.padding(16).zIndex(3)
         }
         if (this.showsPauseCover()) {
-          Image('https://i.ytimg.com/vi/' + (this.params?.id || '') + '/mqdefault.jpg')
+          Image(this.wrapBridgeImage('https://i.ytimg.com/vi/' + (this.params?.id || '') + '/mqdefault.jpg'))
             .width('100%').height('100%').objectFit(ImageFit.Contain).accessibilityLevel('no').zIndex(2)
             .draggable(false).sourceSize({ width: 320, height: 180 })
             .onClick(() => this.showVideoControls())
@@ -5629,6 +6468,34 @@ export struct WatchPage {
     this.cancelQualityStage();
     hilog.info(0, 'QtubeTvFormats', 'Requested %{public}d p from %{public}d p; stream options=%{public}d',
       height, currentHeight, this.startupBootstrap?.formats.length ?? 0);
+    if (this.bridgeManifest && this.bridgeManifest.formats.length > 0 && !this.isLiveStream) {
+      const targetHeight = value === 'auto' ? readBridgeConfigFromStorage().maxHeight : Number.parseInt(value);
+      const chosenFmt: BridgeStreamFormat | undefined =
+        this.bridgeManifest.formats.find(f => f.height === targetHeight) ??
+        this.bridgeManifest.formats.find(f => f.height <= targetHeight) ??
+        this.bridgeManifest.formats[this.bridgeManifest.formats.length - 1];
+      if (chosenFmt && chosenFmt.videoUrl) {
+        this.requestedQuality = value;
+        const pos = Math.max(0, native.currentTime());
+        this.requestedStart = pos;
+        this.relayTimelineBase = 0;
+        const audio = chosenFmt.audioUrl || this.bridgeManifest.audioUrl;
+        // Seamless in-place switch on the existing libmpv instance & Vulkan surface (zero black flash!).
+        let ok = native.replaceMedia(chosenFmt.videoUrl, audio, pos);
+        if (!ok) {
+          ok = this.startSurfacePlayback(this.generation, chosenFmt.videoUrl, false, false, undefined, audio);
+        }
+        if (ok) {
+          this.activeBridgeVideoUrl = chosenFmt.videoUrl;
+          this.activeBridgeAudioUrl = audio;
+          this.nativeVideoHeight = chosenFmt.height;
+          this.showPipMessage(tr('当前画质 · ', this.uiLocale) + (chosenFmt.label || (chosenFmt.height.toString() + 'p')));
+        } else {
+          this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+        }
+      }
+      return;
+    }
     if (height === currentHeight) {
       this.requestedQuality = value;
     } else if (this.isLiveStream && this.liveHlsSource) {
@@ -5774,35 +6641,26 @@ export struct WatchPage {
     Button(tr('画质', this.uiLocale), { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13).fontColor(SURFACE)
       .backgroundColor(Color.Transparent).enabled(this.playerReady && (!this.usesNativePlayback() || this.nativeVisible))
       .onClick(() => { this.menu = 'quality'; })
-      .bindPopup(this.menu === 'quality', this.menuGlass ? {
+      .bindPopup(this.menu === 'quality', {
         builder: this.qualityMenu, placement: Placement.Bottom, enableArrow: false,
         systemMaterial: this.menuGlass,
-        onStateChange: event => { if (!event.isVisible && this.menu === 'quality') { this.menu = ''; this.showVideoControls(); } }
-      } : {
-        builder: this.qualityMenu, placement: Placement.Bottom, enableArrow: false,
         onStateChange: event => { if (!event.isVisible && this.menu === 'quality') { this.menu = ''; this.showVideoControls(); } }
       })
     Button(this.rate.toString() + '×', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
       .fontColor(SURFACE).backgroundColor(Color.Transparent)
       .enabled(this.playerReady).accessibilityText(tr('播放速度', this.uiLocale))
       .onClick(() => { this.menu = 'speed'; })
-      .bindPopup(this.menu === 'speed', this.menuGlass ? {
+      .bindPopup(this.menu === 'speed', {
         builder: this.speedMenu, placement: Placement.Bottom, enableArrow: false,
         systemMaterial: this.menuGlass,
-        onStateChange: event => { if (!event.isVisible && this.menu === 'speed') { this.menu = ''; this.showVideoControls(); } }
-      } : {
-        builder: this.speedMenu, placement: Placement.Bottom, enableArrow: false,
         onStateChange: event => { if (!event.isVisible && this.menu === 'speed') { this.menu = ''; this.showVideoControls(); } }
       })
     Button('CC', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13).fontColor(SURFACE)
       .backgroundColor(Color.Transparent).enabled(this.playerReady)
       .accessibilityText(tr('字幕', this.uiLocale)).onClick(() => { this.menu = 'cc'; })
-      .bindPopup(this.menu === 'cc', this.menuGlass ? {
+      .bindPopup(this.menu === 'cc', {
         builder: this.captionsMenu, placement: Placement.Bottom, enableArrow: false,
         systemMaterial: this.menuGlass,
-        onStateChange: event => { if (!event.isVisible && this.menu === 'cc') { this.menu = ''; this.showVideoControls(); } }
-      } : {
-        builder: this.captionsMenu, placement: Placement.Bottom, enableArrow: false,
         onStateChange: event => { if (!event.isVisible && this.menu === 'cc') { this.menu = ''; this.showVideoControls(); } }
       })
     }
@@ -6206,6 +7064,19 @@ export struct WatchPage {
   }
 
   @Builder
+  commentComposer() {
+    Row({ space: 8 }) {
+      TextArea({ placeholder: this.uiLocale.startsWith('zh') ? '添加公开评论…' : 'Add a comment…', text: this.commentDraft })
+        .layoutWeight(1).height(42).fontSize(14).maxLength(10000)
+        .onChange(value => { this.commentDraft = value; })
+      Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13).backgroundColor(this.accent)
+        .enabled(Boolean(this.commentDraft.trim()) && !this.commentActionBusy)
+        .onClick(() => this.submitComment())
+    }.width('100%').padding({ left: 16, right: 16, top: 8, bottom: 8 + this.navigationInset })
+      .border({ width: { top: 0.5 }, color: COMMENT_LINE })
+  }
+
+  @Builder
   replyComposer() {
     Column({ space: 6 }) {
       Row() {
@@ -6314,6 +7185,8 @@ export struct WatchPage {
       }
       if (this.replyDraftTo) {
         this.replyComposer()
+      } else if (!this.replyParent && isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+        this.commentComposer()
       }
     }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
   }

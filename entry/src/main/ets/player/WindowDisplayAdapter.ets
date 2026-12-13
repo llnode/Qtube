@@ -12,6 +12,23 @@ import {
 } from './DisplayLayoutPolicy';
 
 const TAG = 'WindowDisplayAdapter';
+const SCREEN_CAPTURE_BUNDLES: string[] = [
+  'com.huawei.hmos.screenrecorder',
+  'com.ohos.screenrecorder',
+  'com.huawei.hmos.screenshot'
+];
+
+function isScreenRecorderCapturing(): boolean {
+  try {
+    return display.isCaptured(SCREEN_CAPTURE_BUNDLES) === true;
+  } catch (_) {
+    try {
+      return display.isCaptured() === true;
+    } catch (_inner) {
+      return false;
+    }
+  }
+}
 
 function toWindowOrientation(kind: BrowseOrientationKind): window.Orientation {
   if (kind === 'landscape') {
@@ -325,23 +342,27 @@ export class WindowDisplayAdapter {
       return;
     }
 
+    const screenRecording = isScreenRecorderCapturing();
     const activeDisplayName = activeDisplay?.name ?? '';
     const activeSnapshot = allSnapshots.find(d => d.id === activeDisplayId);
     const activeSourceMode = activeSnapshot?.sourceMode ??
       (typeof activeDisplay?.sourceMode === 'number' ? activeDisplay.sourceMode : undefined);
-    // Avoid falsely treating a built-in foldable primary/cover/secondary display (low ID, local sourceMode <= 1)
-    // as an external projected monitor, while preserving SuperLauncher (id=1009, sm=4, name=SuperLauncher)
-    // and wireless/wired external displays (sm=2/3/4 or non-builtin external ID).
-    const isBuiltInSecondary = activeDisplayId >= 0 && activeDisplayId < 100 &&
+    // Avoid falsely treating the built-in primary display (id=0, which HarmonyOS flips to sourceMode=2 during
+    // system screen recording) or a built-in foldable secondary display as an external projected monitor,
+    // while preserving SuperLauncher (id=1009, sm=4, name=SuperLauncher) and wireless/wired external displays.
+    const isBuiltInPrimary = activeDisplayId === 0 && !isProjectedDisplayName(activeDisplayName);
+    const isBuiltInSecondary = activeDisplayId > 0 && activeDisplayId < 100 &&
       !isProjectedDisplayName(activeDisplayName) &&
       (activeSourceMode === 1 ||
         ((activeSourceMode === undefined || activeSourceMode === 0) &&
           (activeDisplayName === '' || /builtin|inner|outer|sub|fold|main|cover|unknown/i.test(activeDisplayName))));
     const isExternalDisplay = isProjectedDisplayName(activeDisplayName) ||
-      activeSourceMode === 2 || activeSourceMode === 3 || activeSourceMode === 4 ||
-      (!isBuiltInSecondary && (activeDisplayId !== 0 ||
-        (defaultDisplay !== undefined && activeDisplayId !== defaultDisplay.id)));
-    const hasMirrorOrExternal = hasActiveMirrorOrExternalDisplay(allSnapshots, defaultDisplayId);
+      (!isBuiltInPrimary && !isBuiltInSecondary && (
+        activeSourceMode === 2 || activeSourceMode === 3 || activeSourceMode === 4 ||
+        activeDisplayId !== 0 ||
+        (defaultDisplay !== undefined && activeDisplayId !== defaultDisplay.id)
+      ));
+    const hasMirrorOrExternal = hasActiveMirrorOrExternalDisplay(allSnapshots, defaultDisplayId, screenRecording);
     const externalOrMirrorNow = isExternalDisplay || hasMirrorOrExternal;
     if (WindowDisplayAdapter.lastExternalOrMirrorActive && !externalOrMirrorNow &&
       WindowDisplayAdapter.manualOverride === 'portrait') {

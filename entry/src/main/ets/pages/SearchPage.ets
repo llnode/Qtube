@@ -4,7 +4,9 @@ import { preferences } from '@kit.ArkData';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { youtubeLocalizedUrl } from '../player/PlaybackPreferences';
+import { isBridgeActiveNow } from '../player/BridgePreferences';
+import { youtubeLocaleParams, youtubeLocalizedUrl } from '../player/PlaybackPreferences';
+import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { NativeBrowsePage } from './NativeBrowsePage';
 
 interface SearchFilter {
@@ -116,6 +118,21 @@ export struct SearchPage {
   }
 
   private async fetchSuggestions(query: string, generation: number): Promise<void> {
+    if (isBridgeActiveNow()) {
+      try {
+        const locale = parseBridgeLocale(youtubeLocaleParams());
+        const words = await RemoteBridgeClient.fetchSearchSuggestions(query, locale.hl, locale.gl);
+        if (generation === this.generation) {
+          this.suggestions = Array.from(new Set(words.filter(w => w.trim().length > 0))).slice(0, 8);
+          hilog.info(0, 'QtubeSearch', 'Bridge suggestions count=%{public}d', this.suggestions.length);
+        }
+        return;
+      } catch (_) {
+        if (generation !== this.generation) {
+          return;
+        }
+      }
+    }
     const request = http.createHttp();
     this.request = request;
     try {
@@ -202,12 +219,23 @@ export struct SearchPage {
   build() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        TextInput({ placeholder: tr('搜索 YouTube', this.uiLocale), text: this.input })
-          .layoutWeight(1).height(42).fontColor(TEXT).backgroundColor(RAISED)
-          .enterKeyType(EnterKeyType.Search).onChange(value => this.edit(value)).onSubmit(() => this.submit(this.input))
-        Button(tr('搜索', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(42).fontColor(this.accent)
+        Row({ space: 6 }) {
+          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([MUTED]).margin({ left: 12 })
+          TextInput({ placeholder: tr('搜索 YouTube', this.uiLocale), text: this.input })
+            .layoutWeight(1).height(42).fontColor(TEXT).backgroundColor(Color.Transparent)
+            .enterKeyType(EnterKeyType.Search).onChange(value => this.edit(value)).onSubmit(() => this.submit(this.input))
+          if (this.input.length > 0) {
+            Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              SymbolGlyph($r('sys.symbol.xmark')).fontSize(13).fontColor([MUTED])
+            }.width(30).height(30).margin({ right: 6 }).backgroundColor(Color.Transparent)
+              .onClick(() => this.edit(''))
+          }
+        }.layoutWeight(1).height(42).backgroundColor(RAISED).borderRadius(21)
+        Button(tr('搜索', this.uiLocale), { type: ButtonType.Capsule }).height(38).fontSize(13.5)
+          .fontColor(Color.White).backgroundColor(this.accent)
+          .padding({ left: 14, right: 14 })
           .enabled(this.input.trim().length > 0).onClick(() => this.submit(this.input))
-      }.width('100%').padding({ left: 14, right: 10 })
+      }.width('100%').padding({ left: 14, right: 14 })
       if (this.submitted && this.input.trim() === this.submitted) {
         Scroll() {
           Row({ space: 8 }) {

@@ -14,6 +14,7 @@ export interface HomeSnapshot {
   cards: HomeCard[];
   labels: string[];
   officialChannel: boolean;
+  hasMore?: boolean;
 }
 
 export const HOME_DEFAULT = 'home';

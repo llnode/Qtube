@@ -9,36 +9,44 @@
       "value": "#FFFFFF"
     },
     {
+      "name": "settings_page_bg",
+      "value": "#F1F3F5"
+    },
+    {
       "name": "page_text",
-      "value": "#172E25"
+      "value": "#18181B"
     },
     {
       "name": "page_secondary",
-      "value": "#53675E"
+      "value": "#6B7280"
+    },
+    {
+      "name": "tab_inactive",
+      "value": "#000000"
     },
     {
       "name": "page_raised",
-      "value": "#EFF5F1"
+      "value": "#F3F5F8"
     },
     {
       "name": "page_rule",
-      "value": "#D9E3DE"
+      "value": "#F0F2F5"
     },
     {
       "name": "glass_outline",
-      "value": "#3350636A"
+      "value": "#1F000000"
     },
     {
       "name": "popup_material",
-      "value": "#ECF7FBF8"
+      "value": "#F2FFFFFF"
     },
     {
       "name": "comment_material",
-      "value": "#AADFEDE5"
+      "value": "#CCF3F5F8"
     },
     {
       "name": "settings_group_surface",
-      "value": "#EFF5F1"
+      "value": "#FFFFFF"
     },
     {
       "name": "settings_group_edge",
@@ -46,7 +54,7 @@
     },
     {
       "name": "settings_chevron",
-      "value": "#81868B"
+      "value": "#B0B7C3"
     },
     {
       "name": "settings_badge_appearance",

@@ -6,6 +6,8 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { updateSystemUiLanguage } from './i18n/UiLanguage';
 import { BackgroundPlayback } from './player/BackgroundPlayback';
+import { BridgePreferences } from './player/BridgePreferences';
+import { QtubeQidService } from './qid/QtubeQidService';
 import {
   CONTINUE_KEY_KIDS,
   CONTINUE_KEY_POSITION,
@@ -32,6 +34,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('qtubeWatchFullscreen', false);
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
+    BridgePreferences.load(this.context).catch(() => {});
+    QtubeQidService.init(this.context).catch(() => {});
     this.context.setMissionContinueState(AbilityConstant.ContinueState.INACTIVE).catch(() => {});
     this.sweepStaleRelayDirs();
     const shaderCacheDir = this.context.cacheDir + '/mpv-shaders';
@@ -214,6 +218,8 @@ export default class EntryAbility extends UIAbility {
     if (!this.windowStageLoaded) {
       this.windowStageLoaded = true;
       try {
+        await BridgePreferences.load(this.context).catch(() => {});
+        await QtubeQidService.init(this.context).catch(() => {});
         await stage.loadContent('pages/Index');
         if (!main) {
           main = await stage.getMainWindow();

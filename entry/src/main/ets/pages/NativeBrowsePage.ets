@@ -9,6 +9,8 @@ import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADV
   from '../feed/NativeBrowseData';
 import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { PlaybackProgress } from '../player/PlaybackProgress';
+import { isBridgeActiveNow } from '../player/BridgePreferences';
+import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 
 const BROWSE_ORIGIN = 'https://www.youtube.com';
@@ -25,6 +27,8 @@ let nextBrowseOwnerSeq = 0;
 @Component
 export struct NativeBrowsePage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeBridgeActive') bridgeActive: boolean = false;
+  @State private bridgeFallbackWeb: boolean = false;
   @StorageProp('qtubeInBackground') @Watch('onBackgroundChanged') inBackground: boolean = false;
   @Prop @Watch('onPathChanged') path: string;
   @Prop @Watch('onReloadNonceChanged') reloadNonce: number = 0;
@@ -74,6 +78,11 @@ export struct NativeBrowsePage {
   private searchLastPinchAt: number = 0;
 
   private syncCardDataSource(): void {
+    if (this.section === 'mine') {
+      // Never dump video cards below Settings on the Mine page; history & playlists open via dedicated entries.
+      this.cardDataSource.replaceAll([]);
+      return;
+    }
     const remote = this.snapshot?.cards ?? [];
     const localIds = new Set(this.localHistory.map(card => card.id));
     const cards = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
@@ -146,6 +155,9 @@ export struct NativeBrowsePage {
         }
       }).catch(() => {});
     }
+    if (isBridgeActiveNow() && !this.inBackground) {
+      this.refresh(false);
+    }
   }
 
   aboutToDisappear(): void {
@@ -179,7 +191,11 @@ export struct NativeBrowsePage {
       }
     } else {
       this.renderRetries = 0;
-      if (!this.webAttached) {
+      if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+        if ((!this.snapshot || this.pendingRefresh) && !this.busy) {
+          this.refresh(this.pendingForceNetwork);
+        }
+      } else if (!this.webAttached) {
         this.remountBrowseWeb();
       } else if ((!this.snapshot || this.pendingRefresh) && !this.busy) {
         this.refresh(this.pendingForceNetwork);
@@ -231,6 +247,47 @@ export struct NativeBrowsePage {
     })()`;
   }
 
+  private async refreshViaBridge(generation: number, forceNetwork: boolean): Promise<boolean> {
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const hl: string = locale.hl;
+      const gl: string = locale.gl;
+      const srcPath = this.sourcePath();
+      let data: BrowseSnapshot;
+      if (srcPath.startsWith('/results?')) {
+        const queryStr = srcPath.slice('/results?'.length);
+        let q = '';
+        let sp = '';
+        const parts = queryStr.split('&');
+        for (let i = 0; i < parts.length; i++) {
+          const eq = parts[i].indexOf('=');
+          if (eq <= 0) continue;
+          const k = parts[i].slice(0, eq);
+          const v = decodeURIComponent(parts[i].slice(eq + 1).replace(/\+/g, ' '));
+          if (k === 'search_query') q = v;
+          if (k === 'sp') sp = v;
+        }
+        data = await RemoteBridgeClient.fetchSearch(q, sp, hl, gl);
+      } else {
+        data = await RemoteBridgeClient.fetchBrowse(srcPath, hl, gl);
+      }
+      if (generation !== this.generation || this.inBackground) {
+        return true;
+      }
+      this.snapshot = data;
+      this.noMore = data.hasMore === false;
+      this.cache?.replaceBrowse(this.cacheKey(), data).catch(() => {});
+      this.finish();
+      return true;
+    } catch (err) {
+      hilog.warn(0x0, 'QtubeBridge', 'Browse bridge fallback: %{public}s', String((err as Error)?.message || err));
+      if (generation === this.generation && forceNetwork) {
+        return false;
+      }
+      return false;
+    }
+  }
+
   private refresh(forceNetwork: boolean = false): void {
     if (forceNetwork) {
       this.renderRetries = 0;
@@ -241,6 +298,36 @@ export struct NativeBrowsePage {
       this.finish();
       return;
     }
+    if (isBridgeActiveNow()) {
+      this.pendingRefresh = false;
+      this.pendingForceNetwork = false;
+      const generation = ++this.generation;
+      clearTimeout(this.timer);
+      this.timer = -1;
+      this.busy = true;
+      this.noMore = false;
+      this.message = '';
+      this.reloadLocalHistory();
+      if (!this.snapshot) {
+        this.cache?.readBrowse(this.cacheKey()).then(snapshot => {
+          if (generation === this.generation && !this.snapshot && snapshot) {
+            this.snapshot = snapshot;
+          }
+        }).catch(() => {});
+      }
+      this.refreshViaBridge(generation, forceNetwork).then((handled: boolean) => {
+        if (!handled && generation === this.generation && !this.inBackground) {
+          this.bridgeFallbackWeb = true;
+          this.refreshLocalWeb(forceNetwork);
+        }
+      });
+      return;
+    }
+    this.bridgeFallbackWeb = true;
+    this.refreshLocalWeb(forceNetwork);
+  }
+
+  private refreshLocalWeb(forceNetwork: boolean = false): void {
     if (!this.webAttached) {
       this.pendingRefresh = true;
       this.pendingForceNetwork = this.pendingForceNetwork || forceNetwork;
@@ -347,7 +434,69 @@ export struct NativeBrowsePage {
       return;
     }
     const before = this.snapshot;
-    if (!before || !this.webAttached || this.inBackground || this.busy || this.paging || this.noMore || !before.cards.length) {
+    if (!before || this.inBackground || this.busy || this.paging || this.noMore || !before.cards.length) {
+      return;
+    }
+    if (isBridgeActiveNow() && !this.bridgeFallbackWeb) {
+      const generation = this.generation;
+      const pagingSeq = ++this.pagingSeq;
+      this.paging = true;
+      try {
+        const locale = parseBridgeLocale(youtubeLocaleParams());
+        const srcPath = this.sourcePath();
+        let next: BrowseSnapshot;
+        if (srcPath.startsWith('/results?')) {
+          const queryStr = srcPath.slice('/results?'.length);
+          let q = '';
+          let sp = '';
+          const parts = queryStr.split('&');
+          for (let i = 0; i < parts.length; i++) {
+            const eq = parts[i].indexOf('=');
+            if (eq <= 0) continue;
+            const k = parts[i].slice(0, eq);
+            const v = decodeURIComponent(parts[i].slice(eq + 1).replace(/\+/g, ' '));
+            if (k === 'search_query') q = v;
+            if (k === 'sp') sp = v;
+          }
+          next = await RemoteBridgeClient.fetchSearch(q, sp, locale.hl, locale.gl, true);
+        } else {
+          next = await RemoteBridgeClient.fetchBrowse(srcPath, locale.hl, locale.gl, true);
+        }
+        if (this.generation !== generation || this.inBackground) {
+          return;
+        }
+        const known = new Set(before.cards.map(card => card.browsePath || card.id));
+        const additional = next.cards.filter(card => !known.has(card.browsePath || card.id));
+        if (additional.length > 0) {
+          const snapshot: BrowseSnapshot = {
+            title: before.title,
+            subtitle: before.subtitle,
+            description: before.description,
+            avatar: before.avatar,
+            signedIn: before.signedIn,
+            ready: before.ready,
+            links: before.links,
+            tabs: before.tabs,
+            cards: before.cards.concat(additional),
+            hasMore: next.hasMore
+          };
+          this.snapshot = snapshot;
+          this.noMore = next.hasMore === false;
+          this.cache?.replaceBrowse(this.cacheKey(), snapshot).catch(() => {});
+          hilog.info(0x0, 'QtubeBridge', 'Browse appended=%{public}d total=%{public}d', additional.length, snapshot.cards.length);
+        } else {
+          this.noMore = true;
+        }
+      } catch (_) {
+        // Next scroll can retry.
+      } finally {
+        if (this.pagingSeq === pagingSeq) {
+          this.paging = false;
+        }
+      }
+      return;
+    }
+    if (!this.webAttached) {
       return;
     }
     const generation = this.generation;
@@ -485,7 +634,8 @@ export struct NativeBrowsePage {
   private additionalLinks(): BrowseLink[] {
     const links = this.snapshot?.links ?? [];
     if (this.section === 'mine') {
-      return links.filter(link => !['/feed/history', '/feed/playlists', '/feed/watch_later', '/playlist?list=WL']
+      return links.filter(link => !['/feed/history', '/feed/playlists', '/feed/watch_later', '/feed/liked_videos',
+        '/playlist?list=WL', '/playlist?list=LL']
         .includes(link.path) && link.path !== this.profileChannel()?.path);
     }
     if (this.section === 'subscriptions') {
@@ -509,31 +659,108 @@ export struct NativeBrowsePage {
   }
 
   @Builder
+  mineQuickTile(icon: Resource, bgHex: string, label: string, onTap: () => void) {
+    Column({ space: 6 }) {
+      Column() {
+        SymbolGlyph(icon).fontSize(17).fontColor([Color.White])
+      }.width(36).height(36).borderRadius(11).backgroundColor(bgHex)
+        .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+      Text(label).fontSize(12).fontWeight(FontWeight.Medium).fontColor(TEXT)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.layoutWeight(1).padding({ top: 10, bottom: 10 }).alignItems(HorizontalAlign.Center)
+      .borderRadius(12)
+      .onClick(() => onTap())
+  }
+
+  @Builder
   profileHeader() {
     if (this.section === 'mine') {
-      Stack() {
-        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          Row({ space: 12 }) {
-            if (this.snapshot?.avatar) {
-              Image(this.snapshot?.avatar).width(52).height(52).borderRadius(13).objectFit(ImageFit.Cover)
-                .draggable(false).sourceSize({ width: 156, height: 156 })
-            } else {
-              Stack() {
-                SymbolGlyph($r('sys.symbol.person')).fontSize(25).fontColor([MUTED])
-              }.width(52).height(52).borderRadius(13).backgroundColor($r('app.color.page_raised'))
-            }
-            Column({ space: 3 }) {
-              Text(this.snapshot?.title || tr('YouTube 账号', this.uiLocale)).fontSize(20).fontWeight(FontWeight.Bold).fontColor(TEXT)
+      Column({ space: 0 }) {
+        // Unified Qmart-style YouTube Account Row
+        Row({ space: 12 }) {
+          if (this.snapshot?.avatar) {
+            Image(this.snapshot.avatar).width(52).height(52).borderRadius(26).objectFit(ImageFit.Cover)
+              .draggable(false).sourceSize({ width: 156, height: 156 })
+          } else {
+            Stack({ alignContent: Alignment.Center }) {
+              SymbolGlyph($r('sys.symbol.person_fill')).fontSize(24).fontColor([Color.White])
+            }.width(52).height(52).borderRadius(26)
+              .linearGradient({
+                angle: 135,
+                colors: this.snapshot?.signedIn
+                  ? [['#EF4444', 0.0], ['#DC2626', 1.0]]
+                  : [['#64748B', 0.0], ['#475569', 1.0]]
+              })
+          }
+          Column({ space: 3 }) {
+            Row({ space: 6 }) {
+              Text(this.snapshot?.signedIn && this.snapshot.title
+                ? this.snapshot.title
+                : tr('YouTube 账号', this.uiLocale))
+                .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TEXT)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              if (this.snapshot?.subtitle) {
-                Text(this.snapshot.subtitle).fontSize(13).fontColor(MUTED).maxLines(1)
+              if (this.snapshot?.signedIn) {
+                Text('YT')
+                  .fontSize(10).fontWeight(FontWeight.Bold).fontColor('#EF4444')
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .backgroundColor('#1AEF4444').borderRadius(8)
               }
-            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([MUTED])
-          }.width('100%').padding({ left: 13, right: 15, top: 11, bottom: 11 })
-        }.width('100%').padding(0).borderRadius(19).backgroundColor(Color.Transparent)
-          .accessibilityText(tr('打开个人详情', this.uiLocale)).onClick(() => this.openProfile())
-      }.width('100%').borderRadius(19).clip(true).backgroundColor($r('app.color.settings_group_surface'))
+            }
+            Text(this.snapshot?.signedIn
+              ? (this.snapshot.subtitle || (this.uiLocale.startsWith('zh') ? '已登录 YouTube' : 'Signed in to YouTube'))
+              : (this.uiLocale.startsWith('zh') ? '登录后同步播放记录、订阅与互动' : 'Sign in for history, subscriptions & likes'))
+              .fontSize(12.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          if (this.snapshot?.signedIn) {
+            Button(this.uiLocale.startsWith('zh') ? '频道' : 'Profile', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(34).fontSize(12.5).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
+              .padding({ left: 12, right: 12 })
+              .onClick(() => this.openProfile())
+          } else {
+            Button(this.uiLocale.startsWith('zh') ? '登录' : 'Sign in', { type: ButtonType.Capsule })
+              .height(34).fontSize(12.5).fontColor(Color.White).backgroundColor(this.accent)
+              .padding({ left: 14, right: 14 })
+              .onClick(() => this.onSignIn())
+          }
+        }.width('100%').padding({ left: 16, right: 16, top: 16, bottom: 14 })
+          .onClick(() => {
+            if (this.snapshot?.signedIn) {
+              this.openProfile();
+            } else {
+              this.onSignIn();
+            }
+          })
+
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
+
+        // Clean 4-column Library Quick Grid (no messy scrolling pills or duplicate links)
+        Row({ space: 4 }) {
+          this.mineQuickTile($r('sys.symbol.clock'), '#0A59F7', tr('历史记录', this.uiLocale), () => {
+            this.onBrowse('/feed/history', tr('历史记录', this.uiLocale));
+          })
+          this.mineQuickTile($r('sys.symbol.star_fill'), '#7C3AED', tr('稍后观看', this.uiLocale), () => {
+            this.onBrowse('/playlist?list=WL', tr('稍后观看', this.uiLocale));
+          })
+          this.mineQuickTile($r('sys.symbol.hand_thumbsup_fill'), '#EF4444', this.uiLocale.startsWith('zh') ? '赞过的' : 'Liked', () => {
+            this.onBrowse('/playlist?list=LL', this.uiLocale.startsWith('zh') ? '赞过的视频' : 'Liked videos');
+          })
+          this.mineQuickTile($r('sys.symbol.arrow_down_to_line'), '#059669', tr('下载', this.uiLocale), () => {
+            this.onDownloads();
+          })
+        }.width('100%').padding({ left: 8, right: 8, top: 6, bottom: 8 })
+
+        // Custom playlists strip (only when user actually has custom playlists beyond WL/LL/History)
+        if (this.additionalLinks().length > 0) {
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
+          Scroll() {
+            Row({ space: 8 }) {
+              ForEach(this.additionalLinks(), (link: BrowseLink) => {
+                this.linkButton(link)
+              }, (link: BrowseLink) => link.path)
+            }.padding({ left: 14, right: 14, top: 10, bottom: 12 })
+          }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+        }
+      }.width('100%').borderRadius(22).clip(true).backgroundColor($r('app.color.settings_group_surface'))
         .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
     } else if (this.snapshot?.title || this.snapshot?.avatar) {
       Row({ space: 12 }) {
@@ -551,27 +778,11 @@ export struct NativeBrowsePage {
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }.width('100%')
     }
-    if (this.snapshot?.description) {
+    if (this.section !== 'mine' && this.snapshot?.description) {
       Text(this.snapshot?.description).fontSize(13).fontColor(MUTED).width('100%').maxLines(4)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
-    if (this.section === 'mine') {
-      Scroll() {
-        Row({ space: 8 }) {
-          this.linkButton({ title: '历史记录', path: '/feed/history', avatar: '' }, true)
-          if (this.snapshot?.signedIn) {
-            this.linkButton({ title: '播放列表', path: '/feed/playlists', avatar: '' }, true)
-            this.linkButton({ title: '稍后观看', path: '/playlist?list=WL', avatar: '' }, true)
-          }
-          Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-            Row({ space: 7 }) {
-              SymbolGlyph($r('sys.symbol.arrow_down_to_line')).fontSize(15).fontColor([this.accent])
-              Text(tr('下载', this.uiLocale)).fontSize(13).fontColor(this.accent)
-            }.padding({ left: 11, right: 11 })
-          }.height(37).backgroundColor($r('app.color.page_raised')).onClick(() => this.onDownloads())
-        }
-      }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-    } else if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
+    if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
       Row() {
         this.linkButton({ title: '全部频道', path: '/feed/channels', avatar: '' }, true)
       }.width('100%')
@@ -589,7 +800,7 @@ export struct NativeBrowsePage {
         }
       }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
     }
-    if (this.additionalLinks().length) {
+    if (this.section !== 'mine' && this.additionalLinks().length) {
       Scroll() {
         Row({ space: 7 }) {
           ForEach(this.additionalLinks(), (link: BrowseLink) => {
@@ -602,6 +813,7 @@ export struct NativeBrowsePage {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
+      if (!this.bridgeActive || this.bridgeFallbackWeb) {
       ForEach([this.webRevision], (rev: number) => {
         Web({ src: 'about:blank', controller: this.web })
           .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
@@ -687,14 +899,15 @@ export struct NativeBrowsePage {
           .width('100%').height('100%').opacity(0).hitTestBehavior(HitTestMode.None).focusable(false)
           .accessibilityLevel('no-hide-descendants')
       }, (rev: number) => rev.toString())
+      }
       Refresh({ refreshing: $$this.refreshing }) {
         Grid(this.browseScroller, this.browseGridOptions) {
           GridItem() {
             Column({ space: 13 }) {
               this.profileHeader()
-              if (!this.snapshot?.signedIn && (this.section === 'mine' || this.section === 'subscriptions')) {
+              if (!this.snapshot?.signedIn && this.section === 'subscriptions') {
                 Column({ space: 8 }) {
-                  Text(this.section === 'mine' ? tr('登录后查看你的播放记录和播放列表', this.uiLocale) : tr('登录后查看你订阅的频道', this.uiLocale))
+                  Text(tr('登录后查看你订阅的频道', this.uiLocale))
                     .fontSize(14).fontColor(MUTED)
                   Button(tr('登录 YouTube', this.uiLocale), { type: ButtonType.Capsule }).height(39).fontColor(Color.White)
                     .backgroundColor(this.accent).onClick(() => this.onSignIn())
@@ -703,14 +916,14 @@ export struct NativeBrowsePage {
               if (this.section === 'mine') {
                 this.mineSettings()
               }
-              if (this.message && !this.localHistory.length) {
+              if (this.message && !this.localHistory.length && this.section !== 'mine') {
                 Row({ space: 8 }) {
                   Text(this.message).fontSize(14).fontColor(MUTED)
                   Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).fontColor(this.accent).height(35)
                     .backgroundColor($r('app.color.page_raised')).onClick(() => this.refresh(true))
                 }.width('100%')
               }
-              if (this.busy && !this.snapshot && !this.localHistory.length && !this.inBackground) {
+              if (this.busy && !this.snapshot && !this.localHistory.length && !this.inBackground && this.section !== 'mine') {
                 LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 30 })
               } else if (!this.busy && this.snapshot && !this.snapshot.cards.length && !this.localHistory.length &&
                 !this.snapshot.links.length && this.section !== 'mine' && !this.message) {
@@ -771,6 +984,7 @@ export struct NativeBrowsePage {
               }
             }))
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
-    }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
+    }.width('100%').height('100%')
+      .backgroundColor(this.section === 'mine' ? $r('app.color.settings_page_bg') : $r('app.color.page_surface'))
   }
 }

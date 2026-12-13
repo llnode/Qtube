@@ -51,7 +51,9 @@ const AUTO_MAXIMIZE_COVERAGE_RATIO = 0.8;
 const AUTO_MAXIMIZE_HEIGHT_COVERAGE_RATIO = 0.85;
 const DISPLAY_STATE_ON = 2;
 const DISPLAY_SOURCE_MIRROR = 2;
-const PROJECTED_DISPLAY_NAME_PATTERN = /superlauncher|hicar|carlink|smartscreen|cast|mirror|projection/i;
+const EXTERNAL_MIRROR_MIN_WIDTH_PX = 1280;
+const PROJECTED_DISPLAY_NAME_PATTERN = /superlauncher|hicar|carlink|smartscreen|cast|projection/i;
+const SCREEN_CAPTURE_DISPLAY_NAME_PATTERN = /screenrecord|screen_?record|screencap|screen_?capture|avscreencapture|screenshot|scrcpy|record_?screen/i;
 const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 
 export const CONTINUE_KEY_VIDEO_ID = 'qflickContinueVideoId';
@@ -60,25 +62,49 @@ export const CONTINUE_KEY_KIDS = 'qflickContinueKids';
 export const CONTINUE_KEY_SHORTS = 'qflickContinueShorts';
 export const CONTINUE_KEY_POSITION = 'qflickContinuePosition';
 
+export function isScreenCaptureDisplayName(name?: string): boolean {
+  return typeof name === 'string' && name.length > 0 && SCREEN_CAPTURE_DISPLAY_NAME_PATTERN.test(name);
+}
+
 export function isProjectedDisplayName(name?: string): boolean {
-  return typeof name === 'string' && name.length > 0 && PROJECTED_DISPLAY_NAME_PATTERN.test(name);
+  if (typeof name !== 'string' || name.length === 0) {
+    return false;
+  }
+  if (isScreenCaptureDisplayName(name)) {
+    return false;
+  }
+  return PROJECTED_DISPLAY_NAME_PATTERN.test(name);
 }
 
 export function hasActiveMirrorOrExternalDisplay(
   displays: DisplaySnapshotInfo[],
-  _defaultDisplayId: number
+  defaultDisplayId: number,
+  screenCapturedByRecorder: boolean = false
 ): boolean {
-  // Only return true when another ON display is MIRRORING the current phone screen (e.g. TV wireless mirror,
-  // sourceMode === 2). Ignore OFF/DOZE/UNKNOWN/SUSPENDED displays and independent virtual/extended displays
-  // (e.g. SuperLauncher with sourceMode === 4) so the built-in phone screen is not forced to rotate before
-  // the window actually moves onto that display.
+  // Never force-rotate the built-in phone screen while system screen recording / screen capture is active.
+  if (screenCapturedByRecorder) {
+    return false;
+  }
+  // On HarmonyOS, starting system screen recording or screenshot capture flips the built-in primary display
+  // (id === 0 / defaultDisplayId) to sourceMode === MIRROR (2), or creates a virtual capture display.
+  // Only return true when a real secondary external mirror display (non-capture, projected or landscape >= 1280px)
+  // is ON; SuperLauncher / HiCar / Carlink move the window to an external displayId handled by isExternalDisplay.
   for (let i = 0; i < displays.length; i++) {
     const item = displays[i];
     if (item.state !== DISPLAY_STATE_ON) {
       continue;
     }
+    if (item.id === defaultDisplayId || item.id === 0) {
+      continue;
+    }
+    if (isScreenCaptureDisplayName(item.name)) {
+      continue;
+    }
     if (item.sourceMode === DISPLAY_SOURCE_MIRROR) {
-      return true;
+      const isLandscapeExternal = item.width > item.height && item.width >= EXTERNAL_MIRROR_MIN_WIDTH_PX;
+      if (isProjectedDisplayName(item.name) || isLandscapeExternal) {
+        return true;
+      }
     }
   }
   return false;

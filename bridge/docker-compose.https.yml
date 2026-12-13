@@ -1,0 +1,21 @@
+services:
+  qtube-caddy:
+    image: caddy:2-alpine
+    container_name: qtube-caddy
+    restart: unless-stopped
+    depends_on:
+      - qtube-bridge
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:?Set BRIDGE_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - qtube_caddy_data:/data
+      - qtube_caddy_config:/config
+
+volumes:
+  qtube_caddy_data:
+  qtube_caddy_config:

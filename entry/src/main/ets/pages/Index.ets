@@ -6,6 +6,7 @@ import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { AbilityConstant, bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -24,6 +25,35 @@ import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import {
+  BRIDGE_API_UPDATE_AVAILABLE_KEY,
+  BRIDGE_OTA_CAPABLE_KEY,
+  BRIDGE_REMOTE_API_VERSION_KEY,
+  BRIDGE_SSH_HOST_KEY,
+  BRIDGE_SSH_PASSWORD_KEY,
+  BRIDGE_SSH_USER_KEY,
+  BridgePreferences,
+  isBridgeActiveNow,
+  normalizeBridgeUrl,
+  readBridgeConfigFromStorage
+} from '../player/BridgePreferences';
+import { BridgeVaultSummary, parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
+import { ShortsPreloader } from '../player/ShortsPreloader';
+import { MAX_SHORTS_PROGRESS_CACHE, ShortsProgressCache } from '../player/ShortsProgressCache';
+import {
+  BUNDLED_BRIDGE_API_VERSION,
+  buildStandaloneUpgradeCommand,
+  extractHostFromBridgeUrl,
+  hasSavedVpsSshCredentials,
+  isBridgeApiUpgradeAvailable,
+  isIpOnlyBridgeUrl,
+  upgradeBridgeServiceViaSsh,
+  VPS_INSTALLER_ROUTE,
+  VPS_UPGRADE_DOMAIN_ROUTE
+} from '../player/VpsDeployService';
+import { VpsInstallerWizard } from '../components/VpsInstallerWizard';
+import { QidNativePollHandle } from '../qid/QidSdk';
+import { QID_AVATAR_KEY, QID_EMAIL_KEY, QID_NAME_KEY, QID_SIGNED_IN_KEY, QID_SUB_KEY, QtubeQidService } from '../qid/QtubeQidService';
 import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
 import { APP_ICON_GROUPS, AppIconGroupMeta, AppIconOption, appIconDisplayName,
@@ -32,6 +62,7 @@ import { APP_ICON_GROUPS, AppIconGroupMeta, AppIconOption, appIconDisplayName,
 
 const INK = $r('app.color.page_text');
 const MUTED = $r('app.color.page_secondary');
+const TAB_INACTIVE = $r('app.color.tab_inactive');
 const SURFACE = '#FFFFFF';
 const TAB_HEIGHTS: number[] = [48, 56, 64];
 const DEFAULT_TAB_HEIGHT = 56;
@@ -50,12 +81,14 @@ const SHORTS_INITIAL_COUNT = 24;
 const SHORTS_PAGE_SIZE = 16;
 const SHORTS_CACHE_LIMIT = 180;
 const SHORTS_LIST_REQUEST_MS = 16000;
-const SHORTS_GRID_INSET = 14;
-const SHORTS_GRID_GAP = 8;
-const SHORTS_MIN_CARD_WIDTH = 104;
-const SHORTS_MAX_CARD_WIDTH = 142;
-const SHORTS_THUMBNAIL_ASPECT = 2 / 3;
+const SHORTS_GRID_INSET = 12;
+const SHORTS_GRID_GAP = 10;
+const SHORTS_MIN_CARD_WIDTH = 156;
+const SHORTS_MAX_CARD_WIDTH = 216;
+const SHORTS_THUMBNAIL_ASPECT = 9 / 15;
 const LIGHT = $r('app.color.page_raised');
+const SETTINGS_BG = $r('app.color.settings_page_bg');
+const SETTINGS_CARD = $r('app.color.settings_group_surface');
 
 interface Accent {
   label: string;
@@ -91,6 +124,8 @@ const APPEARANCE_ROUTE = 'appearance';
 const APP_ICON_ROUTE = 'app-icon';
 const LOCALE_ROUTE = 'locale';
 const PLAYBACK_ROUTE = 'playback';
+const BRIDGE_ROUTE = 'bridge';
+const BRIDGE_MAX_HEIGHTS: number[] = [720, 1080, 1440, 2160];
 const BROWSE_PREFIX = 'browse:';
 const LOGIN_ROUTE = 'youtube-login';
 const HOME_GRID_INSET = 14;
@@ -126,7 +161,8 @@ struct SettingChoiceButton {
             .accessibilityLevel('no')
         }
       }.width('100%').padding({ left: 14, right: 14 })
-    }.width('100%').height(43).backgroundColor(LIGHT)
+    }.width('100%').height(43).backgroundColor(SETTINGS_CARD)
+      .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       .accessibilityText(tr(this.label, this.locale)).accessibilitySelected(this.selected)
       .onClick(() => this.onSelect())
   }
@@ -183,12 +219,12 @@ struct SideRailItem {
   build() {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
       Column({ space: 5 }) {
-        SymbolGlyph(this.activeTab === this.index ? this.selectedIcon : this.icon)
+        SymbolGlyph(this.selectedIcon)
           .fontSize(22).fontWeight(FontWeight.Medium)
-          .fontColor([this.activeTab === this.index ? this.accent : INK])
+          .fontColor([this.activeTab === this.index ? this.accent : TAB_INACTIVE])
         Text(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
           .fontSize(11).fontWeight(this.activeTab === this.index ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.activeTab === this.index ? this.accent : INK).maxLines(1)
+          .fontColor(this.activeTab === this.index ? this.accent : TAB_INACTIVE).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
     }.width(76).height(this.compact ? 50 : 60).padding(0).borderRadius(14)
@@ -277,6 +313,7 @@ struct Index {
   private watchSurfaceSeq: number = 0;
   private shortsSessionSeq: number = 0;
   @State navDepth: number = 0;
+  @State activeRouteName: string = '';
   @State shortsWebRevision: number = 0;
   @State shortsRefreshWebRevision: number = 0;
   @State loginWebRevision: number = 0;
@@ -343,9 +380,14 @@ struct Index {
   private shortsHistory: WatchParams[] = [];
   @State shortsIndex: number = -1;
   private shortsPrefetchGeneration: number = -1;
+  private bridgeShortsFetching: boolean = false;
+  private shortsHasMore: boolean = true;
+  private shortsBridgeLoadedAt: number = 0;
   private shortMetrics: Map<string, ShortsCounts> = new Map();
   private shortReadyId: string = '';
-  private shortPositions: Map<string, number> = new Map();
+  private shortProgressCache: ShortsProgressCache = new ShortsProgressCache(MAX_SHORTS_PROGRESS_CACHE);
+  private shortsProgressSaveTimer: number = -1;
+  private shortsForegroundWarmupTimer: number = -1;
   private shortsSlideGeneration: number = 0;
   private shortsDragging: boolean = false;
   private pendingShortAutoplay: boolean = false;
@@ -353,6 +395,51 @@ struct Index {
   private tabs: TabsController = new TabsController();
   private homeScroller: Scroller = new Scroller();
   private lastHomeTap: number = 0;
+  @StorageProp('qtubeBridgeActive') bridgeActive: boolean = false;
+  @State private homeBridgeFallbackWeb: boolean = false;
+  @State private shortsBridgeFallbackWeb: boolean = false;
+  @State bridgeEnabled: boolean = false;
+  @State bridgeUrl: string = '';
+  @State bridgeToken: string = '';
+  @State bridgeProxyMedia: boolean = true;
+  @State bridgeMaxHeight: number = 1080;
+  @State bridgeStatusText: string = '';
+  @State bridgeBusy: boolean = false;
+  @State bridgeVault: BridgeVaultSummary | undefined = undefined;
+  @State cacheClearBusy: boolean = false;
+  @StorageProp(BRIDGE_SSH_HOST_KEY) savedSshHost: string = '';
+  @StorageProp(BRIDGE_SSH_USER_KEY) savedSshUser: string = 'root';
+  @StorageProp(BRIDGE_SSH_PASSWORD_KEY) savedSshPassword: string = '';
+  @StorageProp(BRIDGE_REMOTE_API_VERSION_KEY) remoteApiVersion: string = '';
+  @StorageProp(BRIDGE_API_UPDATE_AVAILABLE_KEY) apiUpdateAvailable: boolean = false;
+  @StorageProp(BRIDGE_OTA_CAPABLE_KEY) bridgeOtaCapable: boolean = false;
+  @State bridgeUpgradePhase: string = 'idle'; // 'idle' | 'upgrading' | 'prompt' | 'done' | 'error'
+  @State bridgeUpgradeRemoteVer: string = '';
+  @State bridgeUpgradeStage: string = '';
+  @State bridgeUpgradeError: string = '';
+  @State showApiUpgradePanel: boolean = false;
+  @State showSshEditor: boolean = false;
+  @State showServerConfigEditor: boolean = false;
+  @State draftSshHost: string = '';
+  @State draftSshUser: string = 'root';
+  @State draftSshPassword: string = '';
+  @State apiUpgrading: boolean = false;
+  @State apiUpgradeStage: string = '';
+  @State apiUpgradeNote: string = '';
+  @State apiUpgradeOk: boolean = false;
+  private bridgeApiLastCheckAt: number = 0;
+  private bridgeApiAutoTriedKey: string = '';
+  private bridgeUpgradeDismissedKey: string = '';
+  private bridgeUpgradeDoneTimer: number = -1;
+  @StorageProp(QID_SIGNED_IN_KEY) qidSignedIn: boolean = false;
+  @StorageProp(QID_SUB_KEY) qidSub: string = '';
+  @StorageProp(QID_NAME_KEY) qidName: string = '';
+  @StorageProp(QID_EMAIL_KEY) qidEmail: string = '';
+  @StorageProp(QID_AVATAR_KEY) qidAvatar: string = '';
+  @State qidBusy: boolean = false;
+  @State qidPollHandle: QidNativePollHandle | undefined = undefined;
+  @State qidSyncNotice: string = '';
+  private qidPollTimer: number = -1;
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
@@ -384,6 +471,7 @@ struct Index {
     }).catch(() => {});
     const context = this.getUIContext().getHostContext();
     if (context) {
+      ShortsPreloader.init((context as common.UIAbilityContext).cacheDir);
       initializeUiLanguage(context as common.UIAbilityContext).catch(() => {});
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
@@ -398,6 +486,13 @@ struct Index {
     this.shortsRefreshGeneration++;
     this.stopChipTimer();
     this.clearShortsSlideTimer();
+    this.clearShortsForegroundWarmupTimer();
+    this.flushShortProgressPersist();
+    this.stopQidPolling();
+    if (this.bridgeUpgradeDoneTimer >= 0) {
+      clearTimeout(this.bridgeUpgradeDoneTimer);
+      this.bridgeUpgradeDoneTimer = -1;
+    }
     if (this.tvFocusTimer >= 0) {
       clearTimeout(this.tvFocusTimer);
       this.tvFocusTimer = -1;
@@ -453,10 +548,49 @@ struct Index {
       AbilityConstant.ContinueState.INACTIVE).catch(() => {});
   }
 
+  private clearShortsForegroundWarmupTimer(): void {
+    if (this.shortsForegroundWarmupTimer >= 0) {
+      clearTimeout(this.shortsForegroundWarmupTimer);
+      this.shortsForegroundWarmupTimer = -1;
+    }
+  }
+
+  private recordShortProgress(id: string, seconds: number, duration: number = 0,
+    completed: boolean = false, explicit: boolean = false): void {
+    if (this.shortProgressCache.record(id, seconds, duration, completed, explicit)) {
+      this.scheduleShortProgressPersist();
+    }
+  }
+
+  private scheduleShortProgressPersist(): void {
+    if (this.shortsProgressSaveTimer >= 0) {
+      return;
+    }
+    this.shortsProgressSaveTimer = setTimeout(() => {
+      this.shortsProgressSaveTimer = -1;
+      this.flushShortProgressPersist();
+    }, 2000);
+  }
+
+  private flushShortProgressPersist(): void {
+    if (this.shortsProgressSaveTimer >= 0) {
+      clearTimeout(this.shortsProgressSaveTimer);
+      this.shortsProgressSaveTimer = -1;
+    }
+    const store = this.appearance;
+    if (!store) {
+      return;
+    }
+    const serialized = this.shortProgressCache.serialize();
+    store.put('shortsProgressV1', serialized).then(() => store.flush()).catch(() => {});
+  }
+
   private onBackgroundStateChanged(): void {
     if (this.inBackground) {
       this.stopChipTimer();
       this.clearShortsSlideTimer();
+      this.clearShortsForegroundWarmupTimer();
+      this.flushShortProgressPersist();
       this.shortsSlideGeneration++;
       this.shortsSliding = false;
       this.shortsDragging = false;
@@ -479,16 +613,24 @@ struct Index {
       } else {
         WebPowerCoordinator.release('shorts-list', true);
       }
-      this.shortsGeneration++;
-      this.shortsBusy = false;
+      const keepBridgeShortsQueue = Boolean(this.watchParams?.shorts && isBridgeActiveNow() && !this.shortsBridgeFallbackWeb);
+      if (!keepBridgeShortsQueue) {
+        this.shortsGeneration++;
+        this.shortsBusy = false;
+      }
       if (this.shortsAttached) {
         WebPowerCoordinator.sleepController(this.shortsWeb, 'shorts-feed', false, true);
       } else {
         WebPowerCoordinator.release('shorts-feed', true);
       }
       // Drop offscreen Shorts standby players in background while preserving the active WatchPage.
+      ShortsPreloader.pauseAll();
       this.shortsStandby = undefined;
       this.shortsPast = undefined;
+      if (keepBridgeShortsQueue) {
+        // Keep lightweight manifest warmups + queue replenishment active for continuous background/PiP Shorts.
+        this.preloadUpcomingShorts();
+      }
       if (this.loginAttached) {
         WebPowerCoordinator.sleepController(this.loginWeb, 'login-web', false, true);
       } else {
@@ -496,6 +638,10 @@ struct Index {
       }
     } else {
       this.thumbnails?.resume();
+      ShortsPreloader.resume();
+      if (isBridgeActiveNow() && Date.now() - this.bridgeApiLastCheckAt > 5 * 60 * 1000) {
+        this.checkBridgeApiUpdateNow(true).catch(() => {});
+      }
       if (this.loginVisible) {
         if (this.loginAttached) {
           WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
@@ -509,17 +655,34 @@ struct Index {
         this.refreshNativeHome();
       }
       if (this.watchParams?.shorts) {
-        this.queueShortWarmup();
-        if (!this.shortsAttached) {
-          this.shortsWeb = new webview.WebviewController();
-          this.shortsWebRevision++;
-        } else if (!this.shortsSourceReady) {
-          this.loadShorts();
-        } else if (this.unplayedShortCount() < 3) {
-          this.prefetchShorts(++this.shortsGeneration);
+        // Defer standby WatchPage mount and preloader workers briefly so the active Short restores
+        // its foreground video frame with 100% exclusive CPU/Vulkan/network priority.
+        this.clearShortsForegroundWarmupTimer();
+        this.shortsForegroundWarmupTimer = setTimeout(() => {
+          this.shortsForegroundWarmupTimer = -1;
+          if (!this.inBackground && this.watchParams?.shorts) {
+            this.queueShortWarmup();
+            if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+              this.preloadUpcomingShorts();
+            }
+          }
+        }, 450);
+        if (!isBridgeActiveNow() || this.shortsBridgeFallbackWeb) {
+          if (!this.shortsAttached) {
+            this.shortsWeb = new webview.WebviewController();
+            this.shortsWebRevision++;
+          } else if (!this.shortsSourceReady) {
+            this.loadShorts();
+          } else if (this.unplayedShortCount() < 3) {
+            this.prefetchShorts(++this.shortsGeneration);
+          }
         }
       } else if (this.activeTab === 1 && !this.shortsListLoading) {
-        if (!this.shortsListAttached) {
+        if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+          if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+            this.loadShortsList();
+          }
+        } else if (!this.shortsListAttached) {
           this.shortsRefreshWeb = new webview.WebviewController();
           this.shortsRefreshWebRevision++;
         } else if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
@@ -589,7 +752,9 @@ struct Index {
         }
       }
       this.showShort(params, 0, false);
-      if (this.shortsAttached) {
+      if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+        this.seedBridgeShortsQueue(params.id);
+      } else if (this.shortsAttached) {
         this.loadShorts();
       }
       return;
@@ -702,6 +867,10 @@ struct Index {
       if (typeof height === 'number' && TAB_HEIGHTS.includes(height)) {
         this.tabHeight = height;
       }
+      const storedShortProgress = await store.get('shortsProgressV1', '');
+      if (typeof storedShortProgress === 'string' && storedShortProgress.length > 0) {
+        this.shortProgressCache.restore(storedShortProgress);
+      }
       const storedIcon = await store.get('appIcon', DEFAULT_APP_ICON_ID);
       if (this.appIconApplySeq === 0 && typeof storedIcon === 'string') {
         const normalizedIcon = normalizeAppIconId(storedIcon);
@@ -709,6 +878,29 @@ struct Index {
         const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
         if (context) {
           syncSavedAppIconOnLaunch(context, normalizedIcon, () => this.appIconApplySeq !== 0).catch(() => {});
+        }
+      }
+      const bridgeCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (bridgeCtx) {
+        const bcfg = await BridgePreferences.load(bridgeCtx);
+        this.bridgeEnabled = bcfg.enabled;
+        this.bridgeUrl = bcfg.serverUrl;
+        this.bridgeToken = bcfg.token;
+        this.bridgeProxyMedia = bcfg.proxyMedia;
+        this.bridgeMaxHeight = bcfg.maxHeight;
+        this.draftSshHost = bcfg.sshHost || extractHostFromBridgeUrl(bcfg.serverUrl);
+        this.draftSshUser = bcfg.sshUser || 'root';
+        this.draftSshPassword = bcfg.sshPassword || '';
+        await QtubeQidService.init(bridgeCtx).catch(() => {});
+        if (bcfg.serverUrl && bcfg.token.length >= 16) {
+          RemoteBridgeClient.testConnection(bcfg.serverUrl, bcfg.token).then(st => {
+            if (st.vault) {
+              this.bridgeVault = st.vault;
+            }
+            if (st.version) {
+              this.evaluateBridgeApiVersion(st.version, bcfg.enabled);
+            }
+          }).catch(() => {});
         }
       }
     } catch (_) {
@@ -909,7 +1101,11 @@ struct Index {
     this.activeTab = index;
     if (index === 1) {
       this.loadShortsCache();
-      if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+      if (isBridgeActiveNow()) {
+        if (this.shortsCards.length < SHORTS_INITIAL_COUNT || Date.now() - this.shortsBridgeLoadedAt > 5 * 60 * 1000) {
+          this.loadShortsList(false, false);
+        }
+      } else if (this.shortsCards.length < SHORTS_INITIAL_COUNT) {
         this.loadShortsList();
       }
     } else {
@@ -946,8 +1142,165 @@ struct Index {
     }
   }
 
+  private preloadUpcomingShorts(): void {
+    if (!isBridgeActiveNow() || this.shortsBridgeFallbackWeb) {
+      return;
+    }
+    if (this.inBackground) {
+      if (this.watchParams?.shorts) {
+        const start = Math.max(0, this.shortsIndex + 1);
+        const warmLimit = this.watchSystemPip ? 3 : 2;
+        const warmBytes = this.watchSystemPip ? 512 * 1024 : 256 * 1024;
+        const upcoming = this.shortsHistory.slice(start, start + warmLimit).map(item => item.id);
+        if (upcoming.length > 0) {
+          ShortsPreloader.warmManifestsOnly(upcoming, this.watchParams.id, warmLimit, warmBytes);
+        }
+        if (this.unplayedShortCount() < 4) {
+          this.replenishBridgeShorts(this.shortsGeneration);
+        }
+      }
+      return;
+    }
+    const profile = ShortsPreloader.getProfile();
+    const windowSize = profile.manifestWindow;
+    if (windowSize <= 0) {
+      return;
+    }
+    if (this.watchParams?.shorts) {
+      const start = Math.max(0, this.shortsIndex + 1);
+      const upcoming = this.shortsHistory.slice(start, start + windowSize).map(item => item.id);
+      if (upcoming.length > 0) {
+        ShortsPreloader.preloadIds(upcoming, this.watchParams.id);
+      }
+      if (this.unplayedShortCount() < Math.max(7, windowSize + 3)) {
+        this.replenishBridgeShorts(this.shortsGeneration);
+      }
+    } else if (this.activeTab === 1 && this.shortsCards.length > 0) {
+      const gridIds = this.shortsCards.slice(0, Math.min(12, windowSize)).map(card => card.id);
+      ShortsPreloader.preloadIds(gridIds);
+    }
+  }
+
+  private seedBridgeShortsQueue(activeId: string): void {
+    ShortsPreloader.prioritize(activeId);
+    const pool = this.listShorts();
+    const startIdx = pool.findIndex(c => c.id === activeId);
+    const ordered: HomeCard[] = startIdx >= 0
+      ? pool.slice(startIdx + 1).concat(pool.slice(0, startIdx))
+      : pool;
+    for (let i = 0; i < ordered.length; i++) {
+      const c = ordered[i];
+      if (!c.id || c.id === activeId || this.queuedShorts.has(c.id)) {
+        continue;
+      }
+      this.queuedShorts.add(c.id);
+      this.shortsHistory.push({ id: c.id, title: c.title, kids: false, shorts: true });
+    }
+    const minBuffer = Math.max(6, ShortsPreloader.getProfile().manifestWindow + 2);
+    if (this.unplayedShortCount() < minBuffer) {
+      this.replenishBridgeShorts(this.shortsGeneration);
+    }
+  }
+
+  private async replenishBridgeShorts(generation: number, advanceAfter: boolean = false): Promise<void> {
+    if (!isBridgeActiveNow() || this.shortsBridgeFallbackWeb || !this.watchParams?.shorts) {
+      if (advanceAfter && generation === this.shortsGeneration) {
+        this.shortsBusy = false;
+      }
+      return;
+    }
+    if (this.bridgeShortsFetching && !advanceAfter) {
+      return;
+    }
+    this.bridgeShortsFetching = true;
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      let page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, false, true);
+      let cards = page.cards;
+      this.shortsHasMore = page.hasMore;
+      if (generation !== this.shortsGeneration || !this.watchParams?.shorts) {
+        return;
+      }
+      const appendCards = (incoming: HomeCard[]): number => {
+        let firstAdded = -1;
+        const existingCardIds = new Set(this.shortsCards.map(c => c.id));
+        const newGridCards: HomeCard[] = [];
+        for (let i = 0; i < incoming.length; i++) {
+          const c = incoming[i];
+          if (!c.id) continue;
+          if (!existingCardIds.has(c.id)) {
+            existingCardIds.add(c.id);
+            newGridCards.push(c);
+          }
+          if (this.queuedShorts.has(c.id) || this.playedShorts.has(c.id)) {
+            continue;
+          }
+          this.queuedShorts.add(c.id);
+          this.shortsHistory.push({ id: c.id, title: c.title, kids: false, shorts: true });
+          if (firstAdded < 0) {
+            firstAdded = this.shortsHistory.length - 1;
+          }
+        }
+        if (newGridCards.length > 0) {
+          this.shortsCards = this.shortsCards.concat(newGridCards);
+          this.syncShortsDataSource();
+          this.cacheShortsCards();
+        }
+        return firstAdded;
+      };
+      let firstAddedIndex = appendCards(cards);
+      if (firstAddedIndex < 0 && advanceAfter) {
+        // Retry once with refresh=true so continuous background/PiP Shorts playback keeps pulling fresh clips.
+        page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, true, false);
+        cards = page.cards;
+        this.shortsHasMore = page.hasMore;
+        if (generation !== this.shortsGeneration || !this.watchParams?.shorts) {
+          return;
+        }
+        firstAddedIndex = appendCards(cards);
+      }
+      if (advanceAfter) {
+        this.shortsBusy = false;
+        if (firstAddedIndex >= 0) {
+          this.activateShort(this.shortsHistory[firstAddedIndex], firstAddedIndex);
+        } else if ((this.inBackground || this.watchSystemPip) && this.shortsHistory.length > 1) {
+          const wrapIndex = (Math.max(0, this.shortsIndex) + 1) % this.shortsHistory.length;
+          this.activateShort(this.shortsHistory[wrapIndex], wrapIndex);
+        } else {
+          this.shortsError = true;
+          if (!this.inBackground) {
+            this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+          }
+        }
+      } else {
+        this.queueShortWarmup();
+        this.preloadUpcomingShorts();
+      }
+    } catch (err) {
+      hilog.warn(0x0, 'QtubeBridge', 'Bridge shorts replenish error: %{public}s', String((err as Error)?.message || err));
+      if (advanceAfter && generation === this.shortsGeneration) {
+        this.shortsBusy = false;
+        this.shortsError = true;
+        if (!this.inBackground) {
+          this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+        }
+      }
+    } finally {
+      this.bridgeShortsFetching = false;
+    }
+  }
+
   private loadShorts(): void {
-    if (!this.watchParams?.shorts || !this.shortsAttached || this.inBackground) {
+    if (!this.watchParams?.shorts || this.inBackground) {
+      return;
+    }
+    if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+      if (this.unplayedShortCount() < 5) {
+        this.replenishBridgeShorts(this.shortsGeneration);
+      }
+      return;
+    }
+    if (!this.shortsAttached) {
       return;
     }
     const current = this.watchParams?.shorts ? this.watchParams.id : '';
@@ -1116,6 +1469,15 @@ struct Index {
     const queued = this.shortsHistory[index];
     if (queued) {
       this.activateShort(queued, index);
+      if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+        this.preloadUpcomingShorts();
+      }
+      return true;
+    }
+    if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+      this.shortsBusy = true;
+      this.shortsError = false;
+      this.replenishBridgeShorts(++this.shortsGeneration, true);
       return true;
     }
     if (!this.shortsAttached) {
@@ -1267,6 +1629,12 @@ struct Index {
 
   private showShort(item: WatchParams, index: number, prefetch: boolean): void {
     this.clearShortsSlideTimer();
+    const isLocallyCached = Boolean(ShortsPreloader.getReadyLocalFiles(item.id, false));
+    const hasWarmManifest = Boolean(RemoteBridgeClient.getCachedStreamManifest(item.id));
+    // If opening an uncached Short (e.g. cold 1st Short), yield competing background downloads
+    // so 100% of phone & VPS bandwidth serves the active Short first; watchPlaybackReady() resumes sliding preload on frame 1.
+    ShortsPreloader.prioritize(item.id, !isLocallyCached && !hasWarmManifest);
+    this.shortProgressCache.getAndTouch(item.id);
     const current = this.watchParams?.shorts ? this.watchParams : undefined;
     const prevKey = this.watchSurfaceKey;
     const goingBack = index < this.shortsIndex;
@@ -1282,20 +1650,25 @@ struct Index {
     this.shortsSliding = false;
     this.shortsDragging = false;
     this.shortsDragOffset = 0;
+    if (isLocallyCached || hasWarmManifest || this.inBackground || this.watchSystemPip) {
+      this.preloadUpcomingShorts();
+    }
     if (prefetch) {
       this.prefetchShorts(this.shortsGeneration);
     }
   }
 
   private queueShortWarmup(): void {
+    const allowWarmup = AppStorage.get<string>('qtubeMseSource') === 'rolling' ||
+      (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb);
     if (!this.inBackground && !this.watchMinimized && !this.watchSystemPip && !this.shortsSliding &&
-      this.watchParams?.shorts && this.watchParams.id === this.shortReadyId &&
-      AppStorage.get<string>('qtubeMseSource') === 'rolling') {
+      this.watchParams?.shorts && this.watchParams.id === this.shortReadyId && allowWarmup) {
       const next = this.shortsHistory[this.nextShortForwardIndex()];
       if (next && next.id !== this.shortsStandby?.id && next.id !== this.watchParams.id) {
         this.shortsStandby = next;
-        hilog.info(0, 'QtubeShorts', 'Scheduled next media warmup');
+        hilog.info(0, 'QtubeShorts', 'Scheduled next media warmup id=%{public}s', next.id);
       }
+      this.preloadUpcomingShorts();
     }
   }
 
@@ -1376,7 +1749,13 @@ struct Index {
             .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: 5, bottom: this.feedBottomReserve(24) })
             .scrollBar(BarState.Off)
             .onReachEnd(() => {
-              this.loadShortsList();
+              if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+                if (this.shortsCards.length > 0 && this.shortsHasMore) {
+                  this.loadShortsList(false, true);
+                }
+              } else {
+                this.loadShortsList();
+              }
             })
         }
       }.width('100%').height('100%').onRefreshing(() => this.loadShortsList(true))
@@ -1410,13 +1789,79 @@ struct Index {
     this.cacheShortsCards();
   }
 
-  private async loadShortsList(refresh: boolean = false): Promise<void> {
+  private async loadShortsViaBridge(refresh: boolean, more: boolean = false): Promise<boolean> {
+    if (more && !this.shortsHasMore) {
+      return true;
+    }
+    const generation = ++this.shortsRefreshGeneration;
+    this.shortsListRefreshActive = refresh;
+    this.shortsRefreshing = refresh;
+    this.shortsListLoading = true;
+    this.shortsListError = false;
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, refresh, more);
+      const cards = page.cards;
+      if (generation !== this.shortsRefreshGeneration || this.inBackground) {
+        return true;
+      }
+      this.shortsHasMore = page.hasMore;
+      this.shortsBridgeLoadedAt = Date.now();
+      if (cards.length > 0) {
+        if (more && !refresh && this.shortsCards.length > 0) {
+          const seen = new Set(this.shortsCards.map(c => c.id));
+          const additional = cards.filter(c => !seen.has(c.id));
+          if (additional.length > 0) {
+            this.shortsCards = this.shortsCards.concat(additional);
+            this.syncShortsDataSource();
+            this.cacheShortsCards();
+          } else if (!page.hasMore) {
+            this.shortsHasMore = false;
+          }
+        } else {
+          this.shortsCards = cards;
+          this.syncShortsDataSource();
+          this.cacheShortsCards();
+        }
+      }
+      this.shortsListLoading = false;
+      this.shortsRefreshing = false;
+      this.shortsListRefreshActive = false;
+      if (cards.length > 0 && !this.inBackground) {
+        const windowSize = ShortsPreloader.getProfile().manifestWindow;
+        const preloadBatch = (more ? cards : this.shortsCards).slice(0, Math.min(12, Math.max(5, windowSize))).map(c => c.id);
+        ShortsPreloader.preloadIds(preloadBatch);
+      }
+      return more ? true : cards.length > 0;
+    } catch (err) {
+      hilog.warn(0x0, 'QtubeBridge', 'Shorts bridge fallback: %{public}s', String((err as Error)?.message || err));
+      if (generation === this.shortsRefreshGeneration) {
+        this.shortsListLoading = false;
+        this.shortsRefreshing = false;
+        this.shortsListRefreshActive = false;
+      }
+      return false;
+    }
+  }
+
+  private async loadShortsList(refresh: boolean = false, more: boolean = false): Promise<void> {
     if (this.inBackground || this.activeTab !== 1 || this.watchParams?.shorts ||
       (this.shortsListLoading && (!refresh || this.shortsListRefreshActive))) {
       if (refresh && !this.shortsListRefreshActive) {
         this.shortsRefreshing = false;
       }
       return;
+    }
+    if (isBridgeActiveNow()) {
+      if (refresh) {
+        this.shortsHasMore = true;
+      }
+      this.shortsBridgeFallbackWeb = false;
+      const ok = await this.loadShortsViaBridge(refresh, more);
+      if (ok || this.inBackground || more) {
+        return;
+      }
+      this.shortsBridgeFallbackWeb = true;
     }
     if (!this.shortsListAttached) {
       if (refresh) {
@@ -1541,7 +1986,14 @@ struct Index {
   }
 
   private async prefetchShorts(generation: number): Promise<void> {
-    if (!this.watchParams?.shorts || !this.shortsAttached || this.inBackground || this.shortsPrefetchGeneration === generation) {
+    if (!this.watchParams?.shorts || this.inBackground) {
+      return;
+    }
+    if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+      this.preloadUpcomingShorts();
+      return;
+    }
+    if (!this.shortsAttached || this.shortsPrefetchGeneration === generation) {
       return;
     }
     this.shortsPrefetchGeneration = generation;
@@ -1653,7 +2105,22 @@ struct Index {
     if (AppStorage.get<boolean>('videoLinkCacheOnly') === true || this.inBackground) {
       this.homeLoading = false;
       this.homeFetching = false;
+    } else if (isBridgeActiveNow()) {
+      this.homeBridgeFallbackWeb = false;
+      this.homeFetching = true;
+      this.refreshHomeViaBridge(generation, false).then((ok: boolean) => {
+        if (!ok && generation === this.homeGeneration && !this.inBackground) {
+          if (this.homeCards.length > 0) {
+            this.finishHome();
+          } else {
+            this.homeBridgeFallbackWeb = true;
+            this.recreateHomeWeb();
+            this.scheduleHome(generation, 0, 700);
+          }
+        }
+      });
     } else {
+      this.homeBridgeFallbackWeb = true;
       this.homeFetching = true;
       this.recreateHomeWeb();
       this.scheduleHome(generation, 0, 1000);
@@ -1670,8 +2137,12 @@ struct Index {
     this.syncShortsDataSource();
     this.thumbnails?.pin(cards.map(c => c.id));
     if (snapshot.labels.length > 0) {
-      this.chips = snapshot.labels.map((label: string): FeedChip => ({ label: label, selected: false }));
-      this.selectedChip = this.requestedChip || snapshot.labels[0];
+      const visibleLabels = snapshot.labels.filter((label: string) => !/custom\s*feed|自定义信息流|自訂動態消息/i.test(label));
+      if (visibleLabels.length > 0) {
+        this.chips = visibleLabels.map((label: string): FeedChip => ({ label: label, selected: false }));
+        const allLabel = visibleLabels.find((l: string) => /^(all|全部)$/i.test(l.trim())) ?? visibleLabels[0];
+        this.selectedChip = (this.requestedChip && visibleLabels.includes(this.requestedChip)) ? this.requestedChip : allLabel;
+      }
     }
     this.publicFallback = snapshot.officialChannel;
     this.homeLoading = false;
@@ -1688,7 +2159,8 @@ struct Index {
     this.stopChipTimer();
     this.resetHomeSource();
     this.selectedChip = label;
-    this.requestedChip = label === this.chips[0]?.label ? '' : label;
+    const isAllChip = /^(all|全部)$/i.test(label.trim()) || label === this.chips[0]?.label;
+    this.requestedChip = isAllChip ? '' : label;
     this.homeKey = this.requestedChip ? 'topic:' + this.requestedChip : HOME_DEFAULT;
     this.chipAppliedAt = 0;
     this.homeNotice = '';
@@ -1706,6 +2178,16 @@ struct Index {
     }
     if (generation === this.homeGeneration && !this.inBackground) {
       this.homeFetching = true;
+      if (isBridgeActiveNow()) {
+        this.homeBridgeFallbackWeb = false;
+        this.refreshHomeViaBridge(generation, false).then((ok: boolean) => {
+          if (!ok && generation === this.homeGeneration && !this.inBackground) {
+            this.finishHome(this.homeCards.length ? tr('暂时无法刷新，已保留本地内容。', this.uiLocale) : tr('暂时无法加载首页。', this.uiLocale));
+          }
+        });
+        return;
+      }
+      this.homeBridgeFallbackWeb = true;
       if (!this.homeReady) {
         this.recreateHomeWeb();
         this.scheduleHome(generation, 0, 700);
@@ -1735,6 +2217,47 @@ struct Index {
     this.homeBooted = true;
   }
 
+  private async refreshHomeViaBridge(generation: number, forceRefresh: boolean = true): Promise<boolean> {
+    const requestedKey = this.homeKey;
+    const requestedChip = this.requestedChip;
+    try {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const snapshot = await RemoteBridgeClient.fetchHomeFeed(locale.hl, locale.gl, requestedChip, forceRefresh, false);
+      if (generation !== this.homeGeneration || this.inBackground) {
+        return true;
+      }
+      if (snapshot.cards.length > 0) {
+        this.homeCards = snapshot.cards;
+        this.homeDataSource.replaceAll(this.homeCards);
+        this.publicFallback = snapshot.officialChannel;
+        this.homeSourceKey = requestedKey;
+        this.exhaustedHome = snapshot.hasMore === false;
+        this.retryMore = false;
+        if (snapshot.labels.length > 0) {
+          const visibleLabels = snapshot.labels.filter((label: string) => !/custom\s*feed|自定义信息流|自訂動態消息/i.test(label));
+          if (visibleLabels.length > 0) {
+            const allLabel = visibleLabels.find((l: string) => /^(all|全部)$/i.test(l.trim())) ?? visibleLabels[0];
+            this.selectedChip = (requestedChip && visibleLabels.includes(requestedChip)) ? requestedChip : allLabel;
+            this.chips = visibleLabels.map((label: string): FeedChip => ({ label: label, selected: label === this.selectedChip }));
+          }
+        }
+        const cacheSnapshot: HomeSnapshot = {
+          cards: snapshot.cards,
+          labels: this.chips.length > 0 ? this.chips.map((c: FeedChip) => c.label) : snapshot.labels,
+          officialChannel: snapshot.officialChannel,
+          hasMore: snapshot.hasMore
+        };
+        this.homeCache?.replace(this.localizedCacheKey(requestedKey), cacheSnapshot).catch(() => {});
+        this.finishHome();
+        return true;
+      }
+      return false;
+    } catch (err) {
+      hilog.warn(0x0, 'QtubeBridge', 'Home bridge error: %{public}s', String((err as Error)?.message || err));
+      return false;
+    }
+  }
+
   private refreshNativeHome(): void {
     if (this.inBackground) {
       this.finishHome();
@@ -1748,6 +2271,22 @@ struct Index {
     this.homeNotice = '';
     this.homeFallback = false;
     this.chipAppliedAt = 0;
+    if (isBridgeActiveNow()) {
+      this.homeBridgeFallbackWeb = false;
+      this.refreshHomeViaBridge(generation, true).then((ok: boolean) => {
+        if (!ok && generation === this.homeGeneration && !this.inBackground) {
+          if (this.homeCards.length > 0) {
+            this.finishHome(tr('暂时无法刷新，已保留本地内容。', this.uiLocale));
+          } else {
+            this.homeBridgeFallbackWeb = true;
+            this.recreateHomeWeb();
+            this.scheduleHome(generation, 0, 700);
+          }
+        }
+      });
+      return;
+    }
+    this.homeBridgeFallbackWeb = true;
     this.recreateHomeWeb();
     this.scheduleHome(generation, 0, 700);
   }
@@ -1857,8 +2396,54 @@ struct Index {
   }
 
   private async moreHome(): Promise<void> {
-    if (this.inBackground || this.activeTab !== 0 || this.homePaging || this.homeRefreshing || this.homeLoading || this.exhaustedHome ||
-      this.homeSourceKey !== this.homeKey || !this.homeCache) {
+    if (this.inBackground || this.activeTab !== 0 || this.homePaging || this.homeRefreshing || this.homeLoading ||
+      this.homeFetching || this.exhaustedHome || this.homeSourceKey !== this.homeKey) {
+      return;
+    }
+    if (isBridgeActiveNow() && !this.homeBridgeFallbackWeb) {
+      const generation = this.homeGeneration;
+      const category = this.homeKey;
+      const chip = this.requestedChip;
+      this.homePaging = true;
+      this.retryMore = false;
+      try {
+        const locale = parseBridgeLocale(youtubeLocaleParams());
+        const page = await RemoteBridgeClient.fetchHomeFeed(locale.hl, locale.gl, chip, false, true);
+        if (generation !== this.homeGeneration || this.inBackground) {
+          return;
+        }
+        const seen = new Set(this.homeCards.map(c => c.id));
+        const additional = page.cards.filter(c => !seen.has(c.id));
+        if (additional.length > 0) {
+          const merged = this.homeCards.concat(additional);
+          this.homeCards = merged;
+          this.homeDataSource.replaceAll(merged);
+          const snap: HomeSnapshot = {
+            cards: merged,
+            labels: this.chips.map((c: FeedChip) => c.label),
+            officialChannel: this.publicFallback,
+            hasMore: page.hasMore
+          };
+          this.homeCache?.replace(this.localizedCacheKey(category), snap).catch(() => {});
+          this.exhaustedHome = page.hasMore === false;
+          this.retryMore = false;
+        } else {
+          this.exhaustedHome = page.hasMore === false;
+          this.retryMore = page.hasMore !== false;
+        }
+      } catch (err) {
+        hilog.warn(0x0, 'QtubeBridge', 'Home bridge more error: %{public}s', String((err as Error)?.message || err));
+        if (generation === this.homeGeneration) {
+          this.retryMore = true;
+        }
+      } finally {
+        if (generation === this.homeGeneration) {
+          this.homePaging = false;
+        }
+      }
+      return;
+    }
+    if (!this.homeCache) {
       return;
     }
     if (!this.homeReady) {
@@ -1936,6 +2521,11 @@ struct Index {
           this.shortsProgress = new PlaybackProgress(context);
         }
       }
+      if (isBridgeActiveNow() && !this.shortsBridgeFallbackWeb) {
+        this.seedBridgeShortsQueue(card.id);
+        this.showShort(short, 0, false);
+        return;
+      }
       this.showShort(short, 0, false);
       if (this.shortsAttached) {
         this.loadShorts();
@@ -1996,8 +2586,8 @@ struct Index {
         nextHistory.slice(nextHistory.length - MAX_WATCH_HISTORY) : nextHistory;
       this.watchHistoryIndex = this.watchHistory.length - 1;
     }
-    const reuseSurface = keepPip && this.watchSystemPip &&
-      this.watchNavigation.switchInPip(params, this.shortPositions.get(params.id) ?? 0);
+    const reuseSurface = ((keepPip && this.watchSystemPip) || this.inBackground) &&
+      this.watchNavigation.switchInPip(params, this.shortProgressCache.getAndTouch(params.id));
     if (reuseSurface && params.shorts) {
       // Bump session sequence so navigating back to the previous Short never collides with watchSurfaceKey.
       this.shortsSessionSeq++;
@@ -2044,7 +2634,7 @@ struct Index {
     const video = this.watchHistory[index];
     if (video) {
       this.watchHistoryIndex = index;
-      this.presentWatch(video, true, this.watchSystemPip, true);
+      this.presentWatch(video, true, this.watchSystemPip || this.inBackground, true);
     }
   }
 
@@ -2216,7 +2806,7 @@ struct Index {
 
   private pushRoute(route: string): void {
     this.appearanceRoutes.pushPathByName(route, undefined, !IS_PC_DEVICE);
-    this.navDepth = this.appearanceRoutes.size();
+    this.syncNavDepth();
   }
 
   private popRoute(): void {
@@ -2234,7 +2824,30 @@ struct Index {
   }
 
   private syncNavDepth(): void {
-    this.navDepth = this.appearanceRoutes.size();
+    const names = this.appearanceRoutes.getAllPathName();
+    this.navDepth = names.length;
+    this.activeRouteName = names.length > 0 ? names[names.length - 1] : '';
+  }
+
+  private isSettingsBgRoute(route: string): boolean {
+    return route === PROFILE_ROUTE ||
+      route === LOCALE_ROUTE ||
+      route === PLAYBACK_ROUTE ||
+      route === APPEARANCE_ROUTE ||
+      route === APP_ICON_ROUTE ||
+      route === BRIDGE_ROUTE ||
+      route === VPS_INSTALLER_ROUTE ||
+      route === VPS_UPGRADE_DOMAIN_ROUTE;
+  }
+
+  private usesSettingsBackdrop(): boolean {
+    if (this.watchParams && !this.watchMinimized && !this.watchSystemPip) {
+      return false;
+    }
+    if (this.navDepth > 0) {
+      return this.isSettingsBgRoute(this.activeRouteName);
+    }
+    return this.activeTab === 3;
   }
 
   onBackPress(): boolean {
@@ -2441,6 +3054,10 @@ struct Index {
         if (this.activeTab === 1) {
           this.resetShortsRefreshWeb();
         }
+        // Automatically sync freshly obtained local YouTube login cookies to the configured private server.
+        if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16) {
+          this.uploadLocalCredentialsToBridge(true).catch(() => {});
+        }
       }
     } catch (_) {
       // The official account page may still be navigating.
@@ -2448,7 +3065,7 @@ struct Index {
   }
 
   @Builder
-  pcSubpageHeader(title: string) {
+  pcSubpageHeader(title: string, useSettingsBg: boolean = false) {
     Row({ space: 8 }) {
       Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([INK])
@@ -2460,7 +3077,7 @@ struct Index {
     }.width('100%').height(PC_TITLE_BAR_HEIGHT)
       .padding({ left: 12, right: 16 + this.feedCutoutRight + PC_WINDOW_CONTROLS_AVOID_RIGHT })
       .alignItems(VerticalAlign.Center)
-      .backgroundColor($r('app.color.page_surface'))
+      .backgroundColor(useSettingsBg ? SETTINGS_BG : $r('app.color.page_surface'))
   }
 
   @Builder
@@ -2624,7 +3241,7 @@ struct Index {
           }.width('100%').layoutWeight(1).padding(20).alignItems(HorizontalAlign.Start)
         }.width('100%').height('100%')
       }.title(IS_PC_DEVICE ? '' : tr('个人详情', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
+        .backgroundColor(SETTINGS_BG)
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
@@ -2632,7 +3249,7 @@ struct Index {
       NavDestination() {
         Column() {
           if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('语言与地区', this.uiLocale))
+            this.pcSubpageHeader(tr('语言与地区', this.uiLocale), true)
           }
           Scroll() {
             Column({ space: 10 }) {
@@ -2664,7 +3281,7 @@ struct Index {
           }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
         }.width('100%').height('100%')
       }.title(IS_PC_DEVICE ? '' : tr('语言与地区', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
+        .backgroundColor(SETTINGS_BG)
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
@@ -2672,7 +3289,7 @@ struct Index {
       NavDestination() {
         Column() {
           if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('播放设置', this.uiLocale))
+            this.pcSubpageHeader(tr('播放设置', this.uiLocale), true)
           }
           Scroll() {
             Column({ space: 10 }) {
@@ -2692,12 +3309,13 @@ struct Index {
                   Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
                   Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
-                  .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
-                    this.resumeEnabled = enabled;
-                    this.storeSetting('resumeEnabled', enabled);
-                  })
-              }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15).margin({ top: 10 })
+                  Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
+                    .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.resumeEnabled = enabled;
+                      this.storeSetting('resumeEnabled', enabled);
+                    })
+                }.width('100%').padding(14).backgroundColor(SETTINGS_CARD).borderRadius(18)
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') }).margin({ top: 10 })
               if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
                 Row({ space: 10 }) {
                   Column({ space: 4 }) {
@@ -2709,7 +3327,8 @@ struct Index {
                       this.hardwareDecode = enabled;
                       this.storeSetting('hardwareDecodeV2', enabled);
                     })
-                }.width('100%').padding(12).backgroundColor(LIGHT).borderRadius(15)
+                }.width('100%').padding(14).backgroundColor(SETTINGS_CARD).borderRadius(18)
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
               }
               if (this.settingsMessage) {
                 Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
@@ -2718,7 +3337,7 @@ struct Index {
           }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
         }.width('100%').height('100%')
       }.title(IS_PC_DEVICE ? '' : tr('播放设置', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
+        .backgroundColor(SETTINGS_BG)
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
@@ -2726,7 +3345,7 @@ struct Index {
       NavDestination() {
         Column() {
           if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('外观', this.uiLocale))
+            this.pcSubpageHeader(tr('外观', this.uiLocale), true)
           }
           Scroll() {
             Column({ space: 13 }) {
@@ -2752,7 +3371,8 @@ struct Index {
                     .height(44).layoutWeight(1).fontSize(14)
                     .fontWeight(this.tabHeight === height ? FontWeight.Bold : FontWeight.Medium)
                     .fontColor(this.tabHeight === height ? SURFACE : INK)
-                    .backgroundColor(this.tabHeight === height ? this.accent : LIGHT)
+                    .backgroundColor(this.tabHeight === height ? this.accent : SETTINGS_CARD)
+                    .border({ width: 0.5, color: this.tabHeight === height ? Color.Transparent : $r('app.color.settings_group_edge') })
                     .accessibilityText(height.toString() + ' vp' + (this.tabHeight === height ? tr('，已选中', this.uiLocale) : ''))
                     .onClick(() => this.chooseTabHeight(height))
                 }, (height: number) => height.toString())
@@ -2765,7 +3385,7 @@ struct Index {
           }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
         }.width('100%').height('100%')
       }.title(IS_PC_DEVICE ? '' : tr('外观', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
+        .backgroundColor(SETTINGS_BG)
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
@@ -2773,7 +3393,7 @@ struct Index {
       NavDestination() {
         Column() {
           if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('应用图标', this.uiLocale))
+            this.pcSubpageHeader(tr('应用图标', this.uiLocale), true)
           }
           Scroll() {
             Column({ space: 16 }) {
@@ -2806,13 +3426,1223 @@ struct Index {
           }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
         }.width('100%').height('100%')
       }.title(IS_PC_DEVICE ? '' : tr('应用图标', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
+        .backgroundColor(SETTINGS_BG)
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => {
           this.appIconNoticeKey = '';
           this.syncNavDepth();
         })
         .onBackPressed(() => this.closeWatchOnBack())
+    } else if (name === BRIDGE_ROUTE) {
+      NavDestination() {
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(this.l10n('私人服务器与云端同步', 'Private Server & Cloud Sync'), true)
+          }
+          Scroll() {
+            Column({ space: 14 }) {
+              // Card 0: Guided From-Zero VPS Deployment & IP->Domain HTTPS Upgrade + API Update Alert
+              Column({ space: 10 }) {
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.cloud_and_stars'), '#0A59F7')
+                  Column({ space: 2 }) {
+                    Text(this.l10n('从 0 一键引导部署私人 VPS', 'Guided VPS Setup from Scratch'))
+                      .fontSize(15.5).fontWeight(FontWeight.Bold).fontColor(INK)
+                    Text(this.l10n('自动安装 Docker、配置域名解析校验、签发 Caddy 自动 HTTPS 证书并拉取密钥', 'Auto-installs Docker, checks DNS, issues Let\'s Encrypt HTTPS & pulls token'))
+                      .fontSize(12).fontColor(MUTED).maxLines(2)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                }.width('100%')
+
+                Button(this.l10n('开始一键引导部署（支持域名 + HTTPS）', 'Launch Guided VPS Installer'), { type: ButtonType.Capsule })
+                  .width('100%').height(40).fontSize(13.5).fontWeight(FontWeight.Medium)
+                  .backgroundColor(this.accent).fontColor(SURFACE)
+                  .onClick(() => this.pushRoute(VPS_INSTALLER_ROUTE))
+
+                if (isIpOnlyBridgeUrl(this.bridgeUrl)) {
+                  Row({ space: 8 }) {
+                    Text(this.l10n('当前为明文 IP，点击一键补绑域名与自动 HTTPS', 'Plain IP detected — tap to upgrade to Domain + HTTPS'))
+                      .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor('#B26A00').layoutWeight(1)
+                    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor(['#B26A00'])
+                  }
+                  .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                  .borderRadius(12).backgroundColor(LIGHT)
+                  .onClick(() => this.pushRoute(VPS_UPGRADE_DOMAIN_ROUTE))
+                }
+
+                if (this.hasBridgeApiUpdate()) {
+                  Row({ space: 8 }) {
+                    Column({ space: 2 }) {
+                      Text(this.l10n('发现服务端 API 新版本（v', 'Bridge API update available (v') +
+                        (this.remoteApiVersion || '?') + ' → v' + BUNDLED_BRIDGE_API_VERSION +
+                        this.l10n('）', ')'))
+                        .fontSize(12.5).fontWeight(FontWeight.Bold).fontColor('#B26A00')
+                      Text(this.apiUpgrading
+                        ? (this.apiUpgradeStage || this.l10n('正在自动升级服务端 API…', 'Upgrading server API...'))
+                        : (this.bridgeOtaCapable
+                          ? this.l10n('支持免 SSH 云端 API 热更新，点击 2 秒完成无损升级', 'Zero-SSH Cloud OTA ready — tap to hot-reload in ~2s')
+                          : (this.hasAnySavedSshInfo()
+                            ? this.l10n('已保存服务器 SSH 信息，点击即可一键无损升级', 'Saved SSH ready — tap for one-click upgrade')
+                            : this.l10n('旧版服务端需填写一次 SSH 或运行终端命令升级至 v1.3.0+，升级后永久支持免 SSH 热更', 'Legacy server — upgrade once via SSH/terminal for permanent Zero-SSH OTA'))))
+                        .fontSize(11.5).fontColor(MUTED)
+                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                    Button(this.apiUpgrading
+                      ? this.l10n('升级中…', 'Upgrading...')
+                      : ((this.bridgeOtaCapable || this.hasAnySavedSshInfo()) ? this.l10n('立即升级', 'Upgrade') : this.l10n('去升级', 'Setup')),
+                      { type: ButtonType.Capsule })
+                      .height(30).fontSize(12).fontColor(SURFACE).backgroundColor(this.accent)
+                      .padding({ left: 12, right: 12 })
+                      .enabled(!this.apiUpgrading)
+                      .onClick(() => {
+                        if (this.bridgeOtaCapable || this.hasAnySavedSshInfo()) {
+                          this.triggerManualBridgeApiUpgrade(false);
+                        } else {
+                          this.showApiUpgradePanel = true;
+                          this.showSshEditor = true;
+                        }
+                      })
+                  }
+                  .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                  .borderRadius(12).backgroundColor(LIGHT)
+                }
+              }
+              .width('100%').padding(16).borderRadius(22)
+              .backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+
+              // Card 1: QID Cloud Credential Sync (Qmart-style hero & bidirectional sync)
+              Column({ space: 6 }) {
+                this.qmartSectionLabel(this.l10n('QID 云端凭据', 'QID Cloud Credentials'))
+                Column({ space: 0 }) {
+                  Row({ space: 12 }) {
+                    this.qmartRowIconBadge($r('sys.symbol.checkmark_shield_fill'), this.qidSignedIn ? '#0A59F7' : '#64748B')
+                    Column({ space: 2 }) {
+                      Text(this.qidSignedIn
+                        ? (this.qidName || this.qidEmail || 'QID')
+                        : this.l10n('登录 QID 统一通行证', 'Sign in with QID'))
+                        .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).maxLines(1)
+                      Text(this.qidSignedIn
+                        ? (this.bridgeVault?.qidBound
+                          ? this.l10n('已绑定私人服务器 · 可在多端拉取凭据直接使用', 'Bound to server · Ready to pull on any device')
+                          : this.l10n('已登录 QID · 上传凭据即可绑定到当前私人服务器', 'Signed in · Upload credentials to bind this server'))
+                        : this.l10n('登录 QID 后可从私人服务器一键拉取令牌与登录态', 'Sign in to pull bridge token & YouTube session from cloud'))
+                        .fontSize(12).fontColor(MUTED).maxLines(2)
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    if (!this.qidSignedIn) {
+                      Button(this.qidBusy ? '...' : this.l10n('登录', 'Sign in'), { type: ButtonType.Capsule })
+                        .height(34).fontSize(12.5).backgroundColor(this.accent).fontColor(SURFACE)
+                        .enabled(!this.qidBusy)
+                        .onClick(() => { this.startQidLogin(); })
+                    } else if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16 && !this.bridgeVault?.qidBound) {
+                      Button(this.l10n('绑定', 'Bind'), { type: ButtonType.Capsule })
+                        .height(34).fontSize(12.5).backgroundColor(this.accent).fontColor(SURFACE)
+                        .enabled(!this.bridgeBusy)
+                        .onClick(() => { this.bindQidToCurrentBridge(); })
+                    }
+                  }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+                  // Bidirectional credential action row
+                  Row({ space: 10 }) {
+                    Button(this.l10n('上传本地登录凭据', 'Upload Local Login'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                      .height(38).layoutWeight(1).fontSize(13).fontWeight(FontWeight.Medium)
+                      .backgroundColor(LIGHT).fontColor(INK)
+                      .enabled(!this.bridgeBusy)
+                      .onClick(() => { this.uploadLocalCredentialsToBridge(false); })
+                    Button(this.l10n('从云端拉取凭据', 'Pull From Cloud'), { type: ButtonType.Capsule })
+                      .height(38).layoutWeight(1).fontSize(13).fontWeight(FontWeight.Medium)
+                      .backgroundColor(this.accent).fontColor(SURFACE)
+                      .enabled(!this.bridgeBusy)
+                      .onClick(() => { this.pullCredentialsFromBridge(false); })
+                  }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 14 })
+                }.width('100%').borderRadius(22).clip(true)
+                  .backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }.width('100%').alignItems(HorizontalAlign.Start)
+
+              // Card 2: Private Server Connection
+              Column({ space: 6 }) {
+                this.qmartSectionLabel(this.l10n('私人服务器连接', 'Private Server Connection'))
+                Column({ space: 0 }) {
+                  Row({ space: 12 }) {
+                    this.qmartRowIconBadge($r('sys.symbol.cloud_and_stars'), '#0A59F7')
+                    Column({ space: 2 }) {
+                      Text(this.l10n('启用双引擎云端中继', 'Enable Cloud Dual-Engine'))
+                        .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
+                      Text(this.l10n('首页、Shorts、播放、点赞与评论统一走私人服务器', 'Route feeds, playback, likes & comments via private server'))
+                        .fontSize(12).fontColor(MUTED).maxLines(2)
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.bridgeEnabled }).selectedColor(this.accent)
+                      .onChange((enabled: boolean) => {
+                        this.bridgeEnabled = enabled;
+                        this.saveBridgeSettings();
+                      })
+                  }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+                  Row({ space: 12 }) {
+                    this.qmartRowIconBadge($r('sys.symbol.link'), '#64748B')
+                    Column({ space: 2 }) {
+                      Text(this.l10n('服务器地址与访问令牌', 'Server URL & Token'))
+                        .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                      Text(normalizeBridgeUrl(this.bridgeUrl)
+                        ? (normalizeBridgeUrl(this.bridgeUrl) +
+                          (this.bridgeToken.trim().length >= 16
+                            ? this.l10n(' · 已配置令牌', ' · Token saved')
+                            : this.l10n(' · 未填令牌', ' · No token')))
+                        : this.l10n('点击展开填写地址与令牌并测试连接', 'Tap to enter server URL & token and test'))
+                        .fontSize(12).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    Text(this.showServerConfigEditor ? this.l10n('收起', 'Hide') : this.l10n('展开', 'Edit'))
+                      .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accent)
+                  }
+                  .width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+                  .onClick(() => { this.showServerConfigEditor = !this.showServerConfigEditor; })
+
+                  if (this.showServerConfigEditor) {
+                    Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
+                    Column({ space: 8 }) {
+                      Text(this.l10n('服务器地址（支持域名 + HTTPS 或 IP:端口）', 'Server URL (Domain + HTTPS or IP:Port)')).fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED)
+                      TextInput({ placeholder: 'https://yt.example.com 或 http://203.0.113.10:8788', text: this.bridgeUrl })
+                        .height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+                        .onChange((val: string) => { this.bridgeUrl = val; })
+                      Text(this.l10n('访问令牌 (已绑定 QID 时可留空，点上方「从云端拉取」自动获取)', 'Access Token (leave blank if QID-bound and tap Pull From Cloud)'))
+                        .fontSize(12).fontColor(MUTED).margin({ top: 4 })
+                      TextInput({ placeholder: 'BRIDGE_TOKEN', text: this.bridgeToken })
+                        .type(InputType.Password).height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+                        .onChange((val: string) => { this.bridgeToken = val; })
+                      Button(this.bridgeBusy ? this.l10n('连接中...', 'Testing...') : this.l10n('保存并测试连接', 'Save & Test Connection'), { type: ButtonType.Capsule })
+                        .width('100%').height(40).margin({ top: 6 }).backgroundColor(this.accent).fontColor(SURFACE)
+                        .enabled(!this.bridgeBusy)
+                        .onClick(() => { this.saveAndTestBridge(); })
+                    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 16, right: 16, top: 12, bottom: 14 })
+                  }
+                }.width('100%').borderRadius(22).clip(true)
+                  .backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }.width('100%').alignItems(HorizontalAlign.Start)
+
+              // Card 3: Media Proxy & Resolution
+              Column({ space: 6 }) {
+                this.qmartSectionLabel(this.l10n('传输与画质', 'Media Relay & Quality'))
+                Column({ space: 0 }) {
+                  Row({ space: 12 }) {
+                    this.qmartRowIconBadge($r('sys.symbol.play_circle'), '#059669')
+                    Column({ space: 2 }) {
+                      Text(this.l10n('通过服务器中继视频与封面流', 'Proxy Video & Thumbnail Streams'))
+                        .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
+                      Text(this.l10n('开启后免直连限制、秒开不卡顿；关闭则仅走控制面', 'Avoids direct IP throttling for instant playback'))
+                        .fontSize(12).fontColor(MUTED).maxLines(2)
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    Toggle({ type: ToggleType.Switch, isOn: this.bridgeProxyMedia }).selectedColor(this.accent)
+                      .onChange((enabled: boolean) => {
+                        this.bridgeProxyMedia = enabled;
+                        this.saveBridgeSettings();
+                      })
+                  }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+                  Column({ space: 10 }) {
+                    Row() {
+                      Text(this.l10n('云端解析画质上限', 'Max Stream Resolution')).fontSize(14.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+                      Text(this.bridgeMaxHeight.toString() + 'p').fontSize(13).fontColor(MUTED)
+                    }.width('100%')
+                    Row({ space: 8 }) {
+                      ForEach(BRIDGE_MAX_HEIGHTS, (h: number) => {
+                        Button(h.toString() + 'p', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                          .height(36).layoutWeight(1).fontSize(13)
+                          .fontWeight(this.bridgeMaxHeight === h ? FontWeight.Bold : FontWeight.Medium)
+                          .fontColor(this.bridgeMaxHeight === h ? SURFACE : INK)
+                          .backgroundColor(this.bridgeMaxHeight === h ? this.accent : LIGHT)
+                          .onClick(() => {
+                            this.bridgeMaxHeight = h;
+                            this.saveBridgeSettings();
+                          })
+                      }, (h: number) => h.toString())
+                    }.width('100%')
+                  }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 14 })
+                }.width('100%').borderRadius(22).clip(true)
+                  .backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }.width('100%').alignItems(HorizontalAlign.Start)
+
+              // Card 4: Live Vault & Bidirectional API Status
+              if (this.bridgeStatusText || this.bridgeVault) {
+                Column({ space: 8 }) {
+                  if (this.bridgeVault) {
+                    Row({ space: 8 }) {
+                      Circle().width(8).height(8).fill(this.bridgeVault.hasCookie ? '#10B981' : '#94A3B8')
+                      Text(this.bridgeVault.account?.name
+                        ? (this.l10n('云端 YouTube 账号：', 'Cloud YouTube: ') + this.bridgeVault.account.name +
+                          (this.bridgeVault.account.handle ? ' (' + this.bridgeVault.account.handle + ')' : ''))
+                        : (this.bridgeVault.hasCookie ? this.l10n('云端已保存 YouTube 登录态', 'Cloud YouTube session ready') : this.l10n('云端尚未上传 YouTube 登录态', 'No YouTube session on server')))
+                        .fontSize(13).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+                    }.width('100%')
+                    Row({ space: 8 }) {
+                      Circle().width(8).height(8).fill(this.bridgeVault.qidBound ? '#0A59F7' : '#94A3B8')
+                      Text(this.bridgeVault.qidBound
+                        ? (this.l10n('绑定 QID：', 'Bound QID: ') + (this.bridgeVault.qidName || this.bridgeVault.qidEmail || this.bridgeVault.qidSub))
+                        : this.l10n('尚未绑定 QID', 'QID not bound yet'))
+                        .fontSize(12.5).fontColor(MUTED).layoutWeight(1)
+                    }.width('100%')
+                    Text(this.l10n('双向接口：首页 · Shorts · 评论/回复 · 点赞/点踩 · 订阅 · QID 凭据库', 'Bidirectional API: Home · Shorts · Comments/Replies · Like · Subscribe · QID Vault'))
+                      .fontSize(11.5).fontColor(MUTED).lineHeight(17)
+                  }
+                  if (this.bridgeStatusText) {
+                    Text(this.bridgeStatusText).fontSize(12.5).fontColor(INK).lineHeight(18)
+                  }
+                }.width('100%').padding(16).borderRadius(20)
+                  .backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }
+
+              // Card 5: API Version Auto-Upgrade (Zero-SSH Cloud OTA + Optional Local SSH Fallback)
+              Column({ space: 6 }) {
+                this.qmartSectionLabel(this.l10n('服务端 API 版本与免 SSH 热更新', 'Server API Version & Zero-SSH OTA'))
+                Column({ space: 0 }) {
+                  Row({ space: 10 }) {
+                    Column({ space: 2 }) {
+                      Text(this.l10n('API 版本升级（云端 OTA / SSH 兜底）', 'API Upgrade (Cloud OTA / SSH Fallback)'))
+                        .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                      Text(this.bridgeOtaCapable
+                        ? (this.l10n('✓ 免 SSH 云端热更新已就绪 · 内置 v', '✓ Zero-SSH Cloud OTA ready · Bundled v') + BUNDLED_BRIDGE_API_VERSION +
+                          (this.remoteApiVersion ? (' / ' + this.l10n('当前 v', 'Remote v') + this.remoteApiVersion) : ''))
+                        : (this.hasAnySavedSshInfo()
+                          ? (this.l10n('已保存 SSH（', 'SSH saved (') + (this.savedSshUser || 'root') + '@' + this.savedSshHost +
+                            this.l10n('）· 内置 v', ') · Bundled v') + BUNDLED_BRIDGE_API_VERSION +
+                            (this.remoteApiVersion ? (' / ' + this.l10n('当前 v', 'Remote v') + this.remoteApiVersion) : ''))
+                          : (this.l10n('未开启免 SSH 热更 · 内置服务端 API v', 'Legacy API · Bundled v') + BUNDLED_BRIDGE_API_VERSION +
+                            (this.remoteApiVersion ? (' / ' + this.l10n('当前 v', 'Remote v') + this.remoteApiVersion) : ''))))
+                        .fontSize(12)
+                        .fontColor(this.hasBridgeApiUpdate() ? '#B26A00' : (this.bridgeOtaCapable ? '#188038' : MUTED))
+                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                    Text(this.showApiUpgradePanel
+                      ? this.l10n('收起', 'Hide')
+                      : (this.hasBridgeApiUpdate() ? this.l10n('升级', 'Upgrade') : this.l10n('管理', 'Manage')))
+                      .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accent)
+                  }
+                  .width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+                  .onClick(() => { this.showApiUpgradePanel = !this.showApiUpgradePanel; })
+
+                  if (this.showApiUpgradePanel) {
+                    Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
+                    Column({ space: 10 }) {
+                      Text(this.bridgeOtaCapable
+                        ? this.l10n('当前 VPS 已启用免 SSH 云端 API 热更新（OTA）：App 更新后打开会自动通过加密接口上传新版代码、语法校验并 2 秒无感热重启（异常 8 秒内自动回滚），无需保存 SSH 密码。',
+                          'Zero-SSH Cloud OTA is active on your VPS: when Qtube updates, it uploads, syntax-checks, and hot-reloads in ~2s (auto-rollbacks on crash) with no SSH password required.')
+                        : this.l10n('App 更新后打开时会自动检查云端 API 版本：升级一次至 v1.3.0+ 后即可永久开启免 SSH 云端热更新；旧版服务端可通过下方 SSH 或终端命令一键无损升级（保留 Token、YouTube 登录态、QID 保险库与 HTTPS 证书）。',
+                          'On launch, Qtube checks your VPS API version. Upgrade once to v1.3.0+ to unlock permanent Zero-SSH Cloud OTA; legacy servers can upgrade via SSH or terminal without data loss.'))
+                        .fontSize(12).lineHeight(17).fontColor(MUTED).width('100%')
+
+                      if (this.apiUpgrading && this.apiUpgradeStage) {
+                        Row({ space: 8 }) {
+                          LoadingProgress().width(15).height(15).color(this.accent)
+                          Text(this.apiUpgradeStage).fontSize(12).fontColor(INK).layoutWeight(1)
+                        }.width('100%')
+                      }
+
+                      if (this.apiUpgradeNote) {
+                        Text(this.apiUpgradeNote).fontSize(12).lineHeight(17)
+                          .fontColor(this.apiUpgradeOk ? '#188038' : '#C54A50').width('100%')
+                      }
+
+                      Row({ space: 8 }) {
+                        Button(this.apiUpgrading
+                          ? this.l10n('升级中…', 'Upgrading...')
+                          : (this.bridgeOtaCapable
+                            ? (this.l10n('免 SSH 热更新至 v', 'Zero-SSH OTA to v') + BUNDLED_BRIDGE_API_VERSION)
+                            : (this.l10n('一键升级至 v', 'Upgrade to v') + BUNDLED_BRIDGE_API_VERSION)),
+                          { type: ButtonType.Capsule })
+                          .layoutWeight(1.4).height(38).fontSize(13).fontWeight(FontWeight.Medium)
+                          .fontColor(SURFACE).backgroundColor(this.accent)
+                          .enabled(!this.apiUpgrading)
+                          .onClick(() => this.triggerManualBridgeApiUpgrade(false))
+
+                        Button(this.showSshEditor
+                          ? this.l10n('收起 SSH', 'Hide SSH')
+                          : this.l10n('备用 SSH', 'Fallback SSH'),
+                          { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                          .layoutWeight(0.9).height(38).fontSize(12.5)
+                          .fontColor(INK).backgroundColor(LIGHT)
+                          .onClick(() => { this.showSshEditor = !this.showSshEditor; })
+                      }.width('100%')
+
+                      if (this.showSshEditor || !this.bridgeOtaCapable) {
+                        TextInput({ text: this.draftSshHost, placeholder: this.l10n('VPS IP 或 IP:端口（如 203.0.113.10）', 'VPS IP or IP:Port') })
+                          .width('100%').height(40).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+                          .onChange((val: string) => { this.draftSshHost = val; })
+
+                        Row({ space: 8 }) {
+                          TextInput({ text: this.draftSshUser, placeholder: 'root' })
+                            .layoutWeight(1).height(40).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+                            .onChange((val: string) => { this.draftSshUser = val; })
+                          TextInput({ text: this.draftSshPassword, placeholder: this.l10n('SSH 密码（仅存本机）', 'SSH Password (local)') })
+                            .type(InputType.Password)
+                            .layoutWeight(1.4).height(40).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+                            .onChange((val: string) => { this.draftSshPassword = val; })
+                        }.width('100%')
+
+                        Row({ space: 8 }) {
+                          Button(this.l10n('仅保存 SSH', 'Save SSH'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                            .layoutWeight(1).height(36).fontSize(12.5)
+                            .fontColor(INK).backgroundColor(LIGHT)
+                            .enabled(!this.apiUpgrading)
+                            .onClick(() => this.saveSshServerInfo())
+
+                          if (this.bridgeOtaCapable) {
+                            Button(this.l10n('通过 SSH 重建容器', 'SSH Rebuild'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                              .layoutWeight(1.2).height(36).fontSize(12.5)
+                              .fontColor(INK).backgroundColor(LIGHT)
+                              .enabled(!this.apiUpgrading)
+                              .onClick(() => this.triggerManualBridgeApiUpgrade(true))
+                          }
+                        }.width('100%')
+                      }
+
+                      Row({ space: 8 }) {
+                        Button(this.l10n('复制终端手动升级命令', 'Copy Terminal Upgrade Cmd'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                          .layoutWeight(1.4).height(36).fontSize(12.5)
+                          .fontColor(INK).backgroundColor(LIGHT)
+                          .onClick(() => this.copyStandaloneUpgradeCmd())
+
+                        if (this.hasAnySavedSshInfo()) {
+                          Button(this.l10n('清除 SSH', 'Clear SSH'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                            .layoutWeight(0.8).height(36).fontSize(12.5)
+                            .fontColor('#DC2626').backgroundColor(LIGHT)
+                            .enabled(!this.apiUpgrading)
+                            .onClick(() => this.clearSshServerInfo())
+                        }
+                      }.width('100%')
+                    }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 16 })
+                  }
+                }.width('100%').borderRadius(22).clip(true)
+                  .backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
+              .padding({ left: 16, right: 16, top: 12, bottom: 28 + this.pushedRouteBottomPadding() })
+          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : this.l10n('私人服务器与云端同步', 'Private Server & Cloud Sync')).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor(SETTINGS_BG)
+        .onShown(() => {
+          this.syncNavDepth();
+          const cfg = readBridgeConfigFromStorage();
+          if (cfg.serverUrl) this.bridgeUrl = cfg.serverUrl;
+          if (cfg.token) this.bridgeToken = cfg.token;
+          this.bridgeEnabled = cfg.enabled;
+          this.bridgeProxyMedia = cfg.proxyMedia;
+          this.bridgeMaxHeight = cfg.maxHeight;
+          if (cfg.sshHost) this.draftSshHost = cfg.sshHost;
+          if (cfg.sshUser) this.draftSshUser = cfg.sshUser;
+          if (cfg.sshPassword) this.draftSshPassword = cfg.sshPassword;
+        })
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
+    } else if (name === VPS_INSTALLER_ROUTE || name === VPS_UPGRADE_DOMAIN_ROUTE) {
+      NavDestination() {
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(name === VPS_UPGRADE_DOMAIN_ROUTE
+              ? this.l10n('补绑域名与自动 HTTPS', 'Upgrade to Domain + HTTPS')
+              : this.l10n('一键部署私人 VPS', 'Guided VPS Installer'), true)
+          }
+          Scroll() {
+            Column() {
+              VpsInstallerWizard({
+                upgradeDomainOnly: name === VPS_UPGRADE_DOMAIN_ROUTE,
+                onOpenLocalLogin: () => this.openNativeSignIn(),
+                onCompleted: (newUrl: string, newToken: string, newVer: string, otaCapable?: boolean) => {
+                  const normalizedUrl = normalizeBridgeUrl(newUrl);
+                  const cleanToken = (newToken || '').trim();
+                  if (normalizedUrl) {
+                    this.bridgeUrl = normalizedUrl;
+                  }
+                  if (cleanToken) {
+                    this.bridgeToken = cleanToken;
+                  }
+                  this.bridgeEnabled = true;
+                  if (newVer) {
+                    this.evaluateBridgeApiVersion(newVer, Boolean(otaCapable), false);
+                  }
+                  this.draftSshHost = this.savedSshHost || extractHostFromBridgeUrl(normalizedUrl || newUrl);
+                  this.draftSshUser = this.savedSshUser || 'root';
+                  this.draftSshPassword = this.savedSshPassword || '';
+                  this.saveBridgeSettings(false).then(() => {
+                    this.saveAndTestBridge().catch(() => {});
+                  }).catch(() => {
+                    this.resetFeedsForCloudSync();
+                  });
+                  this.popRoute();
+                }
+              })
+            }.width('100%').constraintSize({ maxWidth: 580 }).padding({ bottom: this.pushedRouteBottomPadding() })
+          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        }.width('100%').height('100%')
+      }.title(IS_PC_DEVICE ? '' : (name === VPS_UPGRADE_DOMAIN_ROUTE
+        ? this.l10n('补绑域名与自动 HTTPS', 'Upgrade to Domain + HTTPS')
+        : this.l10n('一键部署私人 VPS', 'Guided VPS Installer'))).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor(SETTINGS_BG)
+        .onShown(() => this.syncNavDepth())
+        .onDisAppear(() => this.syncNavDepth())
+        .onBackPressed(() => this.closeWatchOnBack())
+    }
+  }
+
+  private l10n(zh: string, en: string): string {
+    return this.uiLocale.startsWith('zh') ? zh : en;
+  }
+
+  private stopQidPolling(): void {
+    if (this.qidPollTimer >= 0) {
+      clearTimeout(this.qidPollTimer);
+      this.qidPollTimer = -1;
+    }
+    this.qidPollHandle = undefined;
+    QtubeQidService.cancelPendingLogin();
+  }
+
+  private async startQidLogin(): Promise<void> {
+    if (this.qidBusy) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) {
+      return;
+    }
+    this.stopQidPolling();
+    this.qidBusy = true;
+    this.qidSyncNotice = '';
+    try {
+      const outcome = await QtubeQidService.beginSignIn(ctx);
+      if (outcome.via === 'qmart_broker' && outcome.session) {
+        this.qidBusy = false;
+        await this.onQidAuthSuccess();
+        return;
+      }
+      if (outcome.pollHandle) {
+        this.qidPollHandle = outcome.pollHandle;
+        this.qidBusy = false;
+        this.scheduleQidPoll(0);
+      } else {
+        this.qidBusy = false;
+      }
+    } catch (err) {
+      this.qidBusy = false;
+      this.qidSyncNotice = this.l10n('QID 登录失败：', 'QID sign-in failed: ') + String((err as Error)?.message || err);
+    }
+  }
+
+  private scheduleQidPoll(attempt: number): void {
+    if (!this.qidPollHandle || attempt >= 60) {
+      this.stopQidPolling();
+      return;
+    }
+    this.qidPollTimer = setTimeout(() => {
+      this.pollQidLoginOnce(attempt);
+    }, 2000);
+  }
+
+  private async pollQidLoginOnce(attempt: number = 0): Promise<void> {
+    const handle = this.qidPollHandle;
+    if (!handle) {
+      return;
+    }
+    try {
+      const sess = await QtubeQidService.pollSignInOnce(handle);
+      if (sess) {
+        this.stopQidPolling();
+        await this.onQidAuthSuccess();
+        return;
+      }
+      this.scheduleQidPoll(attempt + 1);
+    } catch (err) {
+      this.stopQidPolling();
+      this.qidSyncNotice = this.l10n('QID 授权已取消或超时：', 'QID login expired: ') + String((err as Error)?.message || err);
+    }
+  }
+
+  private async onQidAuthSuccess(): Promise<void> {
+    this.qidSyncNotice = this.l10n('QID 登录成功', 'Signed in with QID');
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    if (!url) {
+      this.qidSyncNotice = this.l10n('QID 已登录，配置私人服务器地址后可一键拉取凭据。', 'QID signed in. Enter your private server URL to pull credentials.');
+      return;
+    }
+    const localCookie = QtubeQidService.readLocalYouTubeCookies();
+    if (!this.bridgeToken.trim() || !localCookie) {
+      await this.pullCredentialsFromBridge(true);
+    } else if (this.bridgeToken.trim().length >= 16) {
+      await this.bindQidToCurrentBridge(true);
+    }
+  }
+
+  private async signOutQid(): Promise<void> {
+    this.stopQidPolling();
+    await QtubeQidService.signOut();
+    this.qidSyncNotice = this.l10n('已退出 QID', 'Signed out of QID');
+  }
+
+  private async bindQidToCurrentBridge(silent: boolean = false): Promise<void> {
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    const token = this.bridgeToken.trim();
+    if (!url || token.length < 16) {
+      if (!silent) {
+        this.bridgeStatusText = this.l10n('请先填写有效的服务器地址和访问令牌。', 'Enter a valid server URL and token first.');
+      }
+      return;
+    }
+    const qid = await QtubeQidService.getValidTokens();
+    if (!qid) {
+      if (!silent) {
+        this.bridgeStatusText = this.l10n('请先登录 QID 统一通行证。', 'Please sign in with QID first.');
+      }
+      return;
+    }
+    this.bridgeBusy = true;
+    try {
+      await this.saveBridgeSettings();
+      const res = await RemoteBridgeClient.bindQidToBridge({
+        qidIdToken: qid.idToken,
+        qidAccessToken: qid.accessToken,
+        proxyMedia: this.bridgeProxyMedia,
+        maxHeight: this.bridgeMaxHeight,
+        sourceDevice: QtubeQidService.deviceLabel()
+      }, url, token);
+      if (res.vault) {
+        this.bridgeVault = res.vault;
+      }
+      const msg = this.l10n('已将 QID 绑定到私人服务器，其他设备登录 QID 后可直接拉取凭据。', 'QID bound to server. Sign in on other devices to pull credentials.');
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+    } catch (err) {
+      if (!silent) {
+        const msg = this.l10n('QID 绑定失败：', 'QID bind failed: ') + String((err as Error)?.message || err);
+        this.bridgeStatusText = msg;
+        this.qidSyncNotice = msg;
+      }
+    } finally {
+      this.bridgeBusy = false;
+    }
+  }
+
+  private async uploadLocalCredentialsToBridge(silent: boolean = false): Promise<void> {
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    const token = this.bridgeToken.trim();
+    if (!url || token.length < 16) {
+      const msg = this.l10n('请先在「私人服务器与云端同步」配置服务器地址和访问令牌。', 'Configure private server URL and access token first.');
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+      return;
+    }
+    this.bridgeBusy = true;
+    if (!silent) {
+      this.bridgeStatusText = '';
+    }
+    try {
+      await this.saveBridgeSettings();
+      const cookie = QtubeQidService.readLocalYouTubeCookies();
+      if (!cookie) {
+        const msg = this.l10n('本地未检测到 YouTube 登录凭据，请先点击「本地登录 YouTube」。', 'No local YouTube cookies found. Sign in to YouTube locally first.');
+        this.bridgeStatusText = msg;
+        this.qidSyncNotice = msg;
+        return;
+      }
+      const qid = await QtubeQidService.getValidTokens();
+      const res = await RemoteBridgeClient.syncSessionCredentials({
+        cookie,
+        qidIdToken: qid?.idToken || '',
+        qidAccessToken: qid?.accessToken || '',
+        proxyMedia: this.bridgeProxyMedia,
+        maxHeight: this.bridgeMaxHeight,
+        sourceDevice: QtubeQidService.deviceLabel()
+      }, url, token);
+      if (res.vault) {
+        this.bridgeVault = res.vault;
+      }
+      if (res.signedIn) {
+        await this.resetFeedsForCloudSync();
+      }
+      const acct = res.account?.name ? (' (' + res.account.name + ')') : '';
+      const qidNote = res.vault?.qidBound ? this.l10n(' · 已绑定 QID', ' · QID bound') : '';
+      const msg = res.signedIn
+        ? (this.l10n('已上传本地 YouTube 凭据到私人服务器', 'Uploaded YouTube credentials to private server') + acct + qidNote)
+        : this.l10n('凭据已上传，但未识别到有效登录态（请确认已完成 YouTube 登录）。', 'Uploaded, but no signed-in YouTube session detected.');
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+      if (silent && res.signedIn) {
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: msg });
+        } catch (_) {}
+      }
+    } catch (err) {
+      const msg = this.l10n('上传凭据失败：', 'Upload failed: ') + String((err as Error)?.message || err);
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+    } finally {
+      this.bridgeBusy = false;
+    }
+  }
+
+  private async pullCredentialsFromBridge(silent: boolean = false): Promise<void> {
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    if (!url) {
+      const msg = this.l10n('请先填写私人服务器地址。', 'Enter your private server URL first.');
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+      if (!silent) {
+        this.showServerConfigEditor = true;
+        this.pushRoute(BRIDGE_ROUTE);
+      }
+      return;
+    }
+    this.bridgeBusy = true;
+    if (!silent) {
+      this.bridgeStatusText = '';
+    }
+    try {
+      const qid = await QtubeQidService.getValidTokens();
+      if (!qid && this.bridgeToken.trim().length < 16) {
+        const msg = this.l10n('请先登录 QID，或填写访问令牌后再拉取。', 'Sign in with QID or enter an access token to pull.');
+        this.bridgeStatusText = msg;
+        this.qidSyncNotice = msg;
+        return;
+      }
+      const pulled = await RemoteBridgeClient.pullCredentials({
+        serverUrl: url,
+        bridgeToken: this.bridgeToken.trim(),
+        qidIdToken: qid?.idToken || '',
+        qidAccessToken: qid?.accessToken || ''
+      });
+      if (pulled.vault) {
+        this.bridgeVault = pulled.vault;
+      }
+      if (pulled.bridgeToken && pulled.bridgeToken.length >= 16) {
+        this.bridgeToken = pulled.bridgeToken;
+      }
+      this.bridgeProxyMedia = pulled.proxyMedia;
+      if (pulled.maxHeight >= 360 && pulled.maxHeight <= 2160) {
+        this.bridgeMaxHeight = pulled.maxHeight;
+      }
+      this.bridgeEnabled = true;
+      await this.saveBridgeSettings(false);
+
+      let injectedCount = 0;
+      if (pulled.cookie) {
+        injectedCount = QtubeQidService.applyPulledYouTubeCookies(pulled.cookie);
+      }
+      await this.resetFeedsForCloudSync();
+      const acct = pulled.account?.name ? (' (' + pulled.account.name + ')') : '';
+      const via = pulled.authorizedBy === 'qid' ? ' [QID]' : '';
+      const msg = pulled.signedIn
+        ? (this.l10n('已从私人服务器拉取凭据并生效', 'Pulled credentials from private server') + acct + via +
+          (injectedCount > 0 ? this.l10n(' · 本地同步已就绪', ' · Local synced') : ''))
+        : this.l10n('已拉取服务器连接配置，但云端暂无 YouTube 登录态。', 'Pulled server config, but no YouTube login is stored yet.');
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+    } catch (err) {
+      const msg = this.l10n('云端拉取失败：', 'Cloud pull failed: ') + String((err as Error)?.message || err);
+      this.bridgeStatusText = msg;
+      this.qidSyncNotice = msg;
+    } finally {
+      this.bridgeBusy = false;
+    }
+  }
+
+  private async resetFeedsForCloudSync(): Promise<void> {
+    RemoteBridgeClient.clearStreamManifestCache();
+    ShortsPreloader.clearAll();
+    await this.homeCache?.clearAll().catch(() => {});
+    this.requestedChip = '';
+    this.homeKey = HOME_DEFAULT;
+    this.selectedChip = '';
+    this.chips = [];
+    this.homeCards = [];
+    this.homeDataSource.replaceAll([]);
+    this.shortsCards = [];
+    this.shortsHasMore = true;
+    this.shortsBridgeLoadedAt = 0;
+    this.syncShortsDataSource();
+    this.loginRevision++;
+    this.refreshNativeHome();
+  }
+
+  private async clearLocalHomeCache(): Promise<void> {
+    if (this.cacheClearBusy) {
+      return;
+    }
+    this.cacheClearBusy = true;
+    try {
+      await this.resetFeedsForCloudSync();
+      this.getUIContext().getPromptAction().showToast({
+        message: this.l10n('已清理本地缓存并重新拉取数据', 'Local cache cleared')
+      });
+    } catch (_) {
+    } finally {
+      this.cacheClearBusy = false;
+    }
+  }
+
+  private async saveBridgeSettings(autoRefreshOnChange: boolean = true): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      return;
+    }
+    const prevCfg = readBridgeConfigFromStorage();
+    const prevActive = isBridgeActiveNow();
+    const cfg = await BridgePreferences.save(context, {
+      enabled: this.bridgeEnabled,
+      serverUrl: normalizeBridgeUrl(this.bridgeUrl),
+      token: this.bridgeToken.trim(),
+      proxyMedia: this.bridgeProxyMedia,
+      maxHeight: this.bridgeMaxHeight
+    });
+    this.bridgeUrl = cfg.serverUrl;
+    this.bridgeToken = cfg.token;
+    const nowActive = isBridgeActiveNow();
+    if (autoRefreshOnChange && (prevActive !== nowActive || (nowActive && prevCfg.proxyMedia !== cfg.proxyMedia))) {
+      await this.resetFeedsForCloudSync();
+    }
+  }
+
+  private async saveAndTestBridge(): Promise<void> {
+    this.bridgeBusy = true;
+    this.bridgeStatusText = '';
+    try {
+      await this.saveBridgeSettings(false);
+      const url = normalizeBridgeUrl(this.bridgeUrl);
+      const token = this.bridgeToken.trim();
+      if (!url || token.length < 16) {
+        this.bridgeStatusText = this.l10n('请填写有效的服务器地址和至少 16 位访问令牌（若已绑定 QID 可直接点击上方「从云端拉取凭据」）。', 'Enter a valid server URL and 16+ char token (or tap Pull From Cloud if QID-bound).');
+        return;
+      }
+      const status = await RemoteBridgeClient.testConnection(url, token);
+      if (status.vault) {
+        this.bridgeVault = status.vault;
+      }
+      this.bridgeStatusText = this.l10n('连接成功 · ', 'Connected · ') + status.service + ' v' + status.version +
+        (status.otaCapable ? ' · OTA' : '') +
+        ' · yt-dlp ' + status.ytDlpVersion +
+        ' · ' + status.nodeRssMb.toString() + 'MB' +
+        ' · ' + (status.signedIn ? this.l10n('已同步登录态', 'Signed in') : this.l10n('免登录模式', 'Guest'));
+      if (status.version) {
+        this.evaluateBridgeApiVersion(status.version, status.otaCapable, false);
+      }
+      if (status.ok) {
+        this.showServerConfigEditor = false;
+      }
+      if (this.bridgeEnabled) {
+        await this.resetFeedsForCloudSync();
+      }
+    } catch (err) {
+      this.bridgeStatusText = this.l10n('连接失败：', 'Connection failed: ') + String((err as Error)?.message || err);
+    } finally {
+      this.bridgeBusy = false;
+    }
+  }
+
+  private hasBridgeApiUpdate(): boolean {
+    const ver = (this.remoteApiVersion || '').trim();
+    return ver ? isBridgeApiUpgradeAvailable(ver, BUNDLED_BRIDGE_API_VERSION) : this.apiUpdateAvailable;
+  }
+
+  private hasAnySavedSshInfo(): boolean {
+    return hasSavedVpsSshCredentials(this.savedSshHost, this.savedSshUser, this.savedSshPassword);
+  }
+
+  private evaluateBridgeApiVersion(remoteVersion: string, otaCapable: boolean = false, allowAutoUpgrade: boolean = true): void {
+    const cleanRemote = (remoteVersion || '').trim().replace(/^v/i, '');
+    this.bridgeApiLastCheckAt = Date.now();
+    this.bridgeUpgradeRemoteVer = cleanRemote;
+    AppStorage.setOrCreate(BRIDGE_REMOTE_API_VERSION_KEY, cleanRemote);
+    AppStorage.setOrCreate(BRIDGE_OTA_CAPABLE_KEY, otaCapable);
+    if (otaCapable) {
+      this.showSshEditor = false;
+    }
+
+    const needsUpgrade = isBridgeApiUpgradeAvailable(cleanRemote, BUNDLED_BRIDGE_API_VERSION);
+    AppStorage.setOrCreate(BRIDGE_API_UPDATE_AVAILABLE_KEY, needsUpgrade);
+
+    if (!needsUpgrade) {
+      if (this.bridgeUpgradePhase === 'prompt' || this.bridgeUpgradePhase === 'error') {
+        this.bridgeUpgradePhase = 'idle';
+        this.bridgeUpgradeError = '';
+      }
+      return;
+    }
+    if (this.bridgeUpgradePhase === 'upgrading') {
+      return;
+    }
+
+    const pairKey = cleanRemote + '->' + BUNDLED_BRIDGE_API_VERSION;
+    const sshHost = (AppStorage.get<string>(BRIDGE_SSH_HOST_KEY) || '').trim();
+    const sshUser = (AppStorage.get<string>(BRIDGE_SSH_USER_KEY) || 'root').trim();
+    const sshPwd = AppStorage.get<string>(BRIDGE_SSH_PASSWORD_KEY) || '';
+    const hasSsh = hasSavedVpsSshCredentials(sshHost, sshUser, sshPwd);
+
+    // Priority 1: Cloud API OTA hot-reload (ZERO SSH required — aligned with Qwitter v1.6.2+)
+    // Priority 2: Local saved SSH credentials (fallback for legacy <= v1.2.1 servers)
+    if (allowAutoUpgrade && (otaCapable || hasSsh)) {
+      if (this.bridgeApiAutoTriedKey !== pairKey) {
+        this.bridgeApiAutoTriedKey = pairKey;
+        this.startBridgeApiAutoUpgrade().catch(() => {});
+      }
+      return;
+    }
+
+    if (this.bridgeUpgradeDismissedKey !== pairKey) {
+      this.bridgeUpgradePhase = 'prompt';
+      this.bridgeUpgradeError = '';
+    }
+  }
+
+  private async checkBridgeApiUpdateNow(allowAutoUpgrade: boolean = true): Promise<void> {
+    if (!isBridgeActiveNow()) {
+      return;
+    }
+    const cfg = readBridgeConfigFromStorage();
+    try {
+      const status = await RemoteBridgeClient.testConnection(cfg.serverUrl, cfg.token);
+      if (status.vault) {
+        this.bridgeVault = status.vault;
+      }
+      if (status.version) {
+        this.evaluateBridgeApiVersion(status.version, status.otaCapable, allowAutoUpgrade);
+      }
+    } catch (_) {}
+  }
+
+  private dismissBridgeUpgradeBanner(): void {
+    if (this.bridgeUpgradeRemoteVer) {
+      this.bridgeUpgradeDismissedKey = this.bridgeUpgradeRemoteVer + '->' + BUNDLED_BRIDGE_API_VERSION;
+    }
+    this.bridgeUpgradePhase = 'idle';
+    this.bridgeUpgradeError = '';
+  }
+
+  private async startBridgeApiAutoUpgrade(
+    overrideHost?: string,
+    overrideUser?: string,
+    overridePassword?: string
+  ): Promise<boolean> {
+    if (this.bridgeUpgradePhase === 'upgrading') {
+      return false;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) {
+      return false;
+    }
+    const explicitSshOverride = overrideHost !== undefined || overridePassword !== undefined;
+    const sshHost = (overrideHost !== undefined ? overrideHost : (AppStorage.get<string>(BRIDGE_SSH_HOST_KEY) || '')).trim();
+    const sshUser = (overrideUser !== undefined ? overrideUser : (AppStorage.get<string>(BRIDGE_SSH_USER_KEY) || 'root')).trim() || 'root';
+    const sshPwd = overridePassword !== undefined ? overridePassword : (AppStorage.get<string>(BRIDGE_SSH_PASSWORD_KEY) || '');
+    const hasSsh = hasSavedVpsSshCredentials(sshHost, sshUser, sshPwd);
+    const canTryCloudOta = !explicitSshOverride && this.bridgeOtaCapable && isBridgeActiveNow();
+
+    if (!canTryCloudOta && !hasSsh) {
+      this.bridgeUpgradePhase = 'prompt';
+      return false;
+    }
+
+    this.bridgeUpgradePhase = 'upgrading';
+    this.bridgeUpgradeError = '';
+    this.bridgeUpgradeStage = canTryCloudOta
+      ? this.l10n('正在通过云端 API 免 SSH 热更新服务端…', 'Hot-reloading server via Zero-SSH Cloud OTA...')
+      : this.l10n('正在连接服务器并上传最新服务端代码…', 'Uploading latest bridge code via SSH...');
+    if (this.bridgeUpgradeDoneTimer >= 0) {
+      clearTimeout(this.bridgeUpgradeDoneTimer);
+      this.bridgeUpgradeDoneTimer = -1;
+    }
+
+    try {
+      let upgradedVersion = '';
+      let needSshFallback = !canTryCloudOta;
+
+      // Priority 1: Cloud API OTA (POST /api/v1/system/upgrade, zero SSH!)
+      if (canTryCloudOta) {
+        const bundleBytes = await context.resourceManager.getRawFileContent('qtube-bridge.tar.gz');
+        const otaRes = await RemoteBridgeClient.upgradeViaCloudApi(
+          bundleBytes,
+          undefined,
+          undefined,
+          (msg: string) => { this.bridgeUpgradeStage = msg; }
+        );
+        if (otaRes.ok) {
+          upgradedVersion = otaRes.toVersion || BUNDLED_BRIDGE_API_VERSION;
+          needSshFallback = false;
+        } else if (otaRes.requiresDockerRebuild && hasSsh) {
+          this.bridgeUpgradeStage = this.l10n('检测到依赖变更，自动切换本机 SSH 重建容器…', 'Dependency changed; switching to SSH container rebuild...');
+          needSshFallback = true;
+        } else {
+          this.bridgeUpgradePhase = otaRes.requiresDockerRebuild ? 'prompt' : 'error';
+          this.bridgeUpgradeError = otaRes.error || this.l10n('云端热更新失败', 'Cloud OTA upgrade failed');
+          this.bridgeUpgradeStage = '';
+          return false;
+        }
+      }
+
+      // Priority 2: Local SSH upgrade fallback (for legacy <= v1.2.1 or Docker dependency updates)
+      if (needSshFallback) {
+        const out = await upgradeBridgeServiceViaSsh(context, sshHost, sshUser, sshPwd, (line: string) => {
+          const clean = (line || '').trim();
+          if (clean.includes('[STEP]')) {
+            this.bridgeUpgradeStage = clean.replace(/^.*\[STEP\]\s*/, '');
+          }
+        });
+        if (!out.ok) {
+          this.bridgeUpgradePhase = 'error';
+          this.bridgeUpgradeError = out.error || this.l10n('自动升级失败，请检查 SSH 信息或在终端手动升级', 'Auto-upgrade failed');
+          this.bridgeUpgradeStage = '';
+          return false;
+        }
+        upgradedVersion = out.version || BUNDLED_BRIDGE_API_VERSION;
+      }
+
+      this.bridgeUpgradeStage = this.l10n('升级完成，正在验证新版本 API…', 'Verifying upgraded server API...');
+      let verifiedVersion = upgradedVersion || BUNDLED_BRIDGE_API_VERSION;
+      let verifiedOtaCapable = this.bridgeOtaCapable;
+      try {
+        const cfg = readBridgeConfigFromStorage();
+        const st = await RemoteBridgeClient.testConnection(cfg.serverUrl, cfg.token);
+        if (st.version) verifiedVersion = st.version;
+        verifiedOtaCapable = st.otaCapable;
+        if (st.vault) this.bridgeVault = st.vault;
+      } catch (_) {}
+
+      const stillOutdated = isBridgeApiUpgradeAvailable(verifiedVersion, BUNDLED_BRIDGE_API_VERSION);
+      this.bridgeUpgradeRemoteVer = verifiedVersion;
+      AppStorage.setOrCreate(BRIDGE_REMOTE_API_VERSION_KEY, verifiedVersion);
+      AppStorage.setOrCreate(BRIDGE_OTA_CAPABLE_KEY, verifiedOtaCapable);
+      AppStorage.setOrCreate(BRIDGE_API_UPDATE_AVAILABLE_KEY, stillOutdated);
+      this.bridgeUpgradeStage = '';
+      this.bridgeUpgradeError = '';
+      this.bridgeUpgradePhase = 'done';
+      try {
+        this.getUIContext().getPromptAction().showToast({
+          message: this.l10n('✓ 私人云端 API 已升级至 v', '✓ Bridge API upgraded to v') + verifiedVersion
+        });
+      } catch (_) {}
+      this.resetFeedsForCloudSync().catch(() => {});
+
+      this.bridgeUpgradeDoneTimer = setTimeout(() => {
+        this.bridgeUpgradeDoneTimer = -1;
+        if (this.bridgeUpgradePhase === 'done') {
+          this.bridgeUpgradePhase = 'idle';
+        }
+      }, 4500);
+      return true;
+    } catch (err) {
+      this.bridgeUpgradePhase = 'error';
+      this.bridgeUpgradeError = (err as Error)?.message || this.l10n('自动升级 VPS API 发生异常', 'Auto-upgrade exception');
+      this.bridgeUpgradeStage = '';
+      return false;
+    }
+  }
+
+  private async saveSshServerInfo(): Promise<void> {
+    const host = this.draftSshHost.trim();
+    const user = this.draftSshUser.trim() || 'root';
+    const pwd = this.draftSshPassword;
+    if (!hasSavedVpsSshCredentials(host, user, pwd)) {
+      this.apiUpgradeOk = false;
+      this.apiUpgradeNote = this.l10n('请完整填写 VPS SSH IP（可选 :端口）、用户名与密码', 'Enter VPS SSH IP, user & password');
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) return;
+    await BridgePreferences.save(context, {
+      sshHost: host,
+      sshUser: user,
+      sshPassword: pwd,
+      sshSaveCreds: true
+    });
+    this.showSshEditor = false;
+    this.apiUpgradeOk = true;
+    this.apiUpgradeNote = this.l10n('✓ 已在本机保存备用 SSH 信息（后续无需重复填写）', '✓ Fallback SSH saved locally');
+  }
+
+  private async clearSshServerInfo(): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) return;
+    await BridgePreferences.clearSshCredentials(context);
+    this.draftSshHost = '';
+    this.draftSshUser = 'root';
+    this.draftSshPassword = '';
+    this.showSshEditor = false;
+    this.apiUpgradeOk = true;
+    this.apiUpgradeNote = this.l10n('已清除本机保存的 SSH 服务器信息', 'Cleared saved SSH info');
+  }
+
+  private async triggerManualBridgeApiUpgrade(forceSsh: boolean = false): Promise<void> {
+    if (this.apiUpgrading) return;
+    const cfg = readBridgeConfigFromStorage();
+    const cleanUrl = normalizeBridgeUrl(this.bridgeUrl || cfg.serverUrl);
+    const cleanTok = (this.bridgeToken || cfg.token).trim();
+    const host = (this.draftSshHost || this.savedSshHost).trim();
+    const user = (this.draftSshUser || this.savedSshUser || 'root').trim() || 'root';
+    const pwd = this.draftSshPassword || this.savedSshPassword;
+    const hasSsh = hasSavedVpsSshCredentials(host, user, pwd);
+    const canCloudOta = !forceSsh && this.bridgeOtaCapable && cleanUrl.length > 0 && cleanTok.length >= 16;
+
+    if (!canCloudOta && !hasSsh) {
+      this.showApiUpgradePanel = true;
+      this.showSshEditor = true;
+      this.apiUpgradeOk = false;
+      this.apiUpgradeNote = this.l10n('当前服务端尚未开启云端热更新，请填写一次 SSH 信息升级至 v1.3.0+（或复制下方终端命令），升级后永久支持免 SSH 云端自动热更', 'Legacy server — upgrade once via SSH or terminal to v1.3.0+ to enable permanent Zero-SSH Cloud OTA');
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) return;
+    this.apiUpgrading = true;
+    this.apiUpgradeOk = false;
+    this.apiUpgradeNote = '';
+    this.apiUpgradeStage = canCloudOta
+      ? this.l10n('正在通过云端 API 免 SSH 上传最新版代码…', 'Uploading bundle via Zero-SSH Cloud OTA...')
+      : this.l10n('正在连接服务器并上传内置最新版服务端代码…', 'Uploading latest bridge code via SSH...');
+    try {
+      let needSshFallback = !canCloudOta;
+      let outVersion = '';
+
+      // Priority 1: Cloud API OTA (POST /api/v1/system/upgrade, zero SSH!)
+      if (canCloudOta) {
+        const bundleBytes = await context.resourceManager.getRawFileContent('qtube-bridge.tar.gz');
+        const otaRes = await RemoteBridgeClient.upgradeViaCloudApi(
+          bundleBytes,
+          cleanUrl,
+          cleanTok,
+          (msg: string) => { this.apiUpgradeStage = msg; }
+        );
+        if (otaRes.ok) {
+          outVersion = otaRes.toVersion || BUNDLED_BRIDGE_API_VERSION;
+          needSshFallback = false;
+        } else if (otaRes.requiresDockerRebuild && hasSsh) {
+          this.apiUpgradeStage = this.l10n('检测到依赖变更，自动切换本机 SSH 重建容器…', 'Dependency changed; switching to SSH container rebuild...');
+          needSshFallback = true;
+        } else {
+          if (otaRes.requiresDockerRebuild) {
+            this.showSshEditor = true;
+          }
+          this.apiUpgradeOk = false;
+          this.apiUpgradeNote = otaRes.error || this.l10n('云端热更新失败', 'Cloud OTA upgrade failed');
+          return;
+        }
+      }
+
+      // Priority 2: SSH fallback
+      if (needSshFallback) {
+        const out = await upgradeBridgeServiceViaSsh(context, host, user, pwd, (line: string) => {
+          const clean = (line || '').trim();
+          if (clean.includes('[STEP]')) {
+            this.apiUpgradeStage = clean.replace(/^.*\[STEP\]\s*/, '');
+          }
+        });
+        if (!out.ok) {
+          this.apiUpgradeOk = false;
+          this.apiUpgradeNote = out.error || this.l10n('升级失败，请检查 SSH 凭据或改用终端命令升级', 'Upgrade failed');
+          return;
+        }
+        await BridgePreferences.save(context, {
+          sshHost: host,
+          sshUser: user,
+          sshPassword: pwd,
+          sshSaveCreds: true
+        });
+        this.showSshEditor = false;
+        outVersion = out.version || BUNDLED_BRIDGE_API_VERSION;
+      }
+
+      this.apiUpgradeStage = this.l10n('正在验证服务端新版本状态…', 'Verifying upgraded server...');
+      await this.saveAndTestBridge();
+      const newVer = this.remoteApiVersion || outVersion || BUNDLED_BRIDGE_API_VERSION;
+      this.apiUpgradeOk = true;
+      this.apiUpgradeNote = canCloudOta && !needSshFallback
+        ? (this.l10n('✓ 已通过云端 API 免 SSH 热更新至 v', '✓ Upgraded via Zero-SSH Cloud OTA to v') + newVer)
+        : (this.l10n('✓ 服务端 API 已无损升级至 v', '✓ Server API upgraded to v') + newVer);
+      this.bridgeUpgradePhase = 'idle';
+    } catch (err) {
+      this.apiUpgradeOk = false;
+      this.apiUpgradeNote = (err as Error)?.message || this.l10n('升级服务端 API 发生异常', 'Upgrade error');
+    } finally {
+      this.apiUpgrading = false;
+      this.apiUpgradeStage = '';
+    }
+  }
+
+  private copyStandaloneUpgradeCmd(): void {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, buildStandaloneUpgradeCommand());
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.getUIContext().getPromptAction().showToast({ message: this.l10n('已复制 VPS 无损升级命令', 'Upgrade command copied') });
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  @Builder
+  bridgeUpgradeBanner() {
+    if (this.bridgeUpgradePhase !== 'idle' && (!this.watchParams || this.watchMinimized || this.watchSystemPip)) {
+      Column() {
+        Row({ space: 10 }) {
+          if (this.bridgeUpgradePhase === 'upgrading') {
+            LoadingProgress().width(18).height(18).color(this.accent)
+          } else {
+            Circle().width(8).height(8)
+              .fill(this.bridgeUpgradePhase === 'done'
+                ? '#188038'
+                : (this.bridgeUpgradePhase === 'error' ? '#C54A50' : '#D97706'))
+          }
+          Column({ space: 2 }) {
+            Text(this.bridgeUpgradePhase === 'upgrading'
+              ? (this.l10n('正在自动升级 VPS API（v', 'Upgrading VPS API (v') + this.bridgeUpgradeRemoteVer + ' → v' + BUNDLED_BRIDGE_API_VERSION + this.l10n('）', ')'))
+              : (this.bridgeUpgradePhase === 'done'
+                ? (this.l10n('✓ VPS API 已升级至 v', '✓ VPS API upgraded to v') + (this.bridgeUpgradeRemoteVer || BUNDLED_BRIDGE_API_VERSION))
+                : (this.bridgeUpgradePhase === 'error'
+                  ? (this.l10n('VPS API 自动升级失败（目标 v', 'VPS API auto-upgrade failed (v') + BUNDLED_BRIDGE_API_VERSION + this.l10n('）', ')'))
+                  : (this.l10n('发现 VPS API 新版本（v', 'VPS API update available (v') + this.bridgeUpgradeRemoteVer + ' → v' + BUNDLED_BRIDGE_API_VERSION + this.l10n('）', ')')))))
+              .fontSize(13).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.bridgeUpgradePhase === 'upgrading'
+              ? (this.bridgeUpgradeStage || this.l10n('正在上传最新服务端代码并无感重启…', 'Uploading code & hot-reloading...'))
+              : (this.bridgeUpgradePhase === 'done'
+                ? this.l10n('登录态、QID 保险库与 HTTPS 证书均已无损保留', 'Session, QID vault & HTTPS certs preserved')
+                : (this.bridgeUpgradePhase === 'error'
+                  ? (this.bridgeUpgradeError || this.l10n('请检查连接或前往设置完成升级', 'Check connection or upgrade in Settings'))
+                  : (this.bridgeOtaCapable
+                    ? this.l10n('支持免 SSH 云端 API 热更新，点击立即 2 秒无损升级', 'Zero-SSH Cloud OTA supported — tap to upgrade in ~2s')
+                    : this.l10n('旧版服务端需升级一次至 v1.3.0+，升级后永久支持免 SSH 热更新', 'Upgrade once to v1.3.0+ for permanent Zero-SSH OTA')))))
+              .fontSize(11.5).fontColor(this.bridgeUpgradePhase === 'error' ? '#C54A50' : MUTED)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+          if (this.bridgeUpgradePhase === 'prompt' || this.bridgeUpgradePhase === 'error') {
+            Button(this.bridgeOtaCapable ? this.l10n('立即热更', 'OTA Now') : this.l10n('去升级', 'Upgrade'), { type: ButtonType.Capsule })
+              .height(28).fontSize(12).fontColor(SURFACE).backgroundColor(this.accent)
+              .padding({ left: 10, right: 10 })
+              .onClick(() => {
+                if (this.bridgeOtaCapable && this.bridgeUpgradePhase === 'prompt') {
+                  this.startBridgeApiAutoUpgrade().catch(() => {});
+                } else {
+                  this.dismissBridgeUpgradeBanner();
+                  this.showApiUpgradePanel = true;
+                  this.pushRoute(BRIDGE_ROUTE);
+                }
+              })
+            Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              SymbolGlyph($r('sys.symbol.xmark')).fontSize(13).fontColor([MUTED])
+            }.width(26).height(26).backgroundColor(Color.Transparent)
+              .onClick(() => this.dismissBridgeUpgradeBanner())
+          }
+        }
+        .width('100%').padding({ left: 14, right: 12, top: 10, bottom: 10 })
+        .borderRadius(16)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.8, color: $r('app.color.page_rule') })
+        .shadow({ radius: 14, color: '#26000000', offsetY: 4 })
+      }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: IS_PC_DEVICE ? 62 : 58 })
+      .hitTestBehavior(HitTestMode.Transparent)
     }
   }
 
@@ -2866,62 +4696,310 @@ struct Index {
   }
 
   @Builder
-  settingsBadge(icon: Resource, color: ResourceColor) {
-    Stack() {
-      Image(icon).width(18).height(18).objectFit(ImageFit.Contain)
-    }.width(31).height(31).backgroundColor(color).borderRadius(16).accessibilityLevel('no-hide-descendants')
+  qmartSectionLabel(title: string) {
+    Text(title)
+      .fontSize(12.5)
+      .fontWeight(FontWeight.Medium)
+      .fontColor(MUTED)
+      .width('100%')
+      .padding({ left: 10, right: 10, top: 4, bottom: 2 })
+  }
+
+  @Builder
+  qmartRowIconBadge(symbol: Resource, bgHex: string) {
+    Column() {
+      SymbolGlyph(symbol)
+        .fontSize(16)
+        .fontColor([Color.White])
+    }
+    .width(32)
+    .height(32)
+    .borderRadius(9)
+    .backgroundColor(bgHex)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .accessibilityLevel('no-hide-descendants')
+  }
+
+  @Builder
+  qmartChevron() {
+    SymbolGlyph($r('sys.symbol.chevron_right'))
+      .fontSize(14)
+      .fontColor([$r('app.color.settings_chevron')])
+  }
+
+  @Builder
+  qmartQidHeroCard() {
+    Column({ space: 0 }) {
+      Row({ space: 12 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          if (this.qidSignedIn && this.qidAvatar) {
+            Image(this.qidAvatar)
+              .width(52).height(52).borderRadius(26).objectFit(ImageFit.Cover).clip(true).draggable(false)
+          } else if (this.qidSignedIn && (this.qidName || this.qidEmail)) {
+            Text((this.qidName || this.qidEmail).slice(0, 1).toUpperCase())
+              .fontSize(21).fontWeight(FontWeight.Bold).fontColor(Color.White)
+          } else {
+            SymbolGlyph($r('sys.symbol.checkmark_shield_fill'))
+              .fontSize(24).fontColor([Color.White])
+          }
+        }
+        .width(52).height(52).borderRadius(26)
+        .linearGradient({
+          angle: 135,
+          colors: this.qidSignedIn
+            ? [['#0A59F7', 0.0], ['#3B82F6', 1.0]]
+            : [['#475569', 0.0], ['#64748B', 1.0]]
+        })
+
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            Text(this.qidSignedIn
+              ? (this.qidName || this.qidEmail || 'QID')
+              : this.l10n('QID 统一通行证', 'QID Passport'))
+              .fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.qidSignedIn) {
+              Text('QID')
+                .fontSize(10).fontWeight(FontWeight.Bold).fontColor('#0A59F7')
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .backgroundColor('#1A0A59F7').borderRadius(8)
+            }
+          }
+          Text(this.qidSignedIn
+            ? (this.qidEmail || this.l10n('已通过 QID 统一认证', 'Signed in via QID'))
+            : this.l10n('登录后可从私人服务器拉取凭据直接使用', 'Sign in to pull credentials from your private server'))
+            .fontSize(12.5).fontColor(MUTED)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+        if (this.qidSignedIn) {
+          Button(this.l10n('退出', 'Sign out'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(34).fontSize(12.5).fontColor(INK).backgroundColor(LIGHT)
+            .padding({ left: 12, right: 12 })
+            .onClick(() => { this.signOutQid(); })
+        } else {
+          Button(this.qidBusy ? '...' : this.l10n('登录 QID', 'Sign in'), { type: ButtonType.Capsule })
+            .height(34).fontSize(12.5).fontColor(SURFACE).backgroundColor(this.accent)
+            .padding({ left: 14, right: 14 })
+            .enabled(!this.qidBusy)
+            .onClick(() => { this.startQidLogin(); })
+        }
+      }.width('100%').padding({ left: 16, right: 16, top: 18, bottom: 14 })
+
+      if (!this.qidSignedIn && this.qidPollHandle !== undefined) {
+        Row({ space: 8 }) {
+          LoadingProgress().width(16).height(16).color(this.accent)
+          Text(this.l10n('等待浏览器完成 QID 授权…', 'Waiting for browser QID sign-in…'))
+            .fontSize(12).fontColor(MUTED).layoutWeight(1)
+          Text(this.l10n('刷新', 'Refresh'))
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.accent)
+            .onClick(() => { this.pollQidLoginOnce(0); })
+          Text(this.l10n('取消', 'Cancel'))
+            .fontSize(12).fontColor('#D93025')
+            .onClick(() => { this.stopQidPolling(); })
+        }.width('100%').padding({ left: 16, right: 16, bottom: 12 })
+      }
+
+      // Live status strip (Qmart-style compact pills)
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Circle().width(7).height(7)
+            .fill(this.bridgeEnabled && isBridgeActiveNow() ? '#10B981' : (normalizeBridgeUrl(this.bridgeUrl) ? '#F59E0B' : '#94A3B8'))
+          Text(this.bridgeEnabled && isBridgeActiveNow()
+            ? (this.l10n('私人服务器在线', 'Server Online') + ' · ' + this.bridgeMaxHeight.toString() + 'p')
+            : this.l10n('本地直连模式', 'Direct Mode'))
+            .fontSize(11.5).fontWeight(FontWeight.Medium)
+            .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#10B981' : MUTED)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor(LIGHT).borderRadius(14)
+          .onClick(() => this.pushRoute(BRIDGE_ROUTE))
+
+        Row({ space: 6 }) {
+          Circle().width(7).height(7)
+            .fill(this.bridgeVault?.hasCookie ? '#10B981' : '#94A3B8')
+          Text(this.bridgeVault?.account?.name
+            ? this.bridgeVault.account.name
+            : (this.bridgeVault?.hasCookie ? this.l10n('云端凭据就绪', 'Cloud Ready') : this.l10n('未上传凭据', 'Not Synced')))
+            .fontSize(11.5).fontWeight(FontWeight.Medium).fontColor(MUTED)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.padding({ left: 10, right: 10, top: 6, bottom: 6 }).backgroundColor(LIGHT).borderRadius(14)
+          .onClick(() => this.pushRoute(BRIDGE_ROUTE))
+      }.width('100%').padding({ left: 16, right: 16, bottom: 12 })
+
+      // One-tap Upload / Pull Cloud Credentials bar
+      Row({ space: 8 }) {
+        Button(this.l10n('上传本地凭据', 'Upload Local'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(34).layoutWeight(1).fontSize(12.5).fontWeight(FontWeight.Medium)
+          .backgroundColor(LIGHT).fontColor(INK).enabled(!this.bridgeBusy)
+          .onClick(() => { this.uploadLocalCredentialsToBridge(false); })
+        Button(this.l10n('云端拉取凭据', 'Pull From Cloud'), { type: ButtonType.Capsule })
+          .height(34).layoutWeight(1).fontSize(12.5).fontWeight(FontWeight.Medium)
+          .backgroundColor(this.accent).fontColor(SURFACE).enabled(!this.bridgeBusy)
+          .onClick(() => { this.pullCredentialsFromBridge(false); })
+      }.width('100%').padding({ left: 16, right: 16, bottom: this.qidSyncNotice ? 10 : 16 })
+
+      if (this.qidSyncNotice) {
+        Text(this.qidSyncNotice).fontSize(12).fontColor(MUTED).lineHeight(17)
+          .width('100%').padding({ left: 16, right: 16, bottom: 14 })
+      }
+    }
+    .width('100%')
+    .borderRadius(22)
+    .clip(true)
+    .backgroundColor($r('app.color.settings_group_surface'))
+    .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
   }
 
   @Builder
   mineSettings() {
-    Column({ space: 8 }) {
-      Text(tr('个性化', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12 })
-      Column() {
-        MineSettingRow({
-          titleKey: '外观',
-          detailKey: COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '',
-          icon: $r('app.media.settings_appearance'),
-          badgeColor: $r('app.color.settings_badge_appearance'),
-          onPress: () => this.pushRoute(APPEARANCE_ROUTE)
-        })
-        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
-        MineSettingRow({
-          titleKey: '应用图标',
-          detailText: appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale),
-          icon: appIconResource(this.appIconId),
-          fullBleedIcon: true,
-          onPress: () => this.pushRoute(APP_ICON_ROUTE)
-        })
-        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 53, right: 14 })
-        MineSettingRow({
-          titleKey: '语言与地区',
-          detailKey: '',
-          icon: $r('app.media.settings_languages'),
-          badgeColor: $r('app.color.settings_badge_language'),
-          onPress: () => this.pushRoute(LOCALE_ROUTE)
-        })
-      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
-        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      Text(tr('播放', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
-      Column() {
-        MineSettingRow({
-          titleKey: '播放设置',
-          detailKey: QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '',
-          icon: $r('app.media.settings_playback'),
-          badgeColor: $r('app.color.settings_badge_playback'),
-          onPress: () => this.pushRoute(PLAYBACK_ROUTE)
-        })
-      }.width('100%').borderRadius(18).clip(true).backgroundColor($r('app.color.settings_group_surface'))
-        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      if (this.appVersion) {
-        Text(tr('应用信息', this.uiLocale)).fontSize(13).fontColor(MUTED).padding({ left: 12, top: 5 })
-        Row({ space: 10 }) {
-          this.settingsBadge($r('app.media.settings_information'), $r('app.color.settings_badge_information'))
-          Text(tr('应用版本', this.uiLocale)).fontSize(15).fontColor(INK).layoutWeight(1)
-          Text(this.appVersion).fontSize(13).fontColor(MUTED)
-        }.width('100%').height(49).padding({ left: 12, right: 14 })
-          .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
+    Column({ space: 14 }) {
+      // 1. Qmart-style QID Passport & Cloud Credential Hero Card
+      this.qmartQidHeroCard()
+
+      // 2. Cloud Server & Relay Group (YouTube account lives cleanly at the top card)
+      Column({ space: 6 }) {
+        this.qmartSectionLabel(this.l10n('云端中继', 'Cloud Relay'))
+        Column({ space: 0 }) {
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.cloud_and_stars'), '#0A59F7')
+            Column({ space: 2 }) {
+              Text(this.l10n('私人服务器与云端同步', 'Private Server & Cloud Sync'))
+                .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
+              Text(this.bridgeEnabled && isBridgeActiveNow()
+                ? ((this.bridgeUrl.startsWith('https://') ? 'HTTPS · ' : '') + this.bridgeUrl.replace(/^https?:\/\//, '') + ' · ' + this.bridgeMaxHeight.toString() + 'p')
+                : this.l10n('支持域名 + HTTPS、QID 凭据与双向交互', 'Domain + HTTPS, QID vault & bidirectional API'))
+                .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Text(this.hasBridgeApiUpdate()
+              ? (this.l10n('可升级 v', 'Update v') + BUNDLED_BRIDGE_API_VERSION)
+              : (this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('已启用', 'Active') : this.l10n('未启用', 'Off')))
+              .fontSize(13)
+              .fontColor(this.hasBridgeApiUpdate()
+                ? '#D97706'
+                : (this.bridgeEnabled && isBridgeActiveNow() ? '#10B981' : MUTED))
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.pushRoute(BRIDGE_ROUTE))
+          if (!isBridgeActiveNow()) {
+            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+            Row({ space: 12 }) {
+              this.qmartRowIconBadge($r('sys.symbol.paperplane_fill'), '#10B981')
+              Column({ space: 2 }) {
+                Text(this.l10n('从 0 一键部署私人 VPS', 'Guided VPS Setup'))
+                  .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                Text(this.l10n('内置 SSH 向导 · DNS 检测 · 自动 HTTPS 证书', 'Built-in SSH wizard · DNS check · Auto HTTPS'))
+                  .fontSize(11.5).fontColor(MUTED).maxLines(1)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              this.qmartChevron()
+            }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 })
+              .onClick(() => this.pushRoute(VPS_INSTALLER_ROUTE))
+          }
+        }.width('100%').borderRadius(22).clip(true)
+          .backgroundColor($r('app.color.settings_group_surface'))
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+
+      // 3. Appearance & Personalization Group (Qmart Settings style)
+      Column({ space: 6 }) {
+        this.qmartSectionLabel(tr('个性化', this.uiLocale))
+        Column({ space: 0 }) {
+          Row({ space: 12 }) {
+            Image(appIconResource(this.appIconId))
+              .width(34).height(34).borderRadius(9).objectFit(ImageFit.Cover).clip(true).draggable(false)
+            Column({ space: 2 }) {
+              Text(tr('应用图标', this.uiLocale))
+                .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
+              Text(this.l10n('24 款 3D 液态玻璃桌面图标可选', '24 Liquid Glass launcher icons'))
+                .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
+              .fontSize(13).fontColor(MUTED).maxLines(1)
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.pushRoute(APP_ICON_ROUTE))
+
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.paintpalette'), '#7C3AED')
+            Text(tr('外观', this.uiLocale))
+              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            Text(tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale))
+              .fontSize(13).fontColor(MUTED)
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.pushRoute(APPEARANCE_ROUTE))
+
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.translate'), '#0284C7')
+            Text(tr('语言与地区', this.uiLocale))
+              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.pushRoute(LOCALE_ROUTE))
+        }.width('100%').borderRadius(22).clip(true)
+          .backgroundColor($r('app.color.settings_group_surface'))
+          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+
+      // 4. Playback & Cache Management Group (Qmart StorageGroup style)
+      Column({ space: 6 }) {
+        this.qmartSectionLabel(tr('播放', this.uiLocale))
+        Column({ space: 0 }) {
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.play_circle'), '#059669')
+            Text(tr('播放设置', this.uiLocale))
+              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            Text(tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale))
+              .fontSize(13).fontColor(MUTED)
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.pushRoute(PLAYBACK_ROUTE))
+
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.trash'), '#DC2626')
+            Column({ space: 2 }) {
+              Text(this.l10n('缓存管理', 'Cache Management'))
+                .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
+              Text(this.l10n('清理本地首页与推荐缓存并重新同步', 'Clear local feed cache and refresh'))
+                .fontSize(11.5).fontColor(MUTED).maxLines(1)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Button(this.cacheClearBusy ? '...' : this.l10n('清理', 'Clear'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(32).fontSize(12.5).fontColor(INK).backgroundColor(LIGHT)
+              .padding({ left: 12, right: 12 })
+              .enabled(!this.cacheClearBusy)
+              .onClick(() => { this.clearLocalHomeCache(); })
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+        }.width('100%').borderRadius(22).clip(true)
+          .backgroundColor($r('app.color.settings_group_surface'))
+          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+
+      // 5. About Qtube Card (Qmart AboutQmartGroup style)
+      if (this.appVersion) {
+        Column({ space: 6 }) {
+          this.qmartSectionLabel(tr('应用信息', this.uiLocale))
+          Row({ space: 14 }) {
+            Image(appIconResource(this.appIconId))
+              .width(50).height(50).borderRadius(13).objectFit(ImageFit.Cover).clip(true).draggable(false)
+            Column({ space: 3 }) {
+              Text('Qtube').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+              Text(tr('应用版本', this.uiLocale) + ' v' + this.appVersion).fontSize(12.5).fontColor(MUTED)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            Text(this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('双引擎 VPS', 'Cloud Bridge') : this.l10n('本地引擎', 'Local Engine'))
+              .fontSize(11.5).fontWeight(FontWeight.Medium)
+              .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#0A59F7' : MUTED)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .backgroundColor(LIGHT).borderRadius(12)
+          }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+            .borderRadius(22).backgroundColor($r('app.color.settings_group_surface'))
+            .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+        }.width('100%').alignItems(HorizontalAlign.Start)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -2936,8 +5014,8 @@ struct Index {
           SymbolGlyph($r('sys.symbol.checkmark')).fontSize(15).fontColor([color.value])
         }
       }.width('100%').padding({ left: 11, right: 12 })
-    }.height(44).layoutWeight(1).backgroundColor(LIGHT)
-      .border({ width: 1, color: this.accent === color.value ? color.value : Color.Transparent })
+    }.height(44).layoutWeight(1).backgroundColor(SETTINGS_CARD)
+      .border({ width: this.accent === color.value ? 1.5 : 0.5, color: this.accent === color.value ? color.value : $r('app.color.settings_group_edge') })
       .accessibilityText(tr(color.label, this.uiLocale) + (this.accent === color.value ? tr('，已选中', this.uiLocale) : ''))
       .onClick(() => this.chooseAccent(color.value))
   }
@@ -3028,7 +5106,7 @@ struct Index {
   @Builder
   homeFeed() {
     Stack({ alignContent: Alignment.Top }) {
-      if (this.homeBooted) {
+      if (this.homeBooted && (!this.bridgeActive || this.homeBridgeFallbackWeb)) {
         ForEach([this.homeWebRevision], (revision: number) => {
           Web({ src: youtubeLocalizedUrl(YOUTUBE_HOME + '/'), controller: this.homeWeb })
             .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
@@ -3178,15 +5256,15 @@ struct Index {
   }
 
   private tabStyle(icon: Resource, selectedIcon: Resource, label: string, height: number, accent: string): BottomTabBarStyle {
-    const iconSize = height === 48 ? 19 : height === 64 ? 24 : 22;
+    const iconSize = height === 48 ? 20 : height === 64 ? 24 : 22;
     const symbols: TabBarSymbol = {
-      normal: new SymbolGlyphModifier(icon).fontSize(iconSize).fontWeight(FontWeight.Medium).fontColor([INK]),
-      selected: new SymbolGlyphModifier(selectedIcon).fontSize(iconSize).fontWeight(FontWeight.Medium).fontColor([accent])
+      normal: new SymbolGlyphModifier(icon).fontSize(iconSize).fontWeight(FontWeight.Medium).fontColor([TAB_INACTIVE]),
+      selected: new SymbolGlyphModifier(selectedIcon).fontSize(iconSize).fontWeight(FontWeight.Bold).fontColor([accent])
     };
     return BottomTabBarStyle.of(symbols, label).labelStyle({
       font: { size: height === 48 ? 10 : 11, weight: FontWeight.Medium },
       selectedColor: accent,
-      unselectedColor: INK
+      unselectedColor: TAB_INACTIVE
     });
   }
 
@@ -3205,25 +5283,25 @@ struct Index {
         .accessibilityLevel('no')
       SideRailItem({
         index: 0, activeTab: this.activeTab, compact: this.compactLandscape(),
-        icon: $r('sys.symbol.square_grid_2x2'), selectedIcon: $r('sys.symbol.square_fill_grid_2x2'),
+        icon: $r('sys.symbol.house_fill'), selectedIcon: $r('sys.symbol.house_fill'),
         labelKey: '首页', localizeLabel: true,
         onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(0); if (this.activeTab !== 0) { this.switchTab(0); } }
       })
       SideRailItem({
         index: 1, activeTab: this.activeTab, compact: this.compactLandscape(),
-        icon: $r('sys.symbol.play_round_triangle'), selectedIcon: $r('sys.symbol.play_round_triangle_fill'),
+        icon: $r('sys.symbol.play_circle_fill'), selectedIcon: $r('sys.symbol.play_circle_fill'),
         labelKey: 'Shorts', localizeLabel: false,
         onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(1); if (this.activeTab !== 1) { this.switchTab(1); } }
       })
       SideRailItem({
         index: 2, activeTab: this.activeTab, compact: this.compactLandscape(),
-        icon: $r('sys.symbol.rectangle_on_rectangle'), selectedIcon: $r('sys.symbol.rectangle_on_rectangle_fill'),
+        icon: $r('sys.symbol.square_stack_3d_fill'), selectedIcon: $r('sys.symbol.square_stack_3d_fill'),
         labelKey: '订阅', localizeLabel: true,
         onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(2); if (this.activeTab !== 2) { this.switchTab(2); } }
       })
       SideRailItem({
         index: 3, activeTab: this.activeTab, compact: this.compactLandscape(),
-        icon: $r('sys.symbol.person'), selectedIcon: $r('sys.symbol.person_fill'),
+        icon: $r('sys.symbol.person_fill'), selectedIcon: $r('sys.symbol.person_fill'),
         labelKey: '我的', localizeLabel: true,
         onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(3); if (this.activeTab !== 3) { this.switchTab(3); } }
       })
@@ -3272,19 +5350,19 @@ struct Index {
         }
         if (!this.usesSideRail()) {
           Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_grid_2x2'), $r('sys.symbol.square_fill_grid_2x2'),
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'),
               tr('首页', this.uiLocale), this.tabHeight, this.accent))
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_round_triangle'), $r('sys.symbol.play_round_triangle_fill'),
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_circle_fill'), $r('sys.symbol.play_circle_fill'),
               'Shorts', this.tabHeight, this.accent))
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.rectangle_on_rectangle'), $r('sys.symbol.rectangle_on_rectangle_fill'),
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_stack_3d_fill'), $r('sys.symbol.square_stack_3d_fill'),
               tr('订阅', this.uiLocale), this.tabHeight, this.accent))
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
+            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person_fill'), $r('sys.symbol.person_fill'),
               tr('我的', this.uiLocale), this.tabHeight, this.accent))
           }.width('100%').height(this.tabHeight + (HAS_SYSTEM_GLASS ? TAB_BOTTOM_MARGIN : this.feedTabInset()))
             .barHeight(this.tabHeight)
             .barOverlap(HAS_SYSTEM_GLASS)
             .attributeModifier(this.tabBarModifier)
-            .backgroundColor(HAS_SYSTEM_GLASS ? Color.Transparent : $r('app.color.page_surface'))
+            .backgroundColor(HAS_SYSTEM_GLASS ? Color.Transparent : (this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface')))
             .padding({ bottom: HAS_SYSTEM_GLASS ? 0 : this.feedTabInset() })
             .margin({ bottom: HAS_SYSTEM_GLASS ? this.feedTabInset() : 0 })
             .scrollable(false)
@@ -3292,7 +5370,8 @@ struct Index {
             .onChange(index => this.switchTab(index))
         }
       }.width('100%').layoutWeight(1)
-    }.width('100%').height('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
+    }.width('100%').height('100%').layoutWeight(1)
+      .backgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
   }
 
   @Builder
@@ -3302,7 +5381,8 @@ struct Index {
         this.sideRail()
       }
       this.mainBody()
-    }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
+    }.width('100%').height('100%')
+      .backgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
       .visibility(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? Visibility.Hidden : Visibility.Visible)
       .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
   }
@@ -3310,7 +5390,7 @@ struct Index {
   @Builder
   contentLayer() {
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (this.activeTab === 1 && !this.watchParams?.shorts) {
+      if (this.activeTab === 1 && !this.watchParams?.shorts && (!this.bridgeActive || this.shortsBridgeFallbackWeb)) {
         ForEach([this.shortsRefreshWebRevision], (revision: number) => {
           Web({ src: 'about:blank', controller: this.shortsRefreshWeb })
             .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
@@ -3372,7 +5452,7 @@ struct Index {
             .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no-hide-descendants')
         }, (revision: number) => revision.toString())
       }
-      if (this.watchParams?.shorts) {
+      if (this.watchParams?.shorts && (!this.bridgeActive || this.shortsBridgeFallbackWeb)) {
         ForEach([this.shortsWebRevision], (revision: number) => {
           Web({ src: 'about:blank', controller: this.shortsWeb })
             .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
@@ -3440,14 +5520,16 @@ struct Index {
           Navigation(this.appearanceRoutes) {
             this.mainBody()
           }.layoutWeight(1).height('100%').mode(NavigationMode.Stack).hideTitleBar(true)
+            .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
             .navDestination(this.appearanceDestination)
-        }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
+        }.width('100%').height('100%').backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
           .visibility(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? Visibility.Hidden : Visibility.Visible)
           .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
       } else {
         Navigation(this.appearanceRoutes) {
           this.mainPage()
         }.width('100%').height('100%').mode(NavigationMode.Stack).hideTitleBar(true)
+          .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
           .navDestination(this.appearanceDestination)
           .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
       }
@@ -3475,10 +5557,9 @@ struct Index {
       systemPip: this.$watchSystemPip,
       navigationInset: this.extendsLandscapeVideoBottom() ? this.feedBottomInset : 0,
       standby: !this.isActiveSlot(slotKey),
-      shortResume: this.shortPositions.get(params.id) ?? 0,
-      onShortProgress: (id: string, seconds: number) => {
-        this.shortPositions.set(id, seconds);
-        this.trimMapCap(this.shortPositions, MAX_SHORT_TRACKING);
+      shortResume: this.shortProgressCache.get(params.id),
+      onShortProgress: (id: string, seconds: number, duration?: number, completed?: boolean, explicit?: boolean) => {
+        this.recordShortProgress(id, seconds, duration ?? 0, completed === true, explicit === true);
       },
       onVideoAspect: (ratio: number) => {
         if (this.isActiveSlot(slotKey)) {
@@ -3531,12 +5612,14 @@ struct Index {
   }
 
   build() {
-    Stack() {
+    Stack({ alignContent: Alignment.Top }) {
       Stack() {}
-        .width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
+        .width('100%').height('100%')
+        .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .hitTestBehavior(HitTestMode.None)
       this.contentLayer()
+      this.bridgeUpgradeBanner()
     }.width('100%').height('100%')
   }
 }

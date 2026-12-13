@@ -1,0 +1,19 @@
+services:
+  qtube-bridge:
+    build: .
+    container_name: qtube-bridge
+    restart: unless-stopped
+    mem_limit: "1536m"
+    ports:
+      - "${BRIDGE_BIND_ADDR:-0.0.0.0}:${BRIDGE_PORT:-8788}:8788"
+    environment:
+      - PORT=8788
+      - BIND_HOST=0.0.0.0
+      - DATA_DIR=/data
+      - BRIDGE_TOKEN=${BRIDGE_TOKEN:?Set BRIDGE_TOKEN in .env}
+      - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:-}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - UPSTREAM_PROXY=${UPSTREAM_PROXY:-}
+      - REPO_ARCHIVE_URL=${REPO_ARCHIVE_URL:-https://github.com/llnode/Qtube/archive/refs/heads/main.tar.gz}
+    volumes:
+      - ./data:/data

@@ -1,0 +1,1247 @@
+import { http } from '@kit.NetworkKit';
+import { HomeCard, HomeSnapshot } from '../feed/HomeSnapshot';
+import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
+import { WatchDetails, WebComment } from './WatchDetails';
+import {
+  BridgeConfig,
+  buildBridgeMediaProxyUrl,
+  isBridgeConfigured,
+  normalizeBridgeUrl,
+  readBridgeConfigFromStorage
+} from './BridgePreferences';
+
+type JsonObj = Record<string, Object | null | undefined>;
+
+export interface BridgeLocale {
+  hl: string;
+  gl: string;
+}
+
+export function parseBridgeLocale(query: string): BridgeLocale {
+  let hl = 'en';
+  let gl = 'US';
+  const parts = (query || '').split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq <= 0) {
+      continue;
+    }
+    const k = parts[i].slice(0, eq);
+    const v = decodeURIComponent(parts[i].slice(eq + 1));
+    if (k === 'hl' && v) hl = v;
+    if (k === 'gl' && v) gl = v;
+  }
+  return { hl, gl };
+}
+
+export interface BridgeAccountSummary {
+  name: string;
+  handle: string;
+  avatar: string;
+}
+
+export interface BridgeVaultSummary {
+  qidBound: boolean;
+  qidSub: string;
+  qidName: string;
+  qidEmail: string;
+  qidAvatar: string;
+  boundAt: number;
+  hasCookie: boolean;
+  account?: BridgeAccountSummary;
+  proxyMedia: boolean;
+  maxHeight: number;
+  updatedAt: number;
+  sourceDevice: string;
+}
+
+export interface BridgeStatusInfo {
+  ok: boolean;
+  service: string;
+  version: string;
+  otaCapable: boolean;
+  otaActive: boolean;
+  domain: string;
+  httpsConfigured: boolean;
+  uptimeSec: number;
+  nodeRssMb: number;
+  signedIn: boolean;
+  ytDlpVersion: string;
+  feedCacheEntries: number;
+  streamCacheEntries: number;
+  lastError: string;
+  capabilities: string[];
+  vault?: BridgeVaultSummary;
+}
+
+export interface BridgeCloudUpgradeResult {
+  ok: boolean;
+  mode: string;
+  fromVersion: string;
+  toVersion: string;
+  requiresDockerRebuild: boolean;
+  error: string;
+}
+
+export interface BridgeCloudAccountItem {
+  accountId: string;
+  handle: string;
+  name: string;
+  avatar: string;
+  signedIn: boolean;
+}
+
+export interface BridgeQidAccountsResult {
+  ok: boolean;
+  authMethod: string;
+  qidSub: string;
+  qidEmail: string;
+  qidName: string;
+  defaultAccountId: string;
+  signedIn: boolean;
+  accounts: BridgeCloudAccountItem[];
+  vault?: BridgeVaultSummary;
+  error: string;
+}
+
+export interface BridgeSyncCredentialsParams {
+  cookie?: string;
+  qidIdToken?: string;
+  qidAccessToken?: string;
+  proxyMedia?: boolean;
+  maxHeight?: number;
+  sourceDevice?: string;
+}
+
+export interface BridgeSyncResult {
+  ok: boolean;
+  signedIn: boolean;
+  account?: BridgeAccountSummary;
+  vault?: BridgeVaultSummary;
+}
+
+export interface BridgePullParams {
+  serverUrl: string;
+  bridgeToken?: string;
+  qidIdToken?: string;
+  qidAccessToken?: string;
+}
+
+export interface BridgePullResult {
+  ok: boolean;
+  exists: boolean;
+  signedIn: boolean;
+  authorizedBy: string;
+  bridgeToken: string;
+  cookie: string;
+  account?: BridgeAccountSummary;
+  proxyMedia: boolean;
+  maxHeight: number;
+  updatedAt: number;
+  sourceDevice: string;
+  vault?: BridgeVaultSummary;
+}
+
+export interface BridgeWatchDetailsResult {
+  details: WatchDetails;
+  channelId: string;
+  commentsContinuation: string;
+  commentsHasMore: boolean;
+  canComment: boolean;
+  signedIn: boolean;
+}
+
+export interface BridgeCommentsPageResult {
+  comments: WebComment[];
+  commentCount: string;
+  continuation: string;
+  hasMore: boolean;
+  canComment: boolean;
+}
+
+export interface BridgeRepliesPageResult {
+  replies: WebComment[];
+  continuation: string;
+  hasMore: boolean;
+}
+
+export interface BridgeRatingResult {
+  ok: boolean;
+  liked: boolean;
+  disliked: boolean;
+}
+
+export interface BridgeSubscribeResult {
+  ok: boolean;
+  subscribed: boolean;
+  channelId: string;
+}
+
+export interface BridgeCommentPostResult {
+  ok: boolean;
+  comment?: WebComment;
+}
+
+export interface BridgeShortsPageResult {
+  cards: HomeCard[];
+  hasMore: boolean;
+  personalized: boolean;
+}
+
+export interface BridgeStreamFormat {
+  height: number;
+  fps: number;
+  label: string;
+  videoUrl: string;
+  audioUrl: string;
+  vcodec: string;
+  acodec: string;
+}
+
+export interface BridgeStreamManifest {
+  id: string;
+  title: string;
+  channel: string;
+  durationSec: number;
+  isLive: boolean;
+  hlsUrl: string;
+  videoUrl: string;
+  audioUrl: string;
+  muxedUrl: string;
+  playUrl: string;
+  height: number;
+  aspect: number;
+  formats: BridgeStreamFormat[];
+  fromCache: boolean;
+}
+
+function asStr(v: Object | null | undefined): string {
+  return typeof v === 'string' ? v : '';
+}
+
+function asNum(v: Object | null | undefined, fallback: number = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function asBool(v: Object | null | undefined): boolean {
+  return v === true;
+}
+
+function wrapMedia(url: string, cfg: BridgeConfig): string {
+  return buildBridgeMediaProxyUrl(url, cfg.serverUrl, cfg.token, cfg.proxyMedia);
+}
+
+function parseCard(raw: JsonObj, cfg: BridgeConfig): HomeCard | undefined {
+  const id = asStr(raw['id']);
+  const title = asStr(raw['title']);
+  if (!id || !title) {
+    return undefined;
+  }
+  const browsePath = asStr(raw['browsePath']);
+  return {
+    id,
+    title,
+    author: asStr(raw['author']),
+    avatar: wrapMedia(asStr(raw['avatar']), cfg),
+    stats: asStr(raw['stats']),
+    image: wrapMedia(asStr(raw['image']), cfg),
+    duration: asStr(raw['duration']),
+    shorts: asBool(raw['shorts']),
+    browsePath: browsePath || undefined
+  };
+}
+
+function parseCards(rawList: Object | null | undefined, cfg: BridgeConfig): HomeCard[] {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  const out: HomeCard[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i] as JsonObj;
+    if (item && typeof item === 'object') {
+      const card = parseCard(item, cfg);
+      if (card) {
+        out.push(card);
+      }
+    }
+  }
+  return out;
+}
+
+function parseLinks(rawList: Object | null | undefined, cfg: BridgeConfig): BrowseLink[] {
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+  const out: BrowseLink[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i] as JsonObj;
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const path = asStr(item['path']);
+    if (!path) {
+      continue;
+    }
+    out.push({
+      title: asStr(item['title']),
+      path,
+      avatar: wrapMedia(asStr(item['avatar']), cfg),
+      selected: asBool(item['selected'])
+    });
+  }
+  return out;
+}
+
+function parseAccountSummary(raw: Object | null | undefined, cfg?: BridgeConfig): BridgeAccountSummary | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const obj = raw as JsonObj;
+  const name = asStr(obj['name']);
+  const handle = asStr(obj['handle']);
+  if (!name && !handle) {
+    return undefined;
+  }
+  const rawAvatar = asStr(obj['avatar']);
+  return {
+    name: name || handle,
+    handle,
+    avatar: cfg ? wrapMedia(rawAvatar, cfg) : rawAvatar
+  };
+}
+
+function parseVaultSummary(raw: Object | null | undefined, cfg?: BridgeConfig): BridgeVaultSummary | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const obj = raw as JsonObj;
+  return {
+    qidBound: asBool(obj['qidBound']),
+    qidSub: asStr(obj['qidSub']),
+    qidName: asStr(obj['qidName']),
+    qidEmail: asStr(obj['qidEmail']),
+    qidAvatar: asStr(obj['qidAvatar']),
+    boundAt: asNum(obj['boundAt']),
+    hasCookie: asBool(obj['hasCookie']),
+    account: parseAccountSummary(obj['account'], cfg),
+    proxyMedia: obj['proxyMedia'] !== false,
+    maxHeight: asNum(obj['maxHeight'], 1080),
+    updatedAt: asNum(obj['updatedAt']),
+    sourceDevice: asStr(obj['sourceDevice'])
+  };
+}
+
+function parseCommentItem(c: JsonObj, cfg: BridgeConfig): WebComment {
+  return {
+    id: asStr(c['id']),
+    avatar: wrapMedia(asStr(c['avatar']), cfg),
+    repliesLabel: asStr(c['repliesLabel']),
+    liked: asBool(c['liked']),
+    disliked: asBool(c['disliked']),
+    author: asStr(c['author']),
+    message: asStr(c['message']),
+    date: asStr(c['date']),
+    likes: asStr(c['likes'])
+  };
+}
+
+function parseCommentList(rawList: Object | null | undefined, cfg: BridgeConfig): WebComment[] {
+  const comments: WebComment[] = [];
+  if (!Array.isArray(rawList)) {
+    return comments;
+  }
+  for (let i = 0; i < rawList.length; i++) {
+    const c = rawList[i] as JsonObj;
+    if (c && typeof c === 'object') {
+      comments.push(parseCommentItem(c, cfg));
+    }
+  }
+  return comments;
+}
+
+interface CachedStreamEntry {
+  at: number;
+  manifest: BridgeStreamManifest;
+}
+
+const STREAM_CLIENT_CACHE_TTL_MS = 12 * 60 * 1000;
+const STREAM_CLIENT_CACHE_MAX = 80;
+
+function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig): BridgeStreamManifest {
+  const rawFormats = data['formats'];
+  const formats: BridgeStreamFormat[] = [];
+  if (Array.isArray(rawFormats)) {
+    for (let i = 0; i < rawFormats.length; i++) {
+      const f = rawFormats[i] as JsonObj;
+      if (!f || typeof f !== 'object') {
+        continue;
+      }
+      formats.push({
+        height: asNum(f['height']),
+        fps: asNum(f['fps'], 30),
+        label: asStr(f['label']),
+        videoUrl: wrapMedia(asStr(f['videoUrl']), cfg),
+        audioUrl: wrapMedia(asStr(f['audioUrl']), cfg),
+        vcodec: asStr(f['vcodec']),
+        acodec: asStr(f['acodec'])
+      });
+    }
+  }
+  return {
+    id: asStr(data['id']) || videoId,
+    title: asStr(data['title']),
+    channel: asStr(data['channel']),
+    durationSec: asNum(data['durationSec']),
+    isLive: asBool(data['isLive']),
+    hlsUrl: wrapMedia(asStr(data['hlsUrl']), cfg),
+    videoUrl: wrapMedia(asStr(data['videoUrl']), cfg),
+    audioUrl: wrapMedia(asStr(data['audioUrl']), cfg),
+    muxedUrl: wrapMedia(asStr(data['muxedUrl']), cfg),
+    playUrl: asStr(data['playUrl']),
+    height: asNum(data['height']),
+    aspect: asNum(data['aspect'], 16 / 9),
+    formats,
+    fromCache: asBool(data['fromCache'])
+  };
+}
+
+export class RemoteBridgeClient {
+  private static streamManifestCache: Map<string, CachedStreamEntry> = new Map();
+  private static streamManifestInFlight: Map<string, Promise<BridgeStreamManifest>> = new Map();
+
+  private static streamCacheKey(cfg: BridgeConfig, targetHeight: number, videoId: string): string {
+    return cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + targetHeight.toString() + '|' + videoId;
+  }
+
+  private static putStreamManifestCache(key: string, manifest: BridgeStreamManifest): void {
+    if (RemoteBridgeClient.streamManifestCache.has(key)) {
+      RemoteBridgeClient.streamManifestCache.delete(key);
+    }
+    RemoteBridgeClient.streamManifestCache.set(key, { at: Date.now(), manifest });
+    while (RemoteBridgeClient.streamManifestCache.size > STREAM_CLIENT_CACHE_MAX) {
+      const first = RemoteBridgeClient.streamManifestCache.keys().next();
+      if (first.done) {
+        break;
+      }
+      RemoteBridgeClient.streamManifestCache.delete(first.value);
+    }
+  }
+
+  static clearStreamManifestCache(): void {
+    RemoteBridgeClient.streamManifestCache.clear();
+  }
+
+  static getCachedStreamManifest(videoId: string, maxHeight?: number): BridgeStreamManifest | undefined {
+    const cfg = readBridgeConfigFromStorage();
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const key = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
+    const entry = RemoteBridgeClient.streamManifestCache.get(key);
+    if (!entry) {
+      return undefined;
+    }
+    if (Date.now() - entry.at >= STREAM_CLIENT_CACHE_TTL_MS) {
+      RemoteBridgeClient.streamManifestCache.delete(key);
+      return undefined;
+    }
+    return entry.manifest;
+  }
+  private static async requestJson(
+    serverUrl: string,
+    token: string,
+    path: string,
+    method: http.RequestMethod = http.RequestMethod.GET,
+    body?: string,
+    timeoutMs: number = 15000,
+    extraHeaders?: Record<string, string>
+  ): Promise<JsonObj> {
+    const base = normalizeBridgeUrl(serverUrl);
+    if (!base) {
+      throw new Error('Bridge URL not configured');
+    }
+    const client = http.createHttp();
+    try {
+      const headers: Record<string, string> = {
+        'Accept': 'application/json'
+      };
+      const cleanTok = (token || '').trim();
+      if (cleanTok) {
+        headers['Authorization'] = 'Bearer ' + cleanTok;
+      }
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+      if (extraHeaders) {
+        const keys = Object.keys(extraHeaders);
+        for (let i = 0; i < keys.length; i++) {
+          headers[keys[i]] = extraHeaders[keys[i]];
+        }
+      }
+      const resp = await client.request(base + path, {
+        method,
+        header: headers,
+        extraData: body,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: Math.min(8000, timeoutMs),
+        readTimeout: timeoutMs
+      });
+      const text = typeof resp.result === 'string' ? resp.result : '';
+      let parsed: JsonObj = {};
+      if (text) {
+        parsed = JSON.parse(text) as JsonObj;
+      }
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        const code = asStr(parsed['code']);
+        const errMsg = asStr(parsed['error']) || ('HTTP ' + resp.responseCode.toString());
+        throw new Error(code ? (code + ':' + errMsg) : errMsg);
+      }
+      return parsed;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  static async checkPublicHealth(serverUrl: string): Promise<boolean> {
+    const base = normalizeBridgeUrl(serverUrl);
+    if (!base) {
+      return false;
+    }
+    const client = http.createHttp();
+    try {
+      const resp = await client.request(base + '/api/v1/health', {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 6000,
+        readTimeout: 6000
+      });
+      return resp.responseCode >= 200 && resp.responseCode < 300;
+    } catch (_) {
+      return false;
+    } finally {
+      client.destroy();
+    }
+  }
+
+  static async testConnection(serverUrl: string, token: string): Promise<BridgeStatusInfo> {
+    const data = await RemoteBridgeClient.requestJson(serverUrl, token, '/api/v1/status', http.RequestMethod.GET, undefined, 8000);
+    const rawCaps = data['capabilities'];
+    const capabilities: string[] = Array.isArray(rawCaps)
+      ? (rawCaps as Object[]).filter(x => typeof x === 'string').map(x => x as string)
+      : [];
+    const cfg = readBridgeConfigFromStorage();
+    return {
+      ok: asBool(data['ok']),
+      service: asStr(data['service']),
+      version: asStr(data['version']),
+      otaCapable: asBool(data['otaCapable']),
+      otaActive: asBool(data['otaActive']),
+      domain: asStr(data['domain']),
+      httpsConfigured: asBool(data['httpsConfigured']),
+      uptimeSec: asNum(data['uptimeSec']),
+      nodeRssMb: asNum(data['nodeRssMb']),
+      signedIn: asBool(data['signedIn']),
+      ytDlpVersion: asStr(data['ytDlpVersion']),
+      feedCacheEntries: asNum(data['feedCacheEntries']),
+      streamCacheEntries: asNum(data['streamCacheEntries']),
+      lastError: asStr(data['lastError']),
+      capabilities,
+      vault: parseVaultSummary(data['vault'], cfg)
+    };
+  }
+
+  static async fetchHealthVersion(overrideUrl?: string): Promise<string> {
+    const cfg = readBridgeConfigFromStorage();
+    const base = normalizeBridgeUrl(overrideUrl !== undefined ? overrideUrl : cfg.serverUrl);
+    if (!base) return '';
+    const client = http.createHttp();
+    try {
+      const resp = await client.request(base + '/api/v1/health', {
+        method: http.RequestMethod.GET,
+        header: { 'Accept': 'application/json' },
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 5000,
+        readTimeout: 5000
+      });
+      if (resp.responseCode !== 200 || typeof resp.result !== 'string') return '';
+      const parsed = JSON.parse(resp.result) as JsonObj;
+      return parsed && asBool(parsed['ok']) ? asStr(parsed['version']) : '';
+    } catch (_) {
+      return '';
+    } finally {
+      client.destroy();
+    }
+  }
+
+  /**
+   * Zero-SSH Cloud API OTA Self-Upgrade (`POST /api/v1/system/upgrade`, aligned with Qwitter v1.6.2+).
+   * Uploads the bundled `qtube-bridge.tar.gz`, lets the server syntax-check & hot-reload via `bootstrap.mjs`,
+   * then polls `/api/v1/health` until the upgraded server is live.
+   */
+  static async upgradeViaCloudApi(
+    bundleBytes: Uint8Array,
+    overrideUrl?: string,
+    overrideToken?: string,
+    onStage?: (msg: string) => void
+  ): Promise<BridgeCloudUpgradeResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const base = normalizeBridgeUrl(overrideUrl !== undefined ? overrideUrl : cfg.serverUrl);
+    const tok = (overrideToken !== undefined ? overrideToken : cfg.token).trim();
+    if (!base || tok.length < 16) {
+      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '未配置服务器地址或访问令牌' };
+    }
+    if (!bundleBytes || bundleBytes.byteLength < 100) {
+      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '内置服务端升级包无效' };
+    }
+    if (onStage) onStage('正在通过云端 API 免 SSH 上传最新服务端代码包…');
+    const client = http.createHttp();
+    let respCode = 0;
+    let parsed: JsonObj | null = null;
+    try {
+      const copyBuf = bundleBytes.buffer.slice(bundleBytes.byteOffset, bundleBytes.byteOffset + bundleBytes.byteLength);
+      const resp = await client.request(base + '/api/v1/system/upgrade', {
+        method: http.RequestMethod.POST,
+        header: {
+          'Accept': 'application/json',
+          'Authorization': 'Bearer ' + tok,
+          'Content-Type': 'application/gzip'
+        },
+        extraData: copyBuf,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 12000,
+        readTimeout: 35000
+      });
+      respCode = resp.responseCode;
+      const rawText = typeof resp.result === 'string' ? resp.result : '';
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as JsonObj;
+        } catch (_) {}
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        mode: 'ota',
+        fromVersion: '',
+        toVersion: '',
+        requiresDockerRebuild: false,
+        error: (err as Error)?.message || '云端热更新请求失败'
+      };
+    } finally {
+      client.destroy();
+    }
+
+    if (respCode === 404) {
+      return {
+        ok: false,
+        mode: 'ota',
+        fromVersion: '',
+        toVersion: '',
+        requiresDockerRebuild: true,
+        error: '当前 VPS 版本尚不支持云端免 SSH 热更新，需通过 SSH 或终端升级一次至 v1.3.0+'
+      };
+    }
+    if (respCode === 409) {
+      const needRebuild = parsed ? asBool(parsed['requiresDockerRebuild']) : true;
+      const errMsg = parsed ? asStr(parsed['error']) : '';
+      return {
+        ok: false,
+        mode: 'ota',
+        fromVersion: '',
+        toVersion: '',
+        requiresDockerRebuild: needRebuild,
+        error: errMsg || '本次更新需要重建容器，请通过 SSH 或终端完成升级'
+      };
+    }
+    if (respCode < 200 || respCode >= 300 || !parsed || !asBool(parsed['ok'])) {
+      const errMsg = parsed ? asStr(parsed['error']) : '';
+      return {
+        ok: false,
+        mode: 'ota',
+        fromVersion: '',
+        toVersion: '',
+        requiresDockerRebuild: false,
+        error: errMsg || ('云端热更新失败（HTTP ' + respCode.toString() + '）')
+      };
+    }
+
+    const fromVersion = asStr(parsed['fromVersion']);
+    const toVersion = asStr(parsed['toVersion']);
+    if (onStage) onStage('服务端正在无感热重启至 v' + (toVersion || '新版') + '…');
+
+    let liveVersion = '';
+    for (let attempt = 0; attempt < 15; attempt++) {
+      await new Promise<void>((r) => setTimeout(r, attempt === 0 ? 900 : 800));
+      const hv = await RemoteBridgeClient.fetchHealthVersion(base);
+      if (hv) {
+        liveVersion = hv;
+        if (!toVersion || hv === toVersion) break;
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'ota',
+      fromVersion,
+      toVersion: liveVersion || toVersion,
+      requiresDockerRebuild: false,
+      error: ''
+    };
+  }
+
+  /**
+   * QID-authenticated Cloud Account Read API (`GET /api/v1/qid/accounts`, aligned with Qwitter).
+   * Works using ONLY QID OAuth2 Bearer token (without needing manual Bridge Token) or with Bridge Token.
+   */
+  static async fetchAccountsViaQid(
+    serverUrl: string,
+    qidIdToken: string = '',
+    qidAccessToken: string = '',
+    bridgeToken: string = ''
+  ): Promise<BridgeQidAccountsResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const base = normalizeBridgeUrl(serverUrl || cfg.serverUrl);
+    const idTok = (qidIdToken || '').trim();
+    const accTok = (qidAccessToken || '').trim();
+    const brTok = (bridgeToken || '').trim();
+    if (!base || (!idTok && !accTok && brTok.length < 16)) {
+      return {
+        ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
+        signedIn: false, accounts: [], error: '未配置服务器地址或 QID 登录态'
+      };
+    }
+    const client = http.createHttp();
+    try {
+      const headers: Record<string, string> = { 'Accept': 'application/json' };
+      if (brTok.length >= 16) {
+        headers['Authorization'] = 'Bearer ' + brTok;
+      } else if (accTok || idTok) {
+        headers['Authorization'] = 'Bearer ' + (accTok || idTok);
+      }
+      if (idTok) headers['X-QID-Id-Token'] = idTok;
+      if (accTok) headers['X-QID-Access-Token'] = accTok;
+      const resp = await client.request(base + '/api/v1/qid/accounts', {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 10000,
+        readTimeout: 12000
+      });
+      const rawText = typeof resp.result === 'string' ? resp.result : '';
+      let parsed: JsonObj | null = null;
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as JsonObj;
+        } catch (_) {}
+      }
+      if (resp.responseCode < 200 || resp.responseCode >= 300 || !parsed) {
+        const errCode = parsed ? asStr(parsed['error']) : '';
+        let msg = (parsed ? asStr(parsed['message']) : '') || errCode || ('HTTP ' + resp.responseCode.toString());
+        if (errCode === 'qid_not_bound_on_vps') msg = 'VPS 尚未绑定当前 QID，请先在已登录设备上传一次凭据';
+        else if (errCode === 'qid_sub_mismatch') msg = '当前登录的 QID 与该 VPS 绑定的所有者不一致';
+        else if (resp.responseCode === 401) msg = 'QID 登录令牌已失效，请重新登录 QID';
+        return {
+          ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
+          signedIn: false, accounts: [], error: msg
+        };
+      }
+      const rawAccts = parsed['accounts'];
+      const accounts: BridgeCloudAccountItem[] = [];
+      if (Array.isArray(rawAccts)) {
+        for (let i = 0; i < rawAccts.length; i++) {
+          const item = rawAccts[i] as JsonObj;
+          if (item && typeof item === 'object') {
+            accounts.push({
+              accountId: asStr(item['accountId']),
+              handle: asStr(item['handle']),
+              name: asStr(item['name']),
+              avatar: wrapMedia(asStr(item['avatar']), cfg),
+              signedIn: asBool(item['signedIn'])
+            });
+          }
+        }
+      }
+      return {
+        ok: asBool(parsed['ok']),
+        authMethod: asStr(parsed['authMethod']) || 'qid',
+        qidSub: asStr(parsed['qidSub']),
+        qidEmail: asStr(parsed['qidEmail']),
+        qidName: asStr(parsed['qidName']),
+        defaultAccountId: asStr(parsed['defaultAccountId']),
+        signedIn: asBool(parsed['signedIn']),
+        accounts,
+        vault: parseVaultSummary(parsed['vault'], cfg),
+        error: asStr(parsed['error'])
+      };
+    } catch (err) {
+      return {
+        ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
+        signedIn: false, accounts: [], error: (err as Error)?.message || '读取云端账号失败'
+      };
+    } finally {
+      client.destroy();
+    }
+  }
+
+  static async syncSessionCookie(cookie: string): Promise<boolean> {
+    const res = await RemoteBridgeClient.syncSessionCredentials({ cookie });
+    return res.signedIn;
+  }
+
+  static async syncSessionCredentials(
+    params: BridgeSyncCredentialsParams,
+    overrideUrl?: string,
+    overrideToken?: string
+  ): Promise<BridgeSyncResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const url = normalizeBridgeUrl(overrideUrl || cfg.serverUrl);
+    const tok = (overrideToken || cfg.token).trim();
+    if (!url || tok.length < 16) {
+      throw new Error('请先配置私人服务器地址与访问令牌');
+    }
+    const payload: Record<string, Object> = {};
+    if (params.cookie !== undefined) payload['cookie'] = params.cookie;
+    if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;
+    if (params.qidAccessToken) payload['qidAccessToken'] = params.qidAccessToken;
+    if (params.proxyMedia !== undefined) payload['proxyMedia'] = params.proxyMedia;
+    if (params.maxHeight !== undefined) payload['maxHeight'] = params.maxHeight;
+    if (params.sourceDevice) payload['sourceDevice'] = params.sourceDevice;
+    const data = await RemoteBridgeClient.requestJson(
+      url,
+      tok,
+      '/api/v1/session/sync',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      15000
+    );
+    return {
+      ok: asBool(data['ok']),
+      signedIn: asBool(data['signedIn']),
+      account: parseAccountSummary(data['account'], cfg),
+      vault: parseVaultSummary(data['vault'], cfg)
+    };
+  }
+
+  static async bindQidToBridge(
+    params: BridgeSyncCredentialsParams,
+    overrideUrl?: string,
+    overrideToken?: string
+  ): Promise<BridgeSyncResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const url = normalizeBridgeUrl(overrideUrl || cfg.serverUrl);
+    const tok = (overrideToken || cfg.token).trim();
+    if (!url || tok.length < 16) {
+      throw new Error('请先配置私人服务器地址与访问令牌');
+    }
+    const payload: Record<string, Object> = {};
+    if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;
+    if (params.qidAccessToken) payload['qidAccessToken'] = params.qidAccessToken;
+    if (params.proxyMedia !== undefined) payload['proxyMedia'] = params.proxyMedia;
+    if (params.maxHeight !== undefined) payload['maxHeight'] = params.maxHeight;
+    if (params.sourceDevice) payload['sourceDevice'] = params.sourceDevice;
+    const data = await RemoteBridgeClient.requestJson(
+      url,
+      tok,
+      '/api/v1/vault/bind-qid',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      12000
+    );
+    return {
+      ok: asBool(data['ok']),
+      signedIn: asBool(data['signedIn']),
+      vault: parseVaultSummary(data['vault'], cfg)
+    };
+  }
+
+  static async pullCredentials(params: BridgePullParams): Promise<BridgePullResult> {
+    const url = normalizeBridgeUrl(params.serverUrl);
+    if (!url) {
+      throw new Error('请先填写私人服务器地址');
+    }
+    const payload: Record<string, Object> = {};
+    if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;
+    if (params.qidAccessToken) payload['qidAccessToken'] = params.qidAccessToken;
+    const extraHeaders: Record<string, string> = {};
+    if (params.qidIdToken) extraHeaders['X-QID-Id-Token'] = params.qidIdToken;
+    if (params.qidAccessToken) extraHeaders['X-QID-Access-Token'] = params.qidAccessToken;
+    const data = await RemoteBridgeClient.requestJson(
+      url,
+      (params.bridgeToken || '').trim(),
+      '/api/v1/session/pull',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      15000,
+      extraHeaders
+    );
+    const cfg = readBridgeConfigFromStorage();
+    return {
+      ok: asBool(data['ok']),
+      exists: asBool(data['exists']),
+      signedIn: asBool(data['signedIn']),
+      authorizedBy: asStr(data['authorizedBy']),
+      bridgeToken: asStr(data['bridgeToken']),
+      cookie: asStr(data['cookie']),
+      account: parseAccountSummary(data['account'], cfg),
+      proxyMedia: data['proxyMedia'] !== false,
+      maxHeight: asNum(data['maxHeight'], 1080),
+      updatedAt: asNum(data['updatedAt']),
+      sourceDevice: asStr(data['sourceDevice']),
+      vault: parseVaultSummary(data['vault'], cfg)
+    };
+  }
+
+  static async logoutSession(): Promise<void> {
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return;
+    }
+    await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/session/logout', http.RequestMethod.POST, '{}', 8000);
+  }
+
+  static async fetchHomeFeed(hl: string, gl: string, chip: string = '', refresh: boolean = false, more: boolean = false): Promise<HomeSnapshot> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US') +
+      (chip ? '&chip=' + encodeURIComponent(chip) : '') +
+      (refresh ? '&refresh=1' : '') +
+      (more ? '&more=1' : '');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/feed/home' + qs, http.RequestMethod.GET, undefined, 20000);
+    const rawLabels = data['labels'];
+    const labels: string[] = Array.isArray(rawLabels)
+      ? (rawLabels as Object[]).filter(x => typeof x === 'string' && (x as string).length > 0).map(x => x as string)
+      : [];
+    return {
+      cards: parseCards(data['cards'], cfg),
+      labels,
+      officialChannel: asBool(data['officialChannel']),
+      hasMore: data['hasMore'] !== false
+    };
+  }
+
+  static async fetchShortsFeedPage(hl: string, gl: string, refresh: boolean = false, more: boolean = false): Promise<BridgeShortsPageResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US') +
+      (refresh ? '&refresh=1' : '') +
+      (more ? '&more=1' : '');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/feed/shorts' + qs, http.RequestMethod.GET, undefined, 20000);
+    return {
+      cards: parseCards(data['cards'], cfg),
+      hasMore: data['hasMore'] !== false,
+      personalized: asBool(data['personalized'])
+    };
+  }
+
+  static async fetchShortsFeed(hl: string, gl: string, refresh: boolean = false, more: boolean = false): Promise<HomeCard[]> {
+    const page = await RemoteBridgeClient.fetchShortsFeedPage(hl, gl, refresh, more);
+    return page.cards;
+  }
+
+  static async fetchSearchSuggestions(query: string, hl: string, gl: string): Promise<string[]> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?q=' + encodeURIComponent(query) +
+      '&hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/search/suggest' + qs, http.RequestMethod.GET, undefined, 8000);
+    const raw = data['suggestions'];
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    return (raw as Object[]).filter(item => typeof item === 'string' && (item as string).trim().length > 0).map(item => item as string);
+  }
+
+  static async fetchSearch(query: string, sp: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?q=' + encodeURIComponent(query) +
+      (sp ? '&sp=' + encodeURIComponent(sp) : '') +
+      '&hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US') +
+      (more ? '&more=1' : '');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/search' + qs, http.RequestMethod.GET, undefined, 18000);
+    return {
+      title: asStr(data['title']),
+      subtitle: asStr(data['subtitle']),
+      description: asStr(data['description']),
+      avatar: wrapMedia(asStr(data['avatar']), cfg),
+      signedIn: asBool(data['signedIn']),
+      ready: true,
+      cards: parseCards(data['cards'], cfg),
+      links: parseLinks(data['links'], cfg),
+      hasMore: asBool(data['hasMore'])
+    };
+  }
+
+  static async fetchBrowse(browsePath: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?path=' + encodeURIComponent(browsePath) +
+      '&hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US') +
+      (more ? '&more=1' : '');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/browse' + qs, http.RequestMethod.GET, undefined, 18000);
+    return {
+      title: asStr(data['title']),
+      subtitle: asStr(data['subtitle']),
+      description: asStr(data['description']),
+      avatar: wrapMedia(asStr(data['avatar']), cfg),
+      signedIn: asBool(data['signedIn']),
+      ready: true,
+      cards: parseCards(data['cards'], cfg),
+      links: parseLinks(data['links'], cfg),
+      hasMore: asBool(data['hasMore'])
+    };
+  }
+
+  static async fetchWatchDetails(videoId: string, hl: string, gl: string): Promise<WatchDetails> {
+    const ext = await RemoteBridgeClient.fetchWatchDetailsExtended(videoId, hl, gl);
+    return ext.details;
+  }
+
+  static async fetchWatchDetailsExtended(videoId: string, hl: string, gl: string): Promise<BridgeWatchDetailsResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?hl=' + encodeURIComponent(hl || 'en') + '&gl=' + encodeURIComponent(gl || 'US');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + qs, http.RequestMethod.GET, undefined, 16000);
+    const details: WatchDetails = {
+      title: asStr(data['title']),
+      channel: asStr(data['channel']),
+      channelAvatar: wrapMedia(asStr(data['channelAvatar']), cfg),
+      channelPath: asStr(data['channelPath']),
+      description: asStr(data['description']),
+      subscribed: asBool(data['subscribed']),
+      disliked: asBool(data['disliked']),
+      liveChat: asBool(data['liveChat']),
+      related: parseCards(data['related'], cfg),
+      views: asStr(data['views']),
+      likes: asStr(data['likes']),
+      liked: asBool(data['liked']),
+      videoAspect: asNum(data['videoAspect'], 16 / 9),
+      commentCount: asStr(data['commentCount']),
+      commentNotice: asStr(data['commentNotice']),
+      comments: parseCommentList(data['comments'], cfg)
+    };
+    return {
+      details,
+      channelId: asStr(data['channelId']),
+      commentsContinuation: asStr(data['commentsContinuation']),
+      commentsHasMore: asBool(data['commentsHasMore']),
+      canComment: asBool(data['canComment']),
+      signedIn: asBool(data['signedIn'])
+    };
+  }
+
+  static async fetchCommentsPage(videoId: string, continuation: string, hl: string, gl: string): Promise<BridgeCommentsPageResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US') +
+      (continuation ? '&continuation=' + encodeURIComponent(continuation) : '');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + '/comments' + qs, http.RequestMethod.GET, undefined, 16000);
+    return {
+      comments: parseCommentList(data['comments'], cfg),
+      commentCount: asStr(data['commentCount']),
+      continuation: asStr(data['continuation']),
+      hasMore: asBool(data['hasMore']),
+      canComment: asBool(data['canComment'])
+    };
+  }
+
+  static async fetchRepliesPage(videoId: string, commentId: string, continuation: string, hl: string, gl: string): Promise<BridgeRepliesPageResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const qs = '?hl=' + encodeURIComponent(hl || 'en') +
+      '&gl=' + encodeURIComponent(gl || 'US') +
+      (commentId ? '&commentId=' + encodeURIComponent(commentId) : '') +
+      (continuation ? '&continuation=' + encodeURIComponent(continuation) : '');
+    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + '/replies' + qs, http.RequestMethod.GET, undefined, 16000);
+    return {
+      replies: parseCommentList(data['replies'], cfg),
+      continuation: asStr(data['continuation']),
+      hasMore: asBool(data['hasMore'])
+    };
+  }
+
+  static async interactRating(videoId: string, action: string): Promise<BridgeRatingResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const data = await RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/interact/rating',
+      http.RequestMethod.POST,
+      JSON.stringify({ videoId, action }),
+      12000
+    );
+    return {
+      ok: asBool(data['ok']),
+      liked: asBool(data['liked']),
+      disliked: asBool(data['disliked'])
+    };
+  }
+
+  static async interactSubscribe(channelId: string, videoId: string, channelPath: string, subscribed: boolean): Promise<BridgeSubscribeResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const data = await RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/interact/subscribe',
+      http.RequestMethod.POST,
+      JSON.stringify({ channelId, videoId, channelPath, subscribed }),
+      12000
+    );
+    return {
+      ok: asBool(data['ok']),
+      subscribed: asBool(data['subscribed']),
+      channelId: asStr(data['channelId'])
+    };
+  }
+
+  static async interactComment(videoId: string, text: string): Promise<BridgeCommentPostResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const data = await RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/interact/comment',
+      http.RequestMethod.POST,
+      JSON.stringify({ videoId, text }),
+      15000
+    );
+    const rawC = data['comment'];
+    return {
+      ok: asBool(data['ok']),
+      comment: (rawC && typeof rawC === 'object') ? parseCommentItem(rawC as JsonObj, cfg) : undefined
+    };
+  }
+
+  static async interactCommentReply(videoId: string, commentId: string, text: string): Promise<BridgeCommentPostResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const data = await RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/interact/comment/reply',
+      http.RequestMethod.POST,
+      JSON.stringify({ videoId, commentId, text }),
+      15000
+    );
+    const rawR = data['reply'];
+    return {
+      ok: asBool(data['ok']),
+      comment: (rawR && typeof rawR === 'object') ? parseCommentItem(rawR as JsonObj, cfg) : undefined
+    };
+  }
+
+  static async interactCommentAction(videoId: string, commentId: string, action: string): Promise<BridgeRatingResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const data = await RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/interact/comment/action',
+      http.RequestMethod.POST,
+      JSON.stringify({ videoId, commentId, action }),
+      12000
+    );
+    return {
+      ok: asBool(data['ok']),
+      liked: asBool(data['liked']),
+      disliked: asBool(data['disliked'])
+    };
+  }
+
+  static async fetchStreamManifest(videoId: string, maxHeight?: number): Promise<BridgeStreamManifest> {
+    const cfg = readBridgeConfigFromStorage();
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
+    const cached = RemoteBridgeClient.getCachedStreamManifest(videoId, targetHeight);
+    if (cached) {
+      return {
+        id: cached.id,
+        title: cached.title,
+        channel: cached.channel,
+        durationSec: cached.durationSec,
+        isLive: cached.isLive,
+        hlsUrl: cached.hlsUrl,
+        videoUrl: cached.videoUrl,
+        audioUrl: cached.audioUrl,
+        muxedUrl: cached.muxedUrl,
+        playUrl: cached.playUrl,
+        height: cached.height,
+        aspect: cached.aspect,
+        formats: cached.formats,
+        fromCache: true
+      };
+    }
+    const existingFlight = RemoteBridgeClient.streamManifestInFlight.get(cacheKey);
+    if (existingFlight) {
+      return await existingFlight;
+    }
+    const qs = '?maxHeight=' + encodeURIComponent(String(targetHeight));
+    const reqPromise: Promise<BridgeStreamManifest> = RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/stream/' + encodeURIComponent(videoId) + qs,
+      http.RequestMethod.GET,
+      undefined,
+      25000
+    ).then((data: JsonObj): BridgeStreamManifest => {
+      const manifest = parseStreamManifest(data, videoId, cfg);
+      RemoteBridgeClient.putStreamManifestCache(cacheKey, manifest);
+      return manifest;
+    }).finally(() => {
+      RemoteBridgeClient.streamManifestInFlight.delete(cacheKey);
+    });
+    RemoteBridgeClient.streamManifestInFlight.set(cacheKey, reqPromise);
+    return await reqPromise;
+  }
+
+  static async preloadStreamManifests(
+    ids: string[],
+    maxHeight?: number,
+    warmBytes: number = 1024 * 1024
+  ): Promise<Map<string, BridgeStreamManifest>> {
+    const cfg = readBridgeConfigFromStorage();
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const result = new Map<string, BridgeStreamManifest>();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return result;
+    }
+    const missing: string[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const vid = ids[i];
+      if (!vid || vid.length !== 11) {
+        continue;
+      }
+      const cached = RemoteBridgeClient.getCachedStreamManifest(vid, targetHeight);
+      if (cached) {
+        result.set(vid, cached);
+      } else if (!missing.includes(vid)) {
+        missing.push(vid);
+      }
+    }
+    if (missing.length === 0) {
+      return result;
+    }
+    const payload: Record<string, Object> = {
+      'ids': missing.slice(0, 12),
+      'maxHeight': targetHeight,
+      'warmBytes': warmBytes
+    };
+    const data = await RemoteBridgeClient.requestJson(
+      cfg.serverUrl,
+      cfg.token,
+      '/api/v1/stream/preload',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      30000
+    );
+    const rawMap = data['manifests'];
+    if (rawMap && typeof rawMap === 'object') {
+      const obj = rawMap as JsonObj;
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        const vid = keys[i];
+        const rawEntry = obj[vid];
+        if (rawEntry && typeof rawEntry === 'object') {
+          const manifest = parseStreamManifest(rawEntry as JsonObj, vid, cfg);
+          const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, vid);
+          RemoteBridgeClient.putStreamManifestCache(cacheKey, manifest);
+          result.set(vid, manifest);
+        }
+      }
+    }
+    return result;
+  }
+}

@@ -1,0 +1,1912 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { Innertube, Log } from 'youtubei.js';
+import { warmMediaHead } from './mediaProxy.mjs';
+import { FastTvSolver } from './fastTvSolver.mjs';
+
+Log.setLevel(Log.Level.NONE);
+
+const execFileAsync = promisify(execFile);
+
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const FEED_CACHE_TTL_MS = 90_000;
+const STREAM_CACHE_TTL_MS = 25 * 60_000;
+const WATCH_CACHE_TTL_MS = 5 * 60_000;
+const MAX_CACHE_ENTRIES = 200;
+
+function textOf(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node.trim();
+  if (typeof node.toString === 'function' && node.toString !== Object.prototype.toString) {
+    const s = String(node.toString()).trim();
+    if (s && s !== '[object Object]') return s;
+  }
+  if (typeof node.text === 'string') return node.text.trim();
+  if (Array.isArray(node.runs)) {
+    return node.runs.map(r => String(r?.text || '')).join('').trim();
+  }
+  return '';
+}
+
+function bestThumb(thumbs) {
+  if (!thumbs) return '';
+  let list = [];
+  if (Array.isArray(thumbs)) {
+    list = thumbs;
+  } else if (typeof thumbs === 'object') {
+    if (Array.isArray(thumbs.sources)) list = thumbs.sources;
+    else if (Array.isArray(thumbs.image)) list = thumbs.image;
+    else if (Array.isArray(thumbs.thumbnails)) list = thumbs.thumbnails;
+    else if (typeof thumbs.url === 'string') list = [thumbs];
+  }
+  if (list.length === 0) return '';
+  let best = '';
+  let bestW = -1;
+  for (const t of list) {
+    const url = typeof t?.url === 'string' ? t.url : '';
+    if (!url) continue;
+    const normalized = url.startsWith('//') ? 'https:' + url : url;
+    const w = Number(t?.width || 0);
+    if (w >= bestW) {
+      bestW = w;
+      best = normalized;
+    }
+  }
+  return best;
+}
+
+function fallbackThumb(id, shorts = false) {
+  if (!VIDEO_ID_RE.test(id || '')) return '';
+  return shorts
+    ? `https://i.ytimg.com/vi/${id}/oar2.jpg`
+    : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+}
+
+function channelPathFromAuthor(author) {
+  if (!author) return '';
+  const url = typeof author.url === 'string' ? author.url : '';
+  if (url) {
+    try {
+      const parsed = new URL(url, 'https://www.youtube.com');
+      if (/^\/(?:@[^/?#\s]+|(?:channel|c|user)\/[A-Za-z0-9_.%-]+)/.test(parsed.pathname)) {
+        return parsed.pathname;
+      }
+    } catch (_) {}
+  }
+  if (typeof author.id === 'string' && author.id.startsWith('UC')) {
+    return `/channel/${author.id}`;
+  }
+  return '';
+}
+
+function extractCard(item, forceShorts = false) {
+  if (!item || typeof item !== 'object') return null;
+
+  // Handle RichItem wrapper
+  if (item.content && typeof item.content === 'object') {
+    return extractCard(item.content, forceShorts);
+  }
+
+  // Handle LockupView (new YouTube Web / Home cards)
+  if (item.type === 'LockupView' || item.content_id) {
+    const id = String(item.content_id || '');
+    if (!VIDEO_ID_RE.test(id)) return null;
+    const title = textOf(item.metadata?.title);
+    if (!title) return null;
+    const rows = item.metadata?.metadata?.metadata_rows || [];
+    const parts = [];
+    for (const row of rows) {
+      const mp = row?.metadata_parts || [];
+      for (const p of mp) {
+        const s = textOf(p?.text);
+        if (s) parts.push(s);
+      }
+    }
+    const author = parts[0] || '';
+    const stats = parts.slice(1).join(' · ');
+    const image = bestThumb(item.content_image?.image || item.content_image?.primary_thumbnail?.image) || fallbackThumb(id, forceShorts);
+    const avatar = bestThumb(item.metadata?.image?.avatar?.image);
+    const overlays = item.content_image?.overlays || [];
+    let duration = '';
+    for (const ov of overlays) {
+      const badges = ov?.badges || [];
+      for (const b of badges) {
+        const t = textOf(b?.text);
+        if (t && /\d:\d\d/.test(t)) {
+          duration = t;
+          break;
+        }
+      }
+      if (duration) break;
+    }
+    const shorts = forceShorts || item.content_type === 'LOCKUP_CONTENT_TYPE_SHORT';
+    return {
+      id,
+      title,
+      author,
+      avatar,
+      stats,
+      image,
+      duration: shorts ? 'Shorts' : duration,
+      shorts
+    };
+  }
+
+  // Handle ShortsLockupView / ReelItem
+  if (item.type === 'ShortsLockupView' || item.type === 'ReelItem' || item.on_tap_endpoint?.payload?.videoId) {
+    const id = String(item.id || item.on_tap_endpoint?.payload?.videoId || item.endpoint?.payload?.videoId || '');
+    if (!VIDEO_ID_RE.test(id)) return null;
+    const title = textOf(item.overlay_metadata?.primary_text || item.title || item.accessibility_text);
+    const stats = textOf(item.overlay_metadata?.secondary_text || item.views);
+    const image = bestThumb(item.thumbnail || item.thumbnails) || fallbackThumb(id, true);
+    return {
+      id,
+      title: title || 'Shorts',
+      author: textOf(item.author?.name || item.author),
+      avatar: bestThumb(item.author?.thumbnails),
+      stats,
+      image,
+      duration: 'Shorts',
+      shorts: true
+    };
+  }
+
+  // Standard Video / CompactVideo / GridVideo / PlaylistVideo
+  const id = String(item.id || item.video_id || '');
+  if (!VIDEO_ID_RE.test(id)) return null;
+  const title = textOf(item.title);
+  if (!title) return null;
+
+  const author = textOf(item.author?.name || item.author);
+  const avatar = bestThumb(item.author?.thumbnails);
+  const views = textOf(item.short_view_count || item.view_count);
+  const published = textOf(item.published);
+  const stats = [views, published].filter(Boolean).join(' · ');
+  const duration = textOf(item.duration?.text || item.length_text || item.duration);
+  const isLive = Boolean(item.is_live || item.badges?.some?.(b => /live|直播/i.test(textOf(b?.label || b))));
+  const shorts = forceShorts || Boolean(item.is_short) || /\/shorts\//.test(String(item.endpoint?.metadata?.url || ''));
+  const image = bestThumb(item.thumbnails || item.best_thumbnail ? (item.thumbnails || [item.best_thumbnail]) : []) || fallbackThumb(id, shorts);
+
+  return {
+    id,
+    title,
+    author,
+    avatar,
+    stats,
+    image,
+    duration: isLive ? 'LIVE' : (shorts ? 'Shorts' : duration),
+    shorts,
+    browsePath: channelPathFromAuthor(item.author) || undefined
+  };
+}
+
+function collectCardsFromArray(items, seen, out, forceShorts = false, limit = 60) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (out.length >= limit) break;
+    if (!item || typeof item !== 'object') continue;
+    // Nested shelves (e.g. RichShelf / ReelShelf / ItemSection)
+    if (Array.isArray(item.contents)) {
+      const isShortsShelf = forceShorts || /shorts/i.test(textOf(item.header?.title || item.title));
+      collectCardsFromArray(item.contents, seen, out, isShortsShelf, limit);
+      continue;
+    }
+    if (Array.isArray(item.items)) {
+      const isShortsShelf = forceShorts || /shorts/i.test(textOf(item.header?.title || item.title));
+      collectCardsFromArray(item.items, seen, out, isShortsShelf, limit);
+      continue;
+    }
+    const card = extractCard(item, forceShorts);
+    if (card && !seen.has(card.id)) {
+      seen.add(card.id);
+      out.push(card);
+    }
+  }
+}
+
+function cookieStringToNetscape(cookieStr) {
+  const lines = ['# Netscape HTTP Cookie File', '# Generated by qtube-bridge'];
+  const expiry = Math.floor(Date.now() / 1000) + 86400 * 365;
+  const pairs = String(cookieStr || '').split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    const name = pair.slice(0, idx).trim();
+    const value = pair.slice(idx + 1).trim();
+    if (!name || !value || /[\r\n\t]/.test(name) || /[\r\n\t]/.test(value)) continue;
+    lines.push(`.youtube.com\tTRUE\t/\tTRUE\t${expiry}\t${name}\t${value}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+export class YouTubeEngine {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.cookieJsonPath = path.join(dataDir, 'cookies.json');
+    this.cookieTxtPath = path.join(dataDir, 'cookies.txt');
+    this.cookieHeader = '';
+    this.signedIn = false;
+    this.clients = new Map(); // key: `${hl}|${gl}|${cookieHash}` -> Promise<Innertube>
+    this.iosClientPromise = null;
+    this.feedCache = new Map();
+    this.homeContinuations = new Map();
+    this.shortsContinuations = new Map();
+    this.searchContinuations = new Map();
+    this.browseContinuations = new Map();
+    this.shortsRefreshRound = 0;
+    this.recentShortsIds = new Set();
+    this.watchCache = new Map();
+    this.streamCache = new Map();
+    this.streamInFlight = new Map();
+    this.visionOsBlockedUntil = 0;
+    this.commentActionCache = new Map(); // `${videoId}:${commentId}` -> { likeAction, unlikeAction, dislikeAction, undislikeAction, replyParams, repliesContinuation }
+    this.videoCommentParams = new Map(); // `${videoId}` -> createCommentParams
+    this.prefetchInFlight = new Set();
+    this.ytDlpVersion = '';
+    this.lastError = '';
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.fastTvSolver = new FastTvSolver(dataDir);
+    this.ytDlpQueue = Promise.resolve();
+    this._loadCookies();
+    this._detectYtDlp();
+    this.fastTvSolver.warmup();
+  }
+
+  _loadCookies() {
+    try {
+      if (fs.existsSync(this.cookieJsonPath)) {
+        const parsed = JSON.parse(fs.readFileSync(this.cookieJsonPath, 'utf8'));
+        if (typeof parsed?.cookie === 'string' && parsed.cookie.trim()) {
+          this.cookieHeader = parsed.cookie.trim();
+          this.signedIn = /(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID|SID)=/.test(this.cookieHeader);
+          fs.writeFileSync(this.cookieTxtPath, cookieStringToNetscape(this.cookieHeader), 'utf8');
+        }
+      }
+    } catch (err) {
+      this.lastError = `Cookie load failed: ${err?.message || err}`;
+    }
+  }
+
+  async _detectYtDlp() {
+    try {
+      const { stdout } = await execFileAsync('yt-dlp', ['--version'], { timeout: 5000 });
+      this.ytDlpVersion = String(stdout || '').trim();
+    } catch (_) {
+      this.ytDlpVersion = 'unavailable';
+    }
+  }
+
+  getCookieHeader() {
+    return this.cookieHeader;
+  }
+
+  syncSession(cookieStr) {
+    const clean = String(cookieStr || '').replace(/[\r\n]/g, '').trim();
+    this.cookieHeader = clean;
+    this.signedIn = /(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID|SID)=/.test(clean);
+    fs.writeFileSync(this.cookieJsonPath, JSON.stringify({ cookie: clean, updatedAt: Date.now() }), 'utf8');
+    if (clean) {
+      fs.writeFileSync(this.cookieTxtPath, cookieStringToNetscape(clean), 'utf8');
+    } else if (fs.existsSync(this.cookieTxtPath)) {
+      fs.unlinkSync(this.cookieTxtPath);
+    }
+    this.clients.clear();
+    this.feedCache.clear();
+    this.homeContinuations.clear();
+    this.shortsContinuations.clear();
+    this.searchContinuations.clear();
+    this.browseContinuations.clear();
+    this.recentShortsIds.clear();
+    this.watchCache.clear();
+    this.commentActionCache.clear();
+    this.videoCommentParams.clear();
+    return { ok: true, signedIn: this.signedIn };
+  }
+
+  logout() {
+    this.cookieHeader = '';
+    this.signedIn = false;
+    try { if (fs.existsSync(this.cookieJsonPath)) fs.unlinkSync(this.cookieJsonPath); } catch (_) {}
+    try { if (fs.existsSync(this.cookieTxtPath)) fs.unlinkSync(this.cookieTxtPath); } catch (_) {}
+    this.clients.clear();
+    this.feedCache.clear();
+    this.homeContinuations.clear();
+    this.shortsContinuations.clear();
+    this.searchContinuations.clear();
+    this.browseContinuations.clear();
+    this.recentShortsIds.clear();
+    this.watchCache.clear();
+    this.commentActionCache.clear();
+    this.videoCommentParams.clear();
+    return { ok: true, signedIn: false };
+  }
+
+  async getAccountSummary(hl = 'zh-CN', gl = 'US') {
+    if (!this.signedIn) return null;
+    try {
+      const yt = await this._getClient(hl, gl);
+      const acc = await yt.account.getInfo();
+      const items = acc?.contents?.contents || [];
+      const item = items.find(it => it?.is_selected === true) || items[0];
+      if (!item) return null;
+      const name = textOf(item?.account_name);
+      const handle = textOf(item?.channel_handle);
+      const avatar = bestThumb(item?.account_photo);
+      if (!name && !handle) return null;
+      return {
+        name: name || handle,
+        handle: handle && handle !== 'N/A' ? handle : '',
+        avatar: avatar || ''
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _invalidateWatchCache(videoId) {
+    for (const key of Array.from(this.watchCache.keys())) {
+      if (key.startsWith(`watch|${videoId}|`)) {
+        this.watchCache.delete(key);
+      }
+    }
+  }
+
+  _putCommentAction(videoId, commentId, entry) {
+    if (!videoId || !commentId) return;
+    const key = `${videoId}:${commentId}`;
+    const prev = this.commentActionCache.get(key) || {};
+    this.commentActionCache.set(key, { ...prev, ...entry, at: Date.now() });
+    while (this.commentActionCache.size > 600) {
+      const oldest = this.commentActionCache.keys().next().value;
+      this.commentActionCache.delete(oldest);
+    }
+  }
+
+  _extractCommentsFromNextResponse(videoId, cData, isReplies = false) {
+    const muts = cData?.frameworkUpdates?.entityBatchUpdate?.mutations || [];
+    const commentByKey = new Map();
+    const stateByKey = new Map();
+    const surfaceByKey = new Map();
+
+    for (const m of muts) {
+      const p = m?.payload;
+      if (!p) continue;
+      if (p.commentEntityPayload?.key) commentByKey.set(p.commentEntityPayload.key, p.commentEntityPayload);
+      if (p.engagementToolbarStateEntityPayload?.key) stateByKey.set(p.engagementToolbarStateEntityPayload.key, p.engagementToolbarStateEntityPayload);
+      if (p.engagementToolbarSurfaceEntityPayload?.key) surfaceByKey.set(p.engagementToolbarSurfaceEntityPayload.key, p.engagementToolbarSurfaceEntityPayload);
+    }
+
+    let commentCount = '';
+    let nextContinuation = '';
+    let canComment = false;
+    const comments = [];
+    const seenIds = new Set();
+
+    const extractCommentView = (vm, repliesContinuation = '', repliesBtnLabel = '') => {
+      if (!vm) return;
+      const payload = commentByKey.get(vm.commentKey);
+      const toolbarState = stateByKey.get(vm.toolbarStateKey);
+      const toolbarSurface = surfaceByKey.get(vm.toolbarSurfaceKey);
+      const cid = String(vm.commentId || payload?.properties?.commentId || '');
+      if (!cid || seenIds.has(cid)) return;
+      seenIds.add(cid);
+
+      const liked = toolbarState?.likeState === 'TOOLBAR_LIKE_STATE_LIKED';
+      const disliked = toolbarState?.likeState === 'TOOLBAR_LIKE_STATE_DISLIKED';
+      const likeCount = liked
+        ? String(payload?.toolbar?.likeCountLiked || payload?.toolbar?.likeCountNotliked || '')
+        : String(payload?.toolbar?.likeCountNotliked || '');
+      const replyCountStr = String(payload?.toolbar?.replyCount || '').trim();
+      const finalRepliesLabel = repliesBtnLabel || (replyCountStr && replyCountStr !== '0' ? replyCountStr : '');
+
+      const likeAction = toolbarSurface?.likeCommand?.innertubeCommand?.performCommentActionEndpoint?.action || '';
+      const unlikeAction = toolbarSurface?.unlikeCommand?.innertubeCommand?.performCommentActionEndpoint?.action || '';
+      const dislikeAction = toolbarSurface?.dislikeCommand?.innertubeCommand?.performCommentActionEndpoint?.action || '';
+      const undislikeAction = toolbarSurface?.undislikeCommand?.innertubeCommand?.performCommentActionEndpoint?.action || '';
+      const replyParams = toolbarSurface?.replyCommand?.innertubeCommand?.createCommentReplyDialogEndpoint?.dialog
+        ?.commentReplyDialogRenderer?.replyButton?.buttonRenderer?.serviceEndpoint?.createCommentReplyEndpoint?.createReplyParams || '';
+
+      this._putCommentAction(videoId, cid, {
+        likeAction,
+        unlikeAction,
+        dislikeAction,
+        undislikeAction,
+        replyParams,
+        repliesContinuation
+      });
+
+      comments.push({
+        id: cid,
+        avatar: String(payload?.author?.avatarThumbnailUrl || ''),
+        repliesLabel: isReplies ? '' : finalRepliesLabel,
+        liked,
+        disliked,
+        author: String(payload?.author?.displayName || ''),
+        message: String(payload?.properties?.content?.content || ''),
+        date: String(payload?.properties?.publishedTime || ''),
+        likes: likeCount === '0' ? '' : likeCount
+      });
+    };
+
+    const endpoints = cData?.onResponseReceivedEndpoints || [];
+    for (const ep of endpoints) {
+      const items = ep?.reloadContinuationItemsCommand?.continuationItems ||
+        ep?.appendContinuationItemsAction?.continuationItems || [];
+      for (const item of items) {
+        if (item?.commentsHeaderRenderer) {
+          const h = item.commentsHeaderRenderer;
+          commentCount = textOf(h.countText || h.titleText) || commentCount;
+          const ccp = h?.createRenderer?.commentSimpleboxRenderer?.submitButton?.buttonRenderer?.serviceEndpoint
+            ?.createCommentEndpoint?.createCommentParams || '';
+          if (ccp) {
+            this.videoCommentParams.set(videoId, ccp);
+            canComment = true;
+          }
+        } else if (item?.commentThreadRenderer) {
+          const tr = item.commentThreadRenderer;
+          const vm = tr.commentViewModel?.commentViewModel;
+          const repRenderer = tr.replies?.commentRepliesRenderer;
+          const repTok = repRenderer?.subThreads?.[0]?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token ||
+            repRenderer?.contents?.[0]?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token || '';
+          const repLabel = textOf(repRenderer?.viewReplies?.buttonRenderer?.text);
+          extractCommentView(vm, repTok, repLabel);
+        } else if (item?.commentViewModel) {
+          extractCommentView(item.commentViewModel, '', '');
+        } else if (item?.continuationItemRenderer) {
+          const tok = item.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token ||
+            item.continuationItemRenderer?.button?.buttonRenderer?.command?.continuationCommand?.token || '';
+          if (tok) nextContinuation = tok;
+        }
+      }
+    }
+
+    return {
+      comments,
+      commentCount,
+      continuation: nextContinuation,
+      hasMore: Boolean(nextContinuation),
+      canComment: canComment || this.signedIn
+    };
+  }
+
+  async _fetchInitialComments(yt, videoId) {
+    const next = await yt.actions.execute('/next', { videoId });
+    const data = next?.data;
+    let commentToken = '';
+    for (const p of (data?.engagementPanels || [])) {
+      const r = p?.engagementPanelSectionListRenderer;
+      if (r?.panelIdentifier === 'engagement-panel-comments-section') {
+        for (const s of (r?.content?.sectionListRenderer?.contents || [])) {
+          for (const it of (s?.itemSectionRenderer?.contents || [])) {
+            const tok = it?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+            if (tok) commentToken = tok;
+          }
+        }
+      }
+    }
+    if (!commentToken) {
+      return { comments: [], commentCount: '', continuation: '', hasMore: false, canComment: this.signedIn, rawNext: data };
+    }
+    const cResp = await yt.actions.execute('/next', { continuation: commentToken });
+    const parsed = this._extractCommentsFromNextResponse(videoId, cResp?.data, false);
+    return { ...parsed, rawNext: data };
+  }
+
+  async getCommentsPage({ videoId, continuation = '', hl = 'en', gl = 'US' }) {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const yt = await this._getClient(hl, gl);
+    if (continuation) {
+      const cResp = await yt.actions.execute('/next', { continuation });
+      return this._extractCommentsFromNextResponse(videoId, cResp?.data, false);
+    }
+    const res = await this._fetchInitialComments(yt, videoId);
+    return {
+      comments: res.comments,
+      commentCount: res.commentCount,
+      continuation: res.continuation,
+      hasMore: res.hasMore,
+      canComment: res.canComment
+    };
+  }
+
+  async getRepliesPage({ videoId, commentId = '', continuation = '', hl = 'en', gl = 'US' }) {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const yt = await this._getClient(hl, gl);
+    let tok = String(continuation || '').trim();
+    if (!tok && commentId) {
+      let cached = this.commentActionCache.get(`${videoId}:${commentId}`);
+      if (!cached?.repliesContinuation) {
+        await this._fetchInitialComments(yt, videoId);
+        cached = this.commentActionCache.get(`${videoId}:${commentId}`);
+      }
+      tok = cached?.repliesContinuation || '';
+    }
+    if (!tok) {
+      return { replies: [], continuation: '', hasMore: false };
+    }
+    const rResp = await yt.actions.execute('/next', { continuation: tok });
+    const parsed = this._extractCommentsFromNextResponse(videoId, rResp?.data, true);
+    return {
+      replies: parsed.comments,
+      continuation: parsed.continuation,
+      hasMore: parsed.hasMore
+    };
+  }
+
+  async interactRating({ videoId, action = 'like' }) {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    if (!this.signedIn) {
+      throw new Error('SIGN_IN_REQUIRED');
+    }
+    const yt = await this._getClient('en', 'US');
+    if (action === 'like') {
+      await yt.interact.like(videoId);
+    } else if (action === 'dislike') {
+      await yt.interact.dislike(videoId);
+    } else if (action === 'remove' || action === 'unlike' || action === 'undislike') {
+      await yt.interact.removeRating(videoId);
+    } else {
+      throw new Error('Invalid rating action');
+    }
+    this._invalidateWatchCache(videoId);
+    return {
+      ok: true,
+      videoId,
+      action,
+      liked: action === 'like',
+      disliked: action === 'dislike'
+    };
+  }
+
+  async interactSubscribe({ channelId = '', videoId = '', channelPath = '', subscribed = true }) {
+    if (!this.signedIn) {
+      throw new Error('SIGN_IN_REQUIRED');
+    }
+    const yt = await this._getClient('en', 'US');
+    let targetChannelId = String(channelId || '').trim();
+    if (!targetChannelId && VIDEO_ID_RE.test(videoId || '')) {
+      try {
+        const info = await yt.getInfo(videoId);
+        targetChannelId = String(info?.basic_info?.channel_id || '');
+      } catch (_) {}
+    }
+    if (!targetChannelId && channelPath) {
+      try {
+        const clean = channelPath.startsWith('http') ? channelPath : `https://www.youtube.com${channelPath}`;
+        const resolved = await yt.resolveURL(clean);
+        targetChannelId = String(resolved?.payload?.browseId || '');
+      } catch (_) {}
+    }
+    if (!targetChannelId || !targetChannelId.startsWith('UC')) {
+      throw new Error('Cannot resolve channelId');
+    }
+    if (subscribed) {
+      await yt.interact.subscribe(targetChannelId);
+    } else {
+      await yt.interact.unsubscribe(targetChannelId);
+    }
+    if (videoId) {
+      this._invalidateWatchCache(videoId);
+    }
+    return {
+      ok: true,
+      channelId: targetChannelId,
+      subscribed: Boolean(subscribed)
+    };
+  }
+
+  async interactComment({ videoId, text = '' }) {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+      throw new Error('Comment text is empty');
+    }
+    if (!this.signedIn) {
+      throw new Error('SIGN_IN_REQUIRED');
+    }
+    const yt = await this._getClient('en', 'US');
+    let createCommentParams = this.videoCommentParams.get(videoId) || '';
+    if (!createCommentParams) {
+      try {
+        await this._fetchInitialComments(yt, videoId);
+        createCommentParams = this.videoCommentParams.get(videoId) || '';
+      } catch (_) {}
+    }
+    let respData = null;
+    if (createCommentParams) {
+      const resp = await yt.actions.execute('/comment/create_comment', {
+        createCommentParams,
+        commentText: cleanText
+      });
+      respData = resp?.data || null;
+    } else {
+      const resp = await yt.interact.comment(videoId, cleanText);
+      respData = resp?.data || null;
+    }
+    this._invalidateWatchCache(videoId);
+    const acc = await this.getAccountSummary();
+    return {
+      ok: true,
+      videoId,
+      comment: {
+        id: String(respData?.actions?.[0]?.createCommentAction?.contents?.commentThreadRenderer?.commentViewModel?.commentViewModel?.commentId || `local-${Date.now()}`),
+        avatar: acc?.avatar || '',
+        repliesLabel: '',
+        liked: false,
+        disliked: false,
+        author: acc?.handle || acc?.name || 'You',
+        message: cleanText,
+        date: '刚刚',
+        likes: ''
+      }
+    };
+  }
+
+  async interactCommentReply({ videoId, commentId = '', text = '' }) {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cleanText = String(text || '').trim();
+    if (!cleanText || !commentId) {
+      throw new Error('Missing commentId or reply text');
+    }
+    if (!this.signedIn) {
+      throw new Error('SIGN_IN_REQUIRED');
+    }
+    const yt = await this._getClient('en', 'US');
+    let cached = this.commentActionCache.get(`${videoId}:${commentId}`);
+    if (!cached?.replyParams) {
+      await this._fetchInitialComments(yt, videoId);
+      cached = this.commentActionCache.get(`${videoId}:${commentId}`);
+    }
+    if (!cached?.replyParams) {
+      throw new Error('Reply token unavailable for this comment; reload comments and retry');
+    }
+    await yt.actions.execute('/comment/create_comment_reply', {
+      createReplyParams: cached.replyParams,
+      commentText: cleanText
+    });
+    const acc = await this.getAccountSummary();
+    return {
+      ok: true,
+      videoId,
+      commentId,
+      reply: {
+        id: `reply-${Date.now()}`,
+        avatar: acc?.avatar || '',
+        repliesLabel: '',
+        liked: false,
+        disliked: false,
+        author: acc?.handle || acc?.name || 'You',
+        message: cleanText,
+        date: '刚刚',
+        likes: ''
+      }
+    };
+  }
+
+  async interactCommentAction({ videoId, commentId = '', action = 'like' }) {
+    if (!VIDEO_ID_RE.test(videoId || '') || !commentId) {
+      throw new Error('Missing videoId or commentId');
+    }
+    if (!this.signedIn) {
+      throw new Error('SIGN_IN_REQUIRED');
+    }
+    const yt = await this._getClient('en', 'US');
+    let cached = this.commentActionCache.get(`${videoId}:${commentId}`);
+    if (!cached) {
+      await this._fetchInitialComments(yt, videoId);
+      cached = this.commentActionCache.get(`${videoId}:${commentId}`);
+    }
+    const map = {
+      like: cached?.likeAction,
+      unlike: cached?.unlikeAction,
+      dislike: cached?.dislikeAction,
+      undislike: cached?.undislikeAction
+    };
+    const token = map[action] || '';
+    if (!token) {
+      throw new Error('Comment action token unavailable; reload comments and retry');
+    }
+    await yt.actions.execute('/comment/perform_comment_action', {
+      actions: [token]
+    });
+    return {
+      ok: true,
+      videoId,
+      commentId,
+      action,
+      liked: action === 'like',
+      disliked: action === 'dislike'
+    };
+  }
+
+  async _getClient(hl = 'en', gl = 'US') {
+    const safeHl = /^[a-zA-Z-]{2,10}$/.test(hl) ? hl : 'en';
+    const safeGl = /^[A-Z]{2}$/i.test(gl) ? gl.toUpperCase() : 'US';
+    const key = `${safeHl}|${safeGl}|${this.cookieHeader.length}`;
+    if (!this.clients.has(key)) {
+      const promise = Innertube.create({
+        lang: safeHl,
+        location: safeGl,
+        cookie: this.cookieHeader || undefined,
+        retrieve_player: false
+      }).catch((err) => {
+        this.clients.delete(key);
+        throw err;
+      });
+      this.clients.set(key, promise);
+      if (this.clients.size > 12) {
+        const firstKey = this.clients.keys().next().value;
+        this.clients.delete(firstKey);
+      }
+    }
+    return this.clients.get(key);
+  }
+
+  _projectStreamForHeight(baseData, cappedHeight) {
+    if (!baseData) return baseData;
+    const list = Array.isArray(baseData.formats) ? baseData.formats : [];
+    if (baseData.isLive || list.length === 0) {
+      return { ...baseData };
+    }
+    const chosen = list.find(q => q.height <= cappedHeight) || list[list.length - 1];
+    if (!chosen) return { ...baseData };
+    const width = Number(chosen.width || 0);
+    const height = Number(chosen.height || baseData.height || 0);
+    const aspect = width > 0 && height > 0 ? width / height : (baseData.aspect || 16 / 9);
+    return {
+      ...baseData,
+      videoUrl: chosen.videoUrl || baseData.videoUrl,
+      audioUrl: chosen.audioUrl || baseData.audioUrl,
+      videoIsHls: Boolean(chosen.isHls),
+      height,
+      aspect
+    };
+  }
+
+  _prefetchStreams(cards, maxCount = 4, warmHeadCount = 2, warmBytes = 512 * 1024) {
+    if (!Array.isArray(cards) || cards.length === 0) return;
+    const ids = cards
+      .map(c => c?.id)
+      .filter(id => VIDEO_ID_RE.test(id || '') && !this.prefetchInFlight.has(id))
+      .slice(0, maxCount);
+    if (ids.length === 0) return;
+    setImmediate(async () => {
+      let cursor = 0;
+      const workers = Math.min(3, ids.length);
+      const runWorker = async () => {
+        while (cursor < ids.length) {
+          const i = cursor++;
+          const id = ids[i];
+          const cacheKey = `stream|${id}`;
+          const cached = this.streamCache.get(cacheKey);
+          let data = (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS) ? cached.data : null;
+          if (!data && !this.prefetchInFlight.has(id)) {
+            this.prefetchInFlight.add(id);
+            try {
+              const fastData = await this.fastTvSolver.resolve(id, 1080, this.cookieHeader);
+              if (fastData && (fastData.videoUrl || fastData.muxedUrl || fastData.hlsUrl)) {
+                this.streamCache.set(cacheKey, { at: Date.now(), data: fastData });
+                this._trimCache(this.streamCache);
+                data = fastData;
+              }
+            } catch (_) {
+              // Best-effort background warmup only
+            } finally {
+              this.prefetchInFlight.delete(id);
+            }
+          }
+          if (data && i < warmHeadCount && !data.isLive) {
+            const vTarget = data.videoUrl || data.muxedUrl;
+            const aTarget = data.audioUrl;
+            const audioWarmBytes = Math.min(warmBytes, 384 * 1024);
+            await Promise.all([
+              vTarget ? warmMediaHead(vTarget, this.cookieHeader, warmBytes) : Promise.resolve(),
+              aTarget ? warmMediaHead(aTarget, this.cookieHeader, audioWarmBytes) : Promise.resolve()
+            ]).catch(() => {});
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    });
+  }
+
+  async preloadStreams({ ids = [], maxHeight = 1080, warmBytes = 1024 * 1024 } = {}) {
+    const cappedHeight = Number.isFinite(Number(maxHeight)) && Number(maxHeight) >= 360 && Number(maxHeight) <= 2160
+      ? Number(maxHeight) : 1080;
+    const clampedWarm = Math.max(0, Math.min(2 * 1024 * 1024, Number(warmBytes) || 1024 * 1024));
+    const uniqueIds = [];
+    const seen = new Set();
+    for (const raw of (Array.isArray(ids) ? ids : [])) {
+      const id = String(raw || '').trim();
+      if (VIDEO_ID_RE.test(id) && !seen.has(id)) {
+        seen.add(id);
+        uniqueIds.push(id);
+        if (uniqueIds.length >= 12) break;
+      }
+    }
+    const manifests = {};
+    let resolvedCount = 0;
+    let warmedCount = 0;
+    let cursor = 0;
+    const workers = Math.min(5, uniqueIds.length);
+    const warmQueue = [];
+    const runWorker = async () => {
+      while (cursor < uniqueIds.length) {
+        const idx = cursor++;
+        const id = uniqueIds[idx];
+        try {
+          // NEVER spawn heavy yt-dlp subprocesses inside background preloads — fast in-process cascade only!
+          const manifest = await this.resolveStream({ id, maxHeight: cappedHeight, fastOnly: true });
+          if (manifest) {
+            manifests[id] = manifest;
+            resolvedCount++;
+            if (clampedWarm > 0 && !manifest.isLive) {
+              warmQueue.push({ idx, manifest });
+            }
+          }
+        } catch (_) {
+          // Best-effort preload per ID; never fail the entire batch for one unavailable video.
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: workers }, () => runWorker()));
+    warmQueue.sort((a, b) => a.idx - b.idx);
+    // Synchronously RAM-warm only the first 2 nearest Shorts so the next swipe is 0ms TTFB;
+    // asynchronously warm the rest in background so POST /api/v1/stream/preload responds in <500ms!
+    const immediateWarm = warmQueue.slice(0, 2);
+    const deferredWarm = warmQueue.slice(2);
+    const warmOne = async (manifest) => {
+      const vTarget = manifest.videoUrl || manifest.muxedUrl;
+      const aTarget = manifest.audioUrl;
+      const audioWarm = Math.min(clampedWarm, 384 * 1024);
+      const results = await Promise.all([
+        vTarget ? warmMediaHead(vTarget, this.cookieHeader, clampedWarm) : Promise.resolve(false),
+        aTarget ? warmMediaHead(aTarget, this.cookieHeader, audioWarm) : Promise.resolve(false)
+      ]).catch(() => [false, false]);
+      if (results[0] || results[1]) warmedCount++;
+    };
+    await Promise.all(immediateWarm.map(item => warmOne(item.manifest)));
+    if (deferredWarm.length > 0) {
+      setImmediate(() => {
+        let wIdx = 0;
+        const bgWorkers = Math.min(3, deferredWarm.length);
+        const bgRun = async () => {
+          while (wIdx < deferredWarm.length) {
+            const item = deferredWarm[wIdx++];
+            await warmOne(item.manifest).catch(() => {});
+          }
+        };
+        Promise.all(Array.from({ length: bgWorkers }, () => bgRun())).catch(() => {});
+      });
+    }
+    return { manifests, resolvedCount, warmedCount };
+  }
+
+  _trimCache(map) {
+    while (map.size > MAX_CACHE_ENTRIES) {
+      const firstKey = map.keys().next().value;
+      map.delete(firstKey);
+    }
+  }
+
+  _extractFeedNodes(feed) {
+    if (!feed) return [];
+    let items = [];
+    try {
+      const pc = feed.page_contents;
+      if (Array.isArray(pc?.contents) && pc.contents.length > 0) {
+        items = pc.contents;
+      }
+    } catch (_) {}
+    if (items.length === 0) {
+      try {
+        if (Array.isArray(feed.contents?.contents) && feed.contents.contents.length > 0) {
+          // applyFilter(chip) returns reloadContinuationItemsCommand in feed.contents.contents!
+          items = feed.contents.contents;
+        } else if (Array.isArray(feed.contents) && feed.contents.length > 0) {
+          items = feed.contents;
+        } else if (Array.isArray(feed.page?.on_response_received_actions?.[0]?.append_continuation_items_action?.continuation_items)) {
+          items = feed.page.on_response_received_actions[0].append_continuation_items_action.continuation_items;
+        } else if (Array.isArray(feed.page?.on_response_received_actions?.[0]?.reload_continuation_items_command?.continuation_items)) {
+          items = feed.page.on_response_received_actions[0].reload_continuation_items_command.continuation_items;
+        } else if (feed.memo) {
+          const richItems = feed.memo.getType?.('RichItem');
+          if (Array.isArray(richItems) && richItems.length > 0) {
+            items = richItems;
+          }
+        }
+      } catch (_) {}
+    }
+    return items;
+  }
+
+  _collectRegularHomeCards(feed, seen, cards, limit = 60) {
+    const pageItems = this._extractFeedNodes(feed);
+    const regularItems = pageItems.filter((node) => {
+      if (node?.type === 'RichSection') {
+        const shelfTitle = textOf(node?.content?.title || node?.content?.header?.title || node?.title);
+        if (/shorts/i.test(shelfTitle)) return false;
+        const inner = node?.content?.contents || node?.contents || [];
+        if (inner.length > 0 && inner[0]?.content?.type === 'ShortsLockupView') return false;
+      }
+      if (node?.content?.type === 'ShortsLockupView' || node?.type === 'ShortsLockupView') return false;
+      return true;
+    });
+    collectCardsFromArray(regularItems, seen, cards, false, limit);
+    if (cards.length < 8) {
+      try {
+        collectCardsFromArray(feed.videos || [], seen, cards, false, limit);
+      } catch (_) {}
+    }
+  }
+
+  _collectPersonalizedShortsFromFeed(feed, seen, cards, limit = 40) {
+    const pageItems = this._extractFeedNodes(feed);
+    for (const node of pageItems) {
+      if (cards.length >= limit) break;
+      if (node?.type === 'RichSection') {
+        const title = textOf(node?.content?.header?.title || node?.content?.title || node?.header?.title || node?.title);
+        const inner = node?.content?.contents || node?.contents || [];
+        const hasShortsNodes = inner.some(x => x?.content?.type === 'ShortsLockupView' || x?.type === 'ShortsLockupView' || x?.type === 'ReelItem');
+        if (/shorts/i.test(title) || hasShortsNodes) {
+          collectCardsFromArray(inner, seen, cards, true, limit);
+        }
+      } else if (node?.content?.type === 'ShortsLockupView' || node?.type === 'ShortsLockupView' || node?.type === 'ReelItem') {
+        const card = extractCard(node, true);
+        if (card && !seen.has(card.id)) {
+          seen.add(card.id);
+          cards.push(card);
+        }
+      }
+    }
+  }
+
+  _cleanHomeLabels(rawLabels) {
+    const filtered = [];
+    for (const f of (rawLabels || [])) {
+      const s = typeof f === 'string' ? f.trim() : textOf(f);
+      if (!s) continue;
+      if (/custom\s*feed|自定义信息流|自訂動態消息/i.test(s)) continue;
+      if (!filtered.includes(s)) filtered.push(s);
+    }
+    // Always keep All / 全部 first so Home defaults to All instead of custom feed.
+    const allIdx = filtered.findIndex(l => /^(all|全部)$/i.test(l));
+    if (allIdx > 0) {
+      const [allItem] = filtered.splice(allIdx, 1);
+      filtered.unshift(allItem);
+    }
+    return filtered;
+  }
+
+  async getHomeFeed({ hl = 'en', gl = 'US', chip = '', refresh = false, more = false } = {}) {
+    const normChip = /^(all|全部)$/i.test(String(chip || '').trim()) ? '' : String(chip || '').trim();
+    const cacheKey = `home|${hl}|${gl}|${normChip}`;
+    const cached = this.feedCache.get(cacheKey);
+    if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
+      return { ...cached.data, fromCache: true };
+    }
+
+    const yt = await this._getClient(hl, gl);
+    let feed = null;
+    let labels = cached?.data?.labels ? [...cached.data.labels] : [];
+    const prevState = this.homeContinuations.get(cacheKey);
+
+    // Explicit pagination (more=1) OR pull-to-refresh continuation
+    if ((more || refresh) && prevState?.feed?.has_continuation && prevState.page < (more ? 16 : 6)) {
+      try {
+        feed = await prevState.feed.getContinuation();
+        this.homeContinuations.set(cacheKey, { feed, page: prevState.page + 1 });
+      } catch (_) {
+        feed = null;
+      }
+    }
+
+    const cards = [];
+    const seen = new Set();
+
+    if (!feed) {
+      feed = await yt.getHomeFeed();
+      try {
+        labels = this._cleanHomeLabels(feed.filters);
+      } catch (_) {
+        labels = [];
+      }
+      if (normChip && typeof feed.applyFilter === 'function') {
+        const matchedChip = labels.find(l => l === normChip) ||
+          labels.find(l => l.toLowerCase() === normChip.toLowerCase()) || normChip;
+        try {
+          const filtered = await feed.applyFilter(matchedChip);
+          if (filtered) {
+            feed = filtered;
+          }
+        } catch (err) {
+          console.error('[HOME_FILTER_ERR]', matchedChip, err?.message || err);
+        }
+      }
+      if (more && feed?.has_continuation) {
+        try {
+          const advanced = await feed.getContinuation();
+          if (advanced) {
+            feed = advanced;
+          }
+        } catch (_) {}
+      }
+      this.homeContinuations.set(cacheKey, { feed, page: more ? 2 : 1 });
+    }
+
+    this._collectRegularHomeCards(feed, seen, cards, 60);
+
+    // Auto-chain one continuation on initial/refresh load if YouTube's first fold is small (< 22 cards)
+    // so Home immediately feels rich and scrollable!
+    if (!more && cards.length > 0 && cards.length < 22 && feed?.has_continuation) {
+      try {
+        const nextFeed = await feed.getContinuation();
+        if (nextFeed) {
+          feed = nextFeed;
+          const curPage = this.homeContinuations.get(cacheKey)?.page || 1;
+          this.homeContinuations.set(cacheKey, { feed, page: curPage + 1 });
+          this._collectRegularHomeCards(feed, seen, cards, 60);
+        }
+      } catch (_) {}
+    }
+
+    // Fallback when signed out on a fresh server IP (and save continuation so guest infinite-scroll works!)
+    let officialChannel = false;
+    if (!more && cards.length === 0) {
+      if (normChip) {
+        try {
+          const topicSearch = await yt.search(normChip, { type: 'video' });
+          collectCardsFromArray(topicSearch.videos || topicSearch.results || [], seen, cards, false, 36);
+          if (cards.length > 0 && topicSearch?.has_continuation) {
+            feed = topicSearch;
+            this.homeContinuations.set(cacheKey, { feed: topicSearch, page: 1 });
+          }
+        } catch (_) {}
+      }
+      if (cards.length === 0) {
+        try {
+          const trending = await yt.getTrending();
+          collectCardsFromArray(trending.videos || [], seen, cards, false, 48);
+          if (cards.length < 12 && Array.isArray(trending.page_contents?.contents)) {
+            collectCardsFromArray(trending.page_contents.contents, seen, cards, false, 48);
+          }
+          if (cards.length > 0 && trending?.has_continuation) {
+            feed = trending;
+            this.homeContinuations.set(cacheKey, { feed: trending, page: 1 });
+          }
+        } catch (_) {}
+      }
+      if (cards.length === 0) {
+        try {
+          const explore = await yt.search('music news tech', { type: 'video' });
+          collectCardsFromArray(explore.videos || explore.results || [], seen, cards, false, 36);
+          if (cards.length > 0 && explore?.has_continuation) {
+            feed = explore;
+            this.homeContinuations.set(cacheKey, { feed: explore, page: 1 });
+          }
+          officialChannel = true;
+        } catch (_) {}
+      }
+    }
+
+    const hasMore = Boolean(feed?.has_continuation);
+    const data = {
+      cards,
+      labels,
+      hasMore,
+      officialChannel,
+      signedIn: this.signedIn,
+      updatedAt: Date.now()
+    };
+    if (!more) {
+      this.feedCache.set(cacheKey, { at: Date.now(), data });
+      this._trimCache(this.feedCache);
+      this._prefetchStreams(cards, 4, 2);
+    }
+    return { ...data, fromCache: false };
+  }
+
+  async getShortsFeed({ hl = 'en', gl = 'US', refresh = false, more = false } = {}) {
+    const cacheKey = `shorts|${hl}|${gl}`;
+    const cached = this.feedCache.get(cacheKey);
+    if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
+      return { ...cached.data, fromCache: true };
+    }
+
+    const yt = await this._getClient(hl, gl);
+    const cards = [];
+    const seen = new Set();
+
+    // 1. Pull REAL personalized Shorts from the user's signed-in Home ShortsLockupView shelves across continuations!
+    let cursorState = this.shortsContinuations.get(cacheKey);
+    let feed = null;
+    try {
+      if ((more || refresh) && cursorState?.feed?.has_continuation && cursorState.page < 12) {
+        feed = await cursorState.feed.getContinuation();
+        cursorState = { feed, page: cursorState.page + 1 };
+        this.shortsContinuations.set(cacheKey, cursorState);
+      } else {
+        feed = await yt.getHomeFeed();
+        cursorState = { feed, page: 1 };
+        this.shortsContinuations.set(cacheKey, cursorState);
+      }
+      this._collectPersonalizedShortsFromFeed(feed, seen, cards, 36);
+
+      // Walk up to 3 extra personalized Home continuations to gather a rich batch (16-30+ real Shorts!)
+      for (let step = 0; step < 3 && cards.length < 18 && feed?.has_continuation; step++) {
+        try {
+          feed = await feed.getContinuation();
+          cursorState = { feed, page: (cursorState?.page || 1) + 1 };
+          this.shortsContinuations.set(cacheKey, cursorState);
+          this._collectPersonalizedShortsFromFeed(feed, seen, cards, 36);
+        } catch (_) {
+          break;
+        }
+      }
+    } catch (_) {}
+
+    // 2. Supplement with personalized Shorts from subscribed channels when signed in and batch is still small
+    if (this.signedIn && cards.length < 14 && !more) {
+      try {
+        const sub = await yt.getSubscriptionsFeed();
+        this._collectPersonalizedShortsFromFeed(sub, seen, cards, 36);
+      } catch (_) {}
+    }
+
+    // 3. Only use generic Shorts search fallback if signed out or YouTube returned almost no Shorts shelves
+    let usedGuestShortsFallback = false;
+    if (cards.length < 8) {
+      const SHORTS_QUERIES = ['#shorts', 'youtube shorts', 'trending shorts', 'viral shorts', 'funny shorts', 'music shorts'];
+      const round = (refresh || more) ? (++this.shortsRefreshRound) : 0;
+      try {
+        const q = SHORTS_QUERIES[round % SHORTS_QUERIES.length];
+        const search = await yt.search(q, { type: 'video' });
+        collectCardsFromArray(search.videos || search.results || [], seen, cards, true, 24);
+        if (cards.length > 0) {
+          usedGuestShortsFallback = true;
+        }
+      } catch (_) {}
+    }
+
+    let finalCards = cards;
+    if ((refresh || more) && this.recentShortsIds.size > 0) {
+      const freshOnly = cards.filter(c => !this.recentShortsIds.has(c.id));
+      if (freshOnly.length >= 6) {
+        finalCards = freshOnly;
+      } else if (freshOnly.length > 0) {
+        finalCards = freshOnly.concat(cards.filter(c => this.recentShortsIds.has(c.id)));
+      }
+    }
+    for (const c of finalCards) {
+      this.recentShortsIds.add(c.id);
+    }
+    while (this.recentShortsIds.size > 200) {
+      const oldest = this.recentShortsIds.values().next().value;
+      this.recentShortsIds.delete(oldest);
+    }
+
+    const data = {
+      cards: finalCards.map(c => ({ ...c, shorts: true, duration: 'Shorts' })),
+      hasMore: Boolean(feed?.has_continuation) || usedGuestShortsFallback,
+      personalized: this.signedIn,
+      updatedAt: Date.now()
+    };
+    if (!more) {
+      this.feedCache.set(cacheKey, { at: Date.now(), data });
+      this._trimCache(this.feedCache);
+    }
+    this._prefetchStreams(finalCards, 10, 8, 1024 * 1024);
+    return { ...data, fromCache: false };
+  }
+
+  async suggest({ q = '', hl = 'en', gl = 'US' } = {}) {
+    const query = String(q || '').trim();
+    if (!query) return [];
+    const safeHl = /^[a-zA-Z-]{2,10}$/.test(hl) ? hl : 'en';
+    const safeGl = /^[A-Z]{2}$/i.test(gl) ? gl.toUpperCase() : 'US';
+    const url = `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=${encodeURIComponent(safeHl)}&gl=${encodeURIComponent(safeGl)}&q=${encodeURIComponent(query)}`;
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+        'Accept': 'application/json'
+      },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!resp.ok) return [];
+    const parsed = await resp.json();
+    const list = Array.isArray(parsed?.[1]) ? parsed[1] : [];
+    return Array.from(new Set(list.filter(s => typeof s === 'string' && s.trim().length > 0))).slice(0, 10);
+  }
+
+  async search({ q = '', sp = '', hl = 'en', gl = 'US', more = false } = {}) {
+    const query = String(q || '').trim();
+    if (!query) {
+      return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards: [], links: [], hasMore: false };
+    }
+    const cacheKey = `search|${hl}|${gl}|${query}|${sp}`;
+    const cached = this.feedCache.get(cacheKey);
+    if (!more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
+      return cached.data;
+    }
+
+    const yt = await this._getClient(hl, gl);
+    let res = null;
+    const prev = this.searchContinuations.get(cacheKey);
+    if (more && prev?.has_continuation) {
+      try {
+        res = await prev.getContinuation();
+        this.searchContinuations.set(cacheKey, res);
+      } catch (_) {
+        res = null;
+      }
+    }
+    if (!res) {
+      const opts = {};
+      if (sp === 'EgIQAfABAQ==') opts.type = 'video';
+      else if (sp === 'EgIQAvABAQ==') opts.type = 'channel';
+      else if (sp === 'EgIQA_ABAQ==') opts.type = 'playlist';
+      res = await yt.search(query, opts);
+      this.searchContinuations.set(cacheKey, res);
+    }
+    const cards = [];
+    const seen = new Set();
+    collectCardsFromArray(res.results || res.videos || [], seen, cards, false, 48);
+
+    const links = [];
+    const seenLinks = new Set();
+    for (const item of (res.results || [])) {
+      if (item?.type === 'Channel' && item.author?.id) {
+        const p = channelPathFromAuthor(item.author);
+        if (p && !seenLinks.has(p)) {
+          seenLinks.add(p);
+          const chTitle = textOf(item.author.name || item.title);
+          const chAvatar = bestThumb(item.author.thumbnails);
+          const chStats = [textOf(item.subscriber_count), textOf(item.video_count)].filter(Boolean).join(' · ');
+          links.push({
+            title: chTitle,
+            path: p,
+            avatar: chAvatar
+          });
+          if (!seen.has(p) && chTitle) {
+            seen.add(p);
+            cards.push({
+              id: p,
+              title: chTitle,
+              author: '',
+              avatar: '',
+              stats: chStats,
+              image: chAvatar,
+              duration: '频道卡片',
+              shorts: false,
+              browsePath: p
+            });
+          }
+        }
+      } else if (
+        item?.type === 'Playlist' ||
+        (item?.type === 'LockupView' && item.content_type === 'LOCKUP_CONTENT_TYPE_PLAYLIST')
+      ) {
+        const listId = String(item.id || item.content_id || '');
+        if (!listId) continue;
+        const p = `/playlist?list=${listId}`;
+        if (!seenLinks.has(p)) {
+          seenLinks.add(p);
+          const plTitle = textOf(item.title || item.metadata?.title) || 'Playlist';
+          const plImg = bestThumb(item.thumbnails || item.content_image?.image || item.content_image?.primary_thumbnail?.image);
+          const plAuthor = textOf(item.author?.name || item.metadata?.metadata?.metadata_rows?.[0]?.metadata_parts?.[0]?.text);
+          links.push({
+            title: plTitle,
+            path: p,
+            avatar: plImg
+          });
+          if (!seen.has(p)) {
+            seen.add(p);
+            cards.push({
+              id: p,
+              title: plTitle,
+              author: plAuthor,
+              avatar: '',
+              stats: textOf(item.video_count),
+              image: plImg,
+              duration: '播放列表卡片',
+              shorts: false,
+              browsePath: p
+            });
+          }
+        }
+      }
+    }
+
+    const data = {
+      title: query,
+      subtitle: '',
+      description: '',
+      avatar: '',
+      signedIn: this.signedIn,
+      ready: true,
+      cards,
+      links: links.slice(0, 12),
+      hasMore: Boolean(res?.has_continuation)
+    };
+    if (!more) {
+      this.feedCache.set(cacheKey, { at: Date.now(), data });
+      this._trimCache(this.feedCache);
+    }
+    return data;
+  }
+
+  async browse({ browsePath = '', hl = 'en', gl = 'US', more = false } = {}) {
+    const cleanPath = String(browsePath || '').trim();
+    const yt = await this._getClient(hl, gl);
+    const cacheKey = `browse|${hl}|${gl}|${cleanPath}`;
+    const cards = [];
+    const links = [];
+    const seen = new Set();
+    let title = '';
+    let subtitle = '';
+    let description = '';
+    let avatar = '';
+    let hasMore = false;
+
+    if (more && this.browseContinuations.has(cacheKey)) {
+      const prev = this.browseContinuations.get(cacheKey);
+      if (prev?.has_continuation) {
+        try {
+          const next = await prev.getContinuation();
+          this.browseContinuations.set(cacheKey, next);
+          collectCardsFromArray(next.videos || this._extractFeedNodes(next), seen, cards, false, 48);
+          hasMore = Boolean(next?.has_continuation);
+          return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards, links: [], hasMore };
+        } catch (_) {}
+      }
+      return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards: [], links: [], hasMore: false };
+    }
+
+    if (cleanPath === '/feed/subscriptions') {
+      title = 'Subscriptions';
+      if (this.signedIn) {
+        const sub = await yt.getSubscriptionsFeed();
+        this.browseContinuations.set(cacheKey, sub);
+        collectCardsFromArray(sub.videos || this._extractFeedNodes(sub), seen, cards, false, 48);
+        hasMore = Boolean(sub?.has_continuation);
+      }
+    } else if (cleanPath === '/feed/history') {
+      title = 'History';
+      if (this.signedIn) {
+        const hist = await yt.getHistory();
+        this.browseContinuations.set(cacheKey, hist);
+        collectCardsFromArray(hist.videos || this._extractFeedNodes(hist), seen, cards, false, 48);
+        hasMore = Boolean(hist?.has_continuation);
+      }
+    } else if (cleanPath === '/feed/you' || cleanPath === '/feed/library') {
+      title = 'You';
+      if (this.signedIn) {
+        try {
+          const acc = await yt.account.getInfo();
+          const items = acc?.contents?.contents || [];
+          const item = items.find(it => it?.is_selected === true) || items[0];
+          const accName = textOf(item?.account_name);
+          const accHandle = textOf(item?.channel_handle);
+          const accPhoto = bestThumb(item?.account_photo);
+          if (accName) title = accName;
+          if (accHandle && accHandle !== 'N/A') subtitle = accHandle;
+          if (accPhoto) avatar = accPhoto;
+        } catch (_) {}
+        links.push(
+          { title: '观看历史', path: '/feed/history', avatar: '' },
+          { title: '稍后观看', path: '/playlist?list=WL', avatar: '' },
+          { title: '赞过的视频', path: '/playlist?list=LL', avatar: '' }
+        );
+        try {
+          const lib = await yt.getLibrary();
+          for (const pl of (lib.playlists?.contents || [])) {
+            const pid = pl?.id || pl?.content_id;
+            if (pid && pid !== 'WL' && pid !== 'LL') {
+              links.push({
+                title: textOf(pl.title || pl.metadata?.title) || 'Playlist',
+                path: `/playlist?list=${pid}`,
+                avatar: bestThumb(pl.thumbnails || pl.content_image?.image)
+              });
+            }
+          }
+        } catch (_) {}
+      }
+    } else if (cleanPath.startsWith('/playlist?list=')) {
+      const listId = cleanPath.slice('/playlist?list='.length).split('&')[0];
+      const pl = await yt.getPlaylist(listId);
+      this.browseContinuations.set(cacheKey, pl);
+      title = textOf(pl.info?.title) || 'Playlist';
+      subtitle = textOf(pl.info?.total_items || pl.info?.views);
+      description = textOf(pl.info?.description);
+      avatar = bestThumb(pl.info?.thumbnails);
+      collectCardsFromArray(pl.videos || [], seen, cards, false, 60);
+      hasMore = Boolean(pl?.has_continuation);
+    } else {
+      const endpoint = await yt.resolveURL(`https://www.youtube.com${cleanPath}`);
+      const browseId = endpoint?.payload?.browseId;
+      if (browseId) {
+        const channel = await yt.getChannel(browseId);
+        title = textOf(channel.metadata?.title || channel.header?.author?.name);
+        subtitle = textOf(channel.header?.subscribers || channel.metadata?.vanity_channel_url);
+        description = textOf(channel.metadata?.description);
+        avatar = bestThumb(channel.metadata?.avatar || channel.header?.author?.thumbnails);
+        try {
+          const videosTab = await channel.getVideos();
+          this.browseContinuations.set(cacheKey, videosTab);
+          collectCardsFromArray(videosTab.videos || [], seen, cards, false, 48);
+          hasMore = Boolean(videosTab?.has_continuation);
+        } catch (_) {
+          collectCardsFromArray(channel.videos || [], seen, cards, false, 48);
+        }
+      }
+    }
+
+    return {
+      title,
+      subtitle,
+      description,
+      avatar,
+      signedIn: this.signedIn,
+      ready: true,
+      cards,
+      links,
+      hasMore
+    };
+  }
+
+  async getWatchDetails({ id, hl = 'en', gl = 'US' }) {
+    if (!VIDEO_ID_RE.test(id || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cacheKey = `watch|${id}|${hl}|${gl}`;
+    const cached = this.watchCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < WATCH_CACHE_TTL_MS) {
+      return cached.data;
+    }
+
+    const yt = await this._getClient(hl, gl);
+    const info = await yt.getInfo(id);
+    const basic = info.basic_info || {};
+    const primary = info.primary_info || {};
+    const secondary = info.secondary_info || {};
+
+    const related = [];
+    const seen = new Set([id]);
+    collectCardsFromArray(info.watch_next_feed || [], seen, related, false, 30);
+
+    let comments = [];
+    let commentCount = '';
+    let commentsContinuation = '';
+    let commentsHasMore = false;
+    let canComment = this.signedIn;
+    let rawNext = null;
+    try {
+      const initialComments = await this._fetchInitialComments(yt, id);
+      comments = initialComments.comments;
+      commentCount = initialComments.commentCount;
+      commentsContinuation = initialComments.continuation;
+      commentsHasMore = initialComments.hasMore;
+      canComment = initialComments.canComment;
+      rawNext = initialComments.rawNext;
+    } catch (_) {}
+
+    let liked = false;
+    let disliked = false;
+    try {
+      const topBtns = primary?.menu?.top_level_buttons || [];
+      for (const b of topBtns) {
+        if (b?.like_button?.is_liked === true || b?.is_liked === true) liked = true;
+        if (b?.dislike_button?.is_disliked === true || b?.is_disliked === true) disliked = true;
+      }
+      if (!liked && !disliked && rawNext) {
+        const muts = rawNext?.frameworkUpdates?.entityBatchUpdate?.mutations || [];
+        for (const m of muts) {
+          const ls = m?.payload?.likeStatusEntity?.likeStatus;
+          if (ls === 'LIKE') liked = true;
+          else if (ls === 'DISLIKE') disliked = true;
+        }
+      }
+    } catch (_) {}
+
+    const channelId = String(basic.channel_id || secondary?.owner?.author?.id || '');
+    const data = {
+      title: String(basic.title || textOf(primary.title) || ''),
+      channel: String(basic.author || textOf(secondary.owner?.author?.name) || ''),
+      channelId,
+      channelAvatar: bestThumb(secondary.owner?.author?.thumbnails),
+      channelPath: channelPathFromAuthor(secondary.owner?.author) || (channelId ? `/channel/${channelId}` : ''),
+      description: String(basic.short_description || textOf(secondary.description) || ''),
+      subscribed: Boolean(secondary.subscribe_button?.subscribed),
+      disliked,
+      liveChat: Boolean(basic.is_live),
+      related,
+      views: textOf(primary.view_count?.short_view_count || primary.view_count?.view_count || (basic.view_count ? `${basic.view_count}` : '')),
+      likes: textOf(primary.menu?.top_level_buttons?.[0]?.like_button?.like_count || (basic.like_count ? `${basic.like_count}` : '')),
+      liked,
+      videoAspect: 16 / 9,
+      commentCount,
+      commentNotice: '',
+      comments,
+      commentsContinuation,
+      commentsHasMore,
+      canComment,
+      signedIn: this.signedIn
+    };
+
+    this.watchCache.set(cacheKey, { at: Date.now(), data });
+    this._trimCache(this.watchCache);
+    return data;
+  }
+
+  async _getIosClient() {
+    if (!this.iosClientPromise) {
+      this.iosClientPromise = Innertube.create({
+        lang: 'en',
+        location: 'US',
+        retrieve_player: false
+      }).catch((err) => {
+        this.iosClientPromise = null;
+        throw err;
+      });
+    }
+    return this.iosClientPromise;
+  }
+
+  async _resolveViaVisionOs(id, cappedHeight, attempt = 0) {
+    const yt = await this._getIosClient();
+    const vd = yt?.session?.context?.client?.visitorData || '';
+    const ua = 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)';
+    const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': ua,
+        'X-YouTube-Client-Name': '101',
+        'X-YouTube-Client-Version': '0.1',
+        'X-Goog-Visitor-Id': vd
+      },
+      body: JSON.stringify({
+        videoId: id,
+        context: {
+          client: {
+            clientName: 'VISIONOS',
+            clientVersion: '0.1',
+            deviceMake: 'Apple',
+            deviceModel: 'RealityDevice14,1',
+            osName: 'visionOS',
+            osVersion: '1.3.21O771',
+            visitorData: vd,
+            hl: 'en',
+            gl: 'US'
+          }
+        },
+        contentCheckOk: true,
+        racyCheckOk: true
+      })
+    });
+    if (!resp.ok) {
+      // Bad/expired visitorData causes HTTP 400 on VISIONOS (~25% of fresh sessions); rotate once.
+      this.iosClientPromise = null;
+      if (attempt < 2) {
+        return await this._resolveViaVisionOs(id, cappedHeight, attempt + 1);
+      }
+      return null;
+    }
+    const data = await resp.json();
+    if (data?.playabilityStatus?.status !== 'OK') {
+      if (attempt < 1 && data?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+        this.iosClientPromise = null;
+        return await this._resolveViaVisionOs(id, cappedHeight, attempt + 1);
+      }
+      return null;
+    }
+    const sd = data.streamingData || {};
+    const vdInfo = data.videoDetails || {};
+    const adaptive = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [];
+    const muxed = Array.isArray(sd.formats) ? sd.formats : [];
+
+    const audioList = adaptive
+      .filter(f => f?.url && typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/'))
+      .sort((a, b) => {
+        const aMp4 = a.mimeType.startsWith('audio/mp4') ? 1 : 0;
+        const bMp4 = b.mimeType.startsWith('audio/mp4') ? 1 : 0;
+        if (aMp4 !== bMp4) return bMp4 - aMp4;
+        return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+      });
+    const bestAudio = audioList[0] || null;
+
+    const videoByHeight = new Map();
+    for (const f of adaptive) {
+      if (!f?.url || typeof f.mimeType !== 'string' || !f.mimeType.startsWith('video/') || !f.height) continue;
+      const h = Number(f.height);
+      const isAvc = /avc1/i.test(f.mimeType);
+      const score = (isAvc ? 10000 : 0) + Number(f.fps || 30) * 10 + Number(f.bitrate || 0) / 10000;
+      const prev = videoByHeight.get(h);
+      if (!prev || score > prev.score) {
+        videoByHeight.set(h, { format: f, score });
+      }
+    }
+
+    const bestMuxed = muxed
+      .filter(f => f?.url && f.height)
+      .sort((a, b) => Number(b.height || 0) - Number(a.height || 0))[0] || null;
+
+    const heights = Array.from(videoByHeight.keys()).sort((a, b) => b - a);
+    const qualityList = heights.map((h) => {
+      const vf = videoByHeight.get(h).format;
+      return {
+        height: h,
+        width: Number(vf.width || 0),
+        fps: Number(vf.fps || 30),
+        label: `${h}p${Number(vf.fps || 0) >= 50 ? Math.round(Number(vf.fps)) : ''}`,
+        videoUrl: vf.url,
+        audioUrl: bestAudio?.url || '',
+        isHls: false,
+        vcodec: String(vf.mimeType || ''),
+        acodec: String(bestAudio?.mimeType || '')
+      };
+    });
+
+    const chosen = qualityList.find(q => q.height <= cappedHeight) || qualityList[qualityList.length - 1] || null;
+    const isLive = Boolean(vdInfo.isLive || vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0);
+    const hlsUrl = isLive ? String(sd.hlsManifestUrl || '') : '';
+    if (!hlsUrl && !chosen?.videoUrl && !bestMuxed?.url) {
+      return null;
+    }
+
+    const width = Number(chosen?.width || 0);
+    const height = Number(chosen?.height || bestMuxed?.height || 0);
+    const aspect = width > 0 && height > 0 ? width / height : (16 / 9);
+
+    return {
+      id,
+      title: String(vdInfo.title || ''),
+      channel: String(vdInfo.author || ''),
+      durationSec: Number(vdInfo.lengthSeconds || 0),
+      isLive,
+      hlsUrl,
+      videoUrl: chosen?.videoUrl || '',
+      audioUrl: chosen?.audioUrl || bestAudio?.url || '',
+      videoIsHls: false,
+      hlsAudioUrl: '',
+      muxedUrl: bestMuxed?.url || '',
+      height,
+      aspect,
+      formats: qualityList.slice(0, 8),
+      resolvedBy: 'innertube-visionos',
+      resolvedAt: Date.now()
+    };
+  }
+
+  async _withYtDlpLock(fn) {
+    const prev = this.ytDlpQueue;
+    let release;
+    this.ytDlpQueue = new Promise((resolve) => { release = resolve; });
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  async resolveStream({ id, maxHeight = 1080, fastOnly = false }) {
+    if (!VIDEO_ID_RE.test(id || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cappedHeight = Math.max(144, Math.min(2160, Number(maxHeight) || 1080));
+    const cacheKey = `stream|${id}`;
+    const cached = this.streamCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS) {
+      return { ...this._projectStreamForHeight(cached.data, cappedHeight), fromCache: true };
+    }
+
+    const inFlightKey = fastOnly ? `${cacheKey}|fast` : cacheKey;
+    if (this.streamInFlight.has(cacheKey)) {
+      const baseData = await this.streamInFlight.get(cacheKey);
+      return baseData ? { ...this._projectStreamForHeight(baseData, cappedHeight), fromCache: true } : null;
+    }
+    if (fastOnly && this.streamInFlight.has(inFlightKey)) {
+      const baseData = await this.streamInFlight.get(inFlightKey);
+      return baseData ? { ...this._projectStreamForHeight(baseData, cappedHeight), fromCache: true } : null;
+    }
+
+    const resolveTask = (async () => {
+      // 1. Primary ultra-fast path (~60-180ms): in-process multi-client cascade
+      //    (authenticated WEB_CREATOR + EJS -> cookieless IOS -> TVHTML5 + EJS)
+      try {
+        const fastRes = await this.fastTvSolver.resolve(id, cappedHeight, this.cookieHeader);
+        if (fastRes && (fastRes.hlsUrl || (fastRes.videoUrl && fastRes.audioUrl) || fastRes.muxedUrl)) {
+          this.streamCache.set(cacheKey, { at: Date.now(), data: fastRes });
+          this._trimCache(this.streamCache);
+          return fastRes;
+        }
+      } catch (err) {
+        console.error('[FAST_TV_ERR]', id, err?.message || err);
+      }
+
+      // 2. Secondary fast path (~180ms): cookieless VISIONOS (auto-skipped for 15 min if IP is bot-flagged)
+      if (Date.now() >= this.visionOsBlockedUntil) {
+        try {
+          const fastData = await this._resolveViaVisionOs(id, cappedHeight);
+          if (fastData && (fastData.hlsUrl || (fastData.videoUrl && fastData.audioUrl) || fastData.muxedUrl)) {
+            this.streamCache.set(cacheKey, { at: Date.now(), data: fastData });
+            this._trimCache(this.streamCache);
+            return fastData;
+          }
+          this.visionOsBlockedUntil = Date.now() + 15 * 60_000;
+        } catch (err) {
+          console.error('[VISIONOS_ERR]', id, err?.message || err);
+          this.visionOsBlockedUntil = Date.now() + 15 * 60_000;
+        }
+      }
+
+      if (fastOnly) {
+        return null;
+      }
+
+      // 3. Last-resort fallback: serialized yt-dlp (max 1 concurrent subprocess so traffic never starves CPU)
+      const runYtDlp = (useCookies) => this._withYtDlpLock(async () => {
+        const args = [
+          '--js-runtimes', 'node',
+          '--dump-single-json',
+          '--no-warnings',
+          '--no-playlist',
+          '--no-check-certificates',
+          '--ignore-no-formats-error',
+          '--skip-download'
+        ];
+        if (useCookies && this.signedIn && fs.existsSync(this.cookieTxtPath)) {
+          args.push('--cookies', this.cookieTxtPath);
+        } else {
+          args.push('--extractor-args', 'youtube:player_client=android_vr,web_safari,tv_downgraded');
+        }
+        if (process.env.UPSTREAM_PROXY) {
+          args.push('--proxy', process.env.UPSTREAM_PROXY);
+        }
+        args.push(`https://www.youtube.com/watch?v=${id}`);
+        const { stdout } = await execFileAsync('yt-dlp', args, {
+          timeout: 25_000,
+          maxBuffer: 16 * 1024 * 1024
+        });
+        return JSON.parse(stdout);
+      });
+
+      let info;
+      const hasPlayableFormats = (obj) => Array.isArray(obj?.formats) &&
+        obj.formats.some(f => f?.url && /^https:\/\//.test(f.url) && f.vcodec && f.vcodec !== 'none');
+
+      const firstUseCookies = this.signedIn && fs.existsSync(this.cookieTxtPath);
+      try {
+        info = await runYtDlp(firstUseCookies);
+        if (!hasPlayableFormats(info)) {
+          info = await runYtDlp(!firstUseCookies);
+        }
+      } catch (err) {
+        info = await runYtDlp(!firstUseCookies);
+      }
+      const formats = Array.isArray(info?.formats) ? info.formats : [];
+
+      const hlsAudioStreams = formats
+        .filter(f => f?.url && f.vcodec === 'none' && f.acodec && f.acodec !== 'none' &&
+          /^https:\/\//.test(f.url) && (f.protocol === 'm3u8_native' || f.url.includes('hls_playlist') || f.url.includes('.m3u8')))
+        .sort((a, b) => Number(b.abr || b.tbr || 0) - Number(a.abr || a.tbr || 0));
+      const bestHlsAudio = hlsAudioStreams[0] || null;
+
+      const audioStreams = formats
+        .filter(f => f?.url && f.vcodec === 'none' && f.acodec && f.acodec !== 'none' &&
+          /^https:\/\//.test(f.url) && f.protocol !== 'm3u8_native' && !f.url.includes('hls_playlist'))
+        .sort((a, b) => {
+          const aAac = /mp4a|aac/i.test(String(a.acodec)) ? 1 : 0;
+          const bAac = /mp4a|aac/i.test(String(b.acodec)) ? 1 : 0;
+          if (aAac !== bAac) return bAac - aAac;
+          return Number(b.abr || b.tbr || 0) - Number(a.abr || a.tbr || 0);
+        });
+      const bestAudio = audioStreams[0] || bestHlsAudio || null;
+
+      const videoByHeight = new Map();
+      for (const f of formats) {
+        if (!f?.url || !/^https:\/\//.test(f.url)) continue;
+        if (!f.vcodec || f.vcodec === 'none' || !f.height) continue;
+        if (f.acodec && f.acodec !== 'none') continue;
+        const h = Number(f.height);
+        const isHls = f.protocol === 'm3u8_native' || f.url.includes('hls_playlist') || f.url.includes('.m3u8');
+        const isAvc = /avc1|h264/i.test(String(f.vcodec));
+        const hlsBonus = (isHls && bestHlsAudio) ? 50000 : 0;
+        const score = hlsBonus + (isAvc ? 10000 : 0) + Number(f.fps || 30) * 10 + Number(f.tbr || 0) / 1000;
+        const prev = videoByHeight.get(h);
+        if (!prev || score > prev.score) {
+          videoByHeight.set(h, { format: f, score, isHls });
+        }
+      }
+
+      const muxedStreams = formats
+        .filter(f => f?.url && /^https:\/\//.test(f.url) && f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none')
+        .sort((a, b) => Number(b.height || 0) - Number(a.height || 0));
+      const bestMuxed = muxedStreams[0] || null;
+
+      const heights = Array.from(videoByHeight.keys()).sort((a, b) => b - a);
+      const qualityList = heights.map((h) => {
+        const entry = videoByHeight.get(h);
+        const vf = entry.format;
+        const matchedAudio = entry.isHls && bestHlsAudio ? bestHlsAudio : bestAudio;
+        return {
+          height: h,
+          width: Number(vf.width || 0),
+          fps: Number(vf.fps || 30),
+          label: `${h}p${Number(vf.fps || 0) >= 50 ? Math.round(Number(vf.fps)) : ''}`,
+          videoUrl: vf.url,
+          audioUrl: matchedAudio?.url || '',
+          isHls: entry.isHls,
+          vcodec: String(vf.vcodec || ''),
+          acodec: String(matchedAudio?.acodec || '')
+        };
+      });
+
+      const chosen = qualityList.find(q => q.height <= cappedHeight) || qualityList[qualityList.length - 1] || null;
+      const isLive = Boolean(info.is_live);
+      const hlsUrl = isLive
+        ? (info.manifest_url || formats.find(f => f?.url && /m3u8/.test(String(f.protocol || f.url)))?.url || '')
+        : '';
+
+      const width = Number(chosen?.width || info.width || 0);
+      const height = Number(chosen?.height || info.height || 0);
+      const aspect = width > 0 && height > 0 ? width / height : (16 / 9);
+
+      const data = {
+        id,
+        title: String(info.title || ''),
+        channel: String(info.uploader || info.channel || ''),
+        durationSec: Number(info.duration || 0),
+        isLive,
+        hlsUrl,
+        videoUrl: chosen?.videoUrl || '',
+        audioUrl: chosen?.audioUrl || bestAudio?.url || '',
+        videoIsHls: Boolean(chosen?.isHls),
+        hlsAudioUrl: bestHlsAudio?.url || '',
+        muxedUrl: bestMuxed?.url || '',
+        height,
+        aspect,
+        formats: qualityList.slice(0, 8),
+        resolvedBy: 'yt-dlp',
+        resolvedAt: Date.now()
+      };
+
+      this.streamCache.set(cacheKey, { at: Date.now(), data });
+      this._trimCache(this.streamCache);
+      return data;
+    })().finally(() => {
+      this.streamInFlight.delete(inFlightKey);
+    });
+
+    this.streamInFlight.set(inFlightKey, resolveTask);
+    const resolved = await resolveTask;
+    if (!resolved) {
+      return null;
+    }
+    return { ...this._projectStreamForHeight(resolved, cappedHeight), fromCache: false };
+  }
+
+  getStatus() {
+    return {
+      signedIn: this.signedIn,
+      ytDlpVersion: this.ytDlpVersion,
+      feedCacheEntries: this.feedCache.size,
+      watchCacheEntries: this.watchCache.size,
+      streamCacheEntries: this.streamCache.size,
+      lastError: this.lastError
+    };
+  }
+}

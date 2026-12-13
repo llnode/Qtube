@@ -26,3 +26,18 @@ else()
   target_link_libraries(qtube_live_solver PRIVATE ace_napi.z hilog_ndk.z jsvm)
   target_compile_definitions(qtube_live_solver PRIVATE YOURPIPE_NO_DEVICE_SECURITY_MODE=1)
 endif()
+
+# Native SSH2 client (libssh2 + mbedTLS + zlib) for direct phone->VPS guided deployment & auto-upgrade
+set(QTUBE_SSH2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ssh2")
+add_library(qtube_ssh SHARED ssh_client.cpp)
+target_compile_features(qtube_ssh PRIVATE cxx_std_17)
+target_include_directories(qtube_ssh PRIVATE "${QTUBE_SSH2_DIR}/include")
+target_link_options(qtube_ssh PRIVATE "-Wl,--gc-sections")
+target_link_libraries(qtube_ssh PRIVATE
+  "${QTUBE_SSH2_DIR}/lib/libssh2.a"
+  "${QTUBE_SSH2_DIR}/lib/libmbedcrypto.a"
+  "${QTUBE_SSH2_DIR}/lib/libeverest.a"
+  "${QTUBE_SSH2_DIR}/lib/libp256m.a"
+  z
+  ace_napi.z
+  hilog_ndk.z)

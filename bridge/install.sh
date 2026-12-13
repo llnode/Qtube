@@ -1,0 +1,603 @@
+#!/usr/bin/env bash
+# Qtube Personal Cloud Bridge — One-Click Installer, Domain HTTPS & Lossless Service Upgrader
+# Supports:
+#   1. Standalone manual install on any Linux VPS (Debian / Ubuntu / CentOS / Rocky / Alma / Alpine):
+#        curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash
+#      Or with custom domain & automatic Let's Encrypt HTTPS + auto-renewal (Cloudflare compatible):
+#        curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com
+#   2. Legacy IP-only VPS upgrade to Domain + HTTPS (preserves BRIDGE_TOKEN, YouTube session, QID vault & player cache):
+#        curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com --upgrade-domain
+#   3. In-place lossless API service upgrade (preserves existing domain, HTTPS, token, cookies & QID vault):
+#        curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service
+#   4. In-app Qtube SSH Installer / Auto-Upgrader mode (uses uploaded --bundle tarball for zero external GitHub dependency).
+
+set -euo pipefail
+
+INSTALL_DIR="${INSTALL_DIR:-/opt/qtube-bridge}"
+REPO_ARCHIVE_URL="${REPO_ARCHIVE_URL:-https://github.com/llnode/Qtube/archive/refs/heads/main.tar.gz}"
+DOMAIN=""
+PORT="8788"
+PORT_SET="0"
+UPGRADE_DOMAIN="0"
+UPGRADE_SERVICE="0"
+NON_INTERACTIVE="0"
+BUNDLE_PATH=""
+KEEP_HTTP_PORT="0"
+
+log()  { printf '[qtube-installer] %s\n' "$*"; }
+step() { printf '[qtube-installer][STEP] %s\n' "$*"; }
+warn() { printf '[qtube-installer][WARN] %s\n' "$*" >&2; }
+fail() { printf '[qtube-installer][ERROR] %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --domain|-d)
+      DOMAIN="${2:-}"
+      shift 2
+      ;;
+    --port|-p)
+      PORT="${2:-8788}"
+      PORT_SET="1"
+      shift 2
+      ;;
+    --dir)
+      INSTALL_DIR="${2:-/opt/qtube-bridge}"
+      shift 2
+      ;;
+    --bundle)
+      BUNDLE_PATH="${2:-}"
+      shift 2
+      ;;
+    --upgrade-domain|--enable-https)
+      UPGRADE_DOMAIN="1"
+      shift
+      ;;
+    --upgrade-service|--upgrade)
+      UPGRADE_SERVICE="1"
+      NON_INTERACTIVE="1"
+      shift
+      ;;
+    --keep-http-port)
+      KEEP_HTTP_PORT="1"
+      shift
+      ;;
+    --non-interactive|-y)
+      NON_INTERACTIVE="1"
+      shift
+      ;;
+    --help|-h)
+      cat <<'USAGE'
+Qtube Bridge 一键部署、HTTPS 域名补绑与 API 无损升级脚本
+
+用法:
+  bash install.sh [选项]
+
+选项:
+  --domain, -d <域名>    绑定域名并开启 Caddy 自动 HTTPS（Let's Encrypt 自动签发与轮换，支持 Cloudflare 代理）
+  --upgrade-domain       为已部署的 IP 模式 VPS 补绑域名与 HTTPS（保留已有 Token、YouTube 登录态与 QID 保险库）
+  --upgrade-service      无损原地升级服务端 API 至最新版（保留现有域名/HTTPS、Token、登录态与缓存）
+  --port, -p <端口>      HTTP 监听端口（仅未绑域名时对外暴露，默认 8788）
+  --keep-http-port       开启 HTTPS 时仍保留 8788 端口对外可访问（默认仅绑定 127.0.0.1）
+  --bundle <tar.gz>      使用本地离线源码包部署（Qtube App 内置安装器使用）
+  --non-interactive, -y  非交互模式
+USAGE
+      exit 0
+      ;;
+    *)
+      warn "忽略未知参数: $1"
+      shift
+      ;;
+  esac
+done
+
+normalize_domain() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s/:.*$//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/\.$//')"
+  if [ -z "$raw" ]; then
+    printf ''
+    return 0
+  fi
+  if ! printf '%s' "$raw" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$'; then
+    fail "域名格式无效: $raw"
+  fi
+  printf '%s' "$raw"
+}
+
+DOMAIN="$(normalize_domain "$DOMAIN")"
+
+if ! printf '%s' "$PORT" | grep -Eq '^[0-9]{2,5}$' || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  fail "端口号无效: $PORT"
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    fail "需要 root 权限或 sudo 才能安装 Docker 与部署服务。"
+  fi
+else
+  SUDO=""
+fi
+
+if [ "$NON_INTERACTIVE" != "1" ] && [ -z "$DOMAIN" ] && [ -t 0 ]; then
+  printf '\n==========================================================\n'
+  printf '  Qtube 私人云端中继服务器（VPS）一键部署向导\n'
+  printf '==========================================================\n'
+  printf '提示：填写域名后将自动配置 Caddy + Let'\''s Encrypt HTTPS 证书\n'
+  printf '与自动轮换，并支持接入 Cloudflare 代理保护（灰云 / 橙云均可）。\n'
+  printf '留空则按纯 IP:8788 模式部署（后续也可随时运行 --upgrade-domain 补绑）。\n\n'
+  printf '请输入要绑定的域名（可选，直接回车跳过）: '
+  read -r INPUT_DOMAIN || true
+  DOMAIN="$(normalize_domain "${INPUT_DOMAIN:-}")"
+fi
+
+if [ "$UPGRADE_DOMAIN" = "1" ] && [ -z "$DOMAIN" ]; then
+  fail "补绑 HTTPS 必须通过 --domain 指定域名。"
+fi
+
+step "1/6 检查运行环境与基础工具"
+detect_public_ip() {
+  local ip=""
+  for svc in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ipv4.icanhazip.com"; do
+    ip="$(curl -4 -fsSL --max-time 5 "$svc" 2>/dev/null | tr -d '[:space:]' || true)"
+    if printf '%s' "$ip" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  hostname -I 2>/dev/null | awk '{print $1}' || true
+}
+
+ensure_curl_tar() {
+  if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -qq
+    $SUDO apt-get install -y -qq curl tar ca-certificates openssl
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y -q curl tar ca-certificates openssl
+  elif command -v yum >/dev/null 2>&1; then
+    $SUDO yum install -y -q curl tar ca-certificates openssl
+  elif command -v apk >/dev/null 2>&1; then
+    $SUDO apk add --no-cache curl tar ca-certificates openssl bash
+  fi
+}
+ensure_curl_tar
+
+PUBLIC_IP="$(detect_public_ip)"
+log "检测到服务器 IP: ${PUBLIC_IP:-unknown}"
+
+step "2/6 检查并安装 Docker 与 Docker Compose"
+if ! command -v docker >/dev/null 2>&1; then
+  log "未检测到 Docker，正在自动安装…"
+  curl -fsSL https://get.docker.com | $SUDO sh
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  $SUDO systemctl enable --now docker >/dev/null 2>&1 || true
+elif command -v service >/dev/null 2>&1; then
+  $SUDO service docker start >/dev/null 2>&1 || true
+fi
+
+COMPOSE_CMD=""
+if $SUDO docker compose version >/dev/null 2>&1; then
+  COMPOSE_CMD="$SUDO docker compose"
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE_CMD="$SUDO docker-compose"
+else
+  log "正在安装 Docker Compose 插件…"
+  if command -v apt-get >/dev/null 2>&1; then
+    $SUDO apt-get update -qq
+    $SUDO apt-get install -y -qq docker-compose-plugin || true
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y -q docker-compose-plugin || true
+  fi
+  if $SUDO docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD="$SUDO docker compose"
+  else
+    fail "Docker Compose 不可用，请先安装 docker-compose-plugin。"
+  fi
+fi
+log "Docker 就绪 ($($SUDO docker --version 2>/dev/null || echo ok))"
+
+step "3/6 准备 Qtube Bridge 服务端代码 ($INSTALL_DIR)"
+$SUDO mkdir -p "$INSTALL_DIR/data"
+
+if [ -n "$BUNDLE_PATH" ] && [ -f "$BUNDLE_PATH" ]; then
+  log "解压已上传的 Qtube Bridge 离线源码包…"
+  if $SUDO tar --help 2>&1 | grep -q -- '--no-same-owner'; then
+    $SUDO tar --no-same-owner -xzf "$BUNDLE_PATH" -C "$INSTALL_DIR"
+  else
+    $SUDO tar -xzf "$BUNDLE_PATH" -C "$INSTALL_DIR"
+  fi
+elif [ -f "$INSTALL_DIR/src/server.mjs" ] && [ -f "$INSTALL_DIR/Caddyfile" ] && [ "$UPGRADE_DOMAIN" = "1" ]; then
+  log "检测到已有完整部署，保留现有数据并升级域名 HTTPS…"
+else
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/src/server.mjs" ] && [ -f "$SCRIPT_DIR/Caddyfile" ]; then
+    if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
+      log "从本地目录复制服务端代码至 $INSTALL_DIR…"
+      $SUDO cp -r "$SCRIPT_DIR/src" "$SCRIPT_DIR/Dockerfile" "$SCRIPT_DIR/package.json" \
+        "$SCRIPT_DIR/docker-compose.yml" "$SCRIPT_DIR/docker-compose.https.yml" "$SCRIPT_DIR/Caddyfile" "$SCRIPT_DIR/install.sh" "$INSTALL_DIR/"
+    fi
+  else
+    log "正在从 GitHub 拉取最新 Qtube Bridge 源码…"
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "$REPO_ARCHIVE_URL" -o "$TMP_DIR/repo.tar.gz"
+    tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR"
+    SRC_BRIDGE="$(find "$TMP_DIR" -maxdepth 2 -type d -name bridge | head -n 1)"
+    if [ -z "$SRC_BRIDGE" ] || [ ! -f "$SRC_BRIDGE/src/server.mjs" ]; then
+      fail "未能从仓库归档中找到 bridge/ 目录。"
+    fi
+    $SUDO cp -r "$SRC_BRIDGE/src" "$SRC_BRIDGE/Dockerfile" "$SRC_BRIDGE/package.json" \
+      "$SRC_BRIDGE/docker-compose.yml" "$SRC_BRIDGE/docker-compose.https.yml" "$SRC_BRIDGE/Caddyfile" "$SRC_BRIDGE/install.sh" "$INSTALL_DIR/"
+    rm -rf "$TMP_DIR"
+    trap - EXIT
+  fi
+fi
+
+step "4/6 生成/更新环境配置与访问密钥 (.env)"
+ENV_FILE="$INSTALL_DIR/.env"
+EXISTING_TOKEN=""
+EXISTING_DOMAIN=""
+EXISTING_PORT=""
+EXISTING_BIND_ADDR=""
+EXISTING_PUBLIC_URL=""
+if [ -f "$ENV_FILE" ]; then
+  EXISTING_TOKEN="$($SUDO grep -E '^BRIDGE_TOKEN=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_DOMAIN="$($SUDO grep -E '^BRIDGE_DOMAIN=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_PORT="$($SUDO grep -E '^BRIDGE_PORT=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_BIND_ADDR="$($SUDO grep -E '^BRIDGE_BIND_ADDR=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_PUBLIC_URL="$($SUDO grep -E '^PUBLIC_BASE_URL=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+fi
+
+if [ -z "$DOMAIN" ] && [ -n "$EXISTING_DOMAIN" ] && [ "$UPGRADE_SERVICE" = "1" ]; then
+  DOMAIN="$(normalize_domain "$EXISTING_DOMAIN")"
+  log "保留已有域名与 HTTPS 配置（${DOMAIN}），无损原地升级。"
+fi
+
+detect_https_port_conflict() {
+  local other_container=""
+  other_container="$($SUDO docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null \
+    | awk -F'\t' '$1 != "qtube-caddy" && ($2 ~ /(:|^)80->/ || $2 ~ /(:|^)443->/) { print $1; exit }' || true)"
+  if [ -n "$other_container" ]; then
+    printf '%s' "$other_container"
+    return 0
+  fi
+  if $SUDO docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'qtube-caddy'; then
+    return 1
+  fi
+  local host_proc=""
+  if command -v ss >/dev/null 2>&1; then
+    host_proc="$($SUDO ss -tlnp '( sport = :80 or sport = :443 )' 2>/dev/null \
+      | awk 'NR>1 { print $NF }' | sed -E 's/.*\(\("([^"]+)".*/\1/' | head -n 1 || true)"
+  elif command -v netstat >/dev/null 2>&1; then
+    host_proc="$($SUDO netstat -tlnp 2>/dev/null \
+      | awk '$4 ~ /:(80|443)$/ { print $7; exit }' || true)"
+  fi
+  if [ -n "$host_proc" ]; then
+    printf '%s' "$host_proc"
+    return 0
+  fi
+  return 1
+}
+
+attach_to_existing_caddy() {
+  local caddy_ctr="$1"
+  local dom="$2"
+  local target_port="$3"
+  # Verify the conflicting container is Caddy 2 and has a host-mounted /etc/caddy/Caddyfile
+  if ! $SUDO docker exec "$caddy_ctr" caddy version >/dev/null 2>&1; then
+    return 1
+  fi
+  local host_caddyfile=""
+  host_caddyfile="$($SUDO docker inspect "$caddy_ctr" --format '{{range .Mounts}}{{if eq .Destination "/etc/caddy/Caddyfile"}}{{.Source}}{{end}}{{end}}' 2>/dev/null || true)"
+  if [ -z "$host_caddyfile" ] || [ ! -f "$host_caddyfile" ]; then
+    return 1
+  fi
+
+  # Connect existing Caddy container to qtube-bridge's Docker network so it can reach qtube-bridge:8788 directly
+  local qtube_net=""
+  qtube_net="$($SUDO docker inspect qtube-bridge --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' 2>/dev/null | awk '{print $1}' || true)"
+  if [ -n "$qtube_net" ]; then
+    $SUDO docker network connect "$qtube_net" "$caddy_ctr" >/dev/null 2>&1 || true
+  fi
+
+  local backup_file="${host_caddyfile}.bak.qtube"
+  local tmp_file=""
+  tmp_file="$(mktemp)"
+  $SUDO cp "$host_caddyfile" "$backup_file"
+
+  # Strip any previous Qtube block cleanly, preserving all existing sites (e.g. relay.example.com)
+  $SUDO awk '
+    /^# BEGIN QTUBE BRIDGE/ { skip=1; next }
+    /^# END QTUBE BRIDGE/   { skip=0; next }
+    !skip { print }
+  ' "$host_caddyfile" > "$tmp_file"
+
+  cat >> "$tmp_file" <<QTUBE_CADDY_EOF
+
+# BEGIN QTUBE BRIDGE (${dom})
+https://${dom} {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	reverse_proxy qtube-bridge:${target_port} {
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+http://${dom} {
+	@cf_https header CF-Visitor *https*
+	@cf_edge header CF-Connecting-IP *
+	handle @cf_https {
+		reverse_proxy qtube-bridge:${target_port} {
+			flush_interval -1
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle @cf_edge {
+		reverse_proxy qtube-bridge:${target_port} {
+			flush_interval -1
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}
+# END QTUBE BRIDGE
+QTUBE_CADDY_EOF
+
+  # Write in-place (preserving inode when mounted) so host file stays persistent across future recreates
+  $SUDO sh -c "cat '$tmp_file' > '$host_caddyfile'"
+  rm -f "$tmp_file"
+
+  # If the running Caddy container holds a stale single-file bind-mount inode (e.g. from an earlier tar extract),
+  # stage the updated Caddyfile inside the container at /tmp/Caddyfile.qtube so live reload succeeds with 0ms downtime!
+  local reload_cfg="/etc/caddy/Caddyfile"
+  if ! $SUDO docker exec "$caddy_ctr" grep -q "BEGIN QTUBE BRIDGE (${dom})" /etc/caddy/Caddyfile 2>/dev/null; then
+    reload_cfg="/tmp/Caddyfile.qtube"
+    $SUDO sh -c "cat '$host_caddyfile'" | $SUDO docker exec -i "$caddy_ctr" sh -c "cat > '$reload_cfg'"
+  fi
+
+  if ! $SUDO docker exec "$caddy_ctr" caddy validate --config "$reload_cfg" --adapter caddyfile >/dev/null 2>&1; then
+    warn "共享 Caddy 配置校验失败，已自动恢复原 ${host_caddyfile}。"
+    $SUDO sh -c "cat '$backup_file' > '$host_caddyfile'"
+    return 1
+  fi
+
+  if ! $SUDO docker exec "$caddy_ctr" caddy reload --config "$reload_cfg" --adapter caddyfile >/dev/null 2>&1; then
+    warn "共享 Caddy 热重载失败，已自动恢复原 ${host_caddyfile}。"
+    $SUDO sh -c "cat '$backup_file' > '$host_caddyfile'"
+    return 1
+  fi
+
+  log "✓ 已自动将 ${dom} 增量接入同机共享 Caddy（${caddy_ctr}），原有站点不受影响。"
+  return 0
+}
+
+if [ "$PORT_SET" != "1" ] && [ -n "$EXISTING_PORT" ] && printf '%s' "$EXISTING_PORT" | grep -Eq '^[0-9]{2,5}$'; then
+  PORT="$EXISTING_PORT"
+fi
+
+if [ -n "$EXISTING_TOKEN" ] && [ "${#EXISTING_TOKEN}" -ge 16 ]; then
+  BRIDGE_TOKEN="$EXISTING_TOKEN"
+  log "保留已有访问令牌（BRIDGE_TOKEN），无损迁移 YouTube 登录态与 QID 保险库。"
+else
+  if command -v openssl >/dev/null 2>&1; then
+    BRIDGE_TOKEN="qtb_$(openssl rand -hex 20)"
+  else
+    BRIDGE_TOKEN="qtb_$(head -c 20 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  fi
+  log "已生成新的强随机访问令牌。"
+fi
+
+upsert_env() {
+  local key="$1"
+  local val="$2"
+  $SUDO touch "$ENV_FILE"
+  if $SUDO grep -qE "^${key}=" "$ENV_FILE"; then
+    $SUDO sed -i.bak -E "s|^${key}=.*|${key}=${val}|" "$ENV_FILE"
+    $SUDO rm -f "${ENV_FILE}.bak"
+  else
+    printf '%s=%s\n' "$key" "$val" | $SUDO tee -a "$ENV_FILE" >/dev/null
+  fi
+}
+
+upsert_env "BRIDGE_TOKEN" "$BRIDGE_TOKEN"
+upsert_env "BRIDGE_PORT" "$PORT"
+
+PORT_CONFLICT_OWNER=""
+USE_OWN_CADDY="0"
+if [ -n "$DOMAIN" ]; then
+  PORT_CONFLICT_OWNER="$(detect_https_port_conflict || true)"
+  if [ -n "$PORT_CONFLICT_OWNER" ]; then
+    USE_OWN_CADDY="0"
+    warn "检测到端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用，跳过独立 qtube-caddy 容器以避免端口冲突。"
+    upsert_env "BRIDGE_DOMAIN" ""
+    if [ -n "$PUBLIC_IP" ]; then
+      upsert_env "PUBLIC_BASE_URL" "http://${PUBLIC_IP}:${PORT}"
+    else
+      upsert_env "PUBLIC_BASE_URL" ""
+    fi
+    upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
+  else
+    USE_OWN_CADDY="1"
+    upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
+    upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}"
+    if [ "$KEEP_HTTP_PORT" = "1" ]; then
+      upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
+    elif [ "$UPGRADE_SERVICE" = "1" ] && [ -n "$EXISTING_BIND_ADDR" ]; then
+      upsert_env "BRIDGE_BIND_ADDR" "$EXISTING_BIND_ADDR"
+    else
+      upsert_env "BRIDGE_BIND_ADDR" "127.0.0.1"
+    fi
+  fi
+else
+  upsert_env "BRIDGE_DOMAIN" ""
+  if [ -n "$PUBLIC_IP" ]; then
+    upsert_env "PUBLIC_BASE_URL" "http://${PUBLIC_IP}:${PORT}"
+  else
+    upsert_env "PUBLIC_BASE_URL" "${EXISTING_PUBLIC_URL}"
+  fi
+  upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
+fi
+$SUDO chmod 600 "$ENV_FILE"
+
+if command -v ufw >/dev/null 2>&1 && $SUDO ufw status 2>/dev/null | grep -qi "Status: active"; then
+  if [ "$USE_OWN_CADDY" = "1" ]; then
+    $SUDO ufw allow 80/tcp >/dev/null 2>&1 || true
+    $SUDO ufw allow 443/tcp >/dev/null 2>&1 || true
+    $SUDO ufw allow 443/udp >/dev/null 2>&1 || true
+  else
+    $SUDO ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
+  fi
+elif command -v firewall-cmd >/dev/null 2>&1 && $SUDO firewall-cmd --state >/dev/null 2>&1; then
+  if [ "$USE_OWN_CADDY" = "1" ]; then
+    $SUDO firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
+    $SUDO firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+  else
+    $SUDO firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 || true
+  fi
+  $SUDO firewall-cmd --reload >/dev/null 2>&1 || true
+fi
+
+step "5/6 构建并启动容器服务与自动 HTTPS 证书轮换"
+cd "$INSTALL_DIR"
+if [ "$USE_OWN_CADDY" = "1" ]; then
+  log "启动 qtube-bridge + Caddy（自动签发 Let's Encrypt 证书并每 60 天自动轮换）…"
+  $COMPOSE_CMD -f docker-compose.yml -f docker-compose.https.yml up -d --build --remove-orphans
+else
+  log "启动 qtube-bridge（IP:${PORT} 模式）…"
+  $COMPOSE_CMD -f docker-compose.yml up -d --build --remove-orphans
+fi
+
+step "6/6 健康检查与 DNS / HTTPS 连通性验证"
+LOCAL_OK="0"
+HEALTH_JSON=""
+for _ in $(seq 1 25); do
+  HEALTH_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
+  if printf '%s' "$HEALTH_JSON" | grep -q '"qtube-bridge"'; then
+    LOCAL_OK="1"
+    break
+  fi
+  sleep 1
+done
+
+if [ "$LOCAL_OK" != "1" ]; then
+  warn "qtube-bridge 本地健康检查未通过，输出最近日志："
+  $COMPOSE_CMD logs --tail=30 qtube-bridge >&2 || true
+  fail "服务启动失败，请检查容器日志。"
+fi
+log "qtube-bridge 核心服务已就绪。"
+
+log "自动清理悬空 Docker 镜像与 24 小时前构建缓存…"
+$SUDO docker image prune -f >/dev/null 2>&1 || true
+$SUDO docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
+
+HTTPS_VERIFIED="false"
+SERVER_URL="http://${PUBLIC_IP:-127.0.0.1}:${PORT}"
+if [ -n "$DOMAIN" ]; then
+  if [ "$USE_OWN_CADDY" = "1" ]; then
+    SERVER_URL="https://${DOMAIN}"
+    log "正在等待 Caddy 为 ${DOMAIN} 签发并验证 HTTPS 证书（最多等待 45 秒）…"
+    for i in $(seq 1 15); do
+      if curl -fsS --max-time 5 "https://${DOMAIN}/api/v1/health" 2>/dev/null | grep -q '"qtube-bridge"'; then
+        HTTPS_VERIFIED="true"
+        log "✓ HTTPS 证书已签发并生效：${SERVER_URL}"
+        break
+      fi
+      sleep 3
+    done
+    if [ "$HTTPS_VERIFIED" != "true" ]; then
+      warn "暂未通过公网 HTTPS 验证（可能 DNS 尚未全局生效或端口 80/443 被云安全组拦截）。Caddy 会持续在后台自动重试签发证书。"
+    fi
+  else
+    # Co-hosted VPS where another proxy (e.g. qwitter-caddy / nginx) owns 80/443:
+    # 1. Check whether that proxy already forwards https://${DOMAIN} to qtube-bridge.
+    SHARED_CADDY_OK="0"
+    if curl -fsS --max-time 5 "https://${DOMAIN}/api/v1/health" 2>/dev/null | grep -q '"qtube-bridge"'; then
+      SHARED_CADDY_OK="1"
+      HTTPS_VERIFIED="true"
+      log "✓ 检测到现有反代（${PORT_CONFLICT_OWNER}）已将 https://${DOMAIN} 正确转发至 qtube-bridge！"
+    elif attach_to_existing_caddy "$PORT_CONFLICT_OWNER" "$DOMAIN" "8788"; then
+      SHARED_CADDY_OK="1"
+      log "正在等待共享 Caddy（${PORT_CONFLICT_OWNER}）为 ${DOMAIN} 签发并验证 HTTPS 证书（最多等待 45 秒）…"
+      for i in $(seq 1 15); do
+        if curl -fsS --max-time 5 "https://${DOMAIN}/api/v1/health" 2>/dev/null | grep -q '"qtube-bridge"'; then
+          HTTPS_VERIFIED="true"
+          log "✓ 共享 Caddy HTTPS 证书已签发并生效：https://${DOMAIN}"
+          break
+        fi
+        sleep 3
+      done
+      if [ "$HTTPS_VERIFIED" != "true" ]; then
+        warn "共享 Caddy 已配置 ${DOMAIN}，暂未通过公网 HTTPS 验证（可能 DNS/证书仍在签发中），Caddy 会持续在后台自动完成签发。"
+      fi
+    fi
+
+    if [ "$SHARED_CADDY_OK" = "1" ]; then
+      SERVER_URL="https://${DOMAIN}"
+      upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
+      upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}"
+      $COMPOSE_CMD -f docker-compose.yml up -d --no-build >/dev/null 2>&1 || true
+      # Refresh health json after container picks up updated BRIDGE_DOMAIN
+      for _ in $(seq 1 10); do
+        HEALTH_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
+        if printf '%s' "$HEALTH_JSON" | grep -q '"qtube-bridge"'; then
+          break
+        fi
+        sleep 1
+      done
+    else
+      if [ "$UPGRADE_DOMAIN" = "1" ]; then
+        fail "端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用，无法启动独立的 qtube-caddy；请在 ${PORT_CONFLICT_OWNER} 中为 ${DOMAIN} 添加反代指向 127.0.0.1:${PORT} 后重试，或继续使用 ${SERVER_URL}"
+      fi
+      warn "端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用且未能自动接入反代，已自动回退为纯 IP 模式 ${SERVER_URL}（服务已正常启动，零冲突）。"
+      DOMAIN=""
+    fi
+  fi
+elif [ -n "$EXISTING_PUBLIC_URL" ] && [ -z "$PUBLIC_IP" ]; then
+  SERVER_URL="$EXISTING_PUBLIC_URL"
+fi
+
+OTA_CAPABLE="false"
+if printf '%s' "$HEALTH_JSON" | grep -q '"otaCapable":true'; then
+  OTA_CAPABLE="true"
+fi
+
+cat <<EOF
+
+==========================================================
+  Qtube Bridge 部署完成！
+==========================================================
+  服务地址 : ${SERVER_URL}
+  访问令牌 : ${BRIDGE_TOKEN}
+  HTTPS    : $([ -n "$DOMAIN" ] && echo "已配置（Caddy Let's Encrypt 自动签发与轮换）" || echo "未启用（纯 IP 模式）")
+  证书校验 : $([ "$HTTPS_VERIFIED" = "true" ] && echo "已通过" || ([ -n "$DOMAIN" ] && echo "等待 DNS/安全组生效，Caddy 将自动完成签发" || echo "不适用"))
+==========================================================
+  Cloudflare 提示：
+  - 支持直接解析到 VPS IP（灰云），也支持开启代理保护（橙云）。
+  - Cloudflare「SSL/TLS」保持「自动（Automatic）」「灵活（Flexible）」或「完全（Full）」均可直接兼容，无需改为严格模式。
+  - 后续若需从 IP 模式升级为域名 HTTPS，运行：
+      sudo bash ${INSTALL_DIR}/install.sh --domain your-domain.com --upgrade-domain
+  - 后续若需无损升级服务端 API，运行：
+      curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service
+==========================================================
+EOF
+
+INSTALLED_VERSION="$($SUDO grep -E "BRIDGE_VERSION\s*=" "$INSTALL_DIR/src/server.mjs" 2>/dev/null | head -n 1 | sed -E "s/.*['\"]([0-9]+\.[0-9]+\.[0-9]+)['\"].*/\1/" || true)"
+printf 'QTUBE_INSTALL_RESULT={"ok":true,"url":"%s","token":"%s","domain":"%s","https":%s,"httpsVerified":%s,"otaCapable":%s,"ip":"%s","port":%s,"version":"%s"}\n' \
+  "$SERVER_URL" "$BRIDGE_TOKEN" "$DOMAIN" "$([ -n "$DOMAIN" ] && echo true || echo false)" "$HTTPS_VERIFIED" "$OTA_CAPABLE" "${PUBLIC_IP:-}" "$PORT" "${INSTALLED_VERSION:-}"

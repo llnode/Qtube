@@ -1,0 +1,539 @@
+import { Readable } from 'node:stream';
+
+const ALLOWED_HOST_SUFFIXES = [
+  '.googlevideo.com',
+  '.ytimg.com',
+  '.ggpht.com',
+  '.googleusercontent.com'
+];
+
+const ALLOWED_EXACT_HOSTS = new Set([
+  'i.ytimg.com',
+  'i1.ytimg.com',
+  'i2.ytimg.com',
+  'i3.ytimg.com',
+  'i4.ytimg.com',
+  'i9.ytimg.com',
+  's.ytimg.com',
+  'yt3.ggpht.com',
+  'yt3.googleusercontent.com',
+  'lh3.googleusercontent.com',
+  'www.gstatic.com',
+  'manifest.googlevideo.com'
+]);
+
+const FIRST_CHUNK_BYTES = 1024 * 1024;     // 1 MiB first chunk for fast TTFB + MP4 moov probe
+const STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB steady-state chunk (well below YouTube's ~10 MiB throttle cap)
+const WARM_HEAD_BYTES = 512 * 1024;         // Default 512 KiB pre-warmed RAM head
+const WARM_HEAD_MAX_BYTES = 2 * 1024 * 1024; // Up to 2 MiB per Short for instant zero-stall swipe playback
+const HEAD_CACHE_MAX_ENTRIES = 80;          // Holds up to ~20-40 Shorts (video+audio pairs) simultaneously
+const HEAD_CACHE_MAX_BYTES = 80 * 1024 * 1024; // Hard 80 MiB RAM cap inside 1024m container
+const HEAD_CACHE_TTL_MS = 12 * 60_000;
+
+const headCache = new Map(); // key -> { at, totalSize, contentType, data: Buffer }
+let headCacheBytes = 0;
+const warmingKeys = new Set();
+
+export function isAllowedMediaUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (ALLOWED_EXACT_HOSTS.has(host)) {
+    return true;
+  }
+  return ALLOWED_HOST_SUFFIXES.some(suffix => host.endsWith(suffix) && host.length > suffix.length);
+}
+
+function buildUpstreamHeaders(targetUrl, cookieHeader) {
+  const isVisionOs = targetUrl.includes('c=VISIONOS') || targetUrl.includes('c%3DVISIONOS');
+  const isIosStream = targetUrl.includes('c=IOS') || targetUrl.includes('c%3DIOS');
+  const isTvStream = targetUrl.includes('c=TVHTML5') || targetUrl.includes('c%3DTVHTML5');
+  if (isVisionOs || isIosStream) {
+    // Native Apple client streams MUST NOT receive Web Cookie / Origin / Referer or Google returns 403.
+    return {
+      'User-Agent': isVisionOs
+        ? 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)'
+        : 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+  }
+  if (isTvStream) {
+    return {
+      'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+  }
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36',
+    'Accept': '*/*',
+    'Accept-Encoding': 'identity',
+    'Origin': 'https://www.youtube.com',
+    'Referer': 'https://www.youtube.com/'
+  };
+  if (cookieHeader && targetUrl.includes('googlevideo.com')) {
+    headers['Cookie'] = cookieHeader;
+  }
+  return headers;
+}
+
+function parseClientRange(rangeHeader) {
+  if (!rangeHeader) return null;
+  const m = /^bytes=(\d+)-(\d*)$/i.exec(String(rangeHeader).trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : null;
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (end !== null && (!Number.isFinite(end) || end < start)) return null;
+  return { start, end };
+}
+
+function parseTotalFromContentRange(cr) {
+  if (!cr) return 0;
+  const m = /\/(\d+)$/.exec(String(cr).trim());
+  return m ? Number(m[1]) : 0;
+}
+
+function parseClenFromUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const clen = Number(u.searchParams.get('clen') || 0);
+    return Number.isFinite(clen) && clen > 0 ? clen : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function headCacheKeyFor(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const id = u.searchParams.get('id') || '';
+    const itag = u.searchParams.get('itag') || '';
+    const ei = u.searchParams.get('ei') || '';
+    if (id && itag) return `${id}|${itag}|${ei}`;
+  } catch (_) {}
+  return '';
+}
+
+function putHeadCache(key, entry) {
+  if (!key || !entry?.data?.length) return;
+  const prev = headCache.get(key);
+  if (prev) {
+    headCacheBytes = Math.max(0, headCacheBytes - (prev.data?.length || 0));
+    headCache.delete(key);
+  }
+  headCache.set(key, entry);
+  headCacheBytes += entry.data.length;
+  while (headCache.size > HEAD_CACHE_MAX_ENTRIES || (headCacheBytes > HEAD_CACHE_MAX_BYTES && headCache.size > 1)) {
+    const oldestKey = headCache.keys().next().value;
+    const oldest = headCache.get(oldestKey);
+    headCacheBytes = Math.max(0, headCacheBytes - (oldest?.data?.length || 0));
+    headCache.delete(oldestKey);
+  }
+}
+
+export function getHeadCacheStats() {
+  return {
+    headCacheEntries: headCache.size,
+    headCacheMb: Math.round((headCacheBytes / (1024 * 1024)) * 10) / 10
+  };
+}
+
+export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WARM_HEAD_BYTES) {
+  if (!targetUrl || !isAllowedMediaUrl(targetUrl)) return false;
+  if (!targetUrl.includes('googlevideo.com') || targetUrl.includes('.m3u8') || targetUrl.includes('hls_playlist')) {
+    return false;
+  }
+  const cacheKey = headCacheKeyFor(targetUrl);
+  if (!cacheKey) return false;
+  const targetBytes = Math.max(128 * 1024, Math.min(WARM_HEAD_MAX_BYTES, Number(maxBytes) || WARM_HEAD_BYTES));
+  const clen = parseClenFromUrl(targetUrl);
+  const desiredBytes = clen > 0 ? Math.min(clen, targetBytes) : targetBytes;
+  const existing = headCache.get(cacheKey);
+  if (existing && (Date.now() - existing.at < HEAD_CACHE_TTL_MS)) {
+    const coveredAll = existing.totalSize > 0 && existing.data.length >= existing.totalSize;
+    if (coveredAll || existing.data.length >= desiredBytes) {
+      return true;
+    }
+  }
+  if (warmingKeys.has(cacheKey)) {
+    return false;
+  }
+  warmingKeys.add(cacheKey);
+  try {
+    const endByte = clen > 0 ? Math.min(clen - 1, desiredBytes - 1) : (desiredBytes - 1);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        headers: { ...buildUpstreamHeaders(targetUrl, cookieHeader), Range: `bytes=0-${endByte}` },
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      if (!resp.ok && resp.status !== 206) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        return false;
+      }
+      const crTotal = parseTotalFromContentRange(resp.headers.get('content-range'));
+      const totalSize = crTotal > 0 ? crTotal : clen;
+      const contentType = resp.headers.get('content-type') || 'video/mp4';
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length > 0) {
+        putHeadCache(cacheKey, { at: Date.now(), totalSize, contentType, data: buf });
+        return true;
+      }
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (_) {
+    return false;
+  } finally {
+    warmingKeys.delete(cacheKey);
+  }
+}
+
+function rewriteHlsPlaylist(body, baseUrl, proxyOrigin, token) {
+  const wrap = (rawRef) => {
+    let resolved;
+    try {
+      resolved = new URL(rawRef.trim(), baseUrl).toString();
+    } catch (_) {
+      return rawRef;
+    }
+    if (!isAllowedMediaUrl(resolved)) {
+      return rawRef;
+    }
+    return `${proxyOrigin}/api/v1/media/proxy?url=${encodeURIComponent(resolved)}&token=${encodeURIComponent(token)}`;
+  };
+  return body
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_match, uri) => `URI="${wrap(uri)}"`);
+      }
+      return wrap(trimmed);
+    })
+    .join('\n');
+}
+
+async function writeChunkWithBackpressure(res, buf) {
+  if (res.destroyed || res.writableEnded) return false;
+  if (!res.write(buf)) {
+    await new Promise((resolve) => {
+      const done = () => {
+        res.off('drain', done);
+        res.off('close', done);
+        res.off('error', done);
+        resolve();
+      };
+      res.once('drain', done);
+      res.once('close', done);
+      res.once('error', done);
+    });
+  }
+  return !res.destroyed && !res.writableEnded;
+}
+
+/**
+ * Transparently turns open-ended Range (bytes=0-) or large Range requests into YouTube-accepted
+ * bounded byte-range chunks (1 MiB initial, 4 MiB subsequent) so libmpv/ffmpeg NEVER hits HTTP 403.
+ */
+async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
+  const clientRange = parseClientRange(req.headers.range);
+  const start = clientRange ? clientRange.start : 0;
+  let totalSize = parseClenFromUrl(targetUrl);
+
+  const controller = new AbortController();
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+    controller.abort();
+  });
+
+  // HEAD probe: get exact totalSize & Content-Type with a 1-byte bounded fetch
+  if (req.method === 'HEAD') {
+    try {
+      const probe = await fetch(targetUrl, {
+        method: 'GET',
+        headers: { ...baseHeaders, Range: 'bytes=0-0' },
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      if (!probe.ok && probe.status !== 206) {
+        res.writeHead(probe.status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end();
+        return;
+      }
+      const crTotal = parseTotalFromContentRange(probe.headers.get('content-range'));
+      if (crTotal > 0) totalSize = crTotal;
+      try { await probe.body?.cancel(); } catch (_) {}
+      const outHeaders = {
+        'Content-Type': probe.headers.get('content-type') || 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=300'
+      };
+      if (totalSize > 0) outHeaders['Content-Length'] = String(totalSize);
+      res.writeHead(200, outHeaders);
+      res.end();
+    } catch (_) {
+      if (!res.headersSent) {
+        res.writeHead(502);
+        res.end();
+      }
+    }
+    return;
+  }
+
+  const cacheKey = headCacheKeyFor(targetUrl);
+  const cachedHead = cacheKey ? headCache.get(cacheKey) : null;
+  const headValid = cachedHead && (Date.now() - cachedHead.at < HEAD_CACHE_TTL_MS);
+
+  let pos = start;
+  let reqEnd = clientRange && clientRange.end !== null
+    ? clientRange.end
+    : (totalSize > 0 ? totalSize - 1 : -1);
+  let headersWritten = false;
+  let isFirstChunk = true;
+
+  // Serve initial bytes instantly from RAM head cache if available (cuts ffmpeg re-probe to <1ms!)
+  if (headValid && start < cachedHead.data.length) {
+    if (cachedHead.totalSize > 0) {
+      totalSize = cachedHead.totalSize;
+      if (reqEnd < 0 || reqEnd >= totalSize) reqEnd = totalSize - 1;
+    }
+    const sliceEnd = Math.min(cachedHead.data.length - 1, reqEnd >= 0 ? reqEnd : cachedHead.data.length - 1);
+    const outHeaders = {
+      'Content-Type': cachedHead.contentType || 'video/mp4',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, max-age=300'
+    };
+    if (totalSize > 0) {
+      const length = reqEnd - start + 1;
+      outHeaders['Content-Length'] = String(length);
+      if (clientRange) {
+        outHeaders['Content-Range'] = `bytes ${start}-${reqEnd}/${totalSize}`;
+      }
+    }
+    res.writeHead(clientRange ? 206 : 200, outHeaders);
+    headersWritten = true;
+    isFirstChunk = false;
+    const ok = await writeChunkWithBackpressure(res, cachedHead.data.subarray(start, sliceEnd + 1));
+    if (!ok) return;
+    pos = sliceEnd + 1;
+    if (reqEnd >= 0 && pos > reqEnd) {
+      res.end();
+      return;
+    }
+  }
+
+  try {
+    while (!clientClosed && !res.destroyed) {
+      if (reqEnd >= 0 && pos > reqEnd) {
+        break;
+      }
+      const chunkSize = isFirstChunk ? FIRST_CHUNK_BYTES : STREAM_CHUNK_BYTES;
+      let chunkEnd = pos + chunkSize - 1;
+      if (reqEnd >= 0 && chunkEnd > reqEnd) {
+        chunkEnd = reqEnd;
+      } else if (totalSize > 0 && chunkEnd >= totalSize) {
+        chunkEnd = totalSize - 1;
+      }
+
+      const upstream = await fetch(targetUrl, {
+        method: 'GET',
+        headers: { ...baseHeaders, Range: `bytes=${pos}-${chunkEnd}` },
+        redirect: 'follow',
+        signal: controller.signal
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        if (!headersWritten) {
+          res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: `Upstream returned ${upstream.status}` }));
+        } else {
+          res.destroy();
+        }
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'video/mp4';
+      const crTotal = parseTotalFromContentRange(upstream.headers.get('content-range'));
+      if (crTotal > 0) {
+        totalSize = crTotal;
+        if (reqEnd < 0 || reqEnd >= totalSize) {
+          reqEnd = totalSize - 1;
+        }
+      }
+
+      if (!headersWritten) {
+        if (totalSize > 0 && start >= totalSize) {
+          res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+          res.end();
+          return;
+        }
+        const outHeaders = {
+          'Content-Type': contentType,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'private, max-age=300'
+        };
+        if (totalSize > 0 && reqEnd >= start) {
+          outHeaders['Content-Length'] = String(reqEnd - start + 1);
+          if (clientRange) {
+            outHeaders['Content-Range'] = `bytes ${start}-${reqEnd}/${totalSize}`;
+          }
+        }
+        res.writeHead(clientRange ? 206 : 200, outHeaders);
+        headersWritten = true;
+      }
+
+      if (!upstream.body) break;
+      const reader = upstream.body.getReader();
+      const shouldCacheHead = isFirstChunk && pos === 0 && cacheKey && !headValid;
+      const headChunks = shouldCacheHead ? [] : null;
+      let headBytes = 0;
+      let chunkReceived = 0;
+
+      while (!clientClosed && !res.destroyed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          chunkReceived += buf.length;
+          if (headChunks && headBytes + buf.length <= FIRST_CHUNK_BYTES) {
+            headChunks.push(buf);
+            headBytes += buf.length;
+          }
+          const ok = await writeChunkWithBackpressure(res, buf);
+          if (!ok) {
+            try { await reader.cancel(); } catch (_) {}
+            return;
+          }
+        }
+      }
+
+      if (headChunks && headBytes > 0 && chunkReceived === (chunkEnd - pos + 1)) {
+        putHeadCache(cacheKey, {
+          at: Date.now(),
+          totalSize,
+          contentType,
+          data: Buffer.concat(headChunks)
+        });
+      }
+
+      if (chunkReceived === 0) break;
+      pos += chunkReceived;
+      isFirstChunk = false;
+      if (totalSize > 0 && pos >= totalSize) break;
+    }
+
+    if (!res.destroyed && !res.writableEnded) {
+      res.end();
+    }
+  } catch (err) {
+    if (!clientClosed && !res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: `Chunk proxy failed: ${err?.message || 'unknown'}` }));
+    } else if (!res.destroyed && !res.writableEnded) {
+      res.destroy();
+    }
+  }
+}
+
+export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, cookieHeader = '') {
+  if (!isAllowedMediaUrl(targetUrl)) {
+    res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: false, error: 'Host not allowed' }));
+    return;
+  }
+
+  const baseHeaders = buildUpstreamHeaders(targetUrl, cookieHeader);
+
+  // Use transparent bounded chunked-range streaming for googlevideo.com /videoplayback URLs
+  // to avoid YouTube's HTTP 403 on open-ended Range (bytes=0-) requests from ffmpeg/libmpv.
+  if (targetUrl.includes('googlevideo.com/videoplayback')) {
+    return await handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders);
+  }
+
+  const headers = { ...baseHeaders };
+  if (req.headers.range) {
+    headers['Range'] = String(req.headers.range);
+  }
+
+  const controller = new AbortController();
+  req.on('close', () => controller.abort());
+
+  let upstream;
+  try {
+    upstream = await fetch(targetUrl, {
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers,
+      redirect: 'follow',
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: `Upstream fetch failed: ${err?.message || 'unknown'}` }));
+    }
+    return;
+  }
+
+  const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+  const isHls = contentType.includes('mpegurl') || targetUrl.includes('.m3u8') || targetUrl.includes('/playlist/index.m3u8');
+
+  if (isHls && upstream.ok && req.method !== 'HEAD') {
+    try {
+      const text = await upstream.text();
+      const rewritten = rewriteHlsPlaylist(text, upstream.url || targetUrl, proxyOrigin, token);
+      const buf = Buffer.from(rewritten, 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Content-Length': String(buf.length),
+        'Cache-Control': 'no-cache'
+      });
+      res.end(buf);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: `HLS rewrite failed: ${err?.message || 'unknown'}` }));
+      }
+    }
+    return;
+  }
+
+  const outHeaders = {
+    'Content-Type': contentType,
+    'Accept-Ranges': upstream.headers.get('accept-ranges') || 'bytes',
+    'Cache-Control': targetUrl.includes('ytimg.com') || targetUrl.includes('ggpht.com') || targetUrl.includes('gstatic.com')
+      ? 'public, max-age=86400'
+      : 'private, max-age=300'
+  };
+  const contentLength = upstream.headers.get('content-length');
+  if (contentLength) outHeaders['Content-Length'] = contentLength;
+  const contentRange = upstream.headers.get('content-range');
+  if (contentRange) outHeaders['Content-Range'] = contentRange;
+
+  res.writeHead(upstream.status, outHeaders);
+  if (req.method === 'HEAD' || !upstream.body) {
+    res.end();
+    return;
+  }
+
+  const nodeStream = Readable.fromWeb(upstream.body);
+  nodeStream.on('error', () => {
+    try { res.destroy(); } catch (_) {}
+  });
+  nodeStream.pipe(res);
+}

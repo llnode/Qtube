@@ -53,7 +53,7 @@ export class MpvControlPlayer {
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
     start: number, width: number, height: number, background?: BackgroundPlayback, _useTvHardware: boolean = false,
     muted: boolean = false, outputFrameRateLimit: number = 0, videoOutputEnabled: boolean = true,
-    allowHardwareOverride?: boolean) {
+    allowHardwareOverride?: boolean, audioUrl: string = '') {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
@@ -66,7 +66,7 @@ export class MpvControlPlayer {
     const waitAudioFocus = autoplay && !muted && this.background !== undefined && !BackgroundPlayback.isAudioSessionReady();
     const initialPlay = autoplay && !waitAudioFocus;
     this.id = bridge.create(url, surfaceId, initialPlay, Math.max(0, start - base), width, height,
-      hardwareDecode, muted, outputFrameRateLimit, shaderCacheDir, videoOutputEnabled);
+      hardwareDecode, muted, outputFrameRateLimit, shaderCacheDir, videoOutputEnabled, audioUrl);
     this.wantsPlay = autoplay;
     this.settleUntilMs = Date.now() + 1000;
     this.clock = Math.max(base, start);
@@ -225,10 +225,9 @@ export class MpvControlPlayer {
   }
 
   setStartHandler(handler: () => void): void {
+    this.onStarted = handler;
     if (this.started) {
       handler();
-    } else {
-      this.onStarted = handler;
     }
   }
 
@@ -383,8 +382,8 @@ export class MpvControlPlayer {
     this.videoOutputEnabled = enabled;
     if (this.id > 0) {
       bridge.setVideoOutput(this.id, enabled);
-      if (changed && this.wantsPlay) {
-        this.schedulePoll(enabled ? 80 : undefined);
+      if (changed) {
+        this.schedulePoll(enabled ? 40 : undefined);
       }
     }
   }
@@ -407,7 +406,35 @@ export class MpvControlPlayer {
     if (!this.wantsPlay) {
       this.pausedSettlePolls = 3;
     }
-    this.schedulePoll(60);
+    this.schedulePoll(35);
+    return true;
+  }
+
+  replaceMedia(url: string, audioUrl: string, startSeconds: number, autoplay?: boolean): boolean {
+    if (this.id <= 0 || !url) {
+      return false;
+    }
+    const target = Number.isFinite(startSeconds) && startSeconds >= 0 ? startSeconds : this.clock;
+    const playAfter = autoplay !== undefined ? autoplay : this.wantsPlay;
+    if (!bridge.replaceMedia(this.id, url, audioUrl || '', target)) {
+      return false;
+    }
+    this.base = 0;
+    this.started = false;
+    this.hasPlayedOnce = false;
+    this.completed = false;
+    this.seeking = false;
+    this.clock = target;
+    this.clockSampleAt = Date.now();
+    this.lastTickAt = 0;
+    this.wantsPlay = playAfter;
+    this.settleUntilMs = Date.now() + 1500;
+    this.externalMismatchPolls = 0;
+    if (playAfter) {
+      bridge.setPlaying(this.id, true);
+      this.background?.update(true, this.title, true);
+    }
+    this.schedulePoll(35);
     return true;
   }
 

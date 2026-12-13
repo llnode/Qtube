@@ -1,0 +1,48 @@
+# Qtube Personal Cloud Bridge — Automatic HTTPS & Certificate Renewal (Caddy 2)
+# Supports:
+# 1. Direct DNS / Cloudflare DNS-only (grey cloud): automatic Let's Encrypt TLS + HTTP->HTTPS 308 redirect
+# 2. Cloudflare Proxied (orange cloud) Automatic / Flexible / Full / Full (Strict):
+#    - Zero redirect loop when Cloudflare Flexible connects to origin port 80
+#    - Automatic Let's Encrypt issuance & 60-day renewal for end-to-end HTTPS on port 443
+#    - Unbuffered streaming (flush_interval -1) for low-latency video/audio Range proxy
+{
+	auto_https disable_redirects
+}
+
+https://{$BRIDGE_DOMAIN} {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	reverse_proxy qtube-bridge:8788 {
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+http://{$BRIDGE_DOMAIN} {
+	@cf_https header CF-Visitor *https*
+	@cf_edge header CF-Connecting-IP *
+	handle @cf_https {
+		reverse_proxy qtube-bridge:8788 {
+			flush_interval -1
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle @cf_edge {
+		reverse_proxy qtube-bridge:8788 {
+			flush_interval -1
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}

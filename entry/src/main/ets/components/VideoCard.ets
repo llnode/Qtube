@@ -52,35 +52,48 @@ export struct VideoCardView {
   onOpen: () => void = () => {};
 
   build() {
-    Column({ space: 4 }) {
-      Stack({ alignContent: Alignment.BottomEnd }) {
+    if (this.compactShort) {
+      Stack({ alignContent: Alignment.BottomStart }) {
         Image(this.card.image).width('100%').height('100%').objectFit(ImageFit.Cover)
-          .sourceSize(this.compactShort ? { width: 240, height: 360 } : { width: 320, height: 180 })
+          .sourceSize({ width: 360, height: 600 })
           .draggable(false)
-        if (this.card.duration || (this.card.shorts && !this.compactShort)) {
-          Text(tr(this.card.duration, this.locale) || 'Shorts').fontSize(10).fontColor(SURFACE)
-            .backgroundColor('#D9212523').padding({ left: 5, right: 5, top: 3, bottom: 3 })
-            .margin({ right: 5, bottom: 5 })
+        Column()
+          .width('100%')
+          .height('48%')
+          .linearGradient({
+            angle: 180,
+            colors: [['#00000000', 0.0], ['#52000000', 0.45], ['#CC000000', 1.0]]
+          })
+          .hitTestBehavior(HitTestMode.None)
+        Column({ space: 3 }) {
+          Text(this.card.title)
+            .width('100%')
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(13)
+            .lineHeight(18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(SURFACE)
+            .textShadow({ radius: 3, color: '#80000000', offsetX: 0, offsetY: 1 })
+          if (this.card.stats || this.card.author) {
+            Text(this.card.stats || this.card.author)
+              .width('100%')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontSize(11)
+              .fontColor('#D9FFFFFF')
+          }
         }
-      }.width('100%').aspectRatio(this.aspect).backgroundColor(LIGHT)
-      Row({ space: 6 }) {
-        if (this.card.avatar) {
-          Image(this.card.avatar).width(18).height(18).borderRadius(9).objectFit(ImageFit.Cover)
-            .sourceSize({ width: 36, height: 36 }).draggable(false)
-        }
-        Text(this.card.title).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          .fontSize(this.compactShort ? 12 : 14).lineHeight(this.compactShort ? 17 : 19)
-          .fontWeight(FontWeight.Medium).fontColor(INK)
-      }.width('100%').alignItems(VerticalAlign.Top).margin({ top: 2 })
-      if (this.card.author) {
-        Text(this.card.author).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .fontSize(12).fontColor(MUTED)
+        .width('100%')
+        .padding({ left: 10, right: 10, bottom: 10, top: 8 })
+        .alignItems(HorizontalAlign.Start)
+        .hitTestBehavior(HitTestMode.None)
       }
-      if (this.card.stats) {
-        Text(this.card.stats).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .fontSize(12).fontColor(MUTED)
-      }
-    }.width('100%').alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .aspectRatio(this.aspect)
+      .backgroundColor(LIGHT)
+      .borderRadius(14)
+      .clip(true)
       .id(this.firstTvCard ? TV_HOME_FIRST_CARD : '')
       .focusable(true).defaultFocus(this.firstTvCard)
       .focusBox({
@@ -89,7 +102,47 @@ export struct VideoCardView {
           : ColorMetrics.resourceColor($r('app.color.page_text')),
         strokeWidth: LengthMetrics.vp(3)
       })
-      .accessibilityText(this.card.title).onClick(() => this.onOpen(), this.compactShort ? 12 : 0)
+      .accessibilityText(this.card.title).onClick(() => this.onOpen(), 12)
+    } else {
+      Column({ space: 4 }) {
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Image(this.card.image).width('100%').height('100%').objectFit(ImageFit.Cover)
+            .sourceSize({ width: 320, height: 180 })
+            .draggable(false)
+          if (this.card.duration || this.card.shorts) {
+            Text(tr(this.card.duration, this.locale) || 'Shorts').fontSize(10).fontColor(SURFACE)
+              .backgroundColor('#D9212523').borderRadius(4).padding({ left: 5, right: 5, top: 3, bottom: 3 })
+              .margin({ right: 5, bottom: 5 })
+          }
+        }.width('100%').aspectRatio(this.aspect).backgroundColor(LIGHT).borderRadius(10).clip(true)
+        Row({ space: 6 }) {
+          if (this.card.avatar) {
+            Image(this.card.avatar).width(18).height(18).borderRadius(9).objectFit(ImageFit.Cover)
+              .sourceSize({ width: 36, height: 36 }).draggable(false)
+          }
+          Text(this.card.title).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            .fontSize(14).lineHeight(19)
+            .fontWeight(FontWeight.Medium).fontColor(INK)
+        }.width('100%').alignItems(VerticalAlign.Top).margin({ top: 2 })
+        if (this.card.author) {
+          Text(this.card.author).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(12).fontColor(MUTED)
+        }
+        if (this.card.stats) {
+          Text(this.card.stats).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(12).fontColor(MUTED)
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start)
+        .id(this.firstTvCard ? TV_HOME_FIRST_CARD : '')
+        .focusable(true).defaultFocus(this.firstTvCard)
+        .focusBox({
+          strokeColor: this.colorMode === 'dark'
+            ? ColorMetrics.rgba(255, 255, 255, 0.92)
+            : ColorMetrics.resourceColor($r('app.color.page_text')),
+          strokeWidth: LengthMetrics.vp(3)
+        })
+        .accessibilityText(this.card.title).onClick(() => this.onOpen(), 0)
+    }
   }
 }
 

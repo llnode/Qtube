@@ -17,6 +17,7 @@ export interface BrowseSnapshot {
   cards: HomeCard[];
   links: BrowseLink[];
   tabs?: BrowseLink[];
+  hasMore?: boolean;
 }
 
 export function isNativeBrowsePath(path: string): boolean {

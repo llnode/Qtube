@@ -9,44 +9,52 @@
       "value": "#101010"
     },
     {
-      "name": "page_text",
-      "value": "#F1F1F1"
-    },
-    {
-      "name": "page_secondary",
-      "value": "#A6A6A6"
-    },
-    {
-      "name": "page_raised",
-      "value": "#1E1E1E"
-    },
-    {
-      "name": "page_rule",
-      "value": "#333333"
-    },
-    {
-      "name": "glass_outline",
-      "value": "#38FFFFFF"
-    },
-    {
-      "name": "popup_material",
-      "value": "#F0272727"
-    },
-    {
-      "name": "comment_material",
-      "value": "#AA303030"
-    },
-    {
-      "name": "settings_group_surface",
+      "name": "settings_page_bg",
       "value": "#000000"
     },
     {
+      "name": "page_text",
+      "value": "#F5F7FA"
+    },
+    {
+      "name": "page_secondary",
+      "value": "#8E8E93"
+    },
+    {
+      "name": "tab_inactive",
+      "value": "#F1F1F1"
+    },
+    {
+      "name": "page_raised",
+      "value": "#26272C"
+    },
+    {
+      "name": "page_rule",
+      "value": "#2C2C2E"
+    },
+    {
+      "name": "glass_outline",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "popup_material",
+      "value": "#F01C1C1E"
+    },
+    {
+      "name": "comment_material",
+      "value": "#CC26272C"
+    },
+    {
+      "name": "settings_group_surface",
+      "value": "#1C1C1E"
+    },
+    {
       "name": "settings_group_edge",
-      "value": "#38FFFFFF"
+      "value": "#14FFFFFF"
     },
     {
       "name": "settings_chevron",
-      "value": "#858585"
+      "value": "#52525B"
     },
     {
       "name": "settings_badge_appearance",
