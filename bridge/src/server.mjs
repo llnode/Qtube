@@ -14,7 +14,7 @@ import {
 } from './otaUpdater.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.3';
+export const BRIDGE_VERSION = '1.3.4';
 const PORT = Number(process.env.PORT || 8788);
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';

@@ -196,7 +196,7 @@ function collectCardsFromArray(items, seen, out, forceShorts = false, limit = 60
   for (const item of items) {
     if (out.length >= limit) break;
     if (!item || typeof item !== 'object') continue;
-    // Nested shelves (e.g. RichShelf / ReelShelf / ItemSection)
+    // Nested shelves (e.g. RichShelf / ReelShelf / ItemSection / Shelf -> HorizontalList)
     if (Array.isArray(item.contents)) {
       const isShortsShelf = forceShorts || /shorts/i.test(textOf(item.header?.title || item.title));
       collectCardsFromArray(item.contents, seen, out, isShortsShelf, limit);
@@ -207,10 +207,186 @@ function collectCardsFromArray(items, seen, out, forceShorts = false, limit = 60
       collectCardsFromArray(item.items, seen, out, isShortsShelf, limit);
       continue;
     }
+    if (item.content && typeof item.content === 'object' &&
+      (Array.isArray(item.content.contents) || Array.isArray(item.content.items) ||
+        (item.content.content && typeof item.content.content === 'object'))) {
+      const isShortsShelf = forceShorts || /shorts/i.test(textOf(item.header?.title || item.title || item.content.title));
+      if (Array.isArray(item.content.contents)) {
+        collectCardsFromArray(item.content.contents, seen, out, isShortsShelf, limit);
+      } else if (Array.isArray(item.content.items)) {
+        collectCardsFromArray(item.content.items, seen, out, isShortsShelf, limit);
+      } else {
+        collectCardsFromArray([item.content], seen, out, isShortsShelf, limit);
+      }
+      continue;
+    }
     const card = extractCard(item, forceShorts);
     if (card && !seen.has(card.id)) {
       seen.add(card.id);
       out.push(card);
+    }
+  }
+}
+
+function collectPlaylistCards(items, seen, out, limit = 48) {
+  if (!Array.isArray(items)) return;
+  for (const raw of items) {
+    if (out.length >= limit) break;
+    if (!raw || typeof raw !== 'object') continue;
+    if (Array.isArray(raw.contents)) {
+      collectPlaylistCards(raw.contents, seen, out, limit);
+      continue;
+    }
+    if (Array.isArray(raw.items)) {
+      collectPlaylistCards(raw.items, seen, out, limit);
+      continue;
+    }
+    const item = raw.content && typeof raw.content === 'object' ? raw.content : raw;
+    if (Array.isArray(item.contents) || Array.isArray(item.items)) {
+      collectPlaylistCards(item.contents || item.items, seen, out, limit);
+      continue;
+    }
+    const listId = String(
+      item.content_id ||
+      item.id ||
+      item.renderer_context?.command_context?.on_tap?.innertube_command?.watchEndpoint?.playlistId ||
+      item.endpoint?.payload?.playlistId ||
+      ''
+    ).trim();
+    if (!listId || VIDEO_ID_RE.test(listId)) continue;
+    const p = `/playlist?list=${listId}`;
+    if (seen.has(p)) continue;
+    const plTitle = textOf(item.metadata?.title || item.title) || 'Playlist';
+    const plImg = bestThumb(
+      item.content_image?.primary_thumbnail?.image ||
+      item.content_image?.image ||
+      item.thumbnails
+    );
+    const metaRows = item.metadata?.metadata?.metadata_rows || [];
+    const metaParts = [];
+    for (const row of metaRows) {
+      for (const mp of (row?.metadata_parts || [])) {
+        const s = textOf(mp?.text);
+        if (s && !/查看完整播放列表|view full playlist/i.test(s)) metaParts.push(s);
+      }
+    }
+    let badgeCount = '';
+    for (const ov of (item.content_image?.primary_thumbnail?.overlays || item.content_image?.overlays || [])) {
+      for (const b of (ov?.badges || [])) {
+        const t = textOf(b?.text);
+        if (t) { badgeCount = t; break; }
+      }
+      if (badgeCount) break;
+    }
+    const stats = [badgeCount || textOf(item.video_count), ...metaParts].filter(Boolean).join(' · ');
+    seen.add(p);
+    out.push({
+      id: p,
+      title: plTitle,
+      author: textOf(item.author?.name || item.author),
+      avatar: '',
+      stats,
+      image: plImg,
+      duration: '播放列表卡片',
+      shorts: false,
+      browsePath: p
+    });
+  }
+}
+
+function extractRunWithAttachments(run) {
+  const s = String(run?.text || '');
+  if (!s) return '';
+  const idx = Number(run?.attachment?.startIndex);
+  if (Number.isFinite(idx) && idx > 0 && idx < s.length) {
+    return `${s.slice(0, idx).trim()} · ${s.slice(idx).trim()}`;
+  }
+  return s.trim();
+}
+
+function extractChannelHeaderInfo(channel, fallbackPath = '') {
+  const hc = channel?.header?.content;
+  const title = textOf(hc?.title?.text || hc?.title || channel?.header?.page_title || channel?.metadata?.title || channel?.header?.author?.name);
+  const avatar = bestThumb(
+    hc?.image?.avatar?.image ||
+    hc?.image?.image ||
+    channel?.metadata?.avatar ||
+    channel?.header?.author?.thumbnails
+  );
+  const description = textOf(hc?.description?.description || hc?.description || channel?.metadata?.description);
+  const parts = [];
+  const rows = hc?.metadata?.metadata_rows || [];
+  for (const row of rows) {
+    for (const mp of (row?.metadata_parts || [])) {
+      const runs = mp?.text?.runs;
+      let piece = '';
+      if (Array.isArray(runs) && runs.length > 0) {
+        piece = runs.map(extractRunWithAttachments).filter(Boolean).join(' · ');
+      } else {
+        piece = textOf(mp?.text);
+      }
+      if (piece) parts.push(piece);
+    }
+  }
+  let subtitle = parts.filter(Boolean).join(' · ');
+  if (!subtitle) {
+    const subsText = textOf(channel?.header?.subscribers);
+    const vanity = String(channel?.metadata?.vanity_channel_url || '').trim();
+    let handle = '';
+    if (vanity) {
+      try {
+        const u = new URL(vanity);
+        if (u.pathname && u.pathname !== '/') handle = u.pathname.replace(/^\/+/, '');
+      } catch (_) {}
+    }
+    subtitle = [handle, subsText].filter(Boolean).join(' · ') || fallbackPath.replace(/^\/+/, '');
+  }
+  return { title, subtitle, description, avatar };
+}
+
+function collectRawChannelRenderers(node, seen, out, limit = 200) {
+  if (!node || typeof node !== 'object' || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectRawChannelRenderers(item, seen, out, limit);
+    }
+    return;
+  }
+  const cr = node.channelRenderer;
+  if (cr && typeof cr === 'object') {
+    const cid = String(cr.channelId || cr.navigationEndpoint?.browseEndpoint?.browseId || '').trim();
+    const rawUrl = String(
+      cr.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl ||
+      cr.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url ||
+      ''
+    ).trim();
+    const p = rawUrl && /^\/(?:@[^/?#\s]+|(?:channel|c|user)\/[A-Za-z0-9_.%-]+)/.test(rawUrl)
+      ? rawUrl
+      : (cid ? `/channel/${cid}` : '');
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      const chTitle = textOf(cr.title) || p;
+      const subs = textOf(cr.subscriberCountText);
+      const vids = textOf(cr.videoCountText);
+      const stats = [subs, vids].filter(Boolean).join(' · ');
+      const img = bestThumb(cr.thumbnail?.thumbnails);
+      out.push({
+        id: p,
+        title: chTitle,
+        author: '',
+        avatar: '',
+        stats,
+        image: img,
+        duration: '频道卡片',
+        shorts: false,
+        browsePath: p
+      });
+    }
+    return;
+  }
+  for (const val of Object.values(node)) {
+    if (val && typeof val === 'object') {
+      collectRawChannelRenderers(val, seen, out, limit);
     }
   }
 }
@@ -974,15 +1150,23 @@ export class YouTubeEngine {
     if (!feed) return [];
     let items = [];
     try {
-      const pc = feed.page_contents;
-      if (Array.isArray(pc?.contents) && pc.contents.length > 0) {
-        items = pc.contents;
+      const tabContents = feed.current_tab?.content?.contents;
+      if (Array.isArray(tabContents) && tabContents.length > 0) {
+        items = tabContents;
       }
     } catch (_) {}
     if (items.length === 0) {
       try {
+        const pc = feed.page_contents;
+        if (Array.isArray(pc?.contents) && pc.contents.length > 0) {
+          items = pc.contents;
+        }
+      } catch (_) {}
+    }
+    if (items.length === 0) {
+      try {
         if (Array.isArray(feed.contents?.contents) && feed.contents.contents.length > 0) {
-          // applyFilter(chip) returns reloadContinuationItemsCommand in feed.contents.contents!
+          // applyFilter(chip) and channel/tab continuations return items in feed.contents.contents!
           items = feed.contents.contents;
         } else if (Array.isArray(feed.contents) && feed.contents.length > 0) {
           items = feed.contents;
@@ -990,6 +1174,8 @@ export class YouTubeEngine {
           items = feed.page.on_response_received_actions[0].append_continuation_items_action.continuation_items;
         } else if (Array.isArray(feed.page?.on_response_received_actions?.[0]?.reload_continuation_items_command?.continuation_items)) {
           items = feed.page.on_response_received_actions[0].reload_continuation_items_command.continuation_items;
+        } else if (Array.isArray(feed.videos) && feed.videos.length > 0) {
+          items = feed.videos;
         } else if (feed.memo) {
           const richItems = feed.memo.getType?.('RichItem');
           if (Array.isArray(richItems) && richItems.length > 0) {
@@ -1416,12 +1602,73 @@ export class YouTubeEngine {
     return data;
   }
 
+  async _resolveChannelBrowseId(yt, basePath) {
+    const directChannel = /^\/channel\/(UC[A-Za-z0-9_-]+)/.exec(basePath);
+    if (directChannel) {
+      return directChannel[1];
+    }
+    const candidates = [`https://www.youtube.com${basePath}`];
+    if (basePath.includes('%')) {
+      try {
+        const decoded = decodeURI(basePath);
+        if (decoded !== basePath) candidates.push(`https://www.youtube.com${decoded}`);
+      } catch (_) {}
+    }
+    for (const startUrl of candidates) {
+      let currentUrl = startUrl;
+      const visited = new Set();
+      for (let hop = 0; hop < 4; hop++) {
+        if (!currentUrl || visited.has(currentUrl)) break;
+        visited.add(currentUrl);
+        try {
+          const ep = await yt.resolveURL(currentUrl);
+          const bid = ep?.payload?.browseId;
+          if (bid && String(bid).startsWith('UC')) {
+            return String(bid);
+          }
+          const nextUrl = ep?.payload?.url;
+          if (nextUrl && typeof nextUrl === 'string' && nextUrl.startsWith('http')) {
+            currentUrl = nextUrl;
+            continue;
+          }
+          break;
+        } catch (_) {
+          break;
+        }
+      }
+    }
+    // Fallback: resolve handle via YouTube channel search when resolveURL fails on rare handles
+    if (basePath.startsWith('/@')) {
+      try {
+        const handle = decodeURIComponent(basePath.slice(1)).toLowerCase();
+        const sr = await yt.search(handle, { type: 'channel' });
+        for (const item of (sr?.results || [])) {
+          if (item?.type === 'Channel' && item.author?.id) {
+            const p = channelPathFromAuthor(item.author).toLowerCase();
+            if (p === basePath.toLowerCase() || p.endsWith(handle)) {
+              return String(item.author.id);
+            }
+          }
+        }
+        const firstCh = (sr?.results || []).find(it => it?.type === 'Channel' && it.author?.id);
+        if (firstCh?.author?.id) {
+          return String(firstCh.author.id);
+        }
+      } catch (_) {}
+    }
+    return '';
+  }
+
   async browse({ browsePath = '', hl = 'en', gl = 'US', more = false } = {}) {
-    const cleanPath = String(browsePath || '').trim();
+    let cleanPath = String(browsePath || '').trim();
+    if (cleanPath === '/feed/watch_later') cleanPath = '/playlist?list=WL';
+    else if (cleanPath === '/feed/liked_videos') cleanPath = '/playlist?list=LL';
+
     const yt = await this._getClient(hl, gl);
     const cacheKey = `browse|${hl}|${gl}|${cleanPath}`;
     const cards = [];
     const links = [];
+    const tabs = [];
     const seen = new Set();
     let title = '';
     let subtitle = '';
@@ -1430,38 +1677,76 @@ export class YouTubeEngine {
     let hasMore = false;
 
     if (more && this.browseContinuations.has(cacheKey)) {
-      const prev = this._getUnexpired(this.browseContinuations, cacheKey, CONTINUATION_TTL_MS)?.value;
+      const entry = this._getUnexpired(this.browseContinuations, cacheKey, CONTINUATION_TTL_MS);
+      const prev = entry?.value;
       if (prev?.has_continuation) {
         try {
           const next = await prev.getContinuation();
-          this._putBounded(this.browseContinuations, cacheKey, { value: next, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
-          collectCardsFromArray(next.videos || this._extractFeedNodes(next), seen, cards, false, 48);
+          this._putBounded(
+            this.browseContinuations,
+            cacheKey,
+            { value: next, mode: entry.mode || 'videos', channelTitle: entry.channelTitle || '', channelAvatar: entry.channelAvatar || '', at: Date.now() },
+            MAX_BROWSE_CONTINUATIONS
+          );
+          const nodes = this._extractFeedNodes(next);
+          if (entry.mode === 'playlists') {
+            collectPlaylistCards(next.playlists || nodes, seen, cards, 48);
+          } else {
+            const isShorts = entry.mode === 'shorts';
+            collectCardsFromArray(nodes.length ? nodes : (next.videos || []), seen, cards, isShorts, 48);
+            if (entry.channelTitle) {
+              for (const c of cards) {
+                if (!c.author) c.author = entry.channelTitle;
+                if (!c.avatar && entry.channelAvatar) c.avatar = entry.channelAvatar;
+              }
+            }
+          }
           hasMore = Boolean(next?.has_continuation);
-          return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards, links: [], hasMore };
+          return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards, links: [], tabs: [], hasMore };
         } catch (_) {}
       }
-      return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards: [], links: [], hasMore: false };
+      return { title: '', subtitle: '', description: '', avatar: '', signedIn: this.signedIn, ready: true, cards: [], links: [], tabs: [], hasMore: false };
     }
 
     if (cleanPath === '/feed/subscriptions') {
-      title = 'Subscriptions';
+      title = hl.startsWith('zh') ? '订阅内容' : 'Subscriptions';
       if (this.signedIn) {
         const sub = await yt.getSubscriptionsFeed();
-        this._putBounded(this.browseContinuations, cacheKey, { value: sub, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
-        collectCardsFromArray(sub.videos || this._extractFeedNodes(sub), seen, cards, false, 48);
+        this._putBounded(this.browseContinuations, cacheKey, { value: sub, mode: 'videos', at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
+        const subNodes = this._extractFeedNodes(sub);
+        collectCardsFromArray(subNodes.length ? subNodes : (sub.videos || []), seen, cards, false, 48);
         hasMore = Boolean(sub?.has_continuation);
       }
+    } else if (cleanPath === '/feed/channels') {
+      title = hl.startsWith('zh') ? '全部频道' : 'All Channels';
+      if (this.signedIn) {
+        try {
+          const resp = await yt.actions.execute('/browse', { browseId: 'FEchannels' });
+          collectRawChannelRenderers(resp?.data?.contents, seen, cards, 200);
+          subtitle = hl.startsWith('zh') ? `已订阅 ${cards.length} 个频道` : `${cards.length} subscribed channels`;
+        } catch (_) {}
+      }
+    } else if (cleanPath === '/feed/playlists') {
+      title = hl.startsWith('zh') ? '播放列表' : 'Playlists';
+      if (this.signedIn) {
+        try {
+          const lib = await yt.getLibrary();
+          collectPlaylistCards(lib.playlists?.contents || [], seen, cards, 60);
+        } catch (_) {}
+      }
     } else if (cleanPath === '/feed/history') {
-      title = 'History';
+      title = hl.startsWith('zh') ? '历史记录' : 'History';
       if (this.signedIn) {
         const hist = await yt.getHistory();
-        this._putBounded(this.browseContinuations, cacheKey, { value: hist, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
-        collectCardsFromArray(hist.videos || this._extractFeedNodes(hist), seen, cards, false, 48);
+        this._putBounded(this.browseContinuations, cacheKey, { value: hist, mode: 'videos', at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
+        const histNodes = this._extractFeedNodes(hist);
+        collectCardsFromArray(histNodes.length ? histNodes : (hist.videos || []), seen, cards, false, 48);
         hasMore = Boolean(hist?.has_continuation);
       }
     } else if (cleanPath === '/feed/you' || cleanPath === '/feed/library') {
-      title = 'You';
+      title = hl.startsWith('zh') ? '我的' : 'You';
       if (this.signedIn) {
+        let ownChannelPath = '';
         try {
           const acc = await yt.account.getInfo();
           const items = acc?.contents?.contents || [];
@@ -1470,9 +1755,16 @@ export class YouTubeEngine {
           const accHandle = textOf(item?.channel_handle);
           const accPhoto = bestThumb(item?.account_photo);
           if (accName) title = accName;
-          if (accHandle && accHandle !== 'N/A') subtitle = accHandle;
+          if (accHandle && accHandle !== 'N/A') {
+            subtitle = accHandle;
+            const normHandle = accHandle.startsWith('@') ? accHandle : `@${accHandle}`;
+            ownChannelPath = `/${normHandle}`;
+          }
           if (accPhoto) avatar = accPhoto;
         } catch (_) {}
+        if (ownChannelPath) {
+          links.push({ title: title || ownChannelPath, path: ownChannelPath, avatar });
+        }
         links.push(
           { title: '观看历史', path: '/feed/history', avatar: '' },
           { title: '稍后观看', path: '/playlist?list=WL', avatar: '' },
@@ -1486,7 +1778,7 @@ export class YouTubeEngine {
               links.push({
                 title: textOf(pl.title || pl.metadata?.title) || 'Playlist',
                 path: `/playlist?list=${pid}`,
-                avatar: bestThumb(pl.thumbnails || pl.content_image?.image)
+                avatar: bestThumb(pl.thumbnails || pl.content_image?.primary_thumbnail?.image || pl.content_image?.image)
               });
             }
           }
@@ -1495,29 +1787,131 @@ export class YouTubeEngine {
     } else if (cleanPath.startsWith('/playlist?list=')) {
       const listId = cleanPath.slice('/playlist?list='.length).split('&')[0];
       const pl = await yt.getPlaylist(listId);
-      this._putBounded(this.browseContinuations, cacheKey, { value: pl, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
+      this._putBounded(this.browseContinuations, cacheKey, { value: pl, mode: 'videos', at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
       title = textOf(pl.info?.title) || 'Playlist';
       subtitle = textOf(pl.info?.total_items || pl.info?.views);
       description = textOf(pl.info?.description);
       avatar = bestThumb(pl.info?.thumbnails);
-      collectCardsFromArray(pl.videos || [], seen, cards, false, 60);
+      const plNodes = this._extractFeedNodes(pl);
+      collectCardsFromArray(pl.videos?.length ? pl.videos : plNodes, seen, cards, false, 60);
       hasMore = Boolean(pl?.has_continuation);
     } else {
-      const endpoint = await yt.resolveURL(`https://www.youtube.com${cleanPath}`);
-      const browseId = endpoint?.payload?.browseId;
+      const tabSuffixMatch = /^(.*)\/(videos|shorts|streams|live|playlists|featured|releases|podcasts)\/?$/i.exec(cleanPath);
+      const basePath = (tabSuffixMatch ? tabSuffixMatch[1] : cleanPath).replace(/\/+$/, '');
+      const requestedTab = tabSuffixMatch ? tabSuffixMatch[2].toLowerCase() : 'default';
+      const browseId = await this._resolveChannelBrowseId(yt, basePath || cleanPath);
       if (browseId) {
         const channel = await yt.getChannel(browseId);
-        title = textOf(channel.metadata?.title || channel.header?.author?.name);
-        subtitle = textOf(channel.header?.subscribers || channel.metadata?.vanity_channel_url);
-        description = textOf(channel.metadata?.description);
-        avatar = bestThumb(channel.metadata?.avatar || channel.header?.author?.thumbnails);
+        const headerInfo = extractChannelHeaderInfo(channel, basePath);
+        title = headerInfo.title;
+        subtitle = headerInfo.subtitle;
+        description = headerInfo.description;
+        avatar = headerInfo.avatar;
+
+        const isZh = String(hl || '').toLowerCase().startsWith('zh');
+        const tabBase = basePath || `/channel/${browseId}`;
+        const videosTabPath = requestedTab === 'videos' ? `${tabBase}/videos` : tabBase;
+        if (channel.has_videos) {
+          tabs.push({ title: isZh ? '视频' : 'Videos', path: videosTabPath, avatar: '', selected: requestedTab === 'default' || requestedTab === 'videos' });
+        }
+        if (channel.has_shorts) {
+          tabs.push({ title: 'Shorts', path: `${tabBase}/shorts`, avatar: '', selected: requestedTab === 'shorts' });
+        }
+        if (channel.has_live_streams) {
+          tabs.push({ title: isZh ? '直播' : 'Live', path: `${tabBase}/streams`, avatar: '', selected: requestedTab === 'streams' || requestedTab === 'live' });
+        }
+        if (channel.has_playlists) {
+          tabs.push({ title: isZh ? '播放列表' : 'Playlists', path: `${tabBase}/playlists`, avatar: '', selected: requestedTab === 'playlists' });
+        }
+        tabs.push({ title: isZh ? '首页' : 'Home', path: `${tabBase}/featured`, avatar: '', selected: requestedTab === 'featured' });
+
+        let activeFeed = null;
+        let activeMode = 'videos';
+        const loadTab = async (tabName) => {
+          if (tabName === 'shorts' && channel.has_shorts) {
+            activeMode = 'shorts';
+            return await channel.getShorts();
+          }
+          if ((tabName === 'streams' || tabName === 'live') && channel.has_live_streams) {
+            activeMode = 'videos';
+            return await channel.getLiveStreams();
+          }
+          if (tabName === 'playlists' && channel.has_playlists) {
+            activeMode = 'playlists';
+            return await channel.getPlaylists();
+          }
+          if (tabName === 'featured') {
+            activeMode = 'videos';
+            return await channel.getHome();
+          }
+          if (channel.has_videos) {
+            activeMode = 'videos';
+            return await channel.getVideos();
+          }
+          if (channel.has_shorts) {
+            activeMode = 'shorts';
+            return await channel.getShorts();
+          }
+          activeMode = 'videos';
+          return await channel.getHome();
+        };
+
         try {
-          const videosTab = await channel.getVideos();
-          this._putBounded(this.browseContinuations, cacheKey, { value: videosTab, at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
-          collectCardsFromArray(videosTab.videos || [], seen, cards, false, 48);
-          hasMore = Boolean(videosTab?.has_continuation);
+          activeFeed = await loadTab(requestedTab);
         } catch (_) {
-          collectCardsFromArray(channel.videos || [], seen, cards, false, 48);
+          activeFeed = channel;
+        }
+
+        const extractFromTab = (feedObj, mode) => {
+          if (!feedObj) return;
+          const nodes = this._extractFeedNodes(feedObj);
+          if (mode === 'playlists') {
+            collectPlaylistCards(feedObj.playlists?.length ? feedObj.playlists : nodes, seen, cards, 48);
+          } else {
+            collectCardsFromArray(nodes.length ? nodes : (feedObj.videos || []), seen, cards, mode === 'shorts', 48);
+          }
+        };
+
+        extractFromTab(activeFeed, activeMode);
+
+        // Fallback if default Videos tab yielded 0 items (e.g. Shorts-only or Featured-only channel)
+        if (cards.length === 0 && (requestedTab === 'default' || requestedTab === 'videos')) {
+          if (activeMode !== 'shorts' && channel.has_shorts) {
+            try {
+              const sTab = await channel.getShorts();
+              extractFromTab(sTab, 'shorts');
+              if (cards.length > 0) {
+                activeFeed = sTab;
+                activeMode = 'shorts';
+              }
+            } catch (_) {}
+          }
+          if (cards.length === 0) {
+            try {
+              const hTab = await channel.getHome();
+              extractFromTab(hTab, 'videos');
+              if (cards.length > 0) {
+                activeFeed = hTab;
+                activeMode = 'videos';
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (activeMode !== 'playlists' && title) {
+          for (const c of cards) {
+            if (!c.author) c.author = title;
+            if (!c.avatar && avatar) c.avatar = avatar;
+          }
+        }
+        if (activeFeed?.has_continuation) {
+          this._putBounded(
+            this.browseContinuations,
+            cacheKey,
+            { value: activeFeed, mode: activeMode, channelTitle: title, channelAvatar: avatar, at: Date.now() },
+            MAX_BROWSE_CONTINUATIONS
+          );
+          hasMore = true;
         }
       }
     }
@@ -1531,6 +1925,7 @@ export class YouTubeEngine {
       ready: true,
       cards,
       links,
+      tabs,
       hasMore
     };
   }

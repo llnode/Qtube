@@ -275,6 +275,9 @@ export struct NativeBrowsePage {
       if (generation !== this.generation || this.inBackground) {
         return true;
       }
+      if (data.tabs && data.tabs.length > 0) {
+        this.channelTabs = data.tabs;
+      }
       this.snapshot = data;
       this.noMore = data.hasMore === false;
       this.cache?.replaceBrowse(this.cacheKey(), data).catch(() => {});
@@ -312,6 +315,9 @@ export struct NativeBrowsePage {
       if (!this.snapshot) {
         this.cache?.readBrowse(this.cacheKey()).then(snapshot => {
           if (generation === this.generation && !this.snapshot && snapshot) {
+            if (snapshot.tabs && snapshot.tabs.length > 0 && this.channelTabs.length === 0) {
+              this.channelTabs = snapshot.tabs;
+            }
             this.snapshot = snapshot;
           }
         }).catch(() => {});

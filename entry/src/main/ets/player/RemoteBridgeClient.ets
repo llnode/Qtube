@@ -1184,6 +1184,7 @@ export class RemoteBridgeClient {
       '&gl=' + encodeURIComponent(gl || 'US') +
       (more ? '&more=1' : '');
     const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/search' + qs, http.RequestMethod.GET, undefined, 18000);
+    const tabs = parseLinks(data['tabs'], cfg);
     return {
       title: asStr(data['title']),
       subtitle: asStr(data['subtitle']),
@@ -1193,6 +1194,7 @@ export class RemoteBridgeClient {
       ready: true,
       cards: parseCards(data['cards'], cfg),
       links: parseLinks(data['links'], cfg),
+      tabs: tabs.length > 0 ? tabs : undefined,
       hasMore: asBool(data['hasMore'])
     };
   }
@@ -1204,6 +1206,7 @@ export class RemoteBridgeClient {
       '&gl=' + encodeURIComponent(gl || 'US') +
       (more ? '&more=1' : '');
     const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/browse' + qs, http.RequestMethod.GET, undefined, 18000);
+    const tabs = parseLinks(data['tabs'], cfg);
     return {
       title: asStr(data['title']),
       subtitle: asStr(data['subtitle']),
@@ -1213,6 +1216,7 @@ export class RemoteBridgeClient {
       ready: true,
       cards: parseCards(data['cards'], cfg),
       links: parseLinks(data['links'], cfg),
+      tabs: tabs.length > 0 ? tabs : undefined,
       hasMore: asBool(data['hasMore'])
     };
   }
