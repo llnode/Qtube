@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { YouTubeEngine } from './youtubeEngine.mjs';
 import { handleMediaProxy, getHeadCacheStats } from './mediaProxy.mjs';
 import { QidVault } from './qidVault.mjs';
+import { ClientTokenStore, MAX_ISSUED_CLIENT_TOKENS } from './tokenStore.mjs';
 import {
   MAX_OTA_BUNDLE_BYTES,
   OTA_RELOAD_EXIT_CODE,
@@ -13,7 +14,7 @@ import {
 } from './otaUpdater.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.2';
+export const BRIDGE_VERSION = '1.3.3';
 const PORT = Number(process.env.PORT || 8788);
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -33,6 +34,7 @@ if (!BRIDGE_TOKEN || BRIDGE_TOKEN.length < 16) {
 const startedAt = Date.now();
 const engine = new YouTubeEngine(DATA_DIR);
 const vault = new QidVault(DATA_DIR, BRIDGE_TOKEN);
+const tokenStore = new ClientTokenStore(DATA_DIR);
 
 function safeTokenEqual(provided) {
   if (typeof provided !== 'string' || !provided) return false;
@@ -50,16 +52,51 @@ function extractBearerToken(req) {
   return '';
 }
 
-function isAuthorized(req, parsedUrl, allowQueryToken = true) {
+function authenticateRequest(req, parsedUrl, allowQueryToken = true) {
+  const candidates = [];
   const bearer = extractBearerToken(req);
-  if (bearer && safeTokenEqual(bearer)) return true;
+  if (bearer) candidates.push(bearer);
   const headerToken = String(req.headers['x-bridge-token'] || '').trim();
-  if (headerToken && safeTokenEqual(headerToken)) return true;
+  if (headerToken && !candidates.includes(headerToken)) candidates.push(headerToken);
   if (allowQueryToken) {
-    const queryToken = parsedUrl.searchParams.get('token') || '';
-    if (queryToken && safeTokenEqual(queryToken)) return true;
+    const queryToken = (parsedUrl.searchParams.get('token') || '').trim();
+    if (queryToken && !candidates.includes(queryToken)) candidates.push(queryToken);
   }
-  return false;
+
+  for (const candidate of candidates) {
+    if (safeTokenEqual(candidate)) {
+      return { ok: true, role: 'admin', isAdmin: true, activated: true, token: candidate, record: null };
+    }
+  }
+  for (const candidate of candidates) {
+    const record = tokenStore.findByRawToken(candidate);
+    if (record) {
+      if (!vault.data.ownerQidSub || record.ownerQidSub !== vault.data.ownerQidSub) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'token_owner_mismatch',
+          message: '该终端令牌绑定的 QID 已变更或解绑，请重新签发。'
+        };
+      }
+      return {
+        ok: true,
+        role: 'client',
+        isAdmin: false,
+        activated: Boolean(record.activated),
+        token: candidate,
+        record
+      };
+    }
+  }
+  return { ok: false, status: 401, error: 'Unauthorized', message: '访问令牌无效或已撤销。' };
+}
+
+function extractQidTokensFromReq(req, body = null) {
+  const b = body && typeof body === 'object' ? body : {};
+  const qidIdToken = String(b.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
+  const qidAccessToken = String(b.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
+  return { qidIdToken, qidAccessToken };
 }
 
 function readRawBody(req, maxBytes = MAX_OTA_BUNDLE_BYTES) {
@@ -137,8 +174,8 @@ const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Bridge-Token, X-QID-Token, X-QID-Id-Token, X-QID-Access-Token');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Bridge-Token, X-QID-Token, X-QID-Id-Token, X-QID-Access-Token, X-Qtube-Device');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, HEAD, OPTIONS');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
     res.end();
@@ -170,10 +207,12 @@ const server = http.createServer(async (req, res) => {
     try {
       const list = vault.listCloudAccounts(engine.signedIn);
       const vaultSummary = vault.getPublicSummary(engine.signedIn);
-      if (isAuthorized(req, parsedUrl, false)) {
+      const acctAuth = authenticateRequest(req, parsedUrl, false);
+      if (acctAuth.ok && acctAuth.activated) {
+        if (acctAuth.role === 'client') tokenStore.touchUsage(acctAuth.record);
         return sendJson(res, 200, {
           ok: true,
-          authMethod: 'bridge_token',
+          authMethod: acctAuth.isAdmin ? 'bridge_token' : 'client_token',
           qidSub: vaultSummary.qidSub,
           qidEmail: vaultSummary.qidEmail,
           qidName: vaultSummary.qidName,
@@ -218,10 +257,11 @@ const server = http.createServer(async (req, res) => {
       (req.method === 'GET' && pathname === '/api/v1/vault/credentials')) {
     try {
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
-      const hasBridgeToken = isAuthorized(req, parsedUrl);
+      const pullAuth = authenticateRequest(req, parsedUrl, true);
+      const hasBridgeToken = pullAuth.ok && pullAuth.isAdmin;
       const qidIdToken = String(body.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
       const qidAccessToken = String(body.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
-      const bearerCandidate = !hasBridgeToken ? extractBearerToken(req) : '';
+      const bearerCandidate = !pullAuth.ok ? extractBearerToken(req) : '';
       const result = await vault.authorizeAndPull({
         hasBridgeToken,
         qidIdToken: qidIdToken || (bearerCandidate.split('.').length === 3 ? bearerCandidate : ''),
@@ -235,14 +275,195 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // All other /api/v1/* routes require BRIDGE_TOKEN auth
-  if (!isAuthorized(req, parsedUrl)) {
-    return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+  // All other /api/v1/* routes require either Admin BRIDGE_TOKEN or an issued Same-QID Client Token
+  const auth = authenticateRequest(req, parsedUrl, true);
+  if (!auth.ok) {
+    return sendJson(res, auth.status || 401, {
+      ok: false,
+      error: auth.error || 'Unauthorized',
+      message: auth.message || ''
+    });
   }
 
   try {
-    // Cloud API Self-Upgrade (OTA Hot-Reload, Zero SSH needed — aligned with Qwitter `POST /api/v1/system/upgrade`)
+    // Activate a newly issued terminal token on another Qtube device (MUST verify identical QID!)
+    if (req.method === 'POST' && pathname === '/api/v1/tokens/activate') {
+      const body = await readJsonBody(req);
+      const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req, body);
+      const verified = await vault.verifyOwnerQidToken({ qidIdToken, qidAccessToken });
+      if (!verified.ok) {
+        return sendJson(res, verified.status || 403, {
+          ok: false,
+          error: verified.error || 'qid_verification_failed',
+          message: verified.message || '请先在当前终端登录相同的 QID 账号。'
+        });
+      }
+      if (auth.isAdmin) {
+        return sendJson(res, 200, {
+          ok: true,
+          activated: true,
+          role: 'admin',
+          qidSub: verified.sub,
+          vault: vault.getPublicSummary(engine.signedIn)
+        });
+      }
+      const deviceName = String(body.deviceName || req.headers['x-qtube-device'] || '').trim();
+      const act = tokenStore.activateToken(auth.record, { verifiedSub: verified.sub, deviceName });
+      if (!act.ok) {
+        return sendJson(res, act.status || 403, { ok: false, error: act.error, message: act.message });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        activated: true,
+        role: 'client',
+        qidSub: verified.sub,
+        item: act.item,
+        vault: vault.getPublicSummary(engine.signedIn)
+      });
+    }
+
+    // Status (for client tokens: verifies QID headers when supplied, auto-activates on matching QID, blocks unactivated tokens)
+    if (req.method === 'GET' && pathname === '/api/v1/status') {
+      if (auth.role === 'client') {
+        const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req);
+        if (qidIdToken || qidAccessToken) {
+          const verified = await vault.verifyOwnerQidToken({ qidIdToken, qidAccessToken });
+          if (!verified.ok) {
+            return sendJson(res, verified.status || 403, {
+              ok: false,
+              error: verified.error || 'qid_verification_failed',
+              message: verified.message || ''
+            });
+          }
+          if (verified.sub !== auth.record.ownerQidSub) {
+            return sendJson(res, 403, {
+              ok: false,
+              error: 'qid_sub_mismatch',
+              message: '当前终端登录的 QID 与签发令牌的 QID 不一致，必须使用同一个 QID 才能连接成功。'
+            });
+          }
+          if (!auth.record.activated) {
+            tokenStore.activateToken(auth.record, {
+              verifiedSub: verified.sub,
+              deviceName: String(req.headers['x-qtube-device'] || '').trim()
+            });
+          }
+        } else if (!auth.record.activated) {
+          return sendJson(res, 403, {
+            ok: false,
+            error: 'qid_activation_required',
+            message: '该终端令牌尚未通过同 QID 验证，请先在当前 Qtube 登录相同的 QID 账号后再测试连接。'
+          });
+        }
+        tokenStore.touchUsage(auth.record);
+      }
+      const st = engine.getStatus();
+      const acctList = vault.listCloudAccounts(st.signedIn);
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'qtube-bridge',
+        version: BRIDGE_VERSION,
+        otaCapable: OTA_CAPABLE,
+        otaActive: OTA_ACTIVE,
+        domain: BRIDGE_DOMAIN,
+        publicBaseUrl: PUBLIC_BASE_URL || (BRIDGE_DOMAIN ? `https://${BRIDGE_DOMAIN}` : proxyOriginFor(req)),
+        httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+        nodeRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        tokenRole: auth.role,
+        activeTokenLabel: auth.record?.label || '',
+        clientTokenCount: tokenStore.count(vault.data.ownerQidSub),
+        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches', 'client_tokens', 'qid_bound_tokens'],
+        vault: vault.getPublicSummary(st.signedIn),
+        defaultAccountId: acctList.defaultAccountId,
+        accountCount: acctList.accounts.length,
+        accounts: acctList.accounts,
+        ...getHeadCacheStats(),
+        ...st
+      });
+    }
+
+    // All remaining routes require activated tokens when using an issued client token
+    if (auth.role === 'client') {
+      if (!auth.record?.activated) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'qid_activation_required',
+          message: '该终端令牌须在登录相同 QID 的 Qtube 上激活验证后方可使用。'
+        });
+      }
+      tokenStore.touchUsage(auth.record);
+    }
+
+    // Multi-terminal token management (Admin BRIDGE_TOKEN + Verified Same QID required)
+    if (pathname === '/api/v1/tokens' || pathname === '/api/v1/tokens/revoke' || /^\/api\/v1\/tokens\/tok_[a-f0-9]+$/.test(pathname)) {
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'admin_token_required',
+          message: '仅已配置主令牌的 Qtube 终端可签发或管理其他终端令牌。'
+        });
+      }
+      const body = (req.method === 'POST' || req.method === 'DELETE')
+        ? await readJsonBody(req).catch(() => ({}))
+        : {};
+      const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req, body);
+      const verified = await vault.verifyOwnerQidToken({ qidIdToken, qidAccessToken });
+      if (!verified.ok) {
+        return sendJson(res, verified.status || 403, {
+          ok: false,
+          error: verified.error || 'qid_verification_failed',
+          message: verified.message || '仅同一 QID 账号可签发或管理终端令牌。'
+        });
+      }
+      if (req.method === 'GET' && pathname === '/api/v1/tokens') {
+        return sendJson(res, 200, {
+          ok: true,
+          maxTokens: MAX_ISSUED_CLIENT_TOKENS,
+          ownerQidSub: verified.sub,
+          tokens: tokenStore.listTokens(verified.sub)
+        });
+      }
+      if (req.method === 'POST' && pathname === '/api/v1/tokens') {
+        const created = tokenStore.issueToken({
+          ownerQidSub: verified.sub,
+          label: typeof body.label === 'string' ? body.label : '',
+          createdBy: typeof body.createdBy === 'string' ? body.createdBy : String(req.headers['x-qtube-device'] || '')
+        });
+        if (!created.ok) {
+          return sendJson(res, created.status || 400, { ok: false, error: created.error, message: created.message });
+        }
+        return sendJson(res, 201, {
+          ok: true,
+          token: created.token,
+          serverUrl: PUBLIC_BASE_URL || (BRIDGE_DOMAIN ? `https://${BRIDGE_DOMAIN}` : proxyOriginFor(req)),
+          ownerQidSub: verified.sub,
+          item: created.item
+        });
+      }
+      if (req.method === 'POST' && pathname === '/api/v1/tokens/revoke') {
+        const rev = tokenStore.revokeToken(String(body.id || ''), verified.sub);
+        if (!rev.ok) {
+          return sendJson(res, rev.status || 404, { ok: false, error: rev.error, message: rev.message });
+        }
+        return sendJson(res, 200, rev);
+      }
+      const delMatch = /^\/api\/v1\/tokens\/(tok_[a-f0-9]+)$/.exec(pathname);
+      if (req.method === 'DELETE' && delMatch) {
+        const rev = tokenStore.revokeToken(delMatch[1], verified.sub);
+        if (!rev.ok) {
+          return sendJson(res, rev.status || 404, { ok: false, error: rev.error, message: rev.message });
+        }
+        return sendJson(res, 200, rev);
+      }
+      return sendJson(res, 405, { ok: false, error: 'Method not allowed' });
+    }
+
+    // Cloud API Self-Upgrade (OTA Hot-Reload, Admin BRIDGE_TOKEN only)
     if (req.method === 'POST' && pathname === '/api/v1/system/upgrade') {
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, { ok: false, error: 'admin_token_required', message: '仅主令牌可执行服务端升级。' });
+      }
       if (!OTA_CAPABLE) {
         return sendJson(res, 409, {
           ok: false,
@@ -296,6 +517,7 @@ const server = http.createServer(async (req, res) => {
         });
 
         setTimeout(() => {
+          tokenStore.flush();
           engine.shutdown();
           server.close(() => {});
           process.exit(OTA_RELOAD_EXIT_CODE);
@@ -308,10 +530,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Media proxy (streaming Range + HLS rewrite)
+    // Media proxy (streaming Range + HLS rewrite — always re-embeds caller's own token)
     if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/v1/media/proxy') {
       const targetUrl = parsedUrl.searchParams.get('url') || '';
-      const token = parsedUrl.searchParams.get('token') || BRIDGE_TOKEN;
+      const token = auth.token;
       return await handleMediaProxy(req, res, targetUrl, token, proxyOriginFor(req), engine.getCookieHeader());
     }
 
@@ -330,33 +552,11 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Status
-    if (req.method === 'GET' && pathname === '/api/v1/status') {
-      const st = engine.getStatus();
-      const acctList = vault.listCloudAccounts(st.signedIn);
-      return sendJson(res, 200, {
-        ok: true,
-        service: 'qtube-bridge',
-        version: BRIDGE_VERSION,
-        otaCapable: OTA_CAPABLE,
-        otaActive: OTA_ACTIVE,
-        domain: BRIDGE_DOMAIN,
-        publicBaseUrl: PUBLIC_BASE_URL || (BRIDGE_DOMAIN ? `https://${BRIDGE_DOMAIN}` : proxyOriginFor(req)),
-        httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-        nodeRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
-        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches'],
-        vault: vault.getPublicSummary(st.signedIn),
-        defaultAccountId: acctList.defaultAccountId,
-        accountCount: acctList.accounts.length,
-        accounts: acctList.accounts,
-        ...getHeadCacheStats(),
-        ...st
-      });
-    }
-
-    // Session cookie sync + optional QID owner binding / logout
+    // Session cookie sync + optional QID owner binding / logout (Admin BRIDGE_TOKEN only)
     if (req.method === 'POST' && (pathname === '/api/v1/session/sync' || pathname === '/api/v1/vault/credentials')) {
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, { ok: false, error: 'admin_token_required', message: '仅主令牌可上传或同步云端凭据。' });
+      }
       const body = await readJsonBody(req);
       let qidUser = null;
       const qidIdToken = String(body.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
@@ -367,6 +567,9 @@ const server = http.createServer(async (req, res) => {
         } catch (err) {
           return sendJson(res, 401, { ok: false, error: `QID 验证失败：${err?.message || err}` });
         }
+      }
+      if (qidUser?.sub && vault.data.ownerQidSub && qidUser.sub !== vault.data.ownerQidSub) {
+        tokenStore.revokeAll(qidUser.sub);
       }
       const cookieInput = typeof body.cookie === 'string' ? body.cookie : undefined;
       const syncRes = cookieInput !== undefined ? engine.syncSession(cookieInput) : { ok: true, signedIn: engine.signedIn };
@@ -382,6 +585,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ...syncRes, account, vault: vaultSummary });
     }
     if (req.method === 'POST' && pathname === '/api/v1/vault/bind-qid') {
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, { ok: false, error: 'admin_token_required', message: '仅主令牌可绑定 QID。' });
+      }
       const body = await readJsonBody(req);
       const qidIdToken = String(body.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
       const qidAccessToken = String(body.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
@@ -389,6 +595,9 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { ok: false, error: 'Missing QID token' });
       }
       const qidUser = await vault.verifyQidToken(qidIdToken, qidAccessToken);
+      if (qidUser?.sub && vault.data.ownerQidSub && qidUser.sub !== vault.data.ownerQidSub) {
+        tokenStore.revokeAll(qidUser.sub);
+      }
       const account = engine.signedIn ? await engine.getAccountSummary() : vault.data.account;
       const vaultSummary = vault.saveCredentials({
         qidUser,
@@ -401,11 +610,21 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, signedIn: engine.signedIn, vault: vaultSummary });
     }
     if (req.method === 'POST' && pathname === '/api/v1/vault/unbind-qid') {
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, { ok: false, error: 'admin_token_required', message: '仅主令牌可解绑 QID。' });
+      }
+      tokenStore.revokeAll();
       return sendJson(res, 200, { ok: true, vault: vault.unbindQid() });
     }
     if (req.method === 'POST' && pathname === '/api/v1/session/logout') {
+      if (!auth.isAdmin) {
+        return sendJson(res, 403, { ok: false, error: 'admin_token_required', message: '仅主令牌可执行云端退出登录。' });
+      }
       const body = await readJsonBody(req).catch(() => ({}));
       const resLogout = engine.logout();
+      if (body.clearQidBinding) {
+        tokenStore.revokeAll();
+      }
       const vaultSummary = vault.clearCookie(Boolean(body.clearQidBinding));
       return sendJson(res, 200, { ...resLogout, vault: vaultSummary });
     }
@@ -535,7 +754,7 @@ const server = http.createServer(async (req, res) => {
     const masterMatch = /^\/api\/v1\/stream\/([A-Za-z0-9_-]{11})\/master\.m3u8$/.exec(pathname);
     if ((req.method === 'GET' || req.method === 'HEAD') && masterMatch) {
       const maxHeight = Number(parsedUrl.searchParams.get('maxHeight') || 1080);
-      const token = parsedUrl.searchParams.get('token') || BRIDGE_TOKEN;
+      const token = auth.token;
       const origin = proxyOriginFor(req);
       const data = await engine.resolveStream({ id: masterMatch[1], maxHeight });
       const proxyWrap = (u) => `${origin}/api/v1/media/proxy?url=${encodeURIComponent(u)}&token=${encodeURIComponent(token)}`;
@@ -570,7 +789,7 @@ const server = http.createServer(async (req, res) => {
       const ids = Array.isArray(body.ids) ? body.ids : [];
       const maxHeight = Number(body.maxHeight || 1080);
       const warmBytes = body.warmBytes !== undefined ? Number(body.warmBytes) : 1024 * 1024;
-      const token = parsedUrl.searchParams.get('token') || BRIDGE_TOKEN;
+      const token = auth.token;
       const origin = proxyOriginFor(req);
       const { manifests, resolvedCount, warmedCount } = await engine.preloadStreams({ ids, maxHeight, warmBytes });
       const enriched = {};
@@ -594,7 +813,7 @@ const server = http.createServer(async (req, res) => {
     const streamMatch = /^\/api\/v1\/stream\/([A-Za-z0-9_-]{11})$/.exec(pathname);
     if (req.method === 'GET' && streamMatch) {
       const maxHeight = Number(parsedUrl.searchParams.get('maxHeight') || 1080);
-      const token = parsedUrl.searchParams.get('token') || BRIDGE_TOKEN;
+      const token = auth.token;
       const origin = proxyOriginFor(req);
       const data = await engine.resolveStream({ id: streamMatch[1], maxHeight });
       let playUrl = '';
@@ -627,6 +846,7 @@ server.listen(PORT, BIND_HOST, () => {
 
 function gracefulShutdown() {
   console.log('[qtube-bridge] shutting down...');
+  tokenStore.flush();
   engine.shutdown();
   server.close(() => {
     process.exit(0);

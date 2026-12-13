@@ -24,6 +24,7 @@ if tar --version 2>&1 | grep -qi 'bsdtar'; then
     src/youtubeEngine.mjs \
     src/mediaProxy.mjs \
     src/qidVault.mjs \
+    src/tokenStore.mjs \
     src/fastTvSolver.mjs
 else
   COPYFILE_DISABLE=1 tar --exclude='.DS_Store' --exclude='._*' -czf "${OUT_PATH}" \
@@ -40,6 +41,7 @@ else
     src/youtubeEngine.mjs \
     src/mediaProxy.mjs \
     src/qidVault.mjs \
+    src/tokenStore.mjs \
     src/fastTvSolver.mjs
 fi
 

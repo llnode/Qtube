@@ -37,7 +37,13 @@ import {
   normalizeBridgeUrl,
   readBridgeConfigFromStorage
 } from '../player/BridgePreferences';
-import { BridgeVaultSummary, parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
+import {
+  BridgeClientTokenItem,
+  BridgeVaultSummary,
+  isClientTerminalToken,
+  parseBridgeLocale,
+  RemoteBridgeClient
+} from '../player/RemoteBridgeClient';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { MAX_SHORTS_PROGRESS_CACHE, ShortsProgressCache } from '../player/ShortsProgressCache';
 import {
@@ -420,6 +426,17 @@ struct Index {
   @State showApiUpgradePanel: boolean = false;
   @State showSshEditor: boolean = false;
   @State showServerConfigEditor: boolean = false;
+  @State bridgeTokenRole: string = 'admin';
+  @State bridgeClientTokenCount: number = 0;
+  @State showClientTokensPanel: boolean = false;
+  @State clientTokensBusy: boolean = false;
+  @State clientTokens: BridgeClientTokenItem[] = [];
+  @State clientTokenLabelDraft: string = '';
+  @State newlyCreatedToken: string = '';
+  @State newlyCreatedTokenUrl: string = '';
+  @State newlyCreatedTokenLabel: string = '';
+  @State clientTokenNotice: string = '';
+  @State clientTokenNoticeOk: boolean = false;
   @State draftSshHost: string = '';
   @State draftSshUser: string = 'root';
   @State draftSshPassword: string = '';
@@ -3575,6 +3592,14 @@ struct Index {
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                     Toggle({ type: ToggleType.Switch, isOn: this.bridgeEnabled }).selectedColor(this.accent)
                       .onChange((enabled: boolean) => {
+                        if (enabled && isClientTerminalToken(this.bridgeToken) && !this.qidSignedIn) {
+                          this.bridgeEnabled = false;
+                          this.bridgeStatusText = this.l10n(
+                            '当前为 QID 绑定终端子令牌，请先登录相同的 QID 后再启用。',
+                            'Sign in to the identical QID before enabling a QID-bound terminal token.'
+                          );
+                          return;
+                        }
                         this.bridgeEnabled = enabled;
                         this.saveBridgeSettings();
                       })
@@ -3623,6 +3648,187 @@ struct Index {
                   .backgroundColor($r('app.color.settings_group_surface'))
                   .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
               }.width('100%').alignItems(HorizontalAlign.Start)
+
+              // Card 2.5: Issue Same-QID Access Tokens for Other Qtube Terminals (only when server is configured)
+              if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16) {
+                Column({ space: 6 }) {
+                  this.qmartSectionLabel(this.l10n('其他 Qtube 终端授权', 'Other Qtube Terminals'))
+                  Column({ space: 0 }) {
+                    Row({ space: 12 }) {
+                      this.qmartRowIconBadge($r('sys.symbol.checkmark_shield_fill'), '#7C3AED')
+                      Column({ space: 2 }) {
+                        Text(this.l10n('为其他 Qtube 终端生成新令牌', 'Generate Token for Another Qtube'))
+                          .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
+                        Text(isClientTerminalToken(this.bridgeToken) || this.bridgeTokenRole === 'client'
+                          ? this.l10n('当前使用同 QID 终端子令牌 · 仅主令牌可签发管理', 'Using same-QID terminal token · Admin token required to issue')
+                          : (!this.qidSignedIn || !this.bridgeVault?.qidBound
+                            ? this.l10n('仅限同一 QID 登录生效 · 请先登录并绑定 QID', 'Same QID required · Sign in and bind QID first')
+                            : (this.l10n('仅限同一 QID 登录验证生效 · 已签发 ', 'Same-QID verified · Issued: ') +
+                              Math.max(this.bridgeClientTokenCount, this.clientTokens.length).toString())))
+                          .fontSize(12).fontColor(MUTED).maxLines(2)
+                      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                      Text(this.showClientTokensPanel ? this.l10n('收起', 'Hide') : this.l10n('管理', 'Manage'))
+                        .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accent)
+                    }
+                    .width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+                    .onClick(() => {
+                      this.showClientTokensPanel = !this.showClientTokensPanel;
+                      if (this.showClientTokensPanel && !isClientTerminalToken(this.bridgeToken) && this.bridgeTokenRole !== 'client') {
+                        this.loadBridgeClientTokens(true);
+                      }
+                    })
+
+                    if (this.showClientTokensPanel) {
+                      Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
+                      Column({ space: 10 }) {
+                        Text(this.l10n(
+                          '生成的新令牌强制绑定当前 QID：另一台 Qtube 终端必须登录同一个 QID 账号才能验证成功；支持随时单独撤销，不影响本机使用。',
+                          'Issued tokens are strictly bound to your current QID: another Qtube terminal must sign in to the exact same QID to activate and connect. Revoke any terminal independently without affecting this device.'
+                        )).fontSize(12).lineHeight(17).fontColor(MUTED).width('100%')
+
+                        if (isClientTerminalToken(this.bridgeToken) || this.bridgeTokenRole === 'client') {
+                          Text(this.l10n(
+                            '当前设备正在使用终端子令牌，无法继续签发子令牌。请在已配置主令牌的 Qtube 终端上管理。',
+                            'This device uses a terminal client token and cannot issue additional tokens. Manage tokens from your primary Qtube device.'
+                          )).fontSize(12.5).lineHeight(18).fontColor('#B26A00').width('100%')
+                        } else if (!this.qidSignedIn) {
+                          Button(this.l10n('先登录 QID 账号', 'Sign In to QID First'), { type: ButtonType.Capsule })
+                            .width('100%').height(38).fontSize(13).fontColor(SURFACE).backgroundColor(this.accent)
+                            .enabled(!this.qidBusy)
+                            .onClick(() => { this.startQidLogin(); })
+                        } else if (this.bridgeVault && !this.bridgeVault.qidBound) {
+                          Button(this.l10n('先绑定当前 QID 到服务器', 'Bind Current QID to Server'), { type: ButtonType.Capsule })
+                            .width('100%').height(38).fontSize(13).fontColor(SURFACE).backgroundColor(this.accent)
+                            .enabled(!this.bridgeBusy)
+                            .onClick(() => { this.bindQidToCurrentBridge(false); })
+                        } else {
+                          Row({ space: 8 }) {
+                            TextInput({
+                              placeholder: this.l10n('终端备注（如 MatePad / 备用机，可选）', 'Terminal label (e.g. MatePad, optional)'),
+                              text: this.clientTokenLabelDraft
+                            })
+                              .layoutWeight(1).height(40).fontSize(13.5).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+                              .onChange((val: string) => { this.clientTokenLabelDraft = val; })
+                            Button(this.clientTokensBusy ? this.l10n('生成中…', 'Creating...') : this.l10n('生成新令牌', 'Generate'), { type: ButtonType.Capsule })
+                              .height(40).padding({ left: 16, right: 16 }).fontSize(13).fontWeight(FontWeight.Medium)
+                              .fontColor(SURFACE).backgroundColor(this.accent)
+                              .enabled(!this.clientTokensBusy)
+                              .onClick(() => { this.generateNewClientToken(); })
+                          }.width('100%')
+
+                          if (this.newlyCreatedToken) {
+                            Column({ space: 8 }) {
+                              Row({ space: 6 }) {
+                                Text(this.l10n('新终端令牌已生成（仅此次完整展示）', 'New Token Generated (Shown Once)'))
+                                  .fontSize(12.5).fontWeight(FontWeight.Bold).fontColor('#188038').layoutWeight(1)
+                                Text(this.l10n('隐藏', 'Dismiss'))
+                                  .fontSize(12).fontColor(MUTED)
+                                  .onClick(() => {
+                                    this.newlyCreatedToken = '';
+                                    this.newlyCreatedTokenUrl = '';
+                                    this.newlyCreatedTokenLabel = '';
+                                  })
+                              }.width('100%')
+                              if (this.newlyCreatedTokenLabel) {
+                                Text(this.l10n('备注：', 'Label: ') + this.newlyCreatedTokenLabel)
+                                  .fontSize(12).fontColor(MUTED).width('100%')
+                              }
+                              Text(this.l10n('地址：', 'URL: ') + (this.newlyCreatedTokenUrl || normalizeBridgeUrl(this.bridgeUrl)))
+                                .fontSize(12).fontColor(INK).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                              Text(this.newlyCreatedToken)
+                                .fontSize(12).fontColor(INK).width('100%').padding(10).borderRadius(10)
+                                .backgroundColor($r('app.color.settings_group_surface'))
+                                .copyOption(CopyOptions.LocalDevice)
+                              Text(this.l10n('提示：另一台 Qtube 需先登录同一个 QID，再粘贴地址与令牌保存连接。', 'Note: Sign in to the same QID on the other Qtube before pasting URL & token.'))
+                                .fontSize(11.5).lineHeight(16).fontColor('#B26A00').width('100%')
+                              Row({ space: 8 }) {
+                                Button(this.l10n('复制令牌', 'Copy Token'), { type: ButtonType.Capsule })
+                                  .layoutWeight(1).height(36).fontSize(12.5).fontColor(SURFACE).backgroundColor('#188038')
+                                  .onClick(() => {
+                                    this.copyPlainTextWithNotice(
+                                      this.newlyCreatedToken,
+                                      this.l10n('已复制新令牌（仅同一 QID 终端可用）', 'Token copied (same QID required)')
+                                    );
+                                  })
+                                Button(this.l10n('复制地址+令牌', 'Copy URL + Token'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                                  .layoutWeight(1.1).height(36).fontSize(12.5).fontColor(INK).backgroundColor($r('app.color.settings_group_surface'))
+                                  .onClick(() => {
+                                    const u = this.newlyCreatedTokenUrl || normalizeBridgeUrl(this.bridgeUrl);
+                                    const full = this.l10n('服务器地址: ', 'Server URL: ') + u + '\n' +
+                                      this.l10n('访问令牌: ', 'Access Token: ') + this.newlyCreatedToken;
+                                    this.copyPlainTextWithNotice(
+                                      full,
+                                      this.l10n('已复制服务器地址与新令牌', 'Copied server URL and new token')
+                                    );
+                                  })
+                              }.width('100%')
+                            }.width('100%').padding(12).borderRadius(14).backgroundColor(LIGHT)
+                          }
+
+                          if (this.clientTokenNotice) {
+                            Text(this.clientTokenNotice)
+                              .fontSize(12).lineHeight(17)
+                              .fontColor(this.clientTokenNoticeOk ? '#188038' : '#C54A50')
+                              .width('100%')
+                          }
+
+                          if (this.clientTokens.length > 0) {
+                            Column({ space: 8 }) {
+                              Row() {
+                                Text(this.l10n('已签发终端列表', 'Issued Terminal Tokens'))
+                                  .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor(MUTED).layoutWeight(1)
+                                Text(this.l10n('刷新', 'Refresh'))
+                                  .fontSize(12).fontColor(this.accent)
+                                  .onClick(() => { this.loadBridgeClientTokens(false); })
+                              }.width('100%')
+
+                              ForEach(this.clientTokens, (item: BridgeClientTokenItem) => {
+                                Row({ space: 10 }) {
+                                  Column({ space: 2 }) {
+                                    Row({ space: 6 }) {
+                                      Text(item.label)
+                                        .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
+                                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                                      Text(item.activated
+                                        ? this.l10n('已同QID激活', 'Active')
+                                        : this.l10n('待同QID激活', 'Pending QID'))
+                                        .fontSize(10.5)
+                                        .fontColor(item.activated ? '#188038' : '#B26A00')
+                                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                                        .borderRadius(6)
+                                        .backgroundColor(LIGHT)
+                                    }
+                                    Text(item.prefix +
+                                      (item.activatedDevice ? (' · ' + item.activatedDevice) : '') +
+                                      (item.createdAt ? (' · ' + this.formatTokenDate(item.createdAt)) : ''))
+                                      .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+                                  Button(this.l10n('撤销', 'Revoke'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                                    .height(30).padding({ left: 10, right: 10 }).fontSize(12)
+                                    .fontColor('#DC2626').backgroundColor(LIGHT)
+                                    .enabled(!this.clientTokensBusy)
+                                    .onClick(() => { this.revokeBridgeClientToken(item); })
+                                }.width('100%').padding({ top: 6, bottom: 6 })
+                              }, (item: BridgeClientTokenItem) => item.id + '|' + (item.activated ? '1' : '0') + '|' + item.activatedDevice)
+                            }.width('100%').padding({ top: 4 })
+                          } else if (!this.clientTokensBusy) {
+                            Row() {
+                              Text(this.l10n('暂无已签发的其他终端令牌', 'No terminal tokens issued yet'))
+                                .fontSize(12).fontColor(MUTED).layoutWeight(1)
+                              Text(this.l10n('刷新', 'Refresh'))
+                                .fontSize(12).fontColor(this.accent)
+                                .onClick(() => { this.loadBridgeClientTokens(false); })
+                            }.width('100%')
+                          }
+                        }
+                      }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 16 })
+                    }
+                  }.width('100%').borderRadius(22).clip(true)
+                    .backgroundColor($r('app.color.settings_group_surface'))
+                    .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              }
 
               // Card 3: Media Proxy & Resolution
               Column({ space: 6 }) {
@@ -3833,6 +4039,10 @@ struct Index {
           const cfg = readBridgeConfigFromStorage();
           if (cfg.serverUrl) this.bridgeUrl = cfg.serverUrl;
           if (cfg.token) this.bridgeToken = cfg.token;
+          this.bridgeTokenRole = isClientTerminalToken(this.bridgeToken) ? 'client' : 'admin';
+          this.newlyCreatedToken = '';
+          this.newlyCreatedTokenUrl = '';
+          this.newlyCreatedTokenLabel = '';
           this.bridgeEnabled = cfg.enabled;
           this.bridgeProxyMedia = cfg.proxyMedia;
           this.bridgeMaxHeight = cfg.maxHeight;
@@ -3973,7 +4183,9 @@ struct Index {
       return;
     }
     const localCookie = QtubeQidService.readLocalYouTubeCookies();
-    if (!this.bridgeToken.trim() || !localCookie) {
+    if (isClientTerminalToken(this.bridgeToken)) {
+      await this.saveAndTestBridge();
+    } else if (!this.bridgeToken.trim() || !localCookie) {
       await this.pullCredentialsFromBridge(true);
     } else if (this.bridgeToken.trim().length >= 16) {
       await this.bindQidToCurrentBridge(true);
@@ -3983,6 +4195,20 @@ struct Index {
   private async signOutQid(): Promise<void> {
     this.stopQidPolling();
     await QtubeQidService.signOut();
+    this.clientTokens = [];
+    this.newlyCreatedToken = '';
+    this.newlyCreatedTokenUrl = '';
+    this.newlyCreatedTokenLabel = '';
+    this.showClientTokensPanel = false;
+    this.clientTokenNotice = '';
+    if (isClientTerminalToken(this.bridgeToken)) {
+      this.bridgeToken = '';
+      this.bridgeEnabled = false;
+      this.bridgeTokenRole = 'admin';
+      await this.saveBridgeSettings(true);
+      this.qidSyncNotice = this.l10n('已退出 QID，绑定该 QID 的终端子令牌已停止使用。', 'Signed out of QID; QID-bound terminal token deactivated.');
+      return;
+    }
     this.qidSyncNotice = this.l10n('已退出 QID', 'Signed out of QID');
   }
 
@@ -4212,19 +4438,54 @@ struct Index {
     this.bridgeBusy = true;
     this.bridgeStatusText = '';
     try {
-      await this.saveBridgeSettings(false);
       const url = normalizeBridgeUrl(this.bridgeUrl);
       const token = this.bridgeToken.trim();
       if (!url || token.length < 16) {
+        await this.saveBridgeSettings(false);
         this.bridgeStatusText = this.l10n('请填写有效的服务器地址和至少 16 位访问令牌（若已绑定 QID 可直接点击上方「从云端拉取凭据」）。', 'Enter a valid server URL and 16+ char token (or tap Pull From Cloud if QID-bound).');
         return;
       }
-      const status = await RemoteBridgeClient.testConnection(url, token);
+      const qid = await QtubeQidService.getValidTokens();
+      const deviceName = QtubeQidService.deviceLabel();
+      const isClientTok = isClientTerminalToken(token);
+      if (isClientTok) {
+        if (!qid) {
+          this.bridgeEnabled = false;
+          await this.saveBridgeSettings(false);
+          this.bridgeStatusText = this.l10n(
+            '连接被拒绝：该令牌为 QID 绑定终端子令牌，必须先在本机登录同一个 QID 账号才能连接成功。',
+            'Connection blocked: this is a QID-bound terminal token. Sign in to the identical QID on this device first.'
+          );
+          return;
+        }
+        try {
+          await RemoteBridgeClient.activateClientToken(url, token, qid.idToken, qid.accessToken, deviceName);
+        } catch (actErr) {
+          this.bridgeEnabled = false;
+          await this.saveBridgeSettings(false);
+          this.bridgeStatusText = this.l10n('同 QID 验证失败：', 'Same-QID verification failed: ') + String((actErr as Error)?.message || actErr);
+          return;
+        }
+      }
+      await this.saveBridgeSettings(false);
+      const status = await RemoteBridgeClient.testConnection(
+        url,
+        token,
+        qid ? qid.idToken : undefined,
+        qid ? qid.accessToken : undefined,
+        deviceName
+      );
+      this.bridgeTokenRole = status.tokenRole || (isClientTok ? 'client' : 'admin');
+      this.bridgeClientTokenCount = status.clientTokenCount || 0;
       if (status.vault) {
         this.bridgeVault = status.vault;
       }
+      const roleNote = this.bridgeTokenRole === 'client'
+        ? this.l10n(' · 同 QID 终端令牌', ' · Same-QID Terminal')
+        : '';
       this.bridgeStatusText = this.l10n('连接成功 · ', 'Connected · ') + status.service + ' v' + status.version +
         (status.otaCapable ? ' · OTA' : '') +
+        roleNote +
         ' · yt-dlp ' + status.ytDlpVersion +
         ' · ' + status.nodeRssMb.toString() + 'MB' +
         ' · ' + (status.signedIn ? this.l10n('已同步登录态', 'Signed in') : this.l10n('免登录模式', 'Guest'));
@@ -4233,14 +4494,173 @@ struct Index {
       }
       if (status.ok) {
         this.showServerConfigEditor = false;
+        if (isClientTok && !this.bridgeEnabled) {
+          this.bridgeEnabled = true;
+          await this.saveBridgeSettings(false);
+        }
       }
       if (this.bridgeEnabled) {
         await this.resetFeedsForCloudSync();
       }
+      if (this.showClientTokensPanel && this.bridgeTokenRole === 'admin') {
+        this.loadBridgeClientTokens(true);
+      }
     } catch (err) {
+      if (isClientTerminalToken(this.bridgeToken)) {
+        this.bridgeEnabled = false;
+        await this.saveBridgeSettings(false);
+      }
       this.bridgeStatusText = this.l10n('连接失败：', 'Connection failed: ') + String((err as Error)?.message || err);
     } finally {
       this.bridgeBusy = false;
+    }
+  }
+
+  private formatTokenDate(ms: number): string {
+    if (!ms || ms <= 0) {
+      return '';
+    }
+    const d = new Date(ms);
+    const pad = (n: number): string => (n < 10 ? '0' + n.toString() : n.toString());
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  private copyPlainTextWithNotice(text: string, okMsg: string): void {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.clientTokenNoticeOk = true;
+        this.clientTokenNotice = okMsg;
+      }).catch(() => {
+        this.clientTokenNoticeOk = false;
+        this.clientTokenNotice = this.l10n('复制失败，请长按上方令牌手动复制。', 'Copy failed. Long-press the token above to copy.');
+      });
+    } catch (_) {
+      this.clientTokenNoticeOk = false;
+      this.clientTokenNotice = this.l10n('复制失败，请长按上方令牌手动复制。', 'Copy failed. Long-press the token above to copy.');
+    }
+  }
+
+  private async loadBridgeClientTokens(silent: boolean = false): Promise<void> {
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    const token = this.bridgeToken.trim();
+    if (!url || token.length < 16 || isClientTerminalToken(token)) {
+      return;
+    }
+    const qid = await QtubeQidService.getValidTokens();
+    if (!qid) {
+      if (!silent) {
+        this.clientTokenNoticeOk = false;
+        this.clientTokenNotice = this.l10n('请先登录与服务器一致的 QID 账号。', 'Please sign in to the same QID bound on the server.');
+      }
+      return;
+    }
+    this.clientTokensBusy = true;
+    if (!silent) {
+      this.clientTokenNotice = '';
+    }
+    try {
+      const res = await RemoteBridgeClient.fetchClientTokens(url, token, qid.idToken, qid.accessToken);
+      this.clientTokens = res.tokens;
+      this.bridgeClientTokenCount = res.tokens.length;
+      if (!silent) {
+        this.clientTokenNoticeOk = true;
+        this.clientTokenNotice = this.l10n('已刷新终端令牌列表', 'Refreshed terminal tokens');
+      }
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      this.clientTokenNoticeOk = false;
+      if (msg.includes('Not found') || msg.includes('404')) {
+        this.clientTokenNotice = this.l10n('当前服务端版本暂不支持多终端令牌，请先在下方将服务端升级至 v1.3.3+。', 'Server does not support terminal tokens yet. Upgrade server API to v1.3.3+ below.');
+      } else {
+        this.clientTokenNotice = this.l10n('获取令牌列表失败：', 'Failed to load tokens: ') + msg;
+      }
+    } finally {
+      this.clientTokensBusy = false;
+    }
+  }
+
+  private async generateNewClientToken(): Promise<void> {
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    const token = this.bridgeToken.trim();
+    if (!url || token.length < 16) {
+      this.clientTokenNoticeOk = false;
+      this.clientTokenNotice = this.l10n('请先配置私人服务器地址与主访问令牌。', 'Configure private server URL and admin token first.');
+      return;
+    }
+    if (isClientTerminalToken(token)) {
+      this.clientTokenNoticeOk = false;
+      this.clientTokenNotice = this.l10n('当前为终端子令牌，仅主令牌可签发新令牌。', 'Only the primary admin token can issue terminal tokens.');
+      return;
+    }
+    const qid = await QtubeQidService.getValidTokens();
+    if (!qid) {
+      this.clientTokenNoticeOk = false;
+      this.clientTokenNotice = this.l10n('请先登录 QID 账号，仅同一 QID 可生成并验证终端令牌。', 'Sign in to QID first. Same QID is required to issue and verify terminal tokens.');
+      return;
+    }
+    this.clientTokensBusy = true;
+    this.clientTokenNotice = '';
+    try {
+      const created = await RemoteBridgeClient.createClientToken(
+        url,
+        token,
+        qid.idToken,
+        qid.accessToken,
+        this.clientTokenLabelDraft.trim(),
+        QtubeQidService.deviceLabel()
+      );
+      this.newlyCreatedToken = created.token;
+      this.newlyCreatedTokenUrl = created.serverUrl || url;
+      this.newlyCreatedTokenLabel = created.item.label;
+      this.clientTokenLabelDraft = '';
+      this.clientTokens = [created.item].concat(this.clientTokens.filter((t: BridgeClientTokenItem) => t.id !== created.item.id));
+      this.bridgeClientTokenCount = this.clientTokens.length;
+      this.clientTokenNoticeOk = true;
+      this.clientTokenNotice = this.l10n(
+        '已为当前 QID 生成新终端令牌，另一台 Qtube 登录同一 QID 后填入即可生效。',
+        'Generated new QID-bound terminal token. Sign in with the same QID on the other Qtube to activate.'
+      );
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      this.clientTokenNoticeOk = false;
+      if (msg.includes('Not found') || msg.includes('404')) {
+        this.clientTokenNotice = this.l10n('当前服务端版本暂不支持多终端令牌，请先在下方免 SSH 升级至 v1.3.3+。', 'Upgrade server API to v1.3.3+ below to enable multi-terminal tokens.');
+      } else {
+        this.clientTokenNotice = this.l10n('生成失败：', 'Generation failed: ') + msg;
+      }
+    } finally {
+      this.clientTokensBusy = false;
+    }
+  }
+
+  private async revokeBridgeClientToken(item: BridgeClientTokenItem): Promise<void> {
+    const url = normalizeBridgeUrl(this.bridgeUrl);
+    const token = this.bridgeToken.trim();
+    if (!url || token.length < 16 || isClientTerminalToken(token)) {
+      return;
+    }
+    const qid = await QtubeQidService.getValidTokens();
+    if (!qid) {
+      this.clientTokenNoticeOk = false;
+      this.clientTokenNotice = this.l10n('请先登录同一 QID 后再撤销令牌。', 'Sign in to the same QID to revoke tokens.');
+      return;
+    }
+    this.clientTokensBusy = true;
+    this.clientTokenNotice = '';
+    try {
+      const ok = await RemoteBridgeClient.revokeClientToken(url, token, qid.idToken, qid.accessToken, item.id);
+      if (ok) {
+        this.clientTokens = this.clientTokens.filter((t: BridgeClientTokenItem) => t.id !== item.id);
+        this.bridgeClientTokenCount = this.clientTokens.length;
+        this.clientTokenNoticeOk = true;
+        this.clientTokenNotice = this.l10n('已撤销令牌：', 'Revoked token: ') + item.label + ' (' + item.prefix + ')';
+      }
+    } catch (err) {
+      this.clientTokenNoticeOk = false;
+      this.clientTokenNotice = this.l10n('撤销失败：', 'Revoke failed: ') + String((err as Error)?.message || err);
+    } finally {
+      this.clientTokensBusy = false;
     }
   }
 

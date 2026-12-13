@@ -70,8 +70,52 @@ export interface BridgeStatusInfo {
   feedCacheEntries: number;
   streamCacheEntries: number;
   lastError: string;
+  tokenRole: string;
+  activeTokenLabel: string;
+  clientTokenCount: number;
   capabilities: string[];
   vault?: BridgeVaultSummary;
+}
+
+export interface BridgeClientTokenItem {
+  id: string;
+  label: string;
+  prefix: string;
+  ownerQidSub: string;
+  activated: boolean;
+  activatedAt: number;
+  activatedDevice: string;
+  createdAt: number;
+  lastUsedAt: number;
+  createdBy: string;
+}
+
+export interface BridgeClientTokensListResult {
+  ok: boolean;
+  maxTokens: number;
+  ownerQidSub: string;
+  tokens: BridgeClientTokenItem[];
+}
+
+export interface BridgeCreateTokenResult {
+  ok: boolean;
+  token: string;
+  serverUrl: string;
+  ownerQidSub: string;
+  item: BridgeClientTokenItem;
+}
+
+export interface BridgeActivateTokenResult {
+  ok: boolean;
+  activated: boolean;
+  role: string;
+  qidSub: string;
+  item?: BridgeClientTokenItem;
+  vault?: BridgeVaultSummary;
+}
+
+export function isClientTerminalToken(token: string): boolean {
+  return (token || '').trim().startsWith('qtc_');
 }
 
 export interface BridgeCloudUpgradeResult {
@@ -493,8 +537,10 @@ export class RemoteBridgeClient {
       }
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
         const code = asStr(parsed['code']);
-        const errMsg = asStr(parsed['error']) || ('HTTP ' + resp.responseCode.toString());
-        throw new Error(code ? (code + ':' + errMsg) : errMsg);
+        const msg = asStr(parsed['message']);
+        const errCode = asStr(parsed['error']) || ('HTTP ' + resp.responseCode.toString());
+        const detail = msg || errCode;
+        throw new Error(code ? (code + ':' + detail) : detail);
       }
       return parsed;
     } finally {
@@ -523,8 +569,32 @@ export class RemoteBridgeClient {
     }
   }
 
-  static async testConnection(serverUrl: string, token: string): Promise<BridgeStatusInfo> {
-    const data = await RemoteBridgeClient.requestJson(serverUrl, token, '/api/v1/status', http.RequestMethod.GET, undefined, 8000);
+  static async testConnection(
+    serverUrl: string,
+    token: string,
+    qidIdToken?: string,
+    qidAccessToken?: string,
+    deviceName?: string
+  ): Promise<BridgeStatusInfo> {
+    const extra: Record<string, string> = {};
+    if (qidIdToken && qidIdToken.trim()) {
+      extra['X-QID-Id-Token'] = qidIdToken.trim();
+    }
+    if (qidAccessToken && qidAccessToken.trim()) {
+      extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    }
+    if (deviceName && deviceName.trim()) {
+      extra['X-Qtube-Device'] = deviceName.trim();
+    }
+    const data = await RemoteBridgeClient.requestJson(
+      serverUrl,
+      token,
+      '/api/v1/status',
+      http.RequestMethod.GET,
+      undefined,
+      8000,
+      Object.keys(extra).length > 0 ? extra : undefined
+    );
     const rawCaps = data['capabilities'];
     const capabilities: string[] = Array.isArray(rawCaps)
       ? (rawCaps as Object[]).filter(x => typeof x === 'string').map(x => x as string)
@@ -545,7 +615,162 @@ export class RemoteBridgeClient {
       feedCacheEntries: asNum(data['feedCacheEntries']),
       streamCacheEntries: asNum(data['streamCacheEntries']),
       lastError: asStr(data['lastError']),
+      tokenRole: asStr(data['tokenRole']) || (isClientTerminalToken(token) ? 'client' : 'admin'),
+      activeTokenLabel: asStr(data['activeTokenLabel']),
+      clientTokenCount: asNum(data['clientTokenCount']),
       capabilities,
+      vault: parseVaultSummary(data['vault'], cfg)
+    };
+  }
+
+  private static parseClientTokenItem(raw: JsonObj | undefined | null): BridgeClientTokenItem | undefined {
+    if (!raw || typeof raw !== 'object') {
+      return undefined;
+    }
+    const id = asStr(raw['id']);
+    if (!id) {
+      return undefined;
+    }
+    return {
+      id,
+      label: asStr(raw['label']) || 'Qtube 终端',
+      prefix: asStr(raw['prefix']),
+      ownerQidSub: asStr(raw['ownerQidSub']),
+      activated: asBool(raw['activated']),
+      activatedAt: asNum(raw['activatedAt']),
+      activatedDevice: asStr(raw['activatedDevice']),
+      createdAt: asNum(raw['createdAt']),
+      lastUsedAt: asNum(raw['lastUsedAt']),
+      createdBy: asStr(raw['createdBy'])
+    };
+  }
+
+  static async fetchClientTokens(
+    serverUrl: string,
+    token: string,
+    qidIdToken: string,
+    qidAccessToken: string
+  ): Promise<BridgeClientTokensListResult> {
+    const extra: Record<string, string> = {};
+    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
+    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    const data = await RemoteBridgeClient.requestJson(
+      serverUrl,
+      token,
+      '/api/v1/tokens',
+      http.RequestMethod.GET,
+      undefined,
+      12000,
+      extra
+    );
+    const rawList = data['tokens'];
+    const tokens: BridgeClientTokenItem[] = [];
+    if (Array.isArray(rawList)) {
+      for (let i = 0; i < rawList.length; i++) {
+        const parsed = RemoteBridgeClient.parseClientTokenItem(rawList[i] as JsonObj);
+        if (parsed) {
+          tokens.push(parsed);
+        }
+      }
+    }
+    return {
+      ok: asBool(data['ok']),
+      maxTokens: asNum(data['maxTokens']) || 32,
+      ownerQidSub: asStr(data['ownerQidSub']),
+      tokens
+    };
+  }
+
+  static async createClientToken(
+    serverUrl: string,
+    token: string,
+    qidIdToken: string,
+    qidAccessToken: string,
+    label: string,
+    createdBy: string
+  ): Promise<BridgeCreateTokenResult> {
+    const extra: Record<string, string> = {};
+    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
+    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    if (createdBy.trim()) extra['X-Qtube-Device'] = createdBy.trim();
+    const payload: Record<string, Object> = {};
+    payload['label'] = label.trim();
+    payload['createdBy'] = createdBy.trim();
+    const data = await RemoteBridgeClient.requestJson(
+      serverUrl,
+      token,
+      '/api/v1/tokens',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      12000,
+      extra
+    );
+    const item = RemoteBridgeClient.parseClientTokenItem(data['item'] as JsonObj);
+    if (!item) {
+      throw new Error('服务端返回令牌格式异常');
+    }
+    return {
+      ok: asBool(data['ok']),
+      token: asStr(data['token']),
+      serverUrl: asStr(data['serverUrl']) || normalizeBridgeUrl(serverUrl),
+      ownerQidSub: asStr(data['ownerQidSub']),
+      item
+    };
+  }
+
+  static async revokeClientToken(
+    serverUrl: string,
+    token: string,
+    qidIdToken: string,
+    qidAccessToken: string,
+    tokenId: string
+  ): Promise<boolean> {
+    const extra: Record<string, string> = {};
+    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
+    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    const payload: Record<string, Object> = {};
+    payload['id'] = tokenId.trim();
+    const data = await RemoteBridgeClient.requestJson(
+      serverUrl,
+      token,
+      '/api/v1/tokens/revoke',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      12000,
+      extra
+    );
+    return asBool(data['ok']);
+  }
+
+  static async activateClientToken(
+    serverUrl: string,
+    token: string,
+    qidIdToken: string,
+    qidAccessToken: string,
+    deviceName: string
+  ): Promise<BridgeActivateTokenResult> {
+    const extra: Record<string, string> = {};
+    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
+    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    if (deviceName.trim()) extra['X-Qtube-Device'] = deviceName.trim();
+    const payload: Record<string, Object> = {};
+    payload['deviceName'] = deviceName.trim();
+    const data = await RemoteBridgeClient.requestJson(
+      serverUrl,
+      token,
+      '/api/v1/tokens/activate',
+      http.RequestMethod.POST,
+      JSON.stringify(payload),
+      12000,
+      extra
+    );
+    const cfg = readBridgeConfigFromStorage();
+    return {
+      ok: asBool(data['ok']),
+      activated: asBool(data['activated']),
+      role: asStr(data['role']) || 'client',
+      qidSub: asStr(data['qidSub']),
+      item: RemoteBridgeClient.parseClientTokenItem(data['item'] as JsonObj),
       vault: parseVaultSummary(data['vault'], cfg)
     };
   }

@@ -1,4 +1,4 @@
-# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.2)
+# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.3)
 
 Self-hosted personal YouTube relay bridge for **Qtube (HarmonyOS)**.
 Runs a lightweight `node:22-alpine` + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.
@@ -38,8 +38,10 @@ Authenticated routes accept `Authorization: Bearer <BRIDGE_TOKEN>` or `X-Bridge-
   - `GET /api/v1/version` — Authenticated version, OTA capability & upgrade info
   - `GET /api/v1/status` — Service version, OTA status, memory, `yt-dlp` version, login, accounts, QID vault & head-cache stats
   - `POST /api/v1/system/upgrade` — Zero-SSH Cloud API OTA upgrade (`Content-Type: application/gzip`, JSON `{ bundleBase64 }`, or `{ source: "github" }`)
-- **QID Cloud Vault & Session Sync**
+- **QID Cloud Vault, Same-QID Terminal Tokens & Session Sync**
   - `GET /api/v1/qid/accounts` — QID-authenticated cloud account list (verified against QID JWKS / `userinfo` & bound `sub`, or `BRIDGE_TOKEN`)
+  - `GET /api/v1/tokens` / `POST /api/v1/tokens` / `POST /api/v1/tokens/revoke` / `DELETE /api/v1/tokens/:id` — Issue & manage per-terminal `qtc_...` access tokens (requires Admin `BRIDGE_TOKEN` + verified same QID)
+  - `POST /api/v1/tokens/activate` — Activate a `qtc_...` terminal token on another Qtube device (succeeds ONLY when the target device is signed into the identical QID)
   - `POST /api/v1/session/sync` / `POST /api/v1/session/pull` / `GET /api/v1/vault/credentials` / `POST /api/v1/vault/bind-qid` / `POST /api/v1/vault/unbind-qid` / `POST /api/v1/session/logout`
 - **Feeds, Search, Browse & Watch**
   - `GET /api/v1/feed/home?hl=&gl=&chip=&refresh=&more=` — Home feed (`All` default, `Custom feed` filtered), category chips & infinite pagination (signed-in & guest)
