@@ -13,6 +13,7 @@ services:
       - BRIDGE_TOKEN=${BRIDGE_TOKEN:?Set BRIDGE_TOKEN in .env}
       - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - QID_ISSUER=${QID_ISSUER:-https://account.qabc.net}
       - UPSTREAM_PROXY=${UPSTREAM_PROXY:-}
       - NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=384}
       - HEAD_CACHE_MAX_MB=${HEAD_CACHE_MAX_MB:-64}

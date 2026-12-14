@@ -6,7 +6,11 @@ export const STANDALONE_INSTALL_SCRIPT_URL: string =
   'https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh';
 
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.6';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.7';
+
+export const QTUBE_APP_SLUG: string = 'qtube';
+export const QTUBE_PATH_PREFIX: string = '/qtube';
+export const QTUBE_DEFAULT_PORT: number = 8788;
 
 export const VPS_INSTALLER_ROUTE: string = 'vps-installer';
 export const VPS_UPGRADE_DOMAIN_ROUTE: string = 'vps-upgrade-domain';
@@ -24,9 +28,27 @@ export interface DnsCheckResult {
   summary: string;
 }
 
+export interface SharedGatewayDeployOptions {
+  sharedGateway?: boolean;
+  legacyStandaloneCaddy?: boolean;
+  pathPrefix?: string;
+  hubClientId?: string;
+  hubOwnerSub?: string;
+  hubSecret?: string;
+  qidIssuer?: string;
+  legacyRootCompat?: 'auto' | 'on' | 'off';
+  legacyDays?: number;
+}
+
 export interface VpsInstallOutput {
   ok: boolean;
   url: string;
+  serverUrl?: string;
+  hubUrl?: string;
+  pathPrefix?: string;
+  sharedGateway?: boolean;
+  legacyCompatActive?: boolean;
+  legacyCompatUntil?: string;
   token: string;
   domain: string;
   https: boolean;
@@ -150,13 +172,63 @@ export function isLikelyCloudflareIp(ip: string): boolean {
   return false;
 }
 
-export function buildStandaloneInstallCommand(domain: string, upgradeDomain: boolean): string {
+export function formatSshHostWithPort(host: string, port: number): string {
+  const cleanHost = (host || '').trim();
+  if (!cleanHost) return '';
+  if (!Number.isInteger(port) || port <= 0 || port === 22) {
+    return cleanHost;
+  }
+  if (cleanHost.includes(':') && !cleanHost.startsWith('[')) {
+    return `[${cleanHost}]:${port}`;
+  }
+  return `${cleanHost}:${port}`;
+}
+
+export function buildHubUrlFromBridgeUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed.toLowerCase().startsWith('https://')) {
+    return '';
+  }
+  const host = extractHostFromBridgeUrl(trimmed);
+  if (!host || IPV4_RE.test(host)) {
+    return '';
+  }
+  return `https://${host}/`;
+}
+
+export function isSharedSubpathBridgeUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+  return trimmed.startsWith('https://') && trimmed.endsWith(QTUBE_PATH_PREFIX);
+}
+
+function shellSingleQuote(value: string): string {
+  const clean = (value || '').replace(/[\r\n\0]/g, '');
+  return `'${clean.replace(/'/g, "'\\''")}'`;
+}
+
+function normalizePathPrefixInput(raw?: string): string {
+  const clean = (raw || QTUBE_PATH_PREFIX).trim().replace(/^\/+|\/+$/g, '');
+  if (!clean || !/^[a-zA-Z0-9_-]{1,32}$/.test(clean)) {
+    return QTUBE_PATH_PREFIX;
+  }
+  return `/${clean}`;
+}
+
+export function buildStandaloneInstallCommand(
+  domain: string,
+  upgradeDomain: boolean,
+  sharedGateway: boolean = true
+): string {
   const cleanDomain = normalizeDomainInput(domain);
   if (cleanDomain && upgradeDomain) {
-    return `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --upgrade-domain`;
+    return sharedGateway
+      ? `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --upgrade-domain --shared-gateway`
+      : `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --upgrade-domain`;
   }
   if (cleanDomain) {
-    return `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain}`;
+    return sharedGateway
+      ? `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --shared-gateway`
+      : `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain}`;
   }
   return `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash`;
 }
@@ -169,7 +241,8 @@ export function buildRemoteDeployCommand(
   domain: string,
   upgradeDomain: boolean,
   bundlePath: string,
-  upgradeService: boolean = false
+  upgradeService: boolean = false,
+  gatewayOpts?: SharedGatewayDeployOptions
 ): string {
   const cleanDomain = normalizeDomainInput(domain);
   const safeBundle = /^\/tmp\/[a-zA-Z0-9._-]+$/.test(bundlePath) ? bundlePath : '/tmp/qtube-bridge.tar.gz';
@@ -182,6 +255,32 @@ export function buildRemoteDeployCommand(
   }
   if (upgradeDomain) {
     args.push('--upgrade-domain');
+  }
+  if (cleanDomain && gatewayOpts && !upgradeService) {
+    if (gatewayOpts.legacyStandaloneCaddy) {
+      args.push('--legacy-standalone-caddy');
+    } else if (gatewayOpts.sharedGateway || (gatewayOpts.hubClientId && gatewayOpts.hubClientId.trim().length > 0)) {
+      args.push('--shared-gateway');
+      args.push('--path-prefix', normalizePathPrefixInput(gatewayOpts.pathPrefix));
+      if (gatewayOpts.hubClientId && gatewayOpts.hubClientId.trim().length > 0) {
+        args.push('--hub-client-id', shellSingleQuote(gatewayOpts.hubClientId.trim()));
+      }
+      if (gatewayOpts.hubOwnerSub && gatewayOpts.hubOwnerSub.trim().length > 0) {
+        args.push('--hub-owner-sub', shellSingleQuote(gatewayOpts.hubOwnerSub.trim()));
+      }
+      if (gatewayOpts.hubSecret && gatewayOpts.hubSecret.trim().length > 0) {
+        args.push('--hub-secret', shellSingleQuote(gatewayOpts.hubSecret.trim()));
+      }
+      if (gatewayOpts.qidIssuer && gatewayOpts.qidIssuer.trim().length > 0) {
+        args.push('--qid-issuer', shellSingleQuote(gatewayOpts.qidIssuer.trim()));
+      }
+      const compatMode = gatewayOpts.legacyRootCompat || 'auto';
+      args.push('--legacy-root-compat', compatMode);
+      const days = typeof gatewayOpts.legacyDays === 'number' && gatewayOpts.legacyDays >= 1
+        ? Math.floor(gatewayOpts.legacyDays)
+        : 7;
+      args.push('--legacy-days', days.toString());
+    }
   }
   const argStr = args.join(' ');
   return `set -e; TMPD=$(mktemp -d); trap 'rm -rf "$TMPD" ${safeBundle}' EXIT; (tar -xzf ${safeBundle} -C "$TMPD" ./install.sh 2>/dev/null || tar -xzf ${safeBundle} -C "$TMPD" install.sh); chmod +x "$TMPD/install.sh"; if [ "$(id -u)" -eq 0 ]; then bash "$TMPD/install.sh" ${argStr}; else sudo bash "$TMPD/install.sh" ${argStr}; fi`;
@@ -222,9 +321,18 @@ export function parseInstallerResultLine(stdout: string): VpsInstallOutput | nul
     try {
       const m = JSON.parse(jsonText) as JsonMap;
       if (!m || typeof m !== 'object') continue;
+      const rawUrl = typeof m['url'] === 'string' ? m['url'] : '';
+      const rawServerUrl = typeof m['serverUrl'] === 'string' ? m['serverUrl'] : '';
+      const resolvedUrl = rawServerUrl || rawUrl;
       return {
         ok: m['ok'] === true,
-        url: typeof m['url'] === 'string' ? m['url'] : '',
+        url: resolvedUrl,
+        serverUrl: resolvedUrl,
+        hubUrl: typeof m['hubUrl'] === 'string' ? m['hubUrl'] : '',
+        pathPrefix: typeof m['pathPrefix'] === 'string' ? m['pathPrefix'] : '',
+        sharedGateway: m['sharedGateway'] === true,
+        legacyCompatActive: m['legacyCompatActive'] === true,
+        legacyCompatUntil: typeof m['legacyCompatUntil'] === 'string' ? m['legacyCompatUntil'] : '',
         token: typeof m['token'] === 'string' ? m['token'] : '',
         domain: typeof m['domain'] === 'string' ? m['domain'] : '',
         https: m['https'] === true,
@@ -343,7 +451,8 @@ export async function deployBridgeViaSsh(
   password: string,
   rawDomain: string,
   upgradeDomain: boolean,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  gatewayOpts?: SharedGatewayDeployOptions
 ): Promise<VpsInstallOutput> {
   const parsed = parseHostAndPort(rawHost);
   if (!parsed.host) {
@@ -371,7 +480,7 @@ export async function deployBridgeViaSsh(
   }
 
   const remoteBundle = '/tmp/qtube-bridge.tar.gz';
-  const cmd = buildRemoteDeployCommand(cleanDomain, upgradeDomain, remoteBundle, false);
+  const cmd = buildRemoteDeployCommand(cleanDomain, upgradeDomain, remoteBundle, false, gatewayOpts);
   const execRes: SshExecResult = await qtubeSsh.uploadAndExec(
     parsed.host,
     parsed.port,
@@ -385,10 +494,20 @@ export async function deployBridgeViaSsh(
 
   const parsedOut = parseInstallerResultLine(execRes.stdout);
   if (parsedOut && parsedOut.ok && parsedOut.token) {
-    const finalUrl = parsedOut.url && !parsedOut.url.includes('127.0.0.1')
-      ? parsedOut.url
-      : (cleanDomain ? `https://${cleanDomain}` : `http://${parsed.host}:${parsedOut.port || 8788}`);
+    const requestedPrefix = gatewayOpts && !gatewayOpts.legacyStandaloneCaddy && (gatewayOpts.sharedGateway || gatewayOpts.hubClientId)
+      ? normalizePathPrefixInput(gatewayOpts.pathPrefix)
+      : '';
+    const activePrefix = parsedOut.pathPrefix || (parsedOut.sharedGateway ? QTUBE_PATH_PREFIX : requestedPrefix);
+    const fallbackUrl = cleanDomain
+      ? `https://${cleanDomain}${activePrefix}`
+      : `http://${parsed.host}:${parsedOut.port || 8788}`;
+    const candidate = parsedOut.serverUrl || parsedOut.url;
+    const finalUrl = candidate && !candidate.includes('127.0.0.1') ? candidate : fallbackUrl;
     parsedOut.url = finalUrl;
+    parsedOut.serverUrl = finalUrl;
+    if (!parsedOut.hubUrl && (parsedOut.sharedGateway || activePrefix) && cleanDomain) {
+      parsedOut.hubUrl = `https://${cleanDomain}/`;
+    }
     return parsedOut;
   }
 

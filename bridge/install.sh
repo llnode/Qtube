@@ -23,6 +23,18 @@ UPGRADE_SERVICE="0"
 NON_INTERACTIVE="0"
 BUNDLE_PATH=""
 KEEP_HTTP_PORT="0"
+SHARED_GATEWAY="0"
+SHARED_GATEWAY_SET="0"
+LEGACY_STANDALONE_CADDY="0"
+PATH_PREFIX="/qtube"
+PATH_PREFIX_SET="0"
+HUB_CLIENT_ID=""
+HUB_OWNER_SUB=""
+HUB_SECRET=""
+QID_ISSUER="${QID_ISSUER:-https://account.qabc.net}"
+LEGACY_ROOT_COMPAT="auto"
+LEGACY_DAYS="7"
+GATEWAY_INSTALLER_URL="${QCLOUD_GATEWAY_INSTALLER_URL:-https://mart.qabc.net/qcloud/install-gateway.sh}"
 
 log()  { printf '[qtube-installer] %s\n' "$*"; }
 step() { printf '[qtube-installer][STEP] %s\n' "$*"; }
@@ -46,6 +58,45 @@ while [ $# -gt 0 ]; do
       ;;
     --bundle)
       BUNDLE_PATH="${2:-}"
+      shift 2
+      ;;
+    --shared-gateway)
+      SHARED_GATEWAY="1"
+      SHARED_GATEWAY_SET="1"
+      shift
+      ;;
+    --legacy-standalone-caddy)
+      LEGACY_STANDALONE_CADDY="1"
+      SHARED_GATEWAY="0"
+      shift
+      ;;
+    --path-prefix)
+      PATH_PREFIX="${2:-/qtube}"
+      PATH_PREFIX_SET="1"
+      shift 2
+      ;;
+    --hub-client-id)
+      HUB_CLIENT_ID="${2:-}"
+      shift 2
+      ;;
+    --hub-owner-sub)
+      HUB_OWNER_SUB="${2:-}"
+      shift 2
+      ;;
+    --hub-secret)
+      HUB_SECRET="${2:-}"
+      shift 2
+      ;;
+    --qid-issuer)
+      QID_ISSUER="${2:-https://account.qabc.net}"
+      shift 2
+      ;;
+    --legacy-root-compat)
+      LEGACY_ROOT_COMPAT="${2:-auto}"
+      shift 2
+      ;;
+    --legacy-days)
+      LEGACY_DAYS="${2:-7}"
       shift 2
       ;;
     --upgrade-domain|--enable-https)
@@ -73,13 +124,22 @@ Qtube Bridge 一键部署、HTTPS 域名补绑与 API 无损升级脚本
   bash install.sh [选项]
 
 选项:
-  --domain, -d <域名>    绑定域名并开启 Caddy 自动 HTTPS（Let's Encrypt 自动签发与轮换，支持 Cloudflare 代理）
-  --upgrade-domain       为已部署的 IP 模式 VPS 补绑域名与 HTTPS（保留已有 Token、YouTube 登录态与 QID 保险库）
-  --upgrade-service      无损原地升级服务端 API 至最新版（保留现有域名/HTTPS、Token、登录态与缓存）
-  --port, -p <端口>      HTTP 监听端口（仅未绑域名时对外暴露，默认 8788）
-  --keep-http-port       开启 HTTPS 时仍保留 8788 端口对外可访问（默认仅绑定 127.0.0.1）
-  --bundle <tar.gz>      使用本地离线源码包部署（Qtube App 内置安装器使用）
-  --non-interactive, -y  非交互模式
+  --domain, -d <域名>          绑定域名并开启 Caddy 自动 HTTPS（Let's Encrypt 自动签发与轮换，支持 Cloudflare 代理）
+  --shared-gateway             接入 Q-Cloud 统一共享域名网关（挂载至 https://<域名>/qtube 并启用根路径 Web 后台）
+  --legacy-standalone-caddy    强制使用旧版独立 qtube-caddy 模式
+  --path-prefix <前缀>         共享网关挂载子路径（默认 /qtube）
+  --hub-client-id <id>         Q-Cloud Hub OIDC 客户端 ID（传入 --domain 与此项时自动启用共享网关模式）
+  --hub-owner-sub <sub>        Q-Cloud Hub 拥有者 QID sub
+  --hub-secret <secret>        Q-Cloud Hub 会话密钥
+  --qid-issuer <url>           QID 认证中心地址（默认 https://account.qabc.net）
+  --legacy-root-compat <mode>  7 天老版本根路径兼容开关：auto|on|off（默认 auto）
+  --legacy-days <天数>         老版本根路径兼容保留天数（默认 7）
+  --upgrade-domain             为已部署的 IP 模式 VPS 补绑域名与 HTTPS（保留已有 Token、YouTube 登录态与 QID 保险库）
+  --upgrade-service            无损原地升级服务端 API 至最新版（保留现有域名/HTTPS、Token、登录态与缓存）
+  --port, -p <端口>            HTTP 监听端口（仅未绑域名时对外暴露，默认 8788）
+  --keep-http-port             开启 HTTPS 时仍保留 8788 端口对外可访问（默认仅绑定 127.0.0.1）
+  --bundle <tar.gz>            使用本地离线源码包部署（Qtube App 内置安装器使用）
+  --non-interactive, -y        非交互模式
 USAGE
       exit 0
       ;;
@@ -103,7 +163,32 @@ normalize_domain() {
   printf '%s' "$raw"
 }
 
+normalize_prefix() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | sed -E 's#^[[:space:]]+##; s#[[:space:]]+$##; s#^/+##; s#/+$##')"
+  if [ -z "$raw" ]; then
+    printf '/qtube'
+    return 0
+  fi
+  if ! printf '%s' "$raw" | grep -Eq '^[a-zA-Z0-9_-]{1,32}$'; then
+    fail "子路径前缀无效: $raw"
+  fi
+  printf '/%s' "$raw"
+}
+
 DOMAIN="$(normalize_domain "$DOMAIN")"
+PATH_PREFIX="$(normalize_prefix "$PATH_PREFIX")"
+QID_ISSUER="$(printf '%s' "$QID_ISSUER" | sed -E 's#^[[:space:]]+##; s#[[:space:]]+$##; s#/+$##')"
+[ -z "$QID_ISSUER" ] && QID_ISSUER="https://account.qabc.net"
+
+case "$LEGACY_ROOT_COMPAT" in
+  auto|on|off) ;;
+  *) fail "--legacy-root-compat 仅支持 auto|on|off: $LEGACY_ROOT_COMPAT" ;;
+esac
+
+if ! printf '%s' "$LEGACY_DAYS" | grep -Eq '^[0-9]{1,2}$' || [ "$LEGACY_DAYS" -lt 1 ] || [ "$LEGACY_DAYS" -gt 90 ]; then
+  fail "--legacy-days 须为 1-90 的整数: $LEGACY_DAYS"
+fi
 
 if ! printf '%s' "$PORT" | grep -Eq '^[0-9]{2,5}$' || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   fail "端口号无效: $PORT"
@@ -353,17 +438,50 @@ EXISTING_DOMAIN=""
 EXISTING_PORT=""
 EXISTING_BIND_ADDR=""
 EXISTING_PUBLIC_URL=""
+EXISTING_QID_ISSUER=""
 if [ -f "$ENV_FILE" ]; then
   EXISTING_TOKEN="$($SUDO grep -E '^BRIDGE_TOKEN=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
   EXISTING_DOMAIN="$($SUDO grep -E '^BRIDGE_DOMAIN=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
   EXISTING_PORT="$($SUDO grep -E '^BRIDGE_PORT=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
   EXISTING_BIND_ADDR="$($SUDO grep -E '^BRIDGE_BIND_ADDR=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
   EXISTING_PUBLIC_URL="$($SUDO grep -E '^PUBLIC_BASE_URL=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+  EXISTING_QID_ISSUER="$($SUDO grep -E '^QID_ISSUER=' "$ENV_FILE" | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+fi
+
+GATEWAY_DIR="${GATEWAY_DIR:-/opt/q-cloud-gateway}"
+GATEWAY_CLOUD_DOMAIN=""
+if [ -f "$GATEWAY_DIR/hub.env" ]; then
+  GATEWAY_CLOUD_DOMAIN="$($SUDO grep -E '^CLOUD_DOMAIN=' "$GATEWAY_DIR/hub.env" | head -n 1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)"
 fi
 
 if [ -z "$DOMAIN" ] && [ -n "$EXISTING_DOMAIN" ] && [ "$UPGRADE_SERVICE" = "1" ]; then
   DOMAIN="$(normalize_domain "$EXISTING_DOMAIN")"
   log "保留已有域名与 HTTPS 配置（${DOMAIN}），无损原地升级。"
+fi
+if [ -z "$DOMAIN" ] && [ "$SHARED_GATEWAY" = "1" ] && [ -n "$GATEWAY_CLOUD_DOMAIN" ]; then
+  DOMAIN="$(normalize_domain "$GATEWAY_CLOUD_DOMAIN")"
+fi
+
+if [ "$LEGACY_STANDALONE_CADDY" = "1" ]; then
+  SHARED_GATEWAY="0"
+elif [ "$SHARED_GATEWAY_SET" = "1" ]; then
+  SHARED_GATEWAY="1"
+elif [ -n "$DOMAIN" ] && [ -n "$HUB_CLIENT_ID" ]; then
+  SHARED_GATEWAY="1"
+elif [ -n "$DOMAIN" ] && ($SUDO docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'q-cloud-caddy' || [ -f "$GATEWAY_DIR/hub.env" ]); then
+  SHARED_GATEWAY="1"
+elif [ "$UPGRADE_SERVICE" = "1" ] && ([ -f "$GATEWAY_DIR/routes.d/qtube.caddy" ] || [ -f "$GATEWAY_DIR/apps.d/qtube.json" ] || printf '%s' "$EXISTING_PUBLIC_URL" | grep -Eq '^https?://[^/]+/qtube(/|$)'); then
+  SHARED_GATEWAY="1"
+fi
+
+if [ "$SHARED_GATEWAY" = "1" ] && [ -z "$DOMAIN" ]; then
+  fail "共享域名网关模式需要通过 --domain 指定域名。"
+fi
+if [ "$SHARED_GATEWAY" = "1" ] && [ "$PATH_PREFIX_SET" != "1" ] && [ -n "$EXISTING_PUBLIC_URL" ]; then
+  EXISTING_PATH="$(printf '%s' "$EXISTING_PUBLIC_URL" | sed -nE 's#^https?://[^/]+/([a-zA-Z0-9_-]{1,32})/?$#\1#p' || true)"
+  if [ -n "$EXISTING_PATH" ]; then
+    PATH_PREFIX="/${EXISTING_PATH}"
+  fi
 fi
 
 detect_https_port_conflict() {
@@ -526,6 +644,11 @@ upsert_env() {
 
 upsert_env "BRIDGE_TOKEN" "$BRIDGE_TOKEN"
 upsert_env "BRIDGE_PORT" "$PORT"
+if [ -n "$QID_ISSUER" ]; then
+  upsert_env "QID_ISSUER" "$QID_ISSUER"
+elif [ -n "$EXISTING_QID_ISSUER" ]; then
+  upsert_env "QID_ISSUER" "$EXISTING_QID_ISSUER"
+fi
 
 # Auto-tune memory & RAM head-cache caps based on host RAM (preserves existing custom overrides in .env)
 if [ "$HOST_MEM_MB" -le 640 ]; then
@@ -557,7 +680,18 @@ log "宿主机内存约 ${HOST_MEM_MB} MiB，容器资源配额已生效（mem_l
 PORT_CONFLICT_OWNER=""
 USE_OWN_CADDY="0"
 SHARED_DOMAIN_PREVERIFIED="0"
-if [ -n "$DOMAIN" ]; then
+if [ "$SHARED_GATEWAY" = "1" ]; then
+  USE_OWN_CADDY="0"
+  upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
+  upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}${PATH_PREFIX}"
+  if [ "$KEEP_HTTP_PORT" = "1" ]; then
+    upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
+  elif [ "$UPGRADE_SERVICE" = "1" ] && [ -n "$EXISTING_BIND_ADDR" ]; then
+    upsert_env "BRIDGE_BIND_ADDR" "$EXISTING_BIND_ADDR"
+  else
+    upsert_env "BRIDGE_BIND_ADDR" "127.0.0.1"
+  fi
+elif [ -n "$DOMAIN" ]; then
   PORT_CONFLICT_OWNER="$(detect_https_port_conflict || true)"
   if [ -n "$PORT_CONFLICT_OWNER" ]; then
     USE_OWN_CADDY="0"
@@ -600,7 +734,7 @@ fi
 $SUDO chmod 600 "$ENV_FILE"
 
 if command -v ufw >/dev/null 2>&1 && $SUDO ufw status 2>/dev/null | grep -qi "Status: active"; then
-  if [ "$USE_OWN_CADDY" = "1" ]; then
+  if [ "$USE_OWN_CADDY" = "1" ] || [ "$SHARED_GATEWAY" = "1" ]; then
     $SUDO ufw allow 80/tcp >/dev/null 2>&1 || true
     $SUDO ufw allow 443/tcp >/dev/null 2>&1 || true
     $SUDO ufw allow 443/udp >/dev/null 2>&1 || true
@@ -608,7 +742,7 @@ if command -v ufw >/dev/null 2>&1 && $SUDO ufw status 2>/dev/null | grep -qi "St
     $SUDO ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
   fi
 elif command -v firewall-cmd >/dev/null 2>&1 && $SUDO firewall-cmd --state >/dev/null 2>&1; then
-  if [ "$USE_OWN_CADDY" = "1" ]; then
+  if [ "$USE_OWN_CADDY" = "1" ] || [ "$SHARED_GATEWAY" = "1" ]; then
     $SUDO firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
     $SUDO firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
   else
@@ -619,7 +753,13 @@ fi
 
 step "5/6 构建并启动容器服务与自动 HTTPS 证书轮换"
 cd "$INSTALL_DIR"
-if [ "$USE_OWN_CADDY" = "1" ]; then
+if [ "$SHARED_GATEWAY" = "1" ]; then
+  log "启动 qtube-bridge（共享域名网关模式：https://${DOMAIN}${PATH_PREFIX}，不启动独立 qtube-caddy）…"
+  # Preserve any legacy qtube-caddy container until install-gateway.sh migrates it with 7-day root compat.
+  $COMPOSE_CMD -f docker-compose.yml up -d --build qtube-bridge
+  $SUDO docker network create q-cloud-net >/dev/null 2>&1 || true
+  $SUDO docker network connect q-cloud-net qtube-bridge >/dev/null 2>&1 || true
+elif [ "$USE_OWN_CADDY" = "1" ]; then
   log "启动 qtube-bridge + Caddy（自动签发 Let's Encrypt 证书并每 60 天自动轮换）…"
   $COMPOSE_CMD -f docker-compose.yml -f docker-compose.https.yml up -d --build --remove-orphans
 else
@@ -652,7 +792,90 @@ $SUDO docker builder prune -f --filter "until=24h" >/dev/null 2>&1 || true
 
 HTTPS_VERIFIED="false"
 SERVER_URL="http://${PUBLIC_IP:-127.0.0.1}:${PORT}"
-if [ -n "$DOMAIN" ]; then
+HUB_URL=""
+ACTIVE_PATH_PREFIX=""
+SHARED_GATEWAY_OUT="false"
+LEGACY_COMPAT_ACTIVE="false"
+LEGACY_COMPAT_UNTIL=""
+
+if [ "$SHARED_GATEWAY" = "1" ]; then
+  SHARED_GATEWAY_OUT="true"
+  ACTIVE_PATH_PREFIX="${PATH_PREFIX}"
+  SERVER_URL="https://${DOMAIN}${PATH_PREFIX}"
+  HUB_URL="https://${DOMAIN}/"
+
+  GATEWAY_SCRIPT="/tmp/q-cloud-install-gateway.sh"
+  SKIP_GW_EXEC="0"
+  if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 "$GATEWAY_INSTALLER_URL" -o "${GATEWAY_SCRIPT}.tmp"; then
+    mv -f "${GATEWAY_SCRIPT}.tmp" "$GATEWAY_SCRIPT"
+  else
+    rm -f "${GATEWAY_SCRIPT}.tmp"
+    if [ -s "$GATEWAY_SCRIPT" ]; then
+      warn "下载最新网关脚本失败，复用本地缓存：${GATEWAY_SCRIPT}"
+    elif [ "$UPGRADE_SERVICE" = "1" ] && [ -f "$GATEWAY_DIR/routes.d/qtube.caddy" ] && $SUDO docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'q-cloud-caddy'; then
+      warn "下载网关脚本失败，保留现有 q-cloud-gateway 配置继续升级服务。"
+      SKIP_GW_EXEC="1"
+    else
+      fail "下载统一共享网关脚本失败：${GATEWAY_INSTALLER_URL}"
+    fi
+  fi
+
+  if [ "$SKIP_GW_EXEC" != "1" ]; then
+    GW_ARGS=(
+      --domain "$DOMAIN"
+      --qid-issuer "$QID_ISSUER"
+      --register-app "qtube"
+      --port "$PORT"
+      --path-prefix "$PATH_PREFIX"
+      --env-file "$ENV_FILE"
+      --compose-dir "$INSTALL_DIR"
+      --legacy-root-compat "$LEGACY_ROOT_COMPAT"
+      --legacy-days "$LEGACY_DAYS"
+    )
+    if [ -n "$HUB_CLIENT_ID" ]; then
+      GW_ARGS+=(--hub-client-id "$HUB_CLIENT_ID")
+    fi
+    if [ -n "$HUB_OWNER_SUB" ]; then
+      GW_ARGS+=(--hub-owner-sub "$HUB_OWNER_SUB")
+    fi
+    if [ -n "$HUB_SECRET" ]; then
+      GW_ARGS+=(--hub-secret "$HUB_SECRET")
+    fi
+
+    log "正在注册 ${PATH_PREFIX} 到 Q-Cloud 共享域名网关并配置 Web 管理后台（${HUB_URL}）…"
+    GW_LOG_TMP="$(mktemp)"
+    if ! $SUDO bash "$GATEWAY_SCRIPT" "${GW_ARGS[@]}" | tee "$GW_LOG_TMP"; then
+      rm -f "$GW_LOG_TMP"
+      fail "Q-Cloud 共享域名网关配置失败，请检查上方日志。"
+    fi
+    GW_RESULT_LINE="$(grep -E '^QCLOUD_GATEWAY_RESULT=' "$GW_LOG_TMP" | tail -n 1 || true)"
+    rm -f "$GW_LOG_TMP"
+  else
+    GW_RESULT_LINE=""
+  fi
+
+  $SUDO docker network connect q-cloud-net qtube-bridge >/dev/null 2>&1 || true
+
+  if [ -n "$GW_RESULT_LINE" ]; then
+    if printf '%s' "$GW_RESULT_LINE" | grep -q '"legacy_compat_active":true'; then
+      LEGACY_COMPAT_ACTIVE="true"
+      LEGACY_COMPAT_UNTIL="$(printf '%s' "$GW_RESULT_LINE" | sed -nE 's/.*"legacy_compat_until":"([^"]*)".*/\1/p' || true)"
+    fi
+  fi
+
+  log "正在探测共享网关健康检查：${SERVER_URL}/api/v1/health（最多等待 45 秒）…"
+  for i in $(seq 1 15); do
+    if curl -fsS --max-time 5 "${SERVER_URL}/api/v1/health" 2>/dev/null | grep -q '"qtube-bridge"'; then
+      HTTPS_VERIFIED="true"
+      log "✓ 共享网关 HTTPS 已生效：${SERVER_URL}（Web 后台：${HUB_URL}）"
+      break
+    fi
+    sleep 3
+  done
+  if [ "$HTTPS_VERIFIED" != "true" ]; then
+    warn "暂未通过公网 HTTPS 验证（可能 DNS 尚未全局生效或端口 80/443 被安全组拦截）。Caddy 会持续在后台自动重试签发证书。"
+  fi
+elif [ -n "$DOMAIN" ]; then
   if [ "$USE_OWN_CADDY" = "1" ]; then
     SERVER_URL="https://${DOMAIN}"
     log "正在等待 Caddy 为 ${DOMAIN} 签发并验证 HTTPS 证书（最多等待 45 秒）…"
@@ -729,6 +952,8 @@ cat <<EOF
   Qtube Bridge 部署完成！
 ==========================================================
   服务地址 : ${SERVER_URL}
+$([ -n "$HUB_URL" ] && printf '  Web 后台 : %s\n' "$HUB_URL" || true)
+$([ "$LEGACY_COMPAT_ACTIVE" = "true" ] && printf '  旧版兼容 : 已开启 7 天根路径兼容（到期 %s）\n' "${LEGACY_COMPAT_UNTIL:-7天后}" || true)
   访问令牌 : ${BRIDGE_TOKEN}
   HTTPS    : $([ -n "$DOMAIN" ] && echo "已配置（Caddy Let's Encrypt 自动签发与轮换）" || echo "未启用（纯 IP 模式）")
   证书校验 : $([ "$HTTPS_VERIFIED" = "true" ] && echo "已通过" || ([ -n "$DOMAIN" ] && echo "等待 DNS/安全组生效，Caddy 将自动完成签发" || echo "不适用"))
@@ -744,5 +969,5 @@ cat <<EOF
 EOF
 
 INSTALLED_VERSION="$($SUDO grep -E "BRIDGE_VERSION\s*=" "$INSTALL_DIR/src/server.mjs" 2>/dev/null | head -n 1 | sed -E "s/.*['\"]([0-9]+\.[0-9]+\.[0-9]+)['\"].*/\1/" || true)"
-printf 'QTUBE_INSTALL_RESULT={"ok":true,"url":"%s","token":"%s","domain":"%s","https":%s,"httpsVerified":%s,"otaCapable":%s,"ip":"%s","port":%s,"version":"%s"}\n' \
-  "$SERVER_URL" "$BRIDGE_TOKEN" "$DOMAIN" "$([ -n "$DOMAIN" ] && echo true || echo false)" "$HTTPS_VERIFIED" "$OTA_CAPABLE" "${PUBLIC_IP:-}" "$PORT" "${INSTALLED_VERSION:-}"
+printf 'QTUBE_INSTALL_RESULT={"ok":true,"url":"%s","serverUrl":"%s","hubUrl":"%s","pathPrefix":"%s","sharedGateway":%s,"legacyCompatActive":%s,"legacyCompatUntil":"%s","token":"%s","domain":"%s","https":%s,"httpsVerified":%s,"otaCapable":%s,"ip":"%s","port":%s,"version":"%s"}\n' \
+  "$SERVER_URL" "$SERVER_URL" "$HUB_URL" "$ACTIVE_PATH_PREFIX" "$SHARED_GATEWAY_OUT" "$LEGACY_COMPAT_ACTIVE" "$LEGACY_COMPAT_UNTIL" "$BRIDGE_TOKEN" "$DOMAIN" "$([ -n "$DOMAIN" ] && echo true || echo false)" "$HTTPS_VERIFIED" "$OTA_CAPABLE" "${PUBLIC_IP:-}" "$PORT" "${INSTALLED_VERSION:-}"

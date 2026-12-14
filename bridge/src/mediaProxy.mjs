@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { buildMediaProxyUrl } from './publicUrl.mjs';
 
 const ALLOWED_HOST_SUFFIXES = [
   '.googlevideo.com',
@@ -288,7 +289,7 @@ function trimLiveDvrPlaylist(lines) {
   return headerLines.concat(lines.slice(keepFromLine));
 }
 
-function rewriteHlsPlaylist(body, baseUrl, proxyOrigin, token) {
+export function rewriteHlsPlaylist(body, baseUrl, proxyOrigin, token) {
   const wrap = (rawRef) => {
     let resolved;
     try {
@@ -299,7 +300,7 @@ function rewriteHlsPlaylist(body, baseUrl, proxyOrigin, token) {
     if (!isAllowedMediaUrl(resolved)) {
       return rawRef;
     }
-    return `${proxyOrigin}/api/v1/media/proxy?url=${encodeURIComponent(resolved)}&token=${encodeURIComponent(token)}`;
+    return buildMediaProxyUrl(proxyOrigin, resolved, token);
   };
   const trimmedLines = trimLiveDvrPlaylist(body.split(/\r?\n/));
   return trimmedLines

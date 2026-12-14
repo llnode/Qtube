@@ -23,6 +23,7 @@ if tar --version 2>&1 | grep -qi 'bsdtar'; then
     src/server.mjs \
     src/youtubeEngine.mjs \
     src/mediaProxy.mjs \
+    src/publicUrl.mjs \
     src/qidVault.mjs \
     src/tokenStore.mjs \
     src/fastTvSolver.mjs
@@ -40,6 +41,7 @@ else
     src/server.mjs \
     src/youtubeEngine.mjs \
     src/mediaProxy.mjs \
+    src/publicUrl.mjs \
     src/qidVault.mjs \
     src/tokenStore.mjs \
     src/fastTvSolver.mjs

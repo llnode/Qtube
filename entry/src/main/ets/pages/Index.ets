@@ -5,7 +5,7 @@ import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayout
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
-import { AbilityConstant, bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
+import { AbilityConstant, bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -49,17 +49,22 @@ import { ShortsPreloader } from '../player/ShortsPreloader';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
 import { MAX_SHORTS_PROGRESS_CACHE, ShortsProgressCache } from '../player/ShortsProgressCache';
 import {
+  buildHubUrlFromBridgeUrl,
   BUNDLED_BRIDGE_API_VERSION,
   buildStandaloneUpgradeCommand,
   extractHostFromBridgeUrl,
+  formatSshHostWithPort,
   hasSavedVpsSshCredentials,
   isBridgeApiUpgradeAvailable,
   isIpOnlyBridgeUrl,
+  isSharedSubpathBridgeUrl,
+  QTUBE_APP_SLUG,
   upgradeBridgeServiceViaSsh,
   VPS_INSTALLER_ROUTE,
   VPS_UPGRADE_DOMAIN_ROUTE
 } from '../player/VpsDeployService';
 import { VpsInstallerWizard } from '../components/VpsInstallerWizard';
+import { QidCloudServerSummary, QidCloudVault } from '../qid/QidCloudVault';
 import { QidNativePollHandle } from '../qid/QidSdk';
 import { QID_AVATAR_KEY, QID_EMAIL_KEY, QID_NAME_KEY, QID_SIGNED_IN_KEY, QID_SUB_KEY, QtubeQidService } from '../qid/QtubeQidService';
 import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
@@ -458,6 +463,8 @@ struct Index {
   @State qidBusy: boolean = false;
   @State qidPollHandle: QidNativePollHandle | undefined = undefined;
   @State qidSyncNotice: string = '';
+  @State qidCloudServer: QidCloudServerSummary | null = null;
+  @State qidCloudConnectBusy: boolean = false;
   private qidPollTimer: number = -1;
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
@@ -914,13 +921,16 @@ struct Index {
         this.draftSshUser = bcfg.sshUser || 'root';
         this.draftSshPassword = bcfg.sshPassword || '';
         await QtubeQidService.init(bridgeCtx).catch(() => {});
+        if (QtubeQidService.isSignedIn()) {
+          this.refreshQidCloudServerSummary(false).catch(() => {});
+        }
         if (bcfg.serverUrl && bcfg.token.length >= 16) {
           RemoteBridgeClient.testConnection(bcfg.serverUrl, bcfg.token).then(st => {
             if (st.vault) {
               this.bridgeVault = st.vault;
             }
             if (st.version) {
-              this.evaluateBridgeApiVersion(st.version, bcfg.enabled);
+              this.evaluateBridgeApiVersion(st.version, st.otaCapable, bcfg.enabled);
             }
           }).catch(() => {});
         }
@@ -3484,10 +3494,52 @@ struct Index {
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                 }.width('100%')
 
-                Button(this.l10n('开始一键引导部署（支持域名 + HTTPS）', 'Launch Guided VPS Installer'), { type: ButtonType.Capsule })
+                Button(this.qidSignedIn && this.qidCloudServer
+                  ? this.l10n(
+                    `使用 QID 已托管服务器（${this.qidCloudServer.domain || this.qidCloudServer.sshHost}）一键部署`,
+                    `One-Click Deploy (${this.qidCloudServer.domain || this.qidCloudServer.sshHost})`
+                  )
+                  : this.l10n('开始一键引导部署（支持共享域名 + HTTPS）', 'Launch Guided VPS Installer'),
+                  { type: ButtonType.Capsule })
                   .width('100%').height(40).fontSize(13.5).fontWeight(FontWeight.Medium)
                   .backgroundColor(this.accent).fontColor(SURFACE)
                   .onClick(() => this.pushRoute(VPS_INSTALLER_ROUTE))
+
+                if (this.qidSignedIn && this.qidCloudServer?.deployedApps[QTUBE_APP_SLUG]?.hasToken && !isBridgeActiveNow()) {
+                  Row({ space: 8 }) {
+                    Column({ space: 2 }) {
+                      Text(this.l10n('已发现 QID 同域名 /qtube 服务', 'Found Existing /qtube Service in QID'))
+                        .fontSize(12.5).fontWeight(FontWeight.Bold).fontColor('#188038')
+                      Text(this.qidCloudServer.deployedApps[QTUBE_APP_SLUG].endpointUrl ||
+                        QidCloudVault.buildSharedAppUrl(this.qidCloudServer.domain, QTUBE_APP_SLUG))
+                        .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                    Button(this.qidCloudConnectBusy ? this.l10n('连接中…', 'Connecting...') : this.l10n('一键连接', 'Connect'),
+                      { type: ButtonType.Capsule })
+                      .height(30).fontSize(12).fontColor(SURFACE).backgroundColor('#188038')
+                      .padding({ left: 12, right: 12 })
+                      .enabled(!this.qidCloudConnectBusy)
+                      .onClick(() => { this.connectFromQidCloudServer(false); })
+                  }
+                  .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                  .borderRadius(12).backgroundColor(LIGHT)
+                }
+
+                if (this.resolveWebHubUrl()) {
+                  Row({ space: 8 }) {
+                    Column({ space: 2 }) {
+                      Text(this.l10n('打开 Q-Cloud Web 管理后台（QID 登录）', 'Open Q-Cloud Web Admin Console'))
+                        .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor('#0A59F7')
+                      Text(this.resolveWebHubUrl())
+                        .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor(['#0A59F7'])
+                  }
+                  .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
+                  .borderRadius(12).backgroundColor(LIGHT)
+                  .onClick(() => this.openExternalBrowserUrl(this.resolveWebHubUrl()))
+                }
 
                 if (isIpOnlyBridgeUrl(this.bridgeUrl)) {
                   Row({ space: 8 }) {
@@ -3643,8 +3695,8 @@ struct Index {
                   if (this.showServerConfigEditor) {
                     Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
                     Column({ space: 8 }) {
-                      Text(this.l10n('服务器地址（支持域名 + HTTPS 或 IP:端口）', 'Server URL (Domain + HTTPS or IP:Port)')).fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED)
-                      TextInput({ placeholder: 'https://yt.example.com 或 http://203.0.113.10:8788', text: this.bridgeUrl })
+                      Text(this.l10n('服务器地址（支持共享域名 /qtube、旧版根域名或 IP:端口）', 'Server URL (Shared Domain /qtube, Root Domain, or IP:Port)')).fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED)
+                      TextInput({ placeholder: 'https://cloud.yourdomain.com/qtube 或 https://yt.example.com', text: this.bridgeUrl })
                         .height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
                         .onChange((val: string) => { this.bridgeUrl = val; })
                       Text(this.l10n('访问令牌 (已绑定 QID 时可留空，点上方「从云端拉取」自动获取)', 'Access Token (leave blank if QID-bound and tap Pull From Cloud)'))
@@ -4063,6 +4115,9 @@ struct Index {
           if (cfg.sshHost) this.draftSshHost = cfg.sshHost;
           if (cfg.sshUser) this.draftSshUser = cfg.sshUser;
           if (cfg.sshPassword) this.draftSshPassword = cfg.sshPassword;
+          if (this.qidSignedIn) {
+            this.refreshQidCloudServerSummary(false).catch(() => {});
+          }
         })
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
@@ -4079,6 +4134,7 @@ struct Index {
               VpsInstallerWizard({
                 upgradeDomainOnly: name === VPS_UPGRADE_DOMAIN_ROUTE,
                 onOpenLocalLogin: () => this.openNativeSignIn(),
+                onRequestQidLogin: () => { this.startQidLogin(); },
                 onCompleted: (newUrl: string, newToken: string, newVer: string, otaCapable?: boolean) => {
                   const normalizedUrl = normalizeBridgeUrl(newUrl);
                   const cleanToken = (newToken || '').trim();
@@ -4189,13 +4245,110 @@ struct Index {
     }
   }
 
+  private resolveWebHubUrl(): string {
+    if (this.qidCloudServer?.hubUrl) {
+      return this.qidCloudServer.hubUrl;
+    }
+    const clean = normalizeBridgeUrl(this.bridgeUrl);
+    if (isSharedSubpathBridgeUrl(clean)) {
+      return buildHubUrlFromBridgeUrl(clean);
+    }
+    return '';
+  }
+
+  private openExternalBrowserUrl(rawUrl: string): void {
+    const clean = (rawUrl || '').trim();
+    if (!clean) return;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) return;
+    const want: Want = { action: 'ohos.want.action.viewData', uri: clean };
+    ctx.startAbility(want).catch(() => {
+      this.copyPlainTextWithNotice(clean, this.l10n('已复制 Web 管理后台地址', 'Copied Web Console URL'));
+    });
+  }
+
+  private async refreshQidCloudServerSummary(autoApplyIfUnconfigured: boolean = false): Promise<void> {
+    if (!QtubeQidService.isSignedIn()) {
+      this.qidCloudServer = null;
+      return;
+    }
+    try {
+      const srv = await QidCloudVault.getDefaultServer();
+      this.qidCloudServer = srv;
+      if (autoApplyIfUnconfigured && srv && !normalizeBridgeUrl(this.bridgeUrl)) {
+        const deployed = srv.deployedApps[QTUBE_APP_SLUG];
+        if (deployed && deployed.hasToken) {
+          await this.connectFromQidCloudServer(true);
+        } else if (srv.domain) {
+          this.qidSyncNotice = this.l10n(
+            `QID 已登录并同步服务器 ${srv.domain}，前往设置可一键部署 /qtube。`,
+            `QID signed in; synced server ${srv.domain} ready for one-click deploy.`
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
+  private async connectFromQidCloudServer(silent: boolean = false): Promise<void> {
+    const srv = this.qidCloudServer;
+    if (!srv || this.qidCloudConnectBusy) return;
+    const deployed = srv.deployedApps[QTUBE_APP_SLUG];
+    if (!deployed || !deployed.hasToken) return;
+
+    this.qidCloudConnectBusy = true;
+    try {
+      const creds = await QidCloudVault.decryptServer(srv.id);
+      const token = (creds.appTokens[QTUBE_APP_SLUG] || '').trim();
+      const targetUrl = normalizeBridgeUrl(
+        deployed.endpointUrl || (srv.domain ? QidCloudVault.buildSharedAppUrl(srv.domain, QTUBE_APP_SLUG) : '') || deployed.legacyRootUrl
+      );
+      if (!targetUrl || token.length < 16) {
+        if (!silent) {
+          this.bridgeStatusText = this.l10n('QID 中缺少完整的 Qtube 连接信息。', 'Incomplete Qtube credentials in QID.');
+        }
+        return;
+      }
+      this.bridgeUrl = targetUrl;
+      this.bridgeToken = token;
+      this.bridgeEnabled = true;
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (context && creds.sshHost) {
+        const sshHostPort = formatSshHostWithPort(creds.sshHost, creds.sshPort);
+        await BridgePreferences.save(context, {
+          enabled: true,
+          serverUrl: targetUrl,
+          token,
+          sshHost: sshHostPort,
+          sshUser: creds.sshUsername || 'root',
+          sshPassword: creds.sshPassword || ''
+        });
+      }
+      await this.pullCredentialsFromBridge(silent);
+    } catch (err) {
+      if (!silent) {
+        const msg = this.l10n('从 QID 自动连接失败：', 'QID auto-connect failed: ') + String((err as Error)?.message || err);
+        this.bridgeStatusText = msg;
+        this.qidSyncNotice = msg;
+      }
+    } finally {
+      this.qidCloudConnectBusy = false;
+    }
+  }
+
   private async onQidAuthSuccess(): Promise<void> {
     this.qidSyncNotice = this.l10n('QID 登录成功', 'Signed in with QID');
     const url = normalizeBridgeUrl(this.bridgeUrl);
     if (!url) {
-      this.qidSyncNotice = this.l10n('QID 已登录，配置私人服务器地址后可一键拉取凭据。', 'QID signed in. Enter your private server URL to pull credentials.');
+      await this.refreshQidCloudServerSummary(true);
+      if (!normalizeBridgeUrl(this.bridgeUrl) && !this.qidSyncNotice.includes('已从私人服务器')) {
+        this.qidSyncNotice = this.qidCloudServer
+          ? this.l10n(`QID 已登录（同步服务器 ${this.qidCloudServer.domain || this.qidCloudServer.sshHost}），可前往一键部署 /qtube。`,
+            `QID signed in; server ${this.qidCloudServer.domain || this.qidCloudServer.sshHost} synced.`)
+          : this.l10n('QID 已登录，配置私人服务器地址后可一键拉取凭据。', 'QID signed in. Enter your private server URL to pull credentials.');
+      }
       return;
     }
+    this.refreshQidCloudServerSummary(false).catch(() => {});
     const localCookie = QtubeQidService.readLocalYouTubeCookies();
     if (isClientTerminalToken(this.bridgeToken)) {
       await this.saveAndTestBridge();
@@ -4209,6 +4362,7 @@ struct Index {
   private async signOutQid(): Promise<void> {
     this.stopQidPolling();
     await QtubeQidService.signOut();
+    this.qidCloudServer = null;
     this.clientTokens = [];
     this.newlyCreatedToken = '';
     this.newlyCreatedTokenUrl = '';

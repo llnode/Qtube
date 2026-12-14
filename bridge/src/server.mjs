@@ -12,10 +12,15 @@ import {
   downloadGithubBridgeArchive,
   stageAndApplyOtaBundle,
 } from './otaUpdater.mjs';
+import {
+  buildMasterPlaylistContent,
+  buildProxyOrigin,
+  buildStreamPlayUrl,
+} from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.6';
-const PORT = Number(process.env.PORT || 8788);
+export const BRIDGE_VERSION = '1.3.7';
+const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
 const BAKED_DIR = resolve(process.env.QTUBE_BAKED_DIR || resolve(__dirname, '..'));
@@ -156,17 +161,23 @@ async function readJsonBody(req, maxBytes = 256 * 1024) {
 }
 
 function proxyOriginFor(req) {
-  if (PUBLIC_BASE_URL) {
-    return PUBLIC_BASE_URL;
-  }
-  const cfVisitor = String(req.headers['cf-visitor'] || '');
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `${BIND_HOST}:${PORT}`).split(',')[0].trim();
-  let proto = forwardedProto;
-  if (!proto && cfVisitor.includes('"https"')) proto = 'https';
-  if (!proto && BRIDGE_DOMAIN && host.toLowerCase() === BRIDGE_DOMAIN.toLowerCase()) proto = 'https';
-  if (!proto) proto = 'http';
-  return `${proto}://${host}`;
+  return buildProxyOrigin(req, {
+    publicBaseUrl: PUBLIC_BASE_URL,
+    bridgeDomain: BRIDGE_DOMAIN,
+    bindHost: BIND_HOST,
+    port: PORT,
+    preferBridgeDomainWhenNoForwardedHost: false,
+  });
+}
+
+function publicBaseUrlFor(req) {
+  return buildProxyOrigin(req, {
+    publicBaseUrl: PUBLIC_BASE_URL,
+    bridgeDomain: BRIDGE_DOMAIN,
+    bindHost: BIND_HOST,
+    port: PORT,
+    preferBridgeDomainWhenNoForwardedHost: true,
+  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -189,6 +200,9 @@ const server = http.createServer(async (req, res) => {
 
   // Public health endpoint (exposes version & OTA supervisor capability for upgrade checks — aligned with Qwitter)
   if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/health' || pathname === '/api/v1/health')) {
+    const resolvedPublicUrl = (PUBLIC_BASE_URL || req.headers['x-forwarded-host'] || req.headers['x-forwarded-prefix'] || BRIDGE_DOMAIN)
+      ? publicBaseUrlFor(req)
+      : '';
     return sendJson(res, 200, {
       ok: true,
       service: 'qtube-bridge',
@@ -196,6 +210,7 @@ const server = http.createServer(async (req, res) => {
       otaCapable: OTA_CAPABLE,
       otaActive: OTA_ACTIVE,
       domain: BRIDGE_DOMAIN,
+      publicBaseUrl: resolvedPublicUrl,
       httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000)
     });
@@ -366,7 +381,7 @@ const server = http.createServer(async (req, res) => {
         otaCapable: OTA_CAPABLE,
         otaActive: OTA_ACTIVE,
         domain: BRIDGE_DOMAIN,
-        publicBaseUrl: PUBLIC_BASE_URL || (BRIDGE_DOMAIN ? `https://${BRIDGE_DOMAIN}` : proxyOriginFor(req)),
+        publicBaseUrl: publicBaseUrlFor(req),
         httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         nodeRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
@@ -436,7 +451,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 201, {
           ok: true,
           token: created.token,
-          serverUrl: PUBLIC_BASE_URL || (BRIDGE_DOMAIN ? `https://${BRIDGE_DOMAIN}` : proxyOriginFor(req)),
+          serverUrl: publicBaseUrlFor(req),
           ownerQidSub: verified.sub,
           item: created.item
         });
@@ -546,7 +561,7 @@ const server = http.createServer(async (req, res) => {
         otaCapable: OTA_CAPABLE,
         otaActive: OTA_ACTIVE,
         domain: BRIDGE_DOMAIN,
-        publicBaseUrl: PUBLIC_BASE_URL || (BRIDGE_DOMAIN ? `https://${BRIDGE_DOMAIN}` : proxyOriginFor(req)),
+        publicBaseUrl: publicBaseUrlFor(req),
         httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
         upgradeCommand: 'curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service'
       });
@@ -757,23 +772,11 @@ const server = http.createServer(async (req, res) => {
       const token = auth.token;
       const origin = proxyOriginFor(req);
       const data = await engine.resolveStream({ id: masterMatch[1], maxHeight });
-      const proxyWrap = (u) => `${origin}/api/v1/media/proxy?url=${encodeURIComponent(u)}&token=${encodeURIComponent(token)}`;
-      const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
-      if (data.videoIsHls && data.videoUrl) {
-        if (data.hlsAudioUrl) {
-          lines.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default",DEFAULT=YES,AUTOSELECT=YES,URI="${proxyWrap(data.hlsAudioUrl)}"`);
-          lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x${data.height || 1080},AUDIO="aud"`);
-        } else {
-          lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x${data.height || 1080}`);
-        }
-        lines.push(proxyWrap(data.videoUrl));
-      } else if (data.hlsUrl) {
-        lines.push('#EXT-X-STREAM-INF:BANDWIDTH=4000000');
-        lines.push(proxyWrap(data.hlsUrl));
-      } else {
+      const playlistText = buildMasterPlaylistContent(origin, data, token);
+      if (!playlistText) {
         return sendJson(res, 404, { ok: false, error: 'No HLS stream available' });
       }
-      const buf = Buffer.from(lines.join('\n') + '\n', 'utf8');
+      const buf = Buffer.from(playlistText, 'utf8');
       res.writeHead(200, {
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
         'Content-Length': String(buf.length),
@@ -794,17 +797,7 @@ const server = http.createServer(async (req, res) => {
       const { manifests, resolvedCount, warmedCount } = await engine.preloadStreams({ ids, maxHeight, warmBytes });
       const enriched = {};
       for (const [vid, data] of Object.entries(manifests)) {
-        let playUrl = '';
-        if (data.isLive && data.hlsUrl) {
-          playUrl = `${origin}/api/v1/media/proxy?url=${encodeURIComponent(data.hlsUrl)}&token=${encodeURIComponent(token)}`;
-        } else if (data.videoIsHls && data.videoUrl) {
-          playUrl = `${origin}/api/v1/stream/${vid}/master.m3u8?maxHeight=${maxHeight}&token=${encodeURIComponent(token)}`;
-        } else if (data.muxedUrl) {
-          playUrl = `${origin}/api/v1/media/proxy?url=${encodeURIComponent(data.muxedUrl)}&token=${encodeURIComponent(token)}`;
-        } else if (data.videoUrl) {
-          playUrl = `${origin}/api/v1/media/proxy?url=${encodeURIComponent(data.videoUrl)}&token=${encodeURIComponent(token)}`;
-        }
-        enriched[vid] = { ...data, playUrl };
+        enriched[vid] = { ...data, playUrl: buildStreamPlayUrl(origin, vid, data, { maxHeight, token }) };
       }
       return sendJson(res, 200, { ok: true, manifests: enriched, resolvedCount, warmedCount, ...getHeadCacheStats() });
     }
@@ -816,16 +809,7 @@ const server = http.createServer(async (req, res) => {
       const token = auth.token;
       const origin = proxyOriginFor(req);
       const data = await engine.resolveStream({ id: streamMatch[1], maxHeight });
-      let playUrl = '';
-      if (data.isLive && data.hlsUrl) {
-        playUrl = `${origin}/api/v1/media/proxy?url=${encodeURIComponent(data.hlsUrl)}&token=${encodeURIComponent(token)}`;
-      } else if (data.videoIsHls && data.videoUrl) {
-        playUrl = `${origin}/api/v1/stream/${streamMatch[1]}/master.m3u8?maxHeight=${maxHeight}&token=${encodeURIComponent(token)}`;
-      } else if (data.muxedUrl) {
-        playUrl = `${origin}/api/v1/media/proxy?url=${encodeURIComponent(data.muxedUrl)}&token=${encodeURIComponent(token)}`;
-      } else if (data.videoUrl) {
-        playUrl = `${origin}/api/v1/media/proxy?url=${encodeURIComponent(data.videoUrl)}&token=${encodeURIComponent(token)}`;
-      }
+      const playUrl = buildStreamPlayUrl(origin, streamMatch[1], data, { maxHeight, token });
       return sendJson(res, 200, { ok: true, ...data, playUrl });
     }
 
@@ -841,7 +825,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, BIND_HOST, () => {
-  console.log(`[qtube-bridge] v${BRIDGE_VERSION} listening on http://${BIND_HOST}:${PORT} (otaCapable=${OTA_CAPABLE}, otaActive=${OTA_ACTIVE})`);
+  const addr = server.address();
+  const actualPort = addr && typeof addr === 'object' ? addr.port : PORT;
+  console.log(`[qtube-bridge] v${BRIDGE_VERSION} listening on http://${BIND_HOST}:${actualPort} (otaCapable=${OTA_CAPABLE}, otaActive=${OTA_ACTIVE})`);
 });
 
 function gracefulShutdown() {
