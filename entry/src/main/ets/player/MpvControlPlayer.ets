@@ -338,6 +338,10 @@ export class MpvControlPlayer {
     return this.playing;
   }
 
+  isSeeking(): boolean {
+    return this.seeking;
+  }
+
   isActive(): boolean {
     return this.id > 0;
   }

@@ -4199,15 +4199,18 @@ export struct WatchPage {
   private async stageQuality(generation: number, attempt: number, current: MpvControlPlayer, source: string,
     base: number, hardware: boolean, leadSeconds: number = 1.4, timeoutMs: number = 12000,
     syncTolerance: number = 0.12, explicitStart?: number, frameRateLimit: number = 0,
-    allowHardwareOverride?: boolean, audioUrl: string = ''): Promise<MpvControlPlayer | undefined> {
+    allowHardwareOverride?: boolean, audioUrl: string = '', allowResyncSeek: boolean = false): Promise<MpvControlPlayer | undefined> {
     const surface = this.alternateSurfaceActive ? this.nativeSurfaceId : this.alternateSurfaceId;
     if (!surface || !this.qualityStageValid(generation, attempt, current)) {
       return undefined;
     }
     const startedAt = Date.now();
     const playing = current.shouldPlay();
+    const baseRate = this.rate > 0 ? this.rate : 1;
+    const scaledLead = leadSeconds * Math.max(1, baseRate);
+    current.syncNow();
     let start = explicitStart !== undefined ? Math.max(base, explicitStart) :
-      Math.max(base, current.currentTime() + (current.isPlaying() ? leadSeconds : 0));
+      Math.max(base, current.currentTime() + (current.isPlaying() ? scaledLead : 0));
     if (!this.isLiveStream && this.duration > 0) {
       start = Math.min(start, Math.max(base, this.duration - 0.5));
     }
@@ -4217,10 +4220,11 @@ export struct WatchPage {
     this.qualityCandidate = candidate;
     candidate.setCover(this.fullscreen ? this.fullscreenZoom >= 0 : this.shortsFitsWindow());
     candidate.setZoom(this.fullscreen ? Math.max(0, this.fullscreenZoom) : 0);
-    const baseRate = this.rate > 0 ? this.rate : 1;
     if (baseRate !== 1) {
       candidate.setSpeed(baseRate);
     }
+    let holdingAhead = false;
+    let resyncSeeked = false;
     return new Promise<MpvControlPlayer | undefined>(resolve => {
       const timer = setInterval(() => {
         if (!this.qualityStageValid(generation, attempt, current) || !candidate.isActive() ||
@@ -4233,22 +4237,90 @@ export struct WatchPage {
           resolve(undefined);
           return;
         }
-        const now = Date.now();
-        const delta = candidate.estimatedTime(now) - current.estimatedTime(now);
-        if (candidate.isReady() && (!playing || candidate.isPlaying())) {
-          if (!playing || Math.abs(delta) <= syncTolerance) {
-            clearInterval(timer);
-            candidate.setSpeed(this.rate > 0 ? this.rate : 1);
-            hilog.info(0, 'QtubeStartup', 'New rendition decoded before handoff, position delta=%{public}d ms',
-              Math.round(delta * 1000));
-            resolve(candidate);
-          } else if (playing) {
-            const targetRate = this.rate > 0 ? this.rate : 1;
-            const factor = delta < -0.5 ? 1.35 : delta < 0 ? 1.15 : delta > 0.35 ? 0.6 : 0.8;
-            candidate.setSpeed(Math.max(0.25, Math.min(3.0, targetRate * factor)));
-          }
+        const curPos = current.syncNow();
+        const candPos = candidate.syncNow();
+        if (!candidate.isReady() || candidate.isSeeking()) {
+          return;
         }
-      }, 40);
+        const targetRate = this.rate > 0 ? this.rate : 1;
+        const delta = candPos - curPos;
+        if (!playing) {
+          clearInterval(timer);
+          candidate.setSpeed(targetRate);
+          resolve(candidate);
+          return;
+        }
+        // Hold-at-Frame: when candidate opened ahead of current, keep it paused on its decoded frame
+        // until current reaches it at full 1x speed, then release and swap with <60ms A/V sync.
+        if (holdingAhead) {
+          const releaseWindow = 0.06 * Math.max(1, targetRate);
+          const behindLimit = -Math.max(0.12, syncTolerance);
+          if (delta <= releaseWindow && delta >= behindLimit) {
+            holdingAhead = false;
+            candidate.setSpeed(targetRate);
+            candidate.setPlayingFromSession(true);
+            clearInterval(timer);
+            hilog.info(0, 'QtubeStartup', 'Staged player released from frame hold, delta=%{public}d ms elapsed=%{public}d ms',
+              Math.round(delta * 1000), Date.now() - startedAt);
+            resolve(candidate);
+          } else if (delta < behindLimit) {
+            // Current jumped ahead (e.g. external seek during foreground return): resume catch-up.
+            holdingAhead = false;
+            candidate.setPlayingFromSession(true);
+          } else if (delta > 2.2 && allowResyncSeek && !resyncSeeked) {
+            holdingAhead = false;
+            resyncSeeked = true;
+            let target = curPos + 0.55 * Math.max(1, targetRate);
+            if (!this.isLiveStream && this.duration > 0) {
+              target = Math.min(target, Math.max(base, this.duration - 0.5));
+            }
+            candidate.setSpeed(targetRate);
+            candidate.setPlayingFromSession(true);
+            candidate.seek(Math.max(base, target));
+          }
+          return;
+        }
+        if (!candidate.isPlaying()) {
+          return;
+        }
+        if (Math.abs(delta) <= syncTolerance) {
+          clearInterval(timer);
+          candidate.setSpeed(targetRate);
+          hilog.info(0, 'QtubeStartup', 'New rendition decoded before handoff, position delta=%{public}d ms elapsed=%{public}d ms',
+            Math.round(delta * 1000), Date.now() - startedAt);
+          resolve(candidate);
+        } else if (delta > syncTolerance) {
+          if (delta <= 2.0) {
+            // Pause muted hidden candidate at its decoded frame instead of crawling at 0.8x speed.
+            holdingAhead = true;
+            candidate.setSpeed(targetRate);
+            candidate.setPlayingFromSession(false);
+          } else if (allowResyncSeek && !resyncSeeked) {
+            resyncSeeked = true;
+            let target = curPos + 0.55 * Math.max(1, targetRate);
+            if (!this.isLiveStream && this.duration > 0) {
+              target = Math.min(target, Math.max(base, this.duration - 0.5));
+            }
+            candidate.setSpeed(targetRate);
+            candidate.seek(Math.max(base, target));
+          } else {
+            candidate.setSpeed(Math.max(0.25, targetRate * 0.5));
+          }
+        } else if (delta < -1.1 && allowResyncSeek && !resyncSeeked) {
+          // Far behind after slow open/keyframe decode: one warm seek ahead beats 4-5s of speed catch-up.
+          resyncSeeked = true;
+          let target = curPos + 0.65 * Math.max(1, targetRate);
+          if (!this.isLiveStream && this.duration > 0) {
+            target = Math.min(target, Math.max(base, this.duration - 0.5));
+          }
+          candidate.setSpeed(targetRate);
+          candidate.seek(Math.max(base, target));
+        } else {
+          // Aggressive catch-up on muted, invisible candidate (closes -0.8s gap in ~0.5s instead of 3.5s).
+          const factor = delta < -0.45 ? 2.5 : delta < -0.20 ? 1.85 : 1.4;
+          candidate.setSpeed(Math.max(0.25, Math.min(3.0, targetRate * factor)));
+        }
+      }, 35);
     });
   }
 
@@ -4258,6 +4330,9 @@ export struct WatchPage {
     }
     this.finishQualityTransition?.();
     this.qualityCandidate = undefined;
+    if (this.nativeSurfaceWidth > 0 && this.nativeSurfaceHeight > 0) {
+      candidate.resize(this.nativeSurfaceWidth, this.nativeSurfaceHeight);
+    }
     this.alternateSurfaceActive = !this.alternateSurfaceActive;
     candidate.setBackgroundPlayback(this.backgroundPlayback);
     current.setBackgroundPlayback(undefined);
@@ -4273,14 +4348,14 @@ export struct WatchPage {
     let step = 0;
     const timer = setInterval(() => {
       step++;
-      // Both renderers share app audio focus (INTERRUPT_MODE_SHARE). Crossfade smoothly while candidate ramps up.
+      // Both renderers share app audio focus (INTERRUPT_MODE_SHARE). Crossfade smoothly over 200ms.
       if (step <= 4) {
         candidate.setVolume(step * 25);
         current.setVolume(100 - step * 25);
-      } else if (step >= 9) {
+      } else if (step >= 7) {
         this.finishQualityTransition?.();
       }
-    }, 75);
+    }, 50);
     this.finishQualityTransition = () => {
       clearInterval(timer);
       this.finishQualityTransition = undefined;
@@ -4324,7 +4399,7 @@ export struct WatchPage {
         audioUrl = this.activeBridgeAudioUrl;
         manifestArg = this.activeBridgeVideoUrl;
         base = 0;
-        lead = 0.45;
+        lead = 0.85;
       } else if (this.liveHlsRelay && this.liveHlsUrl) {
         source = this.liveHlsUrl;
         manifestArg = this.liveHlsUrl;
@@ -4355,10 +4430,11 @@ export struct WatchPage {
         const frameRateLimit = isSabr ? (this.sabrSource?.outputFrameRateLimit() ?? 0) : 0;
         const allowHardwareOverride = isSabr ? hardware : undefined;
         const restoreLead = this.initialVideo.shorts ? Math.min(lead, 0.35) : lead;
-        const restoreTimeout = this.initialVideo.shorts ? 2500 : 5500;
-        const restoreTolerance = this.initialVideo.shorts ? 0.25 : 0.16;
+        const restoreTimeout = this.initialVideo.shorts ? 2500 : 7500;
+        const restoreTolerance = this.initialVideo.shorts ? 0.2 : 0.1;
+        const allowResyncSeek = !this.isLiveStream && (this.bridgeManifest !== undefined || Boolean(this.params?.localPath));
         const candidate = await this.stageQuality(generation, attempt, current, source, base, hardware, restoreLead,
-          restoreTimeout, restoreTolerance, explicitStart, frameRateLimit, allowHardwareOverride, audioUrl);
+          restoreTimeout, restoreTolerance, explicitStart, frameRateLimit, allowHardwareOverride, audioUrl, allowResyncSeek);
         if (candidate && this.qualityStageValid(generation, attempt, current) &&
           this.promoteQuality(current, candidate, () => {})) {
           restored = true;
