@@ -26,7 +26,8 @@ if tar --version 2>&1 | grep -qi 'bsdtar'; then
     src/publicUrl.mjs \
     src/qidVault.mjs \
     src/tokenStore.mjs \
-    src/fastTvSolver.mjs
+    src/fastTvSolver.mjs \
+    src/captions.mjs
 else
   COPYFILE_DISABLE=1 tar --exclude='.DS_Store' --exclude='._*' -czf "${OUT_PATH}" \
     Dockerfile \
@@ -44,7 +45,8 @@ else
     src/publicUrl.mjs \
     src/qidVault.mjs \
     src/tokenStore.mjs \
-    src/fastTvSolver.mjs
+    src/fastTvSolver.mjs \
+    src/captions.mjs
 fi
 
 ls -lh "${OUT_PATH}"

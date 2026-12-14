@@ -30,7 +30,17 @@ import { FragmentPlaylist } from '../player/FragmentPlaylist';
 import { LiveHlsSource } from '../player/LiveHlsSource';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
 import { buildBridgeMediaProxyUrl, isBridgeActiveNow, isNativeApiMode, readBridgeConfigFromStorage } from '../player/BridgePreferences';
-import { BridgeStreamFormat, BridgeStreamManifest, parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
+import {
+  BridgeCaptionCatalog,
+  BridgeCaptionCue,
+  BridgeCaptionTrack,
+  BridgeCaptionTranslationLang,
+  BridgeLocale,
+  BridgeStreamFormat,
+  BridgeStreamManifest,
+  parseBridgeLocale,
+  RemoteBridgeClient
+} from '../player/RemoteBridgeClient';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
@@ -69,6 +79,22 @@ const PINCH_THRESHOLD = 0.035;
 const DETAIL_SIDE_INSET = 17;
 const RELATED_CARD_GAP = 10;
 const CAPTION_SIZES: number[] = [-1, 0, 1, 2, 3];
+const NATIVE_CAPTION_SIZE_VALUES: number[] = [0, 1, 2, 3];
+const PINNED_TRANSLATE_LANG_CODES: string[] = [
+  'zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'ru', 'pt'
+];
+const FALLBACK_TRANSLATE_LANGS: BridgeCaptionTranslationLang[] = [
+  { langCode: 'zh-Hans', name: '中文（简体）' },
+  { langCode: 'zh-Hant', name: '中文（繁體）' },
+  { langCode: 'en', name: 'English' },
+  { langCode: 'ja', name: '日本語' },
+  { langCode: 'ko', name: '한국어' },
+  { langCode: 'es', name: 'Español' },
+  { langCode: 'fr', name: 'Français' },
+  { langCode: 'de', name: 'Deutsch' },
+  { langCode: 'ru', name: 'Русский' },
+  { langCode: 'pt', name: 'Português' }
+];
 const NATIVE_PLAYBACK_RATES: number[] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 let nextWatchOwnerSeq = 0;
 let cachedFragmentProbeScript: string = '';
@@ -330,6 +356,23 @@ export struct WatchPage {
   @State rates: number[] = [1];
   @State captionSize: number = -9;
   @State captionsRequested: boolean = false;
+  @State nativeCaptionSize: number = AppStorage.get<number>('qtubeNativeCaptionSize') ?? 1;
+  @State captionTracks: BridgeCaptionTrack[] = [];
+  @State captionTransLangs: BridgeCaptionTranslationLang[] = [];
+  @State captionTracksVideoId: string = '';
+  @State captionTracksLoaded: boolean = false;
+  @State captionTracksLoading: boolean = false;
+  @State captionCuesLoading: boolean = false;
+  @State captionError: string = '';
+  @State captionUpgradeNeeded: boolean = false;
+  @State captionMenuView: string = 'tracks';
+  @State activeCaptionVssId: string = '';
+  @State activeCaptionTlang: string = '';
+  @State activeCaptionLabel: string = '';
+  @State activeCaptionText: string = '';
+  private captionCues: BridgeCaptionCue[] = [];
+  private captionRequestSeq: number = 0;
+  private captionSyncTimer: number = -1;
   @State channel: string = '';
   @State channelAvatar: string = '';
   private channelPath: string = '';
@@ -803,6 +846,7 @@ export struct WatchPage {
       clearTimeout(this.detailsFetchTimer);
       this.detailsFetchTimer = -1;
       this.stopLiveChat();
+      this.stopCaptionSyncTimer();
       this.stopDetails();
       this.stopComments();
       this.cancelQualityStage();
@@ -841,6 +885,10 @@ export struct WatchPage {
     this.standbyStopped = false;
     this.nextStarted = false;
     this.activatePlaybackContext();
+    if (this.captionCues.length > 0 && !this.inBackground && !this.minimized) {
+      this.updateActiveCaptionAtCurrentTime();
+      this.ensureCaptionSyncTimer();
+    }
     if (this.detailsMounted && !this.detailsReady && !this.params?.localPath && !this.inBackground &&
       (!this.initialVideo.shorts || this.commentsOpen || this.liveChatOpen)) {
       this.detailsFetching = true;
@@ -1099,6 +1147,7 @@ export struct WatchPage {
     this.restoringFromPipTimer = -1;
     this.restoringFromPip = false;
     this.stopLiveChat();
+    this.resetNativeCaptions(true);
     this.videoDownload?.cancel();
     if (this.initialVideo.shorts && this.nativeVisible && this.playbackStarted && this.nativeControl?.isActive()) {
       const completed = this.nativeCompleted || (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isCompleted());
@@ -2456,6 +2505,9 @@ export struct WatchPage {
       if (isNativeApiMode() && !this.bridgeFallbackWeb) {
         this.bridgeFallbackWeb = true;
       }
+      this.bridgeManifest = undefined;
+      this.activeBridgeVideoUrl = '';
+      this.activeBridgeAudioUrl = '';
       this.pendingOpenLink = { id, start, autoplay, keepAudio };
       this.stopPlayerPolling();
       this.closeRelay(this.systemPip && this.nativePip !== undefined);
@@ -2749,6 +2801,10 @@ export struct WatchPage {
     this.foregroundHandoffAt = 0;
     if (this.inBackground) {
       this.cancelQualityStage();
+      this.stopCaptionSyncTimer();
+    } else if (this.captionCues.length > 0 && !this.standby && !this.minimized) {
+      this.updateActiveCaptionAtCurrentTime();
+      this.ensureCaptionSyncTimer();
     }
     this.syncNativeVideoOutput();
     if (this.inBackground) {
@@ -5139,6 +5195,7 @@ export struct WatchPage {
       this.sabrSampleStart = -1;
       this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
       this.syncContinueState(target);
+      this.updateActiveCaptionAtTime(target);
       if (this.nativeControl.shouldPlay()) {
         this.ensurePlaybackPolling();
       }
@@ -5535,6 +5592,7 @@ export struct WatchPage {
     this.downloadMounted = false;
     this.videoDownload = undefined;
     this.closeLiveChat();
+    this.resetNativeCaptions(true);
     this.closeComments();
     this.stopDetails();
     this.params = video;
@@ -5715,6 +5773,12 @@ export struct WatchPage {
     this.syncNativeVideoOutput();
     this.syncKeepScreenOn();
     this.applyVideoFraming();
+    if (this.minimized) {
+      this.stopCaptionSyncTimer();
+    } else if (this.captionCues.length > 0 && !this.inBackground && !this.standby) {
+      this.updateActiveCaptionAtCurrentTime();
+      this.ensureCaptionSyncTimer();
+    }
     if (this.inBackground || !this.shortsWindowActive || this.standby || this.navigation.owner !== this.watchOwnerId || this.fullscreen) {
       return;
     }
@@ -6340,6 +6404,33 @@ export struct WatchPage {
             .width(304).height(76).backgroundColor(Color.Transparent).zIndex(2)
         }
       }.width('100%').height('100%')
+      if (!this.minimized && !this.standby && !this.inBackground && !this.officialControls && !this.usingDirectPlayer &&
+        (this.activeCaptionText.length > 0 || (this.captionCuesLoading && this.activeCaptionVssId.length > 0))) {
+        Column() {
+          Text(this.activeCaptionText.length > 0
+            ? this.activeCaptionText
+            : (this.activeCaptionTlang
+              ? (this.uiLocale.startsWith('zh') ? '正在翻译字幕…' : 'Translating captions…')
+              : (this.uiLocale.startsWith('zh') ? '正在加载字幕…' : 'Loading captions…')))
+            .fontSize(this.nativeCaptionFontSize())
+            .lineHeight(this.nativeCaptionFontSize() + 5)
+            .fontColor(SURFACE)
+            .textAlign(TextAlign.Center)
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .borderRadius(6)
+            .backgroundColor('#B8000000')
+            .textShadow({ radius: 2, color: '#CC000000', offsetY: 1 })
+            .constraintSize({ maxWidth: '88%' })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .margin({ bottom: this.nativeCaptionBottomMargin() })
+        .zIndex(2)
+        .hitTestBehavior(HitTestMode.None)
+        .accessibilityLevel('no')
+      }
       if (this.initialVideo.shorts && this.videoControlsVisible && !this.minimized && !this.systemPip && !this.commentsOpen) {
         Column() {
           this.shortOverlay()
@@ -6487,37 +6578,444 @@ export struct WatchPage {
     }.width(155).padding(12)
   }
 
+  private usesNativeCaptionOverlay(): boolean {
+    return this.usesNativePlayback() || this.bridgeManifest !== undefined || this.nativeControl?.isActive() === true;
+  }
+
+  private captionRequestLocale(): BridgeLocale {
+    const parsed = parseBridgeLocale(youtubeLocaleParams());
+    const explicitLang = AppStorage.get<string>('qtubeContentLanguage') || '';
+    if (!explicitLang) {
+      if (this.uiLocale === 'zh-Hant') {
+        parsed.hl = 'zh-TW';
+      } else if (this.uiLocale.startsWith('zh')) {
+        parsed.hl = 'zh-CN';
+      } else if (this.uiLocale) {
+        parsed.hl = this.uiLocale;
+      }
+    }
+    return parsed;
+  }
+
+  private nativeCaptionFontSize(): number {
+    const base = this.fullscreen ? 16 : 13;
+    const step = this.fullscreen ? 3 : 2;
+    const idx = Math.max(0, Math.min(3, Math.round(this.nativeCaptionSize)));
+    return base + idx * step;
+  }
+
+  private nativeCaptionBottomMargin(): number {
+    if (this.initialVideo.shorts) {
+      return this.videoControlsVisible ? 128 : 48;
+    }
+    if (this.fullscreen) {
+      return this.videoControlsVisible ? 66 : 24;
+    }
+    return this.videoControlsVisible ? 48 : 12;
+  }
+
+  private nativeCaptionSizeLabel(size: number): string {
+    const zh = this.uiLocale.startsWith('zh');
+    if (size === 0) return zh ? '小' : 'S';
+    if (size === 1) return zh ? '中' : 'M';
+    if (size === 2) return zh ? '大' : 'L';
+    return zh ? '特大' : 'XL';
+  }
+
+  private orderedTranslationLanguages(): BridgeCaptionTranslationLang[] {
+    const byCode = new Map<string, BridgeCaptionTranslationLang>();
+    for (let i = 0; i < this.captionTransLangs.length; i++) {
+      const item = this.captionTransLangs[i];
+      if (item.langCode && !byCode.has(item.langCode)) {
+        byCode.set(item.langCode, item);
+      }
+    }
+    const out: BridgeCaptionTranslationLang[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < PINNED_TRANSLATE_LANG_CODES.length; i++) {
+      const code = PINNED_TRANSLATE_LANG_CODES[i];
+      const found = byCode.get(code) ?? FALLBACK_TRANSLATE_LANGS.find((f: BridgeCaptionTranslationLang): boolean => f.langCode === code);
+      if (found && !seen.has(found.langCode)) {
+        seen.add(found.langCode);
+        out.push(found);
+      }
+    }
+    for (let i = 0; i < this.captionTransLangs.length; i++) {
+      const item = this.captionTransLangs[i];
+      if (item.langCode && !seen.has(item.langCode)) {
+        seen.add(item.langCode);
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  private stopCaptionSyncTimer(): void {
+    if (this.captionSyncTimer >= 0) {
+      clearInterval(this.captionSyncTimer);
+      this.captionSyncTimer = -1;
+    }
+  }
+
+  private ensureCaptionSyncTimer(): void {
+    if (this.captionSyncTimer >= 0) {
+      return;
+    }
+    if (this.captionCues.length === 0 || this.inBackground || this.standby || this.minimized) {
+      return;
+    }
+    this.captionSyncTimer = setInterval(() => {
+      if (this.captionCues.length === 0 || this.inBackground || this.standby || this.minimized) {
+        this.stopCaptionSyncTimer();
+        return;
+      }
+      this.updateActiveCaptionAtCurrentTime();
+    }, 120);
+  }
+
+  private updateActiveCaptionAtCurrentTime(): void {
+    const nowSec = this.nativeVisible && this.nativeControl?.isActive()
+      ? this.nativeControl.currentTime()
+      : this.playbackTime;
+    this.updateActiveCaptionAtTime(nowSec);
+  }
+
+  private updateActiveCaptionAtTime(seconds: number): void {
+    const cues = this.captionCues;
+    if (cues.length === 0 || !Number.isFinite(seconds) || seconds < 0) {
+      if (this.activeCaptionText !== '') {
+        this.activeCaptionText = '';
+      }
+      return;
+    }
+    const nowMs = Math.round(seconds * 1000);
+    let lo = 0;
+    let hi = cues.length - 1;
+    let rightMost = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (cues[mid].startMs <= nowMs) {
+        rightMost = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (rightMost < 0) {
+      if (this.activeCaptionText !== '') {
+        this.activeCaptionText = '';
+      }
+      return;
+    }
+    const activeLines: string[] = [];
+    const scanMin = Math.max(0, rightMost - 16);
+    for (let i = rightMost; i >= scanMin; i--) {
+      const cue = cues[i];
+      if (nowMs - cue.startMs > 30000) {
+        break;
+      }
+      if (cue.startMs <= nowMs && nowMs < cue.endMs) {
+        activeLines.push(cue.text);
+      }
+    }
+    activeLines.reverse();
+    const deduped: string[] = [];
+    for (let i = 0; i < activeLines.length; i++) {
+      const txt = activeLines[i];
+      if (txt && !deduped.includes(txt)) {
+        deduped.push(txt);
+      }
+    }
+    const nextText = deduped.length > 2 ? deduped.slice(deduped.length - 2).join('\n') : deduped.join('\n');
+    if (nextText !== this.activeCaptionText) {
+      this.activeCaptionText = nextText;
+    }
+  }
+
+  private resetNativeCaptions(clearOverlay: boolean = true): void {
+    this.captionRequestSeq++;
+    this.stopCaptionSyncTimer();
+    this.captionTracks = [];
+    this.captionTransLangs = [];
+    this.captionTracksVideoId = '';
+    this.captionTracksLoaded = false;
+    this.captionTracksLoading = false;
+    this.captionCuesLoading = false;
+    this.captionError = '';
+    this.captionUpgradeNeeded = false;
+    this.captionMenuView = 'tracks';
+    this.activeCaptionVssId = '';
+    this.activeCaptionTlang = '';
+    this.activeCaptionLabel = '';
+    this.captionCues = [];
+    if (clearOverlay) {
+      this.activeCaptionText = '';
+    }
+  }
+
+  private turnOffNativeCaptions(): void {
+    this.captionRequestSeq++;
+    this.stopCaptionSyncTimer();
+    this.captionCues = [];
+    this.activeCaptionText = '';
+    this.activeCaptionVssId = '';
+    this.activeCaptionTlang = '';
+    this.activeCaptionLabel = '';
+    this.captionCuesLoading = false;
+    this.captionError = '';
+    this.captionMenuView = 'tracks';
+    this.menu = '';
+    this.showVideoControls();
+  }
+
+  private async loadCaptionTracks(force: boolean = false): Promise<void> {
+    const id = this.params?.id || '';
+    if (!id || this.params?.localPath) {
+      return;
+    }
+    if (!force && this.captionTracksLoaded && this.captionTracksVideoId === id && !this.captionError && !this.captionUpgradeNeeded) {
+      return;
+    }
+    if (this.captionTracksLoading && this.captionTracksVideoId === id && !force) {
+      return;
+    }
+    const seq = ++this.captionRequestSeq;
+    this.captionTracksVideoId = id;
+    this.captionTracksLoading = true;
+    this.captionError = '';
+    this.captionUpgradeNeeded = false;
+    try {
+      const loc = this.captionRequestLocale();
+      const catalog: BridgeCaptionCatalog = await RemoteBridgeClient.fetchCaptionCatalog(id, loc.hl, loc.gl);
+      if (seq !== this.captionRequestSeq || this.params?.id !== id) {
+        return;
+      }
+      this.captionTracksLoading = false;
+      this.captionTracksLoaded = true;
+      if (catalog.upgradeRequired) {
+        this.captionUpgradeNeeded = true;
+        this.captionTracks = [];
+        this.captionTransLangs = [];
+        return;
+      }
+      this.captionTracks = catalog.tracks;
+      this.captionTransLangs = catalog.translationLanguages;
+    } catch (err) {
+      if (seq !== this.captionRequestSeq || this.params?.id !== id) {
+        return;
+      }
+      this.captionTracksLoading = false;
+      this.captionTracksLoaded = false;
+      this.captionError = this.uiLocale.startsWith('zh') ? '字幕列表加载失败，请重试' : 'Failed to load captions';
+      hilog.warn(0x0, TAG, 'Failed to fetch caption catalog for %{public}s: %{public}s', id, String((err as Error)?.message || err));
+    }
+  }
+
+  private async selectNativeCaptionTrack(track: BridgeCaptionTrack, tlang: string = '', tlangName: string = ''): Promise<void> {
+    const id = this.params?.id || '';
+    if (!id) {
+      return;
+    }
+    // Never reload or pause active native/cloud playback when choosing or translating subtitles.
+    const seq = ++this.captionRequestSeq;
+    this.menu = '';
+    this.captionMenuView = 'tracks';
+    this.showVideoControls();
+    this.captionCuesLoading = true;
+    this.captionError = '';
+    this.captionUpgradeNeeded = false;
+    this.activeCaptionVssId = track.vssId;
+    this.activeCaptionTlang = tlang;
+    this.activeCaptionLabel = tlang ? (tlangName || tlang) : track.name;
+    this.captionCues = [];
+    this.activeCaptionText = '';
+    this.stopCaptionSyncTimer();
+    try {
+      const loc = this.captionRequestLocale();
+      const res = await RemoteBridgeClient.fetchCaptionCues(id, track.vssId, track.langCode, tlang, loc.hl, loc.gl);
+      if (seq !== this.captionRequestSeq || this.params?.id !== id) {
+        return;
+      }
+      this.captionCuesLoading = false;
+      if (res.upgradeRequired) {
+        this.captionUpgradeNeeded = true;
+        this.activeCaptionVssId = '';
+        this.activeCaptionTlang = '';
+        this.activeCaptionLabel = '';
+        this.showPipMessage(this.uiLocale.startsWith('zh')
+          ? '云端服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「云端配置」热更新）'
+          : 'Upgrade cloud bridge to v1.3.9 for subtitles');
+        return;
+      }
+      if (res.cues.length === 0) {
+        this.activeCaptionVssId = '';
+        this.activeCaptionTlang = '';
+        this.activeCaptionLabel = '';
+        this.captionError = this.uiLocale.startsWith('zh') ? '该字幕轨暂无内容' : 'No subtitle lines available';
+        this.showPipMessage(this.captionError);
+        return;
+      }
+      this.captionCues = res.cues;
+      this.updateActiveCaptionAtCurrentTime();
+      this.ensureCaptionSyncTimer();
+      this.showPipMessage(
+        tlang
+          ? (this.uiLocale.startsWith('zh') ? ('自动翻译 · ' + (tlangName || tlang)) : ('Auto-translate · ' + (tlangName || tlang)))
+          : (this.uiLocale.startsWith('zh') ? ('字幕 · ' + track.name) : ('Captions · ' + track.name))
+      );
+    } catch (err) {
+      if (seq !== this.captionRequestSeq || this.params?.id !== id) {
+        return;
+      }
+      this.captionCuesLoading = false;
+      this.activeCaptionVssId = '';
+      this.activeCaptionTlang = '';
+      this.activeCaptionLabel = '';
+      this.captionError = tlang
+        ? (this.uiLocale.startsWith('zh') ? '自动翻译字幕加载失败，请重试' : 'Failed to load auto-translated captions')
+        : (this.uiLocale.startsWith('zh') ? '字幕加载失败，请重试' : 'Failed to load captions');
+      this.showPipMessage(this.captionError);
+      hilog.warn(0x0, TAG, 'Failed to fetch caption cues for %{public}s: %{public}s', id, String((err as Error)?.message || err));
+    }
+  }
+
+  private selectAutoTranslateLanguage(lang: BridgeCaptionTranslationLang): void {
+    if (this.captionTracks.length === 0) {
+      return;
+    }
+    const baseTrack =
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => t.vssId === this.activeCaptionVssId && t.isTranslatable) ??
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => !t.isAuto && t.isTranslatable) ??
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => t.isTranslatable) ??
+      this.captionTracks[0];
+    this.selectNativeCaptionTrack(baseTrack, lang.langCode, lang.name);
+  }
+
   @Builder
   captionsMenu() {
     Column({ space: 8 }) {
-      Text(tr('字幕', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK)
-      if (this.captionSize >= -1) {
-        Text(tr('字号', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
-        Row() {
-          ForEach(CAPTION_SIZES, (size: number) => {
-            Button((size + 2).toString(), { buttonStyle: ButtonStyleMode.TEXTUAL })
-              .layoutWeight(1).height(38).padding(0).fontSize(14)
-              .fontColor(this.captionSize === size ? SURFACE : INK)
-              .backgroundColor(this.captionSize === size ? this.accent : Color.Transparent)
-              .accessibilityText(tr('字幕字号 ', this.uiLocale) + (size + 2).toString())
-              .onClick(() => this.controlPlayer('window.videoLinkPlayer?.setCaptionSize(' + size.toString() + ')'))
-          }, (size: number) => size.toString())
-        }.width('100%')
-      } else if (!this.captionsRequested) {
-        Button(tr('开启字幕', this.uiLocale), { type: ButtonType.Capsule }).height(38).fontSize(13)
-          .backgroundColor(this.accent).fontColor(SURFACE)
-          .onClick(() => {
-            this.captionsRequested = true;
-            this.menu = '';
-            this.showVideoControls();
-            this.openLink(this.params?.id || '', this.playbackTime, this.isPlaying);
-          })
+      if (this.usesNativeCaptionOverlay()) {
+        if (this.captionMenuView === 'translate') {
+          Row({ space: 6 }) {
+            Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(16).fontColor([INK])
+            }.width(30).height(30).onClick(() => { this.captionMenuView = 'tracks'; })
+            Text(this.uiLocale.startsWith('zh') ? '自动翻译' : 'Auto-translate')
+              .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+          }.width('100%')
+          Scroll() {
+            Column({ space: 2 }) {
+              ForEach(this.orderedTranslationLanguages(), (lang: BridgeCaptionTranslationLang) => {
+                Button(lang.name + (this.activeCaptionTlang === lang.langCode ? '  ✓' : ''), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .width('100%').height(36).fontSize(13)
+                  .fontColor(this.activeCaptionTlang === lang.langCode ? this.accent : INK)
+                  .onClick(() => this.selectAutoTranslateLanguage(lang))
+              }, (lang: BridgeCaptionTranslationLang) => lang.langCode)
+            }.width('100%')
+          }.width('100%').constraintSize({ maxHeight: 230 }).scrollBar(BarState.Auto)
+        } else {
+          Row({ space: 6 }) {
+            Text(tr('字幕', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            if (this.captionTracksLoading || this.captionCuesLoading) {
+              LoadingProgress().width(16).height(16).color(this.accent)
+            }
+          }.width('100%')
+
+          if (this.captionUpgradeNeeded) {
+            Text(this.uiLocale.startsWith('zh')
+              ? '当前云端服务端尚未升级到 v1.3.9，暂不支持云端字幕与自动翻译。请前往「我的」→「云端配置」一键热更新（当前视频不受影响）。'
+              : 'Your cloud bridge server needs v1.3.9+ for native subtitles & auto-translate. Upgrade in Me → Cloud Bridge.')
+              .fontSize(12).lineHeight(18).fontColor(SECONDARY)
+          } else if (this.captionTracksLoading && this.captionTracks.length === 0) {
+            Text(this.uiLocale.startsWith('zh') ? '正在获取可用字幕…' : 'Loading available captions…')
+              .fontSize(13).fontColor(SECONDARY).padding({ top: 4, bottom: 4 })
+          } else if (this.captionError && this.captionTracks.length === 0) {
+            Text(this.captionError).fontSize(12).fontColor(SECONDARY)
+            Button(tr('重试', this.uiLocale), { type: ButtonType.Capsule }).height(34).fontSize(13)
+              .backgroundColor(this.accent).fontColor(SURFACE)
+              .onClick(() => this.loadCaptionTracks(true))
+          } else if (this.captionTracksLoaded && this.captionTracks.length === 0) {
+            Text(this.uiLocale.startsWith('zh') ? '当前视频暂无可用字幕' : 'No captions available for this video')
+              .fontSize(13).fontColor(SECONDARY).padding({ top: 4, bottom: 4 })
+          } else {
+            Scroll() {
+              Column({ space: 2 }) {
+                Button((this.uiLocale.startsWith('zh') ? '关闭字幕' : 'Off') + (!this.activeCaptionVssId ? '  ✓' : ''),
+                  { buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .width('100%').height(36).fontSize(13)
+                  .fontColor(!this.activeCaptionVssId ? this.accent : INK)
+                  .onClick(() => this.turnOffNativeCaptions())
+
+                ForEach(this.captionTracks, (track: BridgeCaptionTrack) => {
+                  Button(track.name + (this.activeCaptionVssId === track.vssId && !this.activeCaptionTlang ? '  ✓' : ''),
+                    { buttonStyle: ButtonStyleMode.TEXTUAL })
+                    .width('100%').height(36).fontSize(13)
+                    .fontColor(this.activeCaptionVssId === track.vssId && !this.activeCaptionTlang ? this.accent : INK)
+                    .onClick(() => this.selectNativeCaptionTrack(track, '', ''))
+                }, (track: BridgeCaptionTrack) => track.vssId)
+
+                if (this.captionTracks.some((t: BridgeCaptionTrack): boolean => t.isTranslatable)) {
+                  Divider().color(COMMENT_LINE).margin({ top: 4, bottom: 4 })
+                  Button(
+                    this.activeCaptionTlang
+                      ? ((this.uiLocale.startsWith('zh') ? '自动翻译 · ' : 'Auto-translate · ') + (this.activeCaptionLabel || this.activeCaptionTlang) + '  ›')
+                      : (this.uiLocale.startsWith('zh') ? '自动翻译  ›' : 'Auto-translate  ›'),
+                    { buttonStyle: ButtonStyleMode.TEXTUAL }
+                  )
+                    .width('100%').height(36).fontSize(13)
+                    .fontColor(this.activeCaptionTlang ? this.accent : INK)
+                    .onClick(() => { this.captionMenuView = 'translate'; })
+                }
+              }.width('100%')
+            }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto)
+
+            Divider().color(COMMENT_LINE).margin({ top: 2, bottom: 2 })
+            Text(tr('字号', this.uiLocale)).fontSize(12).fontColor(SECONDARY).width('100%')
+            Row({ space: 4 }) {
+              ForEach(NATIVE_CAPTION_SIZE_VALUES, (size: number) => {
+                Button(this.nativeCaptionSizeLabel(size), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .layoutWeight(1).height(34).padding(0).fontSize(12)
+                  .fontColor(this.nativeCaptionSize === size ? SURFACE : INK)
+                  .backgroundColor(this.nativeCaptionSize === size ? this.accent : Color.Transparent)
+                  .borderRadius(8)
+                  .onClick(() => {
+                    this.nativeCaptionSize = size;
+                    AppStorage.setOrCreate('qtubeNativeCaptionSize', size);
+                  })
+              }, (size: number) => size.toString())
+            }.width('100%')
+          }
+        }
       } else {
-        Text(tr('当前播放器未报告可调字幕。字幕是否可用取决于片源。', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+        Text(tr('字幕', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK)
+        if (this.captionSize >= -1) {
+          Text(tr('字号', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+          Row() {
+            ForEach(CAPTION_SIZES, (size: number) => {
+              Button((size + 2).toString(), { buttonStyle: ButtonStyleMode.TEXTUAL })
+                .layoutWeight(1).height(38).padding(0).fontSize(14)
+                .fontColor(this.captionSize === size ? SURFACE : INK)
+                .backgroundColor(this.captionSize === size ? this.accent : Color.Transparent)
+                .accessibilityText(tr('字幕字号 ', this.uiLocale) + (size + 2).toString())
+                .onClick(() => this.controlPlayer('window.videoLinkPlayer?.setCaptionSize(' + size.toString() + ')'))
+            }, (size: number) => size.toString())
+          }.width('100%')
+        } else if (!this.captionsRequested) {
+          Button(tr('开启字幕', this.uiLocale), { type: ButtonType.Capsule }).height(38).fontSize(13)
+            .backgroundColor(this.accent).fontColor(SURFACE)
+            .onClick(() => {
+              this.captionsRequested = true;
+              this.menu = '';
+              this.showVideoControls();
+              this.openLink(this.params?.id || '', this.playbackTime, this.isPlaying);
+            })
+        } else {
+          Text(tr('当前播放器未报告可调字幕。字幕是否可用取决于片源。', this.uiLocale)).fontSize(13).fontColor(SECONDARY)
+        }
+        Button(tr('在 YouTube 管理字幕', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(36).fontSize(13)
+          .fontColor(this.accent).onClick(() => this.openOfficialVideo())
       }
-      Button(tr('在 YouTube 管理字幕', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).height(36).fontSize(13)
-        .fontColor(this.accent).onClick(() => this.openOfficialVideo())
-    }.width(234).padding(14)
+    }.width(248).padding(14)
   }
 
   private activeQualityPreference(): string {
@@ -6738,13 +7236,27 @@ export struct WatchPage {
         systemMaterial: this.menuGlass,
         onStateChange: event => { if (!event.isVisible && this.menu === 'speed') { this.menu = ''; this.showVideoControls(); } }
       })
-    Button('CC', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13).fontColor(SURFACE)
+    Button('CC', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
+      .fontColor(this.activeCaptionVssId ? this.accent : SURFACE)
+      .fontWeight(this.activeCaptionVssId ? FontWeight.Bold : FontWeight.Normal)
       .backgroundColor(Color.Transparent).enabled(this.playerReady)
-      .accessibilityText(tr('字幕', this.uiLocale)).onClick(() => { this.menu = 'cc'; })
+      .accessibilityText(tr('字幕', this.uiLocale)).onClick(() => {
+        this.captionMenuView = 'tracks';
+        this.menu = 'cc';
+        if (this.usesNativeCaptionOverlay()) {
+          this.loadCaptionTracks(false);
+        }
+      })
       .bindPopup(this.menu === 'cc', {
         builder: this.captionsMenu, placement: Placement.Bottom, enableArrow: false,
         systemMaterial: this.menuGlass,
-        onStateChange: event => { if (!event.isVisible && this.menu === 'cc') { this.menu = ''; this.showVideoControls(); } }
+        onStateChange: event => {
+          if (!event.isVisible && this.menu === 'cc') {
+            this.menu = '';
+            this.captionMenuView = 'tracks';
+            this.showVideoControls();
+          }
+        }
       })
     }
     Button({ type: ButtonType.Circle }) {

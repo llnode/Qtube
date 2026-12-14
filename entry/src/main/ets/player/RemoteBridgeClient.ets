@@ -11,6 +11,7 @@ import {
 } from './BridgePreferences';
 import { LocalInnerTubeClient } from './LocalInnerTubeClient';
 import { LocalStreamSolver } from './LocalStreamSolver';
+import { LocalCaptionClient } from './LocalCaptionClient';
 
 type JsonObj = Record<string, Object | null | undefined>;
 
@@ -261,6 +262,58 @@ export interface BridgeStreamManifest {
   fromCache: boolean;
 }
 
+export interface BridgeCaptionTrack {
+  vssId: string;
+  langCode: string;
+  name: string;
+  kind: string;
+  isAuto: boolean;
+  isTranslatable: boolean;
+}
+
+export interface BridgeCaptionTranslationLang {
+  langCode: string;
+  name: string;
+}
+
+export interface BridgeCaptionCatalog {
+  videoId: string;
+  tracks: BridgeCaptionTrack[];
+  translationLanguages: BridgeCaptionTranslationLang[];
+  upgradeRequired?: boolean;
+}
+
+export interface BridgeCaptionCue {
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface BridgeCaptionCuesResult {
+  videoId: string;
+  vssId: string;
+  langCode: string;
+  name: string;
+  isAuto: boolean;
+  tlang: string;
+  translatedBy: string;
+  cues: BridgeCaptionCue[];
+  upgradeRequired?: boolean;
+}
+
+interface CachedCaptionCatalogEntry {
+  at: number;
+  data: BridgeCaptionCatalog;
+}
+
+interface CachedCaptionCuesEntry {
+  at: number;
+  data: BridgeCaptionCuesResult;
+}
+
+const CAPTION_CLIENT_CACHE_TTL_MS = 10 * 60 * 1000;
+const CAPTION_CLIENT_CACHE_MAX = 32;
+
 function asStr(v: Object | null | undefined): string {
   return typeof v === 'string' ? v : '';
 }
@@ -456,6 +509,8 @@ function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig):
 export class RemoteBridgeClient {
   private static streamManifestCache: Map<string, CachedStreamEntry> = new Map();
   private static streamManifestInFlight: Map<string, Promise<BridgeStreamManifest>> = new Map();
+  private static captionCatalogCache: Map<string, CachedCaptionCatalogEntry> = new Map();
+  private static captionCuesCache: Map<string, CachedCaptionCuesEntry> = new Map();
 
   private static streamCacheKey(cfg: BridgeConfig, targetHeight: number, videoId: string): string {
     return cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + targetHeight.toString() + '|' + videoId;
@@ -477,6 +532,8 @@ export class RemoteBridgeClient {
 
   static clearStreamManifestCache(): void {
     RemoteBridgeClient.streamManifestCache.clear();
+    RemoteBridgeClient.captionCatalogCache.clear();
+    RemoteBridgeClient.captionCuesCache.clear();
     LocalStreamSolver.clearCaches();
     LocalInnerTubeClient.clearCaches();
   }
@@ -1547,5 +1604,202 @@ export class RemoteBridgeClient {
       }
     }
     return result;
+  }
+
+  private static isNotFoundError(err: Error | Object): boolean {
+    const msg = String((err as Error)?.message || err || '').toLowerCase();
+    return msg === 'not found' || msg.includes('http 404') || msg.includes(':not found');
+  }
+
+  private static putCaptionCatalogCache(key: string, data: BridgeCaptionCatalog): void {
+    if (RemoteBridgeClient.captionCatalogCache.has(key)) {
+      RemoteBridgeClient.captionCatalogCache.delete(key);
+    }
+    RemoteBridgeClient.captionCatalogCache.set(key, { at: Date.now(), data });
+    while (RemoteBridgeClient.captionCatalogCache.size > CAPTION_CLIENT_CACHE_MAX) {
+      const first = RemoteBridgeClient.captionCatalogCache.keys().next();
+      if (first.done) {
+        break;
+      }
+      RemoteBridgeClient.captionCatalogCache.delete(first.value);
+    }
+  }
+
+  private static putCaptionCuesCache(key: string, data: BridgeCaptionCuesResult): void {
+    if (RemoteBridgeClient.captionCuesCache.has(key)) {
+      RemoteBridgeClient.captionCuesCache.delete(key);
+    }
+    RemoteBridgeClient.captionCuesCache.set(key, { at: Date.now(), data });
+    while (RemoteBridgeClient.captionCuesCache.size > CAPTION_CLIENT_CACHE_MAX) {
+      const first = RemoteBridgeClient.captionCuesCache.keys().next();
+      if (first.done) {
+        break;
+      }
+      RemoteBridgeClient.captionCuesCache.delete(first.value);
+    }
+  }
+
+  static async fetchCaptionCatalog(videoId: string, hl: string, gl: string): Promise<BridgeCaptionCatalog> {
+    const cfg = readBridgeConfigFromStorage();
+    const cleanHl = (hl || 'zh-CN').trim() || 'zh-CN';
+    const cleanGl = (gl || 'US').trim() || 'US';
+    const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token);
+    const cacheKey = (useCloud ? cfg.serverUrl : 'local') + '|' + videoId + '|' + cleanHl + '|' + cleanGl;
+    const cached = RemoteBridgeClient.captionCatalogCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < CAPTION_CLIENT_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    if (!useCloud) {
+      const localRes = await LocalCaptionClient.fetchCaptionCatalog(videoId, cleanHl, cleanGl);
+      RemoteBridgeClient.putCaptionCatalogCache(cacheKey, localRes);
+      return localRes;
+    }
+    try {
+      const qs = '?hl=' + encodeURIComponent(cleanHl) + '&gl=' + encodeURIComponent(cleanGl);
+      const data = await RemoteBridgeClient.requestJson(
+        cfg.serverUrl,
+        cfg.token,
+        '/api/v1/captions/' + encodeURIComponent(videoId) + qs,
+        http.RequestMethod.GET,
+        undefined,
+        15000
+      );
+      const tracks: BridgeCaptionTrack[] = [];
+      const rawTracks = data['tracks'];
+      if (Array.isArray(rawTracks)) {
+        for (let i = 0; i < rawTracks.length; i++) {
+          const item = rawTracks[i] as JsonObj;
+          if (!item || typeof item !== 'object') {
+            continue;
+          }
+          const vssId = asStr(item['vssId']);
+          const langCode = asStr(item['langCode']);
+          if (!vssId && !langCode) {
+            continue;
+          }
+          tracks.push({
+            vssId: vssId || (asBool(item['isAuto']) ? 'a.' : '.') + langCode,
+            langCode,
+            name: asStr(item['name']) || langCode,
+            kind: asStr(item['kind']) || (asBool(item['isAuto']) ? 'asr' : 'manual'),
+            isAuto: asBool(item['isAuto']),
+            isTranslatable: item['isTranslatable'] !== false
+          });
+        }
+      }
+      const translationLanguages: BridgeCaptionTranslationLang[] = [];
+      const rawLangs = data['translationLanguages'];
+      if (Array.isArray(rawLangs)) {
+        for (let i = 0; i < rawLangs.length; i++) {
+          const item = rawLangs[i] as JsonObj;
+          if (!item || typeof item !== 'object') {
+            continue;
+          }
+          const langCode = asStr(item['langCode']);
+          if (!langCode) {
+            continue;
+          }
+          translationLanguages.push({
+            langCode,
+            name: asStr(item['name']) || langCode
+          });
+        }
+      }
+      const catalog: BridgeCaptionCatalog = { videoId, tracks, translationLanguages };
+      RemoteBridgeClient.putCaptionCatalogCache(cacheKey, catalog);
+      return catalog;
+    } catch (err) {
+      if (RemoteBridgeClient.isNotFoundError(err as Error)) {
+        return { videoId, tracks: [], translationLanguages: [], upgradeRequired: true };
+      }
+      throw err as Error;
+    }
+  }
+
+  static async fetchCaptionCues(
+    videoId: string,
+    vssId: string,
+    lang: string,
+    tlang: string,
+    hl: string,
+    gl: string
+  ): Promise<BridgeCaptionCuesResult> {
+    const cfg = readBridgeConfigFromStorage();
+    const cleanHl = (hl || 'zh-CN').trim() || 'zh-CN';
+    const cleanGl = (gl || 'US').trim() || 'US';
+    const cleanVss = (vssId || '').trim();
+    const cleanLang = (lang || '').trim();
+    const cleanTlang = (tlang || '').trim();
+    const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token);
+    const cacheKey = (useCloud ? cfg.serverUrl : 'local') + '|' + videoId + '|' + cleanVss + '|' + cleanLang + '|' + cleanTlang;
+    const cached = RemoteBridgeClient.captionCuesCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < CAPTION_CLIENT_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    if (!useCloud) {
+      const localRes = await LocalCaptionClient.fetchCaptionCues(videoId, cleanVss, cleanLang, cleanTlang, cleanHl, cleanGl);
+      RemoteBridgeClient.putCaptionCuesCache(cacheKey, localRes);
+      return localRes;
+    }
+    try {
+      const qs = '?vssId=' + encodeURIComponent(cleanVss) +
+        '&lang=' + encodeURIComponent(cleanLang) +
+        '&tlang=' + encodeURIComponent(cleanTlang) +
+        '&hl=' + encodeURIComponent(cleanHl) +
+        '&gl=' + encodeURIComponent(cleanGl);
+      const data = await RemoteBridgeClient.requestJson(
+        cfg.serverUrl,
+        cfg.token,
+        '/api/v1/captions/' + encodeURIComponent(videoId) + '/cues' + qs,
+        http.RequestMethod.GET,
+        undefined,
+        35000
+      );
+      const cues: BridgeCaptionCue[] = [];
+      const rawCues = data['cues'];
+      if (Array.isArray(rawCues)) {
+        for (let i = 0; i < rawCues.length; i++) {
+          const item = rawCues[i] as JsonObj;
+          if (!item || typeof item !== 'object') {
+            continue;
+          }
+          const text = asStr(item['text']);
+          const startMs = asNum(item['startMs'], -1);
+          const endMs = asNum(item['endMs'], -1);
+          if (text && startMs >= 0 && endMs > startMs) {
+            cues.push({ startMs, endMs, text });
+          }
+        }
+      }
+      const res: BridgeCaptionCuesResult = {
+        videoId,
+        vssId: asStr(data['vssId']) || cleanVss,
+        langCode: asStr(data['langCode']) || cleanLang,
+        name: asStr(data['name']),
+        isAuto: asBool(data['isAuto']),
+        tlang: asStr(data['tlang']) || cleanTlang,
+        translatedBy: asStr(data['translatedBy']) || 'none',
+        cues
+      };
+      if (cues.length > 0) {
+        RemoteBridgeClient.putCaptionCuesCache(cacheKey, res);
+      }
+      return res;
+    } catch (err) {
+      if (RemoteBridgeClient.isNotFoundError(err as Error)) {
+        return {
+          videoId,
+          vssId: cleanVss,
+          langCode: cleanLang,
+          name: '',
+          isAuto: false,
+          tlang: cleanTlang,
+          translatedBy: 'none',
+          cues: [],
+          upgradeRequired: true
+        };
+      }
+      throw err as Error;
+    }
   }
 }

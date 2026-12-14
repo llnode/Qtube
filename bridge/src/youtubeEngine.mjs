@@ -5,6 +5,10 @@ import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
 import { warmMediaHead, sweepExpiredHeadCache } from './mediaProxy.mjs';
 import { FastTvSolver } from './fastTvSolver.mjs';
+import {
+  fetchCaptionCatalogFromYouTube,
+  fetchCaptionCuesFromTrack,
+} from './captions.mjs';
 
 Log.setLevel(Log.Level.NONE);
 
@@ -14,6 +18,10 @@ const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const FEED_CACHE_TTL_MS = 90_000;
 const STREAM_CACHE_TTL_MS = 25 * 60_000;
 const WATCH_CACHE_TTL_MS = 5 * 60_000;
+const CAPTION_CATALOG_TTL_MS = 15 * 60_000;
+const CAPTION_CUES_TTL_MS = 20 * 60_000;
+const MAX_CAPTION_CATALOG_ENTRIES = 120;
+const MAX_CAPTION_CUES_ENTRIES = 80;
 const CONTINUATION_TTL_MS = 15 * 60_000;
 const COMMENT_META_TTL_MS = 30 * 60_000;
 const CACHE_SWEEP_INTERVAL_MS = 2 * 60_000;
@@ -426,6 +434,9 @@ export class YouTubeEngine {
     this.watchCache = new Map();
     this.streamCache = new Map();
     this.streamInFlight = new Map();
+    this.captionCatalogCache = new Map();
+    this.captionCueCache = new Map();
+    this.captionCueInFlight = new Map();
     this.visionOsBlockedUntil = 0;
     this.commentActionCache = new Map(); // `${videoId}:${commentId}` -> { likeAction, unlikeAction, dislikeAction, undislikeAction, replyParams, repliesContinuation }
     this.videoCommentParams = new Map(); // `${videoId}` -> createCommentParams
@@ -490,6 +501,8 @@ export class YouTubeEngine {
       evictOlder(this.feedCache, FEED_CACHE_TTL_MS) +
       evictOlder(this.watchCache, WATCH_CACHE_TTL_MS) +
       evictOlder(this.streamCache, STREAM_CACHE_TTL_MS) +
+      evictOlder(this.captionCatalogCache, CAPTION_CATALOG_TTL_MS) +
+      evictOlder(this.captionCueCache, CAPTION_CUES_TTL_MS) +
       evictOlder(this.homeContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.homeLabelsByLocale, COMMENT_META_TTL_MS) +
       evictOlder(this.shortsContinuations, CONTINUATION_TTL_MS) +
@@ -2041,6 +2054,118 @@ export class YouTubeEngine {
     this.watchCache.set(cacheKey, { at: Date.now(), data });
     this._trimCache(this.watchCache);
     return data;
+  }
+
+  async _getInternalCaptionCatalog(id, hl = 'zh-CN', gl = 'US') {
+    if (!VIDEO_ID_RE.test(id || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cleanHl = String(hl || 'zh-CN').trim() || 'zh-CN';
+    const cleanGl = String(gl || 'US').trim() || 'US';
+    const cacheKey = `capcat|${id}|${cleanHl}|${cleanGl}`;
+    const cached = this._getUnexpired(this.captionCatalogCache, cacheKey, CAPTION_CATALOG_TTL_MS);
+    if (cached?.data) {
+      return cached.data;
+    }
+    const visitorData = await this.fastTvSolver._ensureVisitorData(false).catch(() => '');
+    const catalog = await fetchCaptionCatalogFromYouTube({
+      videoId: id,
+      hl: cleanHl,
+      gl: cleanGl,
+      visitorData,
+      cookieHeader: this.cookieHeader,
+    });
+    this._putBounded(this.captionCatalogCache, cacheKey, { at: Date.now(), data: catalog }, MAX_CAPTION_CATALOG_ENTRIES);
+    return catalog;
+  }
+
+  async getCaptionCatalog({ id, hl = 'zh-CN', gl = 'US' }) {
+    const catalog = await this._getInternalCaptionCatalog(id, hl, gl);
+    return {
+      videoId: id,
+      tracks: (catalog.tracks || []).map((t) => ({
+        vssId: t.vssId,
+        langCode: t.langCode,
+        name: t.name,
+        kind: t.kind,
+        isAuto: Boolean(t.isAuto),
+        isTranslatable: t.isTranslatable !== false,
+      })),
+      translationLanguages: catalog.translationLanguages || [],
+    };
+  }
+
+  async getCaptionCues({ id, vssId = '', lang = '', tlang = '', hl = 'zh-CN', gl = 'US' }) {
+    if (!VIDEO_ID_RE.test(id || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cleanVss = String(vssId || '').trim();
+    const cleanLang = String(lang || '').trim();
+    const cleanTlang = String(tlang || '').trim();
+    const catalog = await this._getInternalCaptionCatalog(id, hl, gl);
+    const tracks = Array.isArray(catalog?.tracks) ? catalog.tracks : [];
+    if (tracks.length === 0) {
+      return {
+        videoId: id,
+        vssId: '',
+        langCode: '',
+        name: '',
+        isAuto: false,
+        tlang: cleanTlang,
+        translatedBy: 'none',
+        cues: [],
+      };
+    }
+
+    let selected = null;
+    if (cleanVss) {
+      selected = tracks.find((t) => t.vssId === cleanVss) || null;
+    }
+    if (!selected && cleanLang) {
+      const lower = cleanLang.toLowerCase();
+      selected =
+        tracks.find((t) => !t.isAuto && t.langCode.toLowerCase() === lower) ||
+        tracks.find((t) => t.langCode.toLowerCase() === lower) ||
+        tracks.find((t) => t.langCode.toLowerCase().startsWith(lower.split('-')[0])) ||
+        null;
+    }
+    if (!selected) {
+      selected = (cleanTlang ? tracks.find((t) => t.isTranslatable !== false) : null) || tracks[0];
+    }
+
+    const cueKey = `capcues|${id}|${selected.vssId}|${cleanTlang}`;
+    const cached = this._getUnexpired(this.captionCueCache, cueKey, CAPTION_CUES_TTL_MS);
+    if (cached?.data) {
+      return { ...cached.data, fromCache: true };
+    }
+    if (this.captionCueInFlight.has(cueKey)) {
+      return await this.captionCueInFlight.get(cueKey);
+    }
+
+    const task = (async () => {
+      const { translatedBy, cues } = await fetchCaptionCuesFromTrack({
+        track: selected,
+        tlang: cleanTlang,
+        cookieHeader: this.cookieHeader,
+      });
+      const result = {
+        videoId: id,
+        vssId: selected.vssId,
+        langCode: selected.langCode,
+        name: selected.name,
+        isAuto: Boolean(selected.isAuto),
+        tlang: cleanTlang,
+        translatedBy,
+        cues,
+      };
+      this._putBounded(this.captionCueCache, cueKey, { at: Date.now(), data: result }, MAX_CAPTION_CUES_ENTRIES);
+      return { ...result, fromCache: false };
+    })().finally(() => {
+      this.captionCueInFlight.delete(cueKey);
+    });
+
+    this.captionCueInFlight.set(cueKey, task);
+    return await task;
   }
 
   async _getIosClient() {

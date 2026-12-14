@@ -19,7 +19,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.8';
+export const BRIDGE_VERSION = '1.3.9';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -388,7 +388,7 @@ const server = http.createServer(async (req, res) => {
         tokenRole: auth.role,
         activeTokenLabel: auth.record?.label || '',
         clientTokenCount: tokenStore.count(vault.data.ownerQidSub),
-        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches', 'client_tokens', 'qid_bound_tokens'],
+        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches', 'client_tokens', 'qid_bound_tokens'],
         vault: vault.getPublicSummary(st.signedIn),
         defaultAccountId: acctList.defaultAccountId,
         accountCount: acctList.accounts.length,
@@ -701,6 +701,26 @@ const server = http.createServer(async (req, res) => {
       const hl = parsedUrl.searchParams.get('hl') || 'en';
       const gl = parsedUrl.searchParams.get('gl') || 'US';
       const data = await engine.getWatchDetails({ id: watchMatch[1], hl, gl });
+      return sendJson(res, 200, { ok: true, ...data });
+    }
+
+    // Native subtitle / caption tracks & auto-translation cues (zero-interruption CC)
+    const captionCuesMatch = /^\/api\/v1\/captions\/([A-Za-z0-9_-]{11})\/cues$/.exec(pathname);
+    if (req.method === 'GET' && captionCuesMatch) {
+      const vssId = parsedUrl.searchParams.get('vssId') || '';
+      const lang = parsedUrl.searchParams.get('lang') || '';
+      const tlang = parsedUrl.searchParams.get('tlang') || '';
+      const hl = parsedUrl.searchParams.get('hl') || 'zh-CN';
+      const gl = parsedUrl.searchParams.get('gl') || 'US';
+      const data = await engine.getCaptionCues({ id: captionCuesMatch[1], vssId, lang, tlang, hl, gl });
+      return sendJson(res, 200, { ok: true, ...data });
+    }
+
+    const captionsMatch = /^\/api\/v1\/captions\/([A-Za-z0-9_-]{11})$/.exec(pathname);
+    if (req.method === 'GET' && captionsMatch) {
+      const hl = parsedUrl.searchParams.get('hl') || 'zh-CN';
+      const gl = parsedUrl.searchParams.get('gl') || 'US';
+      const data = await engine.getCaptionCatalog({ id: captionsMatch[1], hl, gl });
       return sendJson(res, 200, { ok: true, ...data });
     }
 
