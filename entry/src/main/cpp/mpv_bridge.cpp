@@ -119,7 +119,7 @@ napi_value Boolean(napi_env env, bool value)
 std::string String(napi_env env, napi_value value)
 {
     size_t length = 0;
-    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok || length > 2048) {
+    if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok || length > 8192) {
         return {};
     }
     std::vector<char> data(length + 1);
@@ -282,10 +282,10 @@ bool IsDirectGoogleVideoUrl(const std::string& url)
 const char* DirectGoogleVideoUserAgent(const std::string& url)
 {
     if (url.find("c=VISIONOS") != std::string::npos || url.find("c%3DVISIONOS") != std::string::npos) {
-        return "com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)";
+        return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
     }
     if (url.find("c=IOS") != std::string::npos || url.find("c%3DIOS") != std::string::npos) {
-        return "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+        return "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
     }
     if (url.find("c=ANDROID_VR") != std::string::npos || url.find("c%3DANDROID_VR") != std::string::npos) {
         return "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
@@ -439,11 +439,14 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "demuxer-max-back-bytes", "12MiB");
         mpv.option(handle, "demuxer-lavf-probesize", isProxyLiveHls ? "524288" : "262144");
         mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyLiveHls ? "1.0" : "0.5");
-        mpv.option(handle, "demuxer-lavf-o", isProxyLiveHls
-            ? "live_start_index=-3,reconnect=1,reconnect_streamed=1,reconnect_delay_max=2"
-            : "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
+        mpv.option(handle, "stream-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=2");
+        if (isProxyLiveHls) {
+            mpv.option(handle, "demuxer-lavf-o",
+                "live_start_index=-3,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
+        }
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
-        mpv.option(handle, "network-timeout", "15");
+        mpv.option(handle, "network-timeout", "20");
         if (isDirectYouTube) {
             mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(url));
         }
@@ -455,8 +458,9 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
         if (IsDirectGoogleVideoUrl(audioUrl)) {
             mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(audioUrl));
-            mpv.option(handle, "demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2");
-            mpv.option(handle, "network-timeout", "15");
+            mpv.option(handle, "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=2");
+            mpv.option(handle, "network-timeout", "20");
         }
     } else {
         mpv.option(handle, "demuxer-max-bytes", "64MiB");

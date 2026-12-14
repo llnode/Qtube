@@ -6,7 +6,7 @@ export const STANDALONE_INSTALL_SCRIPT_URL: string =
   'https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh';
 
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.7';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.8';
 
 export const QTUBE_APP_SLUG: string = 'qtube';
 export const QTUBE_PATH_PREFIX: string = '/qtube';

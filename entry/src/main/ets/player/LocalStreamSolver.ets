@@ -18,8 +18,8 @@ const PLAYER_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 const YT_ORIGIN = 'https://www.youtube.com';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
-const IOS_UA = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
-const VISIONOS_UA = 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)';
+const IOS_UA = 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+const VISIONOS_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 const ANDROID_VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 const TV_UA = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
 
@@ -94,10 +94,10 @@ const CLIENT_WEB_CREATOR: SolverClientDef = {
 };
 
 const FALLBACK_CLIENTS: SolverClientDef[] = [
-  { name: 'IOS', clientId: '5', clientVersion: '20.10.4', userAgent: IOS_UA, useCookie: false, needsEjs: false, sendWebOrigin: false },
-  { name: 'VISIONOS', clientId: '101', clientVersion: '0.1', userAgent: VISIONOS_UA, useCookie: false, needsEjs: false, sendWebOrigin: false },
-  { name: 'ANDROID_VR', clientId: '28', clientVersion: '1.60.19', userAgent: ANDROID_VR_UA, useCookie: false, needsEjs: false, sendWebOrigin: false },
-  { name: 'TVHTML5', clientId: '7', clientVersion: '7.20250401.10.00', userAgent: TV_UA, useCookie: true, needsEjs: true, sendWebOrigin: false }
+  { name: 'VISIONOS', clientId: '101', clientVersion: '1.02', userAgent: VISIONOS_UA, useCookie: false, needsEjs: false, sendWebOrigin: false },
+  { name: 'TVHTML5', clientId: '7', clientVersion: '5.20260707', userAgent: TV_UA, useCookie: true, needsEjs: true, sendWebOrigin: false },
+  { name: 'ANDROID_VR', clientId: '28', clientVersion: '1.65.10', userAgent: ANDROID_VR_UA, useCookie: false, needsEjs: false, sendWebOrigin: false },
+  { name: 'IOS', clientId: '5', clientVersion: '21.26.4', userAgent: IOS_UA, useCookie: false, needsEjs: false, sendWebOrigin: false }
 ];
 
 function asObj(v: Object | null | undefined): JsonObj | undefined {
@@ -256,6 +256,37 @@ export class LocalStreamSolver {
   private static cacheDir: string = '';
   private static ejsState: EjsPlayerState | undefined = undefined;
   private static ejsInitPromise: Promise<EjsPlayerState | undefined> | undefined = undefined;
+  private static visitorData: string = '';
+  private static visitorDataAt: number = 0;
+
+  private static async ensureVisitorData(forceRefresh: boolean = false): Promise<string> {
+    if (!forceRefresh && LocalStreamSolver.visitorData && (Date.now() - LocalStreamSolver.visitorDataAt < 25 * 60 * 1000)) {
+      return LocalStreamSolver.visitorData;
+    }
+    const client = http.createHttp();
+    try {
+      const resp = await client.request(YT_ORIGIN + '/sw.js_data', {
+        method: http.RequestMethod.GET,
+        header: { 'User-Agent': WEB_UA },
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
+        connectTimeout: 5000,
+        readTimeout: 6000
+      });
+      if (resp.responseCode === 200 && typeof resp.result === 'string') {
+        const m = /"(Cg[a-zA-Z0-9_%-]{20,})"/.exec(resp.result);
+        if (m && m[1]) {
+          LocalStreamSolver.visitorData = m[1];
+          LocalStreamSolver.visitorDataAt = Date.now();
+          return m[1];
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.destroy();
+    }
+    return LocalStreamSolver.visitorData;
+  }
 
   static initCacheDir(dir: string): void {
     if (dir) {
@@ -565,13 +596,17 @@ export class LocalStreamSolver {
     def: SolverClientDef,
     videoId: string,
     cookie: string,
-    sts: number = 0
+    sts: number = 0,
+    visitorData: string = ''
   ): Promise<JsonObj> {
     const clientObj: Record<string, Object> = {};
     clientObj['clientName'] = def.name;
     clientObj['clientVersion'] = def.clientVersion;
     clientObj['hl'] = 'en';
     clientObj['gl'] = 'US';
+    if (!def.useCookie && visitorData) {
+      clientObj['visitorData'] = visitorData;
+    }
     if (def.name === 'IOS') {
       clientObj['deviceMake'] = 'Apple';
       clientObj['deviceModel'] = 'iPhone16,2';
@@ -579,9 +614,9 @@ export class LocalStreamSolver {
       clientObj['osVersion'] = '18.3.2.22D82';
     } else if (def.name === 'VISIONOS') {
       clientObj['deviceMake'] = 'Apple';
-      clientObj['deviceModel'] = 'RealityDevice14,1';
+      clientObj['deviceModel'] = 'RealityDevice17,1';
       clientObj['osName'] = 'visionOS';
-      clientObj['osVersion'] = '1.3.21O771';
+      clientObj['osVersion'] = '26.5.23O471';
     } else if (def.name === 'ANDROID_VR') {
       clientObj['deviceMake'] = 'Oculus';
       clientObj['deviceModel'] = 'Quest 3';
@@ -612,6 +647,9 @@ export class LocalStreamSolver {
     headers['User-Agent'] = def.userAgent;
     headers['X-YouTube-Client-Name'] = def.clientId;
     headers['X-YouTube-Client-Version'] = def.clientVersion;
+    if (!def.useCookie && visitorData) {
+      headers['X-Goog-Visitor-Id'] = visitorData;
+    }
     if (def.useCookie && cookie) {
       headers['Origin'] = YT_ORIGIN;
       headers['Referer'] = def.name === 'TVHTML5' ? (YT_ORIGIN + '/tv') : (YT_ORIGIN + '/');
@@ -982,7 +1020,8 @@ export class LocalStreamSolver {
               continue;
             }
           }
-          const data = await LocalStreamSolver.callPlayerEndpoint(def, videoId, cookie, ejsState?.sts ?? 0);
+          const vd = !def.useCookie ? await LocalStreamSolver.ensureVisitorData(false) : '';
+          const data = await LocalStreamSolver.callPlayerEndpoint(def, videoId, cookie, ejsState?.sts ?? 0, vd);
           const playability = asObj(data['playabilityStatus']);
           const status = asStr(playability?.['status']).toUpperCase();
           const reason = asStr(playability?.['reason']);

@@ -19,7 +19,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.7';
+export const BRIDGE_VERSION = '1.3.8';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -769,9 +769,10 @@ const server = http.createServer(async (req, res) => {
     const masterMatch = /^\/api\/v1\/stream\/([A-Za-z0-9_-]{11})\/master\.m3u8$/.exec(pathname);
     if ((req.method === 'GET' || req.method === 'HEAD') && masterMatch) {
       const maxHeight = Number(parsedUrl.searchParams.get('maxHeight') || 1080);
+      const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
       const token = auth.token;
       const origin = proxyOriginFor(req);
-      const data = await engine.resolveStream({ id: masterMatch[1], maxHeight });
+      const data = await engine.resolveStream({ id: masterMatch[1], maxHeight, forceRefresh });
       const playlistText = buildMasterPlaylistContent(origin, data, token);
       if (!playlistText) {
         return sendJson(res, 404, { ok: false, error: 'No HLS stream available' });
@@ -802,13 +803,14 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, manifests: enriched, resolvedCount, warmedCount, ...getHeadCacheStats() });
     }
 
-    // Stream resolution (yt-dlp + TTL cache)
+    // Stream resolution (FastTvSolver + VISIONOS 1.02 + yt-dlp fallback + TTL cache)
     const streamMatch = /^\/api\/v1\/stream\/([A-Za-z0-9_-]{11})$/.exec(pathname);
     if (req.method === 'GET' && streamMatch) {
       const maxHeight = Number(parsedUrl.searchParams.get('maxHeight') || 1080);
+      const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
       const token = auth.token;
       const origin = proxyOriginFor(req);
-      const data = await engine.resolveStream({ id: streamMatch[1], maxHeight });
+      const data = await engine.resolveStream({ id: streamMatch[1], maxHeight, forceRefresh });
       const playUrl = buildStreamPlayUrl(origin, streamMatch[1], data, { maxHeight, token });
       return sendJson(res, 200, { ok: true, ...data, playUrl });
     }
@@ -823,6 +825,12 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 502, { ok: false, error: msg });
   }
 });
+
+// Never cut off long-running /api/v1/media/proxy video/audio Range streams after Node 22's default 5-min requestTimeout.
+server.requestTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 server.listen(PORT, BIND_HOST, () => {
   const addr = server.address();

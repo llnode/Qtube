@@ -1418,37 +1418,52 @@ export class RemoteBridgeClient {
     };
   }
 
-  static async fetchStreamManifest(videoId: string, maxHeight?: number): Promise<BridgeStreamManifest> {
+  static invalidateStreamManifest(videoId: string, maxHeight?: number): void {
+    const cfg = readBridgeConfigFromStorage();
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
+    RemoteBridgeClient.streamManifestCache.delete(cacheKey);
+  }
+
+  static async fetchStreamManifest(
+    videoId: string,
+    maxHeight?: number,
+    forceRefresh: boolean = false
+  ): Promise<BridgeStreamManifest> {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
-      return await LocalStreamSolver.resolveStream(videoId, targetHeight, false);
+      return await LocalStreamSolver.resolveStream(videoId, targetHeight, forceRefresh);
     }
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
-    const cached = RemoteBridgeClient.getCachedStreamManifest(videoId, targetHeight);
-    if (cached) {
-      return {
-        id: cached.id,
-        title: cached.title,
-        channel: cached.channel,
-        durationSec: cached.durationSec,
-        isLive: cached.isLive,
-        hlsUrl: cached.hlsUrl,
-        videoUrl: cached.videoUrl,
-        audioUrl: cached.audioUrl,
-        muxedUrl: cached.muxedUrl,
-        playUrl: cached.playUrl,
-        height: cached.height,
-        aspect: cached.aspect,
-        formats: cached.formats,
-        fromCache: true
-      };
+    if (forceRefresh) {
+      RemoteBridgeClient.streamManifestCache.delete(cacheKey);
+    } else {
+      const cached = RemoteBridgeClient.getCachedStreamManifest(videoId, targetHeight);
+      if (cached) {
+        return {
+          id: cached.id,
+          title: cached.title,
+          channel: cached.channel,
+          durationSec: cached.durationSec,
+          isLive: cached.isLive,
+          hlsUrl: cached.hlsUrl,
+          videoUrl: cached.videoUrl,
+          audioUrl: cached.audioUrl,
+          muxedUrl: cached.muxedUrl,
+          playUrl: cached.playUrl,
+          height: cached.height,
+          aspect: cached.aspect,
+          formats: cached.formats,
+          fromCache: true
+        };
+      }
+      const existingFlight = RemoteBridgeClient.streamManifestInFlight.get(cacheKey);
+      if (existingFlight) {
+        return await existingFlight;
+      }
     }
-    const existingFlight = RemoteBridgeClient.streamManifestInFlight.get(cacheKey);
-    if (existingFlight) {
-      return await existingFlight;
-    }
-    const qs = '?maxHeight=' + encodeURIComponent(String(targetHeight));
+    const qs = '?maxHeight=' + encodeURIComponent(String(targetHeight)) + (forceRefresh ? '&refresh=1' : '');
     const reqPromise: Promise<BridgeStreamManifest> = RemoteBridgeClient.requestJson(
       cfg.serverUrl,
       cfg.token,
@@ -1461,9 +1476,13 @@ export class RemoteBridgeClient {
       RemoteBridgeClient.putStreamManifestCache(cacheKey, manifest);
       return manifest;
     }).finally(() => {
-      RemoteBridgeClient.streamManifestInFlight.delete(cacheKey);
+      if (RemoteBridgeClient.streamManifestInFlight.get(cacheKey) === reqPromise) {
+        RemoteBridgeClient.streamManifestInFlight.delete(cacheKey);
+      }
     });
-    RemoteBridgeClient.streamManifestInFlight.set(cacheKey, reqPromise);
+    if (!forceRefresh) {
+      RemoteBridgeClient.streamManifestInFlight.set(cacheKey, reqPromise);
+    }
     return await reqPromise;
   }
 

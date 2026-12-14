@@ -2102,7 +2102,8 @@ export struct WatchPage {
   }
 
   private async openBridgePlayback(generation: number, id: string, start: number,
-    prefetchedManifest?: Promise<BridgeStreamManifest | undefined>, reuseMpv?: MpvControlPlayer): Promise<boolean> {
+    prefetchedManifest?: Promise<BridgeStreamManifest | undefined>, reuseMpv?: MpvControlPlayer,
+    forceRefresh: boolean = false): Promise<boolean> {
     if (!id) {
       return false;
     }
@@ -2112,9 +2113,9 @@ export struct WatchPage {
     }
     try {
       const cfg = readBridgeConfigFromStorage();
-      const manifest = prefetchedManifest
-        ? (await prefetchedManifest) ?? (await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight))
-        : await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight);
+      const manifest = !forceRefresh && prefetchedManifest
+        ? (await prefetchedManifest) ?? (await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight, false))
+        : await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight, forceRefresh);
       const canReuse = reuseMpv !== undefined && this.nativeControl === reuseMpv && reuseMpv.isActive();
       if (generation !== this.generation || (!canReuse && this.nativeControl?.isActive())) {
         return true;
@@ -2571,7 +2572,7 @@ export struct WatchPage {
       this.activeBridgeAudioUrl = '';
       this.playerError = '';
       this.bridgeInitialStartedGen = this.generation;
-      this.openBridgePlayback(this.generation, id, start).then((ok: boolean) => {
+      this.openBridgePlayback(this.generation, id, start, undefined, undefined, true).then((ok: boolean) => {
         if (!ok && !this.nativeControl?.isActive()) {
           this.bridgeFallbackWeb = true;
           this.openLink(id, start, true);
@@ -3072,7 +3073,12 @@ export struct WatchPage {
             }
           }
           const resumeAt = this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime());
-          hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed at %{public}d s; falling back to local engine', Math.round(resumeAt));
+          if (!this.retriedNativePlayback) {
+            hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed at %{public}d s; refreshing cloud stream', Math.round(resumeAt));
+            this.resumeStalledNativePlayback(resumeAt);
+            return;
+          }
+          hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed after refresh at %{public}d s; falling back to local engine', Math.round(resumeAt));
           this.bridgeManifest = undefined;
           this.nativeControl = undefined;
           this.usingFragments = false;
@@ -3213,7 +3219,8 @@ export struct WatchPage {
     if (now - this.nativeProgressAt < (finished ? 4500 : 12000)) {
       return false;
     }
-    if (this.manualQualityAttempt === this.qualityAttempt && !finished && !this.inBackground) {
+    if (this.manualQualityAttempt === this.qualityAttempt && !finished && !this.inBackground &&
+      this.bridgeManifest === undefined) {
       return false;
     }
     if (finished && time + 0.85 >= this.duration) {
@@ -3268,7 +3275,7 @@ export struct WatchPage {
           this.bridgeManifest = undefined;
           this.activeBridgeVideoUrl = '';
           this.activeBridgeAudioUrl = '';
-          this.openBridgePlayback(gen, vid, resumeAt).then((ok: boolean) => {
+          this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true).then((ok: boolean) => {
             if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
               this.bridgeFallbackWeb = true;
               this.openLink(vid, resumeAt, this.requestedAutoplay);

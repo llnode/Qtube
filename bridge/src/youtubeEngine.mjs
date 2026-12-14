@@ -2060,14 +2060,14 @@ export class YouTubeEngine {
   async _resolveViaVisionOs(id, cappedHeight, attempt = 0) {
     const yt = await this._getIosClient();
     const vd = yt?.session?.context?.client?.visitorData || '';
-    const ua = 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)';
+    const ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
     const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': ua,
         'X-YouTube-Client-Name': '101',
-        'X-YouTube-Client-Version': '0.1',
+        'X-YouTube-Client-Version': '1.02',
         'X-Goog-Visitor-Id': vd
       },
       body: JSON.stringify({
@@ -2075,11 +2075,11 @@ export class YouTubeEngine {
         context: {
           client: {
             clientName: 'VISIONOS',
-            clientVersion: '0.1',
+            clientVersion: '1.02',
             deviceMake: 'Apple',
-            deviceModel: 'RealityDevice14,1',
+            deviceModel: 'RealityDevice17,1',
             osName: 'visionOS',
-            osVersion: '1.3.21O771',
+            osVersion: '26.5.23O471',
             visitorData: vd,
             hl: 'en',
             gl: 'US'
@@ -2195,23 +2195,27 @@ export class YouTubeEngine {
     }
   }
 
-  async resolveStream({ id, maxHeight = 1080, fastOnly = false }) {
+  async resolveStream({ id, maxHeight = 1080, fastOnly = false, forceRefresh = false }) {
     if (!VIDEO_ID_RE.test(id || '')) {
       throw new Error('Invalid video ID');
     }
     const cappedHeight = Math.max(144, Math.min(2160, Number(maxHeight) || 1080));
     const cacheKey = `stream|${id}`;
-    const cached = this.streamCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS) {
-      return { ...this._projectStreamForHeight(cached.data, cappedHeight), fromCache: true };
+    if (forceRefresh) {
+      this.streamCache.delete(cacheKey);
+    } else {
+      const cached = this.streamCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS) {
+        return { ...this._projectStreamForHeight(cached.data, cappedHeight), fromCache: true };
+      }
     }
 
     const inFlightKey = fastOnly ? `${cacheKey}|fast` : cacheKey;
-    if (this.streamInFlight.has(cacheKey)) {
+    if (!forceRefresh && this.streamInFlight.has(cacheKey)) {
       const baseData = await this.streamInFlight.get(cacheKey);
       return baseData ? { ...this._projectStreamForHeight(baseData, cappedHeight), fromCache: true } : null;
     }
-    if (fastOnly && this.streamInFlight.has(inFlightKey)) {
+    if (!forceRefresh && fastOnly && this.streamInFlight.has(inFlightKey)) {
       const baseData = await this.streamInFlight.get(inFlightKey);
       return baseData ? { ...this._projectStreamForHeight(baseData, cappedHeight), fromCache: true } : null;
     }
@@ -2263,8 +2267,6 @@ export class YouTubeEngine {
         ];
         if (useCookies && this.signedIn && fs.existsSync(this.cookieTxtPath)) {
           args.push('--cookies', this.cookieTxtPath);
-        } else {
-          args.push('--extractor-args', 'youtube:player_client=android_vr,web_safari,tv_downgraded');
         }
         if (process.env.UPSTREAM_PROXY) {
           args.push('--proxy', process.env.UPSTREAM_PROXY);

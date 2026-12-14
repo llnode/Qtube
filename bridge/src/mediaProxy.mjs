@@ -23,8 +23,14 @@ const ALLOWED_EXACT_HOSTS = new Set([
   'manifest.googlevideo.com'
 ]);
 
-const FIRST_CHUNK_BYTES = 1024 * 1024;     // 1 MiB first chunk for fast TTFB + MP4 moov probe
-const STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB steady-state chunk (well below YouTube's ~10 MiB throttle cap)
+const VIDEO_FIRST_CHUNK_BYTES = 512 * 1024;      // 512 KiB first chunk for fast TTFB + MP4 moov probe
+const VIDEO_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB steady-state video chunk (fast transfer, zero idle-upstream stall)
+const AUDIO_FIRST_CHUNK_BYTES = 256 * 1024;       // 256 KiB first audio chunk (~16s of 128kbps AAC)
+const AUDIO_STREAM_CHUNK_BYTES = 512 * 1024;      // 512 KiB steady-state audio chunk (~32s, prevents multi-minute upstream stall)
+const SMALL_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const MAX_CHUNK_RETRIES = 3;
+const UPSTREAM_CONNECT_TIMEOUT_MS = 15_000;
+const UPSTREAM_READ_STALL_TIMEOUT_MS = 20_000;
 const WARM_HEAD_BYTES = 512 * 1024;         // Default 512 KiB pre-warmed RAM head
 const WARM_HEAD_MAX_BYTES = 2 * 1024 * 1024; // Up to 2 MiB per Short for instant zero-stall swipe playback
 const HEAD_CACHE_MAX_MB = Math.max(8, Math.min(256, Number(process.env.HEAD_CACHE_MAX_MB) || 64));
@@ -35,6 +41,16 @@ const HEAD_CACHE_TTL_MS = 12 * 60_000;
 const headCache = new Map(); // key -> { at, totalSize, contentType, data: Buffer }
 let headCacheBytes = 0;
 const warmingKeys = new Set();
+
+export function selectChunkSize(targetUrl, totalSize, isFirstChunk) {
+  const raw = String(targetUrl || '').toLowerCase();
+  const isAudioHint = raw.includes('mime=audio') || raw.includes('mime%3daudio');
+  const isSmallStream = isAudioHint || (Number(totalSize) > 0 && Number(totalSize) <= SMALL_STREAM_THRESHOLD_BYTES);
+  if (isSmallStream) {
+    return isFirstChunk ? AUDIO_FIRST_CHUNK_BYTES : AUDIO_STREAM_CHUNK_BYTES;
+  }
+  return isFirstChunk ? VIDEO_FIRST_CHUNK_BYTES : VIDEO_STREAM_CHUNK_BYTES;
+}
 
 export function isAllowedMediaUrl(rawUrl) {
   let parsed;
@@ -53,16 +69,22 @@ export function isAllowedMediaUrl(rawUrl) {
   return ALLOWED_HOST_SUFFIXES.some(suffix => host.endsWith(suffix) && host.length > suffix.length);
 }
 
-function buildUpstreamHeaders(targetUrl, cookieHeader) {
+export function buildUpstreamHeaders(targetUrl, cookieHeader) {
   const isVisionOs = targetUrl.includes('c=VISIONOS') || targetUrl.includes('c%3DVISIONOS');
   const isIosStream = targetUrl.includes('c=IOS') || targetUrl.includes('c%3DIOS');
   const isTvStream = targetUrl.includes('c=TVHTML5') || targetUrl.includes('c%3DTVHTML5');
-  if (isVisionOs || isIosStream) {
+  if (isVisionOs) {
+    // VISIONOS 1.02 uses Safari/visionOS UA and must NOT receive Web Cookie / Origin / Referer.
+    return {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+  }
+  if (isIosStream) {
     // Native Apple client streams MUST NOT receive Web Cookie / Origin / Referer or Google returns 403.
     return {
-      'User-Agent': isVisionOs
-        ? 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)'
-        : 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      'User-Agent': 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
       'Accept': '*/*',
       'Accept-Encoding': 'identity'
     };
@@ -333,30 +355,58 @@ async function writeChunkWithBackpressure(res, buf) {
   return !res.destroyed && !res.writableEnded;
 }
 
+async function readWithTimeout(reader, timeoutMs, abortCtrl) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try { abortCtrl.abort(); } catch (_) {}
+          reject(new Error(`Upstream read stalled > ${timeoutMs}ms`));
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Transparently turns open-ended Range (bytes=0-) or large Range requests into YouTube-accepted
- * bounded byte-range chunks (1 MiB initial, 4 MiB subsequent) so libmpv/ffmpeg NEVER hits HTTP 403.
+ * bounded byte-range chunks (adaptive for audio vs video) with mid-stream upstream retry and
+ * stall watchdogs so libmpv/ffmpeg NEVER freezes when Google drops an idle or paused connection.
  */
-async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
+async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetchImpl = fetch) {
   const clientRange = parseClientRange(req.headers.range);
   const start = clientRange ? clientRange.start : 0;
   let totalSize = parseClenFromUrl(targetUrl);
 
-  const controller = new AbortController();
   let clientClosed = false;
-  req.on('close', () => {
+  let activeUpstreamCtrl = null;
+  const onDisconnect = () => {
+    if (res.writableEnded) return;
     clientClosed = true;
-    controller.abort();
-  });
+    try { activeUpstreamCtrl?.abort(); } catch (_) {}
+  };
+  res.on('close', onDisconnect);
+  req.on('aborted', onDisconnect);
 
   // HEAD probe: get exact totalSize & Content-Type with a 1-byte bounded fetch
   if (req.method === 'HEAD') {
+    const ctrl = new AbortController();
+    activeUpstreamCtrl = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
     try {
-      const probe = await fetch(targetUrl, {
+      const probe = await fetchImpl(targetUrl, {
         method: 'GET',
         headers: { ...baseHeaders, Range: 'bytes=0-0' },
         redirect: 'follow',
-        signal: controller.signal
+        signal: ctrl.signal
       });
       if (!probe.ok && probe.status !== 206) {
         res.writeHead(probe.status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -379,6 +429,9 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
         res.writeHead(502);
         res.end();
       }
+    } finally {
+      clearTimeout(timer);
+      activeUpstreamCtrl = null;
     }
     return;
   }
@@ -425,12 +478,14 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
     }
   }
 
+  let consecutiveFailures = 0;
+
   try {
     while (!clientClosed && !res.destroyed) {
       if (reqEnd >= 0 && pos > reqEnd) {
         break;
       }
-      const chunkSize = isFirstChunk ? FIRST_CHUNK_BYTES : STREAM_CHUNK_BYTES;
+      const chunkSize = selectChunkSize(targetUrl, totalSize, isFirstChunk);
       let chunkEnd = pos + chunkSize - 1;
       if (reqEnd >= 0 && chunkEnd > reqEnd) {
         chunkEnd = reqEnd;
@@ -438,18 +493,46 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
         chunkEnd = totalSize - 1;
       }
 
-      const upstream = await fetch(targetUrl, {
-        method: 'GET',
-        headers: { ...baseHeaders, Range: `bytes=${pos}-${chunkEnd}` },
-        redirect: 'follow',
-        signal: controller.signal
-      });
+      const chunkStartPos = pos;
+      const chunkCtrl = new AbortController();
+      activeUpstreamCtrl = chunkCtrl;
+      const connectTimer = setTimeout(() => chunkCtrl.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
+
+      let upstream;
+      try {
+        upstream = await fetchImpl(targetUrl, {
+          method: 'GET',
+          headers: { ...baseHeaders, Range: `bytes=${chunkStartPos}-${chunkEnd}` },
+          redirect: 'follow',
+          signal: chunkCtrl.signal
+        });
+      } catch (fetchErr) {
+        clearTimeout(connectTimer);
+        activeUpstreamCtrl = null;
+        if (clientClosed || res.destroyed) return;
+        consecutiveFailures++;
+        if (consecutiveFailures <= MAX_CHUNK_RETRIES) {
+          await delayMs(250 * consecutiveFailures);
+          continue;
+        }
+        throw fetchErr;
+      }
+      clearTimeout(connectTimer);
 
       if (!upstream.ok && upstream.status !== 206) {
+        try { await upstream.body?.cancel(); } catch (_) {}
+        activeUpstreamCtrl = null;
+        const retryableStatus = upstream.status === 429 || upstream.status >= 500;
+        if (retryableStatus && consecutiveFailures < MAX_CHUNK_RETRIES && !clientClosed && !res.destroyed) {
+          consecutiveFailures++;
+          await delayMs(300 * consecutiveFailures);
+          continue;
+        }
         if (!headersWritten) {
           res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: false, error: `Upstream returned ${upstream.status}` }));
         } else {
+          console.warn(`[MEDIA_PROXY] Mid-stream upstream HTTP ${upstream.status} at byte ${chunkStartPos}/${totalSize}`);
           res.destroy();
         }
         return;
@@ -466,6 +549,7 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
 
       if (!headersWritten) {
         if (totalSize > 0 && start >= totalSize) {
+          try { await upstream.body?.cancel(); } catch (_) {}
           res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
           res.end();
           return;
@@ -485,32 +569,53 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
         headersWritten = true;
       }
 
-      if (!upstream.body) break;
+      if (!upstream.body) {
+        activeUpstreamCtrl = null;
+        break;
+      }
       const reader = upstream.body.getReader();
-      const shouldCacheHead = isFirstChunk && pos === 0 && cacheKey && !headValid;
+      const shouldCacheHead = isFirstChunk && chunkStartPos === 0 && cacheKey && !headValid;
       const headChunks = shouldCacheHead ? [] : null;
       let headBytes = 0;
       let chunkReceived = 0;
+      let midChunkErrored = false;
 
-      while (!clientClosed && !res.destroyed) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-          chunkReceived += buf.length;
-          if (headChunks && headBytes + buf.length <= FIRST_CHUNK_BYTES) {
-            headChunks.push(buf);
-            headBytes += buf.length;
-          }
-          const ok = await writeChunkWithBackpressure(res, buf);
-          if (!ok) {
-            try { await reader.cancel(); } catch (_) {}
-            return;
+      try {
+        while (!clientClosed && !res.destroyed) {
+          const { done, value } = await readWithTimeout(reader, UPSTREAM_READ_STALL_TIMEOUT_MS, chunkCtrl);
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+            chunkReceived += buf.length;
+            pos += buf.length;
+            consecutiveFailures = 0; // Progress made — reset retry budget!
+            if (headChunks && headBytes + buf.length <= VIDEO_FIRST_CHUNK_BYTES) {
+              headChunks.push(buf);
+              headBytes += buf.length;
+            }
+            const ok = await writeChunkWithBackpressure(res, buf);
+            if (!ok) {
+              try { await reader.cancel(); } catch (_) {}
+              return;
+            }
           }
         }
+      } catch (readErr) {
+        try { await reader.cancel(); } catch (_) {}
+        if (clientClosed || res.destroyed) return;
+        midChunkErrored = true;
+        consecutiveFailures++;
+        if (consecutiveFailures <= MAX_CHUNK_RETRIES) {
+          console.warn(`[MEDIA_PROXY] Recovering upstream drop at byte ${pos}/${totalSize} (attempt ${consecutiveFailures}/${MAX_CHUNK_RETRIES}): ${readErr?.message || readErr}`);
+          await delayMs(250 * consecutiveFailures);
+        } else {
+          throw readErr;
+        }
+      } finally {
+        activeUpstreamCtrl = null;
       }
 
-      if (headChunks && headBytes > 0 && chunkReceived === (chunkEnd - pos + 1)) {
+      if (headChunks && headBytes > 0 && !midChunkErrored && chunkReceived === (chunkEnd - chunkStartPos + 1)) {
         putHeadCache(cacheKey, {
           at: Date.now(),
           totalSize,
@@ -519,8 +624,20 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
         });
       }
 
-      if (chunkReceived === 0) break;
-      pos += chunkReceived;
+      if (midChunkErrored) {
+        // Retry seamlessly from the updated `pos` without tearing down `res`!
+        isFirstChunk = false;
+        continue;
+      }
+
+      if (chunkReceived === 0) {
+        if (totalSize > 0 && pos < totalSize && consecutiveFailures < MAX_CHUNK_RETRIES) {
+          consecutiveFailures++;
+          await delayMs(250 * consecutiveFailures);
+          continue;
+        }
+        break;
+      }
       isFirstChunk = false;
       if (totalSize > 0 && pos >= totalSize) break;
     }
@@ -535,16 +652,20 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders) {
     } else if (!res.destroyed && !res.writableEnded) {
       res.destroy();
     }
+  } finally {
+    res.off('close', onDisconnect);
+    req.off('aborted', onDisconnect);
   }
 }
 
-export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, cookieHeader = '') {
+export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, cookieHeader = '', options = {}) {
   if (!isAllowedMediaUrl(targetUrl)) {
     res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: false, error: 'Host not allowed' }));
     return;
   }
 
+  const fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : fetch;
   const baseHeaders = buildUpstreamHeaders(targetUrl, cookieHeader);
 
   // Use transparent bounded chunked-range streaming ONLY for VOD googlevideo.com /videoplayback? URLs
@@ -554,7 +675,7 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
     targetUrl.includes('/source/yt_live_broadcast/') ||
     targetUrl.includes('.m3u8');
   if (targetUrl.includes('googlevideo.com/videoplayback?') && !isLiveHlsAsset) {
-    return await handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders);
+    return await handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetchImpl);
   }
 
   const headers = { ...baseHeaders };
@@ -563,17 +684,23 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   }
 
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+  req.on('aborted', onClose);
 
   let upstream;
   try {
-    upstream = await fetch(targetUrl, {
+    upstream = await fetchImpl(targetUrl, {
       method: req.method === 'HEAD' ? 'HEAD' : 'GET',
       headers,
       redirect: 'follow',
       signal: controller.signal
     });
   } catch (err) {
+    res.off('close', onClose);
+    req.off('aborted', onClose);
     if (!res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: `Upstream fetch failed: ${err?.message || 'unknown'}` }));
@@ -600,6 +727,9 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
         res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: `HLS rewrite failed: ${err?.message || 'unknown'}` }));
       }
+    } finally {
+      res.off('close', onClose);
+      req.off('aborted', onClose);
     }
     return;
   }
@@ -618,6 +748,8 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
 
   res.writeHead(upstream.status, outHeaders);
   if (req.method === 'HEAD' || !upstream.body) {
+    res.off('close', onClose);
+    req.off('aborted', onClose);
     res.end();
     return;
   }
@@ -625,6 +757,10 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   const nodeStream = Readable.fromWeb(upstream.body);
   nodeStream.on('error', () => {
     try { res.destroy(); } catch (_) {}
+  });
+  res.on('finish', () => {
+    res.off('close', onClose);
+    req.off('aborted', onClose);
   });
   nodeStream.pipe(res);
 }

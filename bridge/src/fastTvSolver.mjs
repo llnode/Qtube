@@ -7,14 +7,21 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-const TV_UA = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
-const TV_CLIENT_VERSION = '5.20251105';
-const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
-const WEB_CREATOR_VERSION = '1.20260401.00.00';
-const IOS_UA = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
-const IOS_CLIENT_VERSION = '20.10.4';
+export const TV_COBALT_UA = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
+export const TV_SAMSUNG_UA = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1';
+export const TV_CLIENT_VERSION = '5.20260707';
+export const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+export const WEB_CREATOR_VERSION = '1.20260708.06.00';
+export const VISIONOS_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+export const VISIONOS_CLIENT_VERSION = '1.02';
+export const IOS_UA = 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+export const IOS_CLIENT_VERSION = '21.26.4';
+
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-const CLIENT_COOLDOWN_MS = 10 * 60 * 1000; // Skip a bot-flagged/unplayable client for 10 min
+const VISITOR_DATA_TTL_MS = 25 * 60 * 1000;     // 25 minutes
+const CLIENT_COOLDOWN_MS = 10 * 60 * 1000;      // Skip a bot-flagged/GVS-403 client for 10 min
+const LATE_CUTOFF_MIN_DURATION_SEC = 70;        // Probe past YouTube's ~60-65s GVS PO-token cutoff
+const LATE_CUTOFF_TARGET_SEC = 95;
 
 function buildFullSapisidAuth(cookieHeader) {
   const raw = String(cookieHeader || '');
@@ -31,26 +38,53 @@ function buildFullSapisidAuth(cookieHeader) {
   return parts.join(' ');
 }
 
+function parseClenFromUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const clen = Number(u.searchParams.get('clen') || 0);
+    return Number.isFinite(clen) && clen > 0 ? clen : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function computeLateProbeByte(clen, durationSec) {
+  if (!Number.isFinite(clen) || clen <= 65536) return -1;
+  const minRatioByte = Math.floor(clen * 0.65);
+  let target = minRatioByte;
+  if (Number.isFinite(durationSec) && durationSec >= LATE_CUTOFF_MIN_DURATION_SEC) {
+    const bps = clen / durationSec;
+    const at95s = Math.floor(bps * Math.min(LATE_CUTOFF_TARGET_SEC, durationSec * 0.85));
+    target = Math.max(at95s, minRatioByte);
+  }
+  return Math.max(65536, Math.min(clen - 1, target));
+}
+
 export class FastTvSolver {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.ejsLibPath = path.join(dataDir, 'ejs_lib.js');
     this.ejsCorePath = path.join(dataDir, 'ejs_core.js');
     this.playerCachePath = path.join(dataDir, 'tv_player_cache.json');
+    this.tclPlayerCachePath = path.join(dataDir, 'tcl_player_cache.json');
     this.jsc = null;
-    this.playerState = null; // { playerPath, sts, preprocessedPlayer, savedAt }
-    this.initPromise = null;
-    this.clientCooldownUntil = new Map(); // clientName -> epochMs
+    this.playerStates = { tv: null, tcl: null };
+    this.initPromises = { tv: null, tcl: null };
+    this.visitorData = '';
+    this.visitorDataAt = 0;
+    this.visitorPromise = null;
+    this.clientCooldownUntil = new Map(); // clientKey -> epochMs
   }
 
   warmup() {
-    this._ensureReady(false).catch((err) => {
+    this._ensureVisitorData(false).catch(() => {});
+    this._ensureReady('tv', false).catch((err) => {
       console.error('[FAST_TV_WARMUP_ERR]', err?.message || err);
     });
   }
 
   isReady() {
-    return Boolean(this.jsc && this.playerState?.preprocessedPlayer);
+    return Boolean(this.jsc && (this.playerStates.tv?.preprocessedPlayer || this.playerStates.tcl?.preprocessedPlayer));
   }
 
   _isClientCooledDown(name) {
@@ -60,6 +94,61 @@ export class FastTvSolver {
   _coolDownClient(name, reason = '') {
     this.clientCooldownUntil.set(name, Date.now() + CLIENT_COOLDOWN_MS);
     console.warn(`[FAST_SOLVER] Cooling down ${name} for 10m (${reason})`);
+  }
+
+  async _ensureVisitorData(forceRefresh = false) {
+    if (!forceRefresh && this.visitorData && (Date.now() - this.visitorDataAt < VISITOR_DATA_TTL_MS)) {
+      return this.visitorData;
+    }
+    if (this.visitorPromise && !forceRefresh) {
+      return await this.visitorPromise;
+    }
+    const task = (async () => {
+      try {
+        const resp = await fetch('https://www.youtube.com/sw.js_data', {
+          headers: { 'User-Agent': WEB_UA },
+          signal: AbortSignal.timeout(6_000)
+        });
+        if (resp.ok) {
+          const txt = await resp.text();
+          const m = /"(Cg[a-zA-Z0-9_%-]{20,})"/.exec(txt);
+          if (m && m[1]) {
+            this.visitorData = m[1];
+            this.visitorDataAt = Date.now();
+            return this.visitorData;
+          }
+        }
+      } catch (_) {}
+      try {
+        const resp = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'User-Agent': WEB_UA,
+            'X-YouTube-Client-Name': '1',
+            'X-YouTube-Client-Version': '2.20260708.00.00'
+          },
+          body: JSON.stringify({
+            context: { client: { clientName: 'WEB', clientVersion: '2.20260708.00.00', hl: 'en', gl: 'US' } }
+          }),
+          signal: AbortSignal.timeout(6_000)
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const vd = String(data?.responseContext?.visitorData || '').trim();
+          if (vd) {
+            this.visitorData = vd;
+            this.visitorDataAt = Date.now();
+            return this.visitorData;
+          }
+        }
+      } catch (_) {}
+      return this.visitorData || '';
+    })().finally(() => {
+      this.visitorPromise = null;
+    });
+    this.visitorPromise = task;
+    return await task;
   }
 
   async _ensureEjsScripts() {
@@ -97,58 +186,83 @@ export class FastTvSolver {
     return this.jsc;
   }
 
-  async _discoverTvPlayerPath() {
+  async _discoverPlayerId() {
     try {
-      const resp = await fetch('https://www.youtube.com/tv', {
-        headers: { 'User-Agent': TV_UA },
-        signal: AbortSignal.timeout(10_000)
-      });
-      if (resp.ok) {
-        const html = await resp.text();
-        const m = /(\/s\/player\/[0-9a-f]{8}\/[^"'<> ]*tv-player[^"'<> ]*\.js)/.exec(html) ||
-          /(\/s\/player\/[0-9a-f]{8}\/[^"'<> ]+\.js)/.exec(html);
+      const iframeResp = await fetch('https://www.youtube.com/iframe_api', { signal: AbortSignal.timeout(8_000) });
+      if (iframeResp.ok) {
+        const txt = await iframeResp.text();
+        const m = /\/s\/player\/([0-9a-f]{8})\//.exec(txt) || /([0-9a-f]{8})\/www-widgetapi/.exec(txt);
         if (m && m[1]) return m[1];
       }
     } catch (_) {}
-    const iframeResp = await fetch('https://www.youtube.com/iframe_api', { signal: AbortSignal.timeout(10_000) });
-    const txt = await iframeResp.text();
-    const m2 = /\/s\/player\/([0-9a-f]{8})\//.exec(txt) || /([0-9a-f]{8})\/www-widgetapi/.exec(txt);
-    const id = m2 ? m2[1] : 'b6fad11a';
-    return `/s/player/${id}/tv-player-ias.vflset/tv-player-ias.js`;
+    try {
+      const resp = await fetch('https://www.youtube.com/tv', {
+        headers: { 'User-Agent': TV_COBALT_UA },
+        signal: AbortSignal.timeout(8_000)
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        const m = /\/s\/player\/([0-9a-f]{8})\//.exec(html);
+        if (m && m[1]) return m[1];
+      }
+    } catch (_) {}
+    return 'b6fad11a';
   }
 
-  async _ensureReady(forceRefresh = false) {
-    if (!forceRefresh && this.jsc && this.playerState && (Date.now() - this.playerState.savedAt < PLAYER_CACHE_TTL_MS)) {
-      return this.playerState;
+  async _ensureReady(variant = 'tv', forceRefresh = false) {
+    const key = variant === 'tcl' ? 'tcl' : 'tv';
+    const current = this.playerStates[key];
+    if (!forceRefresh && this.jsc && current && (Date.now() - current.savedAt < PLAYER_CACHE_TTL_MS)) {
+      return current;
     }
-    if (this.initPromise && !forceRefresh) {
-      return await this.initPromise;
+    if (this.initPromises[key] && !forceRefresh) {
+      return await this.initPromises[key];
     }
+    const cacheFile = key === 'tcl' ? this.tclPlayerCachePath : this.playerCachePath;
     const task = (async () => {
       const t0 = Date.now();
       const solve = await this._ensureEjsScripts();
 
       // Load disk-cached preprocessed player instantly across container restarts
-      if (!forceRefresh && !this.playerState && fs.existsSync(this.playerCachePath)) {
+      if (!forceRefresh && !this.playerStates[key] && fs.existsSync(cacheFile)) {
         try {
-          const parsed = JSON.parse(fs.readFileSync(this.playerCachePath, 'utf8'));
+          const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
           if (parsed?.preprocessedPlayer && parsed?.sts > 0 && (Date.now() - Number(parsed.savedAt || 0) < PLAYER_CACHE_TTL_MS)) {
-            this.playerState = parsed;
-            console.log(`[FAST_TV] Loaded cached player ${parsed.playerPath} sts=${parsed.sts} in ${Date.now() - t0}ms`);
-            return this.playerState;
+            this.playerStates[key] = parsed;
+            console.log(`[FAST_SOLVER] Loaded cached ${key} player ${parsed.playerPath} sts=${parsed.sts} in ${Date.now() - t0}ms`);
+            return parsed;
           }
         } catch (_) {}
       }
 
-      const playerPath = await this._discoverTvPlayerPath();
-      const playerResp = await fetch(`https://www.youtube.com${playerPath}`, {
-        headers: { 'User-Agent': TV_UA },
-        signal: AbortSignal.timeout(15_000)
-      });
-      if (!playerResp.ok) {
-        throw new Error(`Player JS fetch failed: HTTP ${playerResp.status}`);
+      const playerId = await this._discoverPlayerId();
+      const candidatePaths = key === 'tcl'
+        ? [
+            `/s/player/${playerId}/player_es6_tcl.vflset/en_US/base.js`,
+            `/s/player/${playerId}/tv-player-es6-tcl.vflset/tv-player-es6-tcl.js`,
+            `/s/player/${playerId}/player_ias_tcl.vflset/en_US/base.js`
+          ]
+        : [
+            `/s/player/${playerId}/tv-player-ias.vflset/tv-player-ias.js`,
+            `/s/player/${playerId}/player_ias.vflset/en_US/base.js`
+          ];
+
+      let playerPath = '';
+      let playerJs = '';
+      for (const p of candidatePaths) {
+        const resp = await fetch(`https://www.youtube.com${p}`, {
+          headers: { 'User-Agent': key === 'tcl' ? WEB_UA : TV_COBALT_UA },
+          signal: AbortSignal.timeout(15_000)
+        });
+        if (resp.ok) {
+          playerPath = p;
+          playerJs = await resp.text();
+          break;
+        }
       }
-      const playerJs = await playerResp.text();
+      if (!playerJs) {
+        throw new Error(`Player JS fetch failed for variant=${key} pid=${playerId}`);
+      }
       const stsMatch = /signatureTimestamp:(\d+)/.exec(playerJs);
       const sts = stsMatch ? Number(stsMatch[1]) : 0;
       const pre = solve({
@@ -158,24 +272,25 @@ export class FastTvSolver {
         output_preprocessed: true
       });
       if (!pre?.preprocessed_player) {
-        throw new Error('EJS player preprocessing returned empty output');
+        throw new Error(`EJS player preprocessing returned empty output (${key})`);
       }
       const state = {
+        variant: key,
         playerPath,
         sts,
         preprocessedPlayer: pre.preprocessed_player,
         savedAt: Date.now()
       };
-      this.playerState = state;
+      this.playerStates[key] = state;
       try {
-        fs.writeFileSync(this.playerCachePath, JSON.stringify(state), 'utf8');
+        fs.writeFileSync(cacheFile, JSON.stringify(state), 'utf8');
       } catch (_) {}
-      console.log(`[FAST_TV] Preprocessed ${playerPath} sts=${sts} in ${Date.now() - t0}ms`);
+      console.log(`[FAST_SOLVER] Preprocessed ${key} ${playerPath} sts=${sts} in ${Date.now() - t0}ms`);
       return state;
     })().finally(() => {
-      this.initPromise = null;
+      this.initPromises[key] = null;
     });
-    this.initPromise = task;
+    this.initPromises[key] = task;
     return await task;
   }
 
@@ -338,55 +453,159 @@ export class FastTvSolver {
     const aspect = width > 0 && height > 0 ? width / height : (16 / 9);
 
     return {
-      id: videoId,
-      title: String(vdInfo.title || ''),
-      channel: String(vdInfo.author || ''),
-      durationSec: Number(vdInfo.lengthSeconds || 0),
-      isLive,
-      hlsUrl,
-      videoUrl: chosen?.videoUrl || '',
-      audioUrl: chosen?.audioUrl || bestAudio?.url || '',
-      videoIsHls: false,
-      hlsAudioUrl: '',
-      muxedUrl: bestMuxed?.url || '',
-      height,
-      aspect,
-      formats: qualityList.slice(0, 8),
-      resolvedBy,
-      resolvedAt: Date.now()
+      result: {
+        id: videoId,
+        title: String(vdInfo.title || ''),
+        channel: String(vdInfo.author || ''),
+        durationSec: Number(vdInfo.lengthSeconds || 0),
+        isLive,
+        hlsUrl,
+        videoUrl: chosen?.videoUrl || '',
+        audioUrl: chosen?.audioUrl || bestAudio?.url || '',
+        videoIsHls: false,
+        hlsAudioUrl: '',
+        muxedUrl: bestMuxed?.url || '',
+        height,
+        aspect,
+        formats: qualityList.slice(0, 8),
+        resolvedBy,
+        resolvedAt: Date.now()
+      },
+      audioCandidates: audioList.slice(0, 6)
     };
   }
 
-  async _tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, state, retried = false) {
+  _probeHeadersForClient(clientCfg, cookieHeader) {
+    const headers = {
+      'User-Agent': clientCfg.ua,
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+    if (clientCfg.sendWebOrigin) {
+      headers['Origin'] = 'https://www.youtube.com';
+      headers['Referer'] = 'https://www.youtube.com/';
+      if (clientCfg.useCookie && cookieHeader) {
+        headers['Cookie'] = cookieHeader;
+      }
+    }
+    return headers;
+  }
+
+  async _probeSingleByte(targetUrl, bytePos, headers) {
+    if (!targetUrl || bytePos < 0) return 206;
+    try {
+      const resp = await fetch(targetUrl, {
+        method: 'GET',
+        headers: { ...headers, Range: `bytes=${bytePos}-${bytePos}` },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(4_000)
+      });
+      const status = resp.status;
+      try { await resp.body?.cancel(); } catch (_) {}
+      return status;
+    } catch (_) {
+      // Transient network errors shouldn't misclassify as 403 PO-token cutoff
+      return 0;
+    }
+  }
+
+  /**
+   * Probes a single byte past YouTube's ~60-65s GVS PO-Token cutoff on both video and audio.
+   * Rejects clients that return 206 for the first minute and 403 thereafter (e.g., IOS or
+   * non-Premium WEB_CREATOR without PO Token), preventing mid-video ~50s playback freezes.
+   */
+  async _verifyVodPastCutoff(built, clientCfg, cookieHeader) {
+    const { result, audioCandidates } = built;
+    if (!result || result.isLive) return true;
+    const dur = Number(result.durationSec || 0);
+    const vClen = parseClenFromUrl(result.videoUrl);
+    const aClen = parseClenFromUrl(result.audioUrl);
+    const shouldCheck = dur >= LATE_CUTOFF_MIN_DURATION_SEC || aClen > 1200 * 1024;
+    if (!shouldCheck) {
+      return true;
+    }
+
+    const headers = this._probeHeadersForClient(clientCfg, cookieHeader);
+    const vPos = computeLateProbeByte(vClen, dur);
+    const aPos = computeLateProbeByte(aClen, dur);
+
+    const [vStatus, aStatus] = await Promise.all([
+      result.videoUrl && vPos > 0 ? this._probeSingleByte(result.videoUrl, vPos, headers) : Promise.resolve(206),
+      result.audioUrl && aPos > 0 ? this._probeSingleByte(result.audioUrl, aPos, headers) : Promise.resolve(206)
+    ]);
+
+    if (vStatus === 403) {
+      console.warn(`[FAST_SOLVER] ${clientCfg.key} rejected by late-byte video probe (HTTP 403 @ ${vPos}/${vClen}, dur=${dur}s)`);
+      return false;
+    }
+
+    if (aStatus === 403 && Array.isArray(audioCandidates) && audioCandidates.length > 1) {
+      // Some TVHTML5 videos block default itag=140 while alternate xtags/opus tracks return 206 across 0..100%.
+      for (let i = 1; i < audioCandidates.length; i++) {
+        const alt = audioCandidates[i];
+        if (!alt?.url || alt.url === result.audioUrl) continue;
+        const altClen = parseClenFromUrl(alt.url);
+        const altPos = computeLateProbeByte(altClen, dur);
+        const altStatus = altPos > 0 ? await this._probeSingleByte(alt.url, altPos, headers) : 206;
+        if (altStatus === 206 || altStatus === 200) {
+          result.audioUrl = alt.url;
+          for (const fmt of result.formats) {
+            fmt.audioUrl = alt.url;
+            fmt.acodec = String(alt.mimeType || fmt.acodec || '');
+          }
+          console.log(`[FAST_SOLVER] ${clientCfg.key} switched to verified audio itag=${alt.itag} (HTTP ${altStatus} @ ${altPos})`);
+          return true;
+        }
+      }
+      console.warn(`[FAST_SOLVER] ${clientCfg.key} rejected by late-byte audio probe (HTTP 403 @ ${aPos}/${aClen}, dur=${dur}s)`);
+      return false;
+    }
+
+    if (aStatus === 403) {
+      console.warn(`[FAST_SOLVER] ${clientCfg.key} rejected by late-byte audio probe (HTTP 403 @ ${aPos}/${aClen}, dur=${dur}s)`);
+      return false;
+    }
+
+    return true;
+  }
+
+  async _tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, visitorData, state, retried = false) {
     if (this._isClientCooledDown(clientCfg.key)) {
       return null;
     }
     const headers = {
       'Content-Type': 'application/json',
       'User-Agent': clientCfg.ua,
-      'Origin': 'https://www.youtube.com',
-      'X-Origin': 'https://www.youtube.com',
-      'Referer': 'https://www.youtube.com/',
       'X-YouTube-Client-Name': clientCfg.cid,
       'X-YouTube-Client-Version': clientCfg.ver
     };
+    if (clientCfg.sendWebOrigin) {
+      headers['Origin'] = 'https://www.youtube.com';
+      headers['X-Origin'] = 'https://www.youtube.com';
+      headers['Referer'] = 'https://www.youtube.com/';
+    }
+    if (visitorData && !clientCfg.useCookie) {
+      headers['X-Goog-Visitor-Id'] = visitorData;
+    }
     if (clientCfg.useCookie && cookieHeader) {
       headers['Cookie'] = cookieHeader;
       const auth = buildFullSapisidAuth(cookieHeader);
       if (auth) headers['Authorization'] = auth;
       headers['X-Goog-AuthUser'] = '0';
     }
+    const clientObj = {
+      clientName: clientCfg.name,
+      clientVersion: clientCfg.ver,
+      hl: 'en',
+      gl: 'US',
+      ...(clientCfg.extraClient || {})
+    };
+    if (visitorData && !clientCfg.useCookie) {
+      clientObj.visitorData = visitorData;
+    }
     const body = {
       videoId,
-      context: {
-        client: {
-          clientName: clientCfg.name,
-          clientVersion: clientCfg.ver,
-          hl: 'en',
-          gl: 'US',
-          ...(clientCfg.extraClient || {})
-        }
-      },
+      context: { client: clientObj },
       contentCheckOk: true,
       racyCheckOk: true
     };
@@ -403,39 +622,122 @@ export class FastTvSolver {
       signal: AbortSignal.timeout(8_000)
     });
     if (!resp.ok) {
+      if (!retried && !clientCfg.useCookie && resp.status === 400) {
+        const freshVd = await this._ensureVisitorData(true);
+        if (freshVd && freshVd !== visitorData) {
+          return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshVd, state, true);
+        }
+      }
       return null;
     }
     const data = await resp.json();
     const status = data?.playabilityStatus?.status;
     if (status !== 'OK') {
       const reason = String(data?.playabilityStatus?.reason || status || '');
+      if (!retried && !clientCfg.useCookie && status === 'LOGIN_REQUIRED') {
+        const freshVd = await this._ensureVisitorData(true);
+        if (freshVd && freshVd !== visitorData) {
+          return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshVd, state, true);
+        }
+      }
       if (/not a bot|page needs to be reloaded/i.test(reason)) {
         this._coolDownClient(clientCfg.key, reason.slice(0, 60));
       }
       return null;
     }
+    let built;
     try {
-      return this._buildStreamResult(videoId, data, cappedHeight, clientCfg.resolvedBy, clientCfg.needsEjs ? state : null);
+      built = this._buildStreamResult(videoId, data, cappedHeight, clientCfg.resolvedBy, clientCfg.needsEjs ? state : null);
     } catch (err) {
       if (clientCfg.needsEjs && !retried) {
-        const freshState = await this._ensureReady(true);
-        return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshState, true);
+        const freshState = await this._ensureReady(clientCfg.playerVariant || 'tv', true);
+        return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, visitorData, freshState, true);
       }
       throw err;
     }
+    if (!built?.result) {
+      return null;
+    }
+
+    const passedLateCheck = await this._verifyVodPastCutoff(built, clientCfg, cookieHeader);
+    if (!passedLateCheck) {
+      if (clientCfg.cooldownOnLate403) {
+        this._coolDownClient(clientCfg.key, 'GVS 403 past 60s cutoff');
+      }
+      return null;
+    }
+
+    return built.result;
   }
 
   async resolve(videoId, cappedHeight = 1080, cookieHeader = '') {
-    let state = null;
-    try {
-      state = await this._ensureReady(false);
-    } catch (err) {
-      console.error('[FAST_SOLVER_INIT_ERR]', err?.message || err);
-    }
+    const visitorData = await this._ensureVisitorData(false).catch(() => '');
 
     const candidates = [];
+
+    // 1. Authenticated TV_DOWNGRADED (yt-dlp 2026 _DEFAULT_AUTHED_CLIENTS: works for BOTH Premium & non-Premium without PO Token!)
     if (cookieHeader) {
-      // 1. Authenticated WEB_CREATOR (~55-175ms, full 4K/Shorts/account access + EJS n-param decipher)
+      candidates.push({
+        key: 'TV_DOWNGRADED',
+        name: 'TVHTML5',
+        cid: '7',
+        ver: TV_CLIENT_VERSION,
+        ua: TV_COBALT_UA,
+        useCookie: true,
+        sendWebOrigin: false,
+        useSts: true,
+        needsEjs: true,
+        playerVariant: 'tcl',
+        cooldownOnLate403: false,
+        resolvedBy: 'innertube-tv-downgraded-ejs'
+      });
+    }
+
+    // 2. Cookieless VISIONOS 1.02 (yt-dlp 2026 _DEFAULT_CLIENTS: ~120ms, NO EJS, NO PO Token, full 0..100% 206!)
+    candidates.push({
+      key: 'VISIONOS',
+      name: 'VISIONOS',
+      cid: '101',
+      ver: VISIONOS_CLIENT_VERSION,
+      ua: VISIONOS_UA,
+      useCookie: false,
+      sendWebOrigin: false,
+      useSts: false,
+      needsEjs: false,
+      cooldownOnLate403: false,
+      extraClient: {
+        deviceMake: 'Apple',
+        deviceModel: 'RealityDevice17,1',
+        osName: 'visionOS',
+        osVersion: '26.5.23O471'
+      },
+      resolvedBy: 'innertube-visionos-102'
+    });
+
+    // 3. TV_SAMSUNG (yt-dlp 2026 _DEFAULT_CLIENTS: Tizen TVHTML5 + 5-digit tv-player EJS, NO PO Token!)
+    candidates.push({
+      key: 'TV_SAMSUNG',
+      name: 'TVHTML5',
+      cid: '7',
+      ver: TV_CLIENT_VERSION,
+      ua: TV_SAMSUNG_UA,
+      useCookie: Boolean(cookieHeader),
+      sendWebOrigin: false,
+      useSts: true,
+      needsEjs: true,
+      playerVariant: 'tv',
+      cooldownOnLate403: false,
+      extraClient: {
+        deviceMake: 'Samsung',
+        deviceModel: 'UKS9800',
+        osName: 'Tizen',
+        osVersion: '2.4.0'
+      },
+      resolvedBy: 'innertube-tv-samsung-ejs'
+    });
+
+    // 4. Authenticated WEB_CREATOR (works for Premium & Live; non-Premium late-403 auto-detected & cooled down!)
+    if (cookieHeader) {
       candidates.push({
         key: 'WEB_CREATOR',
         name: 'WEB_CREATOR',
@@ -443,12 +745,16 @@ export class FastTvSolver {
         ver: WEB_CREATOR_VERSION,
         ua: WEB_UA,
         useCookie: true,
+        sendWebOrigin: true,
         useSts: true,
         needsEjs: true,
+        playerVariant: 'tv',
+        cooldownOnLate403: true,
         resolvedBy: 'innertube-web-creator-ejs'
       });
     }
-    // 2. Cookieless IOS (~95ms, direct HTTP 206 URLs without JS n-param challenge; works even signed out)
+
+    // 5. Cookieless IOS (only accepted for short videos <= 65s, live streams, or if late-byte check passes!)
     candidates.push({
       key: 'IOS',
       name: 'IOS',
@@ -456,33 +762,34 @@ export class FastTvSolver {
       ver: IOS_CLIENT_VERSION,
       ua: IOS_UA,
       useCookie: false,
+      sendWebOrigin: false,
       useSts: false,
       needsEjs: false,
+      cooldownOnLate403: false,
       extraClient: {
+        deviceMake: 'Apple',
         deviceModel: 'iPhone16,2',
         osName: 'iPhone',
         osVersion: '18.3.2.22D82'
       },
       resolvedBy: 'innertube-ios'
     });
-    if (cookieHeader && state) {
-      // 3. Authenticated TVHTML5 + EJS fallback (auto-skipped for 10m if YouTube flags reload/bot)
-      candidates.push({
-        key: 'TVHTML5',
-        name: 'TVHTML5',
-        cid: '7',
-        ver: TV_CLIENT_VERSION,
-        ua: TV_UA,
-        useCookie: true,
-        useSts: true,
-        needsEjs: true,
-        resolvedBy: 'innertube-tv-ejs'
-      });
-    }
 
     for (const cfg of candidates) {
+      if (this._isClientCooledDown(cfg.key)) {
+        continue;
+      }
       try {
-        const res = await this._tryInnerTubeClient(cfg, videoId, cappedHeight, cookieHeader, state);
+        let state = null;
+        if (cfg.needsEjs) {
+          try {
+            state = await this._ensureReady(cfg.playerVariant || 'tv', false);
+          } catch (err) {
+            console.error(`[FAST_SOLVER_INIT_${cfg.key}_ERR]`, err?.message || err);
+            continue;
+          }
+        }
+        const res = await this._tryInnerTubeClient(cfg, videoId, cappedHeight, cookieHeader, visitorData, state);
         if (res && (res.hlsUrl || (res.videoUrl && res.audioUrl) || res.muxedUrl)) {
           return res;
         }
