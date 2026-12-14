@@ -64,6 +64,11 @@ import {
   VPS_UPGRADE_DOMAIN_ROUTE
 } from '../player/VpsDeployService';
 import { VpsInstallerWizard } from '../components/VpsInstallerWizard';
+import { LegalDocumentDialog } from '../components/LegalDocumentDialog';
+import { WelcomeOnboardingPage } from '../components/WelcomeOnboardingPage';
+import { WelcomePrivacyDialog } from '../components/WelcomePrivacyDialog';
+import { LEGAL_ACCEPTED_KEY, ONBOARDING_COMPLETED_KEY, OnboardingPreferences } from '../legal/OnboardingPreferences';
+import { LegalDocId, qtubeLegalTitle } from '../legal/QtubeLegalDocuments';
 import { QidCloudServerSummary, QidCloudVault } from '../qid/QidCloudVault';
 import { QidNativePollHandle } from '../qid/QidSdk';
 import { QID_AVATAR_KEY, QID_EMAIL_KEY, QID_NAME_KEY, QID_SIGNED_IN_KEY, QID_SUB_KEY, QtubeQidService } from '../qid/QtubeQidService';
@@ -465,7 +470,28 @@ struct Index {
   @State qidSyncNotice: string = '';
   @State qidCloudServer: QidCloudServerSummary | null = null;
   @State qidCloudConnectBusy: boolean = false;
+  @StorageProp(ONBOARDING_COMPLETED_KEY) onboardingCompleted: boolean = false;
+  @StorageProp(LEGAL_ACCEPTED_KEY) legalAccepted: boolean = false;
+  @State onboardingLegalAgreed: boolean = false;
   private qidPollTimer: number = -1;
+  private qidPollInFlight: boolean = false;
+  private initialFeedBootstrapped: boolean = false;
+  private onboardingPrivacyResolve: ((accepted: boolean) => void) | null = null;
+  private legalDocumentDialog: CustomDialogController = new CustomDialogController({
+    builder: LegalDocumentDialog(),
+    alignment: DialogAlignment.Center,
+    autoCancel: true,
+    customStyle: true
+  });
+  private welcomePrivacyDialog: CustomDialogController = new CustomDialogController({
+    builder: WelcomePrivacyDialog({
+      onDecision: (accepted: boolean) => this.finishOnboardingPrivacyConsent(accepted)
+    }),
+    alignment: DialogAlignment.Center,
+    autoCancel: true,
+    customStyle: true,
+    cancel: () => this.finishOnboardingPrivacyConsent(false)
+  });
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
@@ -489,8 +515,11 @@ struct Index {
 
   aboutToAppear(): void {
     this.loadAppearance().finally(() => {
-      this.loadCachedHome();
-      this.consumePendingContinue();
+      if (!this.needsOnboarding() && !this.initialFeedBootstrapped) {
+        this.initialFeedBootstrapped = true;
+        this.loadCachedHome();
+        this.consumePendingContinue();
+      }
     });
     bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then(info => {
       this.appVersion = info.versionName;
@@ -500,7 +529,9 @@ struct Index {
       const cdir = (context as common.UIAbilityContext).cacheDir;
       ShortsPreloader.init(cdir);
       LocalStreamSolver.initCacheDir(cdir);
-      LocalStreamSolver.prewarmInBackground();
+      if (!this.needsOnboarding()) {
+        LocalStreamSolver.prewarmInBackground();
+      }
       initializeUiLanguage(context as common.UIAbilityContext).catch(() => {});
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
@@ -666,6 +697,12 @@ struct Index {
         WebPowerCoordinator.release('login-web', true);
       }
     } else {
+      if (this.qidPollHandle !== undefined && !this.qidSignedIn) {
+        this.pollQidLoginOnce(0);
+      }
+      if (this.needsOnboarding()) {
+        return;
+      }
       this.thumbnails?.resume();
       ShortsPreloader.resume();
       if (isBridgeActiveNow() && Date.now() - this.bridgeApiLastCheckAt > 5 * 60 * 1000) {
@@ -746,6 +783,9 @@ struct Index {
   }
 
   private consumePendingContinue(): void {
+    if (this.needsOnboarding()) {
+      return;
+    }
     const raw = AppStorage.get<string>('qtubePendingContinue');
     if (!raw) {
       return;
@@ -921,6 +961,9 @@ struct Index {
         this.draftSshUser = bcfg.sshUser || 'root';
         this.draftSshPassword = bcfg.sshPassword || '';
         await QtubeQidService.init(bridgeCtx).catch(() => {});
+        if (!OnboardingPreferences.isLoaded()) {
+          await OnboardingPreferences.load(bridgeCtx).catch(() => {});
+        }
         if (QtubeQidService.isSignedIn()) {
           this.refreshQidCloudServerSummary(false).catch(() => {});
         }
@@ -2883,6 +2926,9 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.needsOnboarding()) {
+      return false;
+    }
     if (this.closeWatchOnBack()) {
       return true;
     }
@@ -4176,11 +4222,99 @@ struct Index {
     return this.uiLocale.startsWith('zh') ? zh : en;
   }
 
+  private needsOnboarding(): boolean {
+    return !this.onboardingCompleted;
+  }
+
+  private openLegalDocument(docId: LegalDocId): void {
+    AppStorage.setOrCreate('qtubeLegalDialogDoc', docId);
+    try {
+      this.legalDocumentDialog.open();
+    } catch (_) {}
+  }
+
+  private async requestOnboardingPrivacyConsent(): Promise<boolean> {
+    if (this.onboardingLegalAgreed) {
+      return true;
+    }
+    if (this.onboardingPrivacyResolve) {
+      return false;
+    }
+    return new Promise<boolean>((resolve) => {
+      this.onboardingPrivacyResolve = (accepted: boolean) => {
+        if (accepted) {
+          this.onboardingLegalAgreed = true;
+        }
+        resolve(accepted);
+      };
+      try {
+        this.welcomePrivacyDialog.open();
+      } catch (_) {
+        this.finishOnboardingPrivacyConsent(false);
+      }
+    });
+  }
+
+  private finishOnboardingPrivacyConsent(accepted: boolean): void {
+    const resolve = this.onboardingPrivacyResolve;
+    if (!resolve) {
+      return;
+    }
+    this.onboardingPrivacyResolve = null;
+    try {
+      this.welcomePrivacyDialog.close();
+    } catch (_) {
+      resolve(false);
+      return;
+    }
+    resolve(accepted);
+  }
+
+  private async completeOnboarding(legalAccepted: boolean): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (ctx) {
+      await OnboardingPreferences.markCompleted(ctx, legalAccepted);
+    } else {
+      AppStorage.setOrCreate(ONBOARDING_COMPLETED_KEY, true);
+      if (legalAccepted) {
+        AppStorage.setOrCreate(LEGAL_ACCEPTED_KEY, true);
+      }
+    }
+    if (!this.initialFeedBootstrapped) {
+      this.initialFeedBootstrapped = true;
+      LocalStreamSolver.prewarmInBackground();
+      this.loadCachedHome();
+      this.consumePendingContinue();
+    }
+  }
+
+  private async beginOnboardingQidLogin(): Promise<void> {
+    if (this.qidBusy) {
+      return;
+    }
+    if (!(await this.requestOnboardingPrivacyConsent())) {
+      return;
+    }
+    await this.startQidLogin();
+  }
+
+  private async skipOnboardingLogin(): Promise<void> {
+    if (this.qidBusy) {
+      return;
+    }
+    if (!(await this.requestOnboardingPrivacyConsent())) {
+      return;
+    }
+    this.stopQidPolling();
+    await this.completeOnboarding(true);
+  }
+
   private stopQidPolling(): void {
     if (this.qidPollTimer >= 0) {
       clearTimeout(this.qidPollTimer);
       this.qidPollTimer = -1;
     }
+    this.qidPollInFlight = false;
     this.qidPollHandle = undefined;
     QtubeQidService.cancelPendingLogin();
   }
@@ -4221,16 +4355,25 @@ struct Index {
       this.stopQidPolling();
       return;
     }
+    if (this.qidPollTimer >= 0) {
+      clearTimeout(this.qidPollTimer);
+    }
     this.qidPollTimer = setTimeout(() => {
+      this.qidPollTimer = -1;
       this.pollQidLoginOnce(attempt);
     }, 2000);
   }
 
   private async pollQidLoginOnce(attempt: number = 0): Promise<void> {
     const handle = this.qidPollHandle;
-    if (!handle) {
+    if (!handle || this.qidPollInFlight) {
       return;
     }
+    if (this.qidPollTimer >= 0) {
+      clearTimeout(this.qidPollTimer);
+      this.qidPollTimer = -1;
+    }
+    this.qidPollInFlight = true;
     try {
       const sess = await QtubeQidService.pollSignInOnce(handle);
       if (sess) {
@@ -4238,10 +4381,14 @@ struct Index {
         await this.onQidAuthSuccess();
         return;
       }
-      this.scheduleQidPoll(attempt + 1);
+      if (this.qidPollHandle === handle) {
+        this.scheduleQidPoll(attempt + 1);
+      }
     } catch (err) {
       this.stopQidPolling();
       this.qidSyncNotice = this.l10n('QID 授权已取消或超时：', 'QID login expired: ') + String((err as Error)?.message || err);
+    } finally {
+      this.qidPollInFlight = false;
     }
   }
 
@@ -4336,6 +4483,9 @@ struct Index {
   }
 
   private async onQidAuthSuccess(): Promise<void> {
+    if (!this.onboardingCompleted) {
+      await this.completeOnboarding(true);
+    }
     this.qidSyncNotice = this.l10n('QID 登录成功', 'Signed in with QID');
     const url = normalizeBridgeUrl(this.bridgeUrl);
     if (!url) {
@@ -5568,27 +5718,49 @@ struct Index {
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       }.width('100%').alignItems(HorizontalAlign.Start)
 
-      // 5. About Qtube Card (Qmart AboutQmartGroup style)
-      if (this.appVersion) {
-        Column({ space: 6 }) {
-          this.qmartSectionLabel(tr('应用信息', this.uiLocale))
-          Row({ space: 14 }) {
-            Image(appIconResource(this.appIconId))
-              .width(50).height(50).borderRadius(13).objectFit(ImageFit.Cover).clip(true).draggable(false)
-            Column({ space: 3 }) {
-              Text('Qtube').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-              Text(tr('应用版本', this.uiLocale) + ' v' + this.appVersion).fontSize(12.5).fontColor(MUTED)
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Text(this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('双引擎 VPS', 'Cloud Bridge') : this.l10n('本地原生引擎', 'Local Native'))
-              .fontSize(11.5).fontWeight(FontWeight.Medium)
-              .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#0A59F7' : '#10B981')
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-              .backgroundColor(LIGHT).borderRadius(12)
-          }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-            .borderRadius(22).backgroundColor($r('app.color.settings_group_surface'))
-            .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-        }.width('100%').alignItems(HorizontalAlign.Start)
-      }
+      // 5. About Qtube & Legal Group (Qmart AboutQmartGroup style)
+      Column({ space: 6 }) {
+        this.qmartSectionLabel(tr('应用信息', this.uiLocale))
+        Column({ space: 0 }) {
+          if (this.appVersion) {
+            Row({ space: 14 }) {
+              Image(appIconResource(this.appIconId))
+                .width(50).height(50).borderRadius(13).objectFit(ImageFit.Cover).clip(true).draggable(false)
+              Column({ space: 3 }) {
+                Text('Qtube').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+                Text(tr('应用版本', this.uiLocale) + ' v' + this.appVersion).fontSize(12.5).fontColor(MUTED)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              Text(this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('双引擎 VPS', 'Cloud Bridge') : this.l10n('本地原生引擎', 'Local Native'))
+                .fontSize(11.5).fontWeight(FontWeight.Medium)
+                .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#0A59F7' : '#10B981')
+                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                .backgroundColor(LIGHT).borderRadius(12)
+            }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+
+            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+          }
+
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.checkmark_shield'), '#4473C0')
+            Text(qtubeLegalTitle('privacy', this.uiLocale))
+              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.openLegalDocument('privacy'))
+
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.doc_plaintext'), '#6366F1')
+            Text(qtubeLegalTitle('terms', this.uiLocale))
+              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            this.qmartChevron()
+          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+            .onClick(() => this.openLegalDocument('terms'))
+        }.width('100%').borderRadius(22).clip(true)
+          .backgroundColor($r('app.color.settings_group_surface'))
+          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      }.width('100%').alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -6201,13 +6373,31 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      Stack() {}
-        .width('100%').height('100%')
-        .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
-        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
-        .hitTestBehavior(HitTestMode.None)
-      this.contentLayer()
-      this.bridgeUpgradeBanner()
+      if (this.needsOnboarding()) {
+        WelcomeOnboardingPage({
+          appIconId: this.appIconId,
+          busy: this.qidBusy,
+          pending: this.qidPollHandle !== undefined,
+          status: this.qidSyncNotice,
+          agreed: this.onboardingLegalAgreed,
+          topInset: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 0,
+          bottomInset: 0,
+          onQidLogin: () => { this.beginOnboardingQidLogin(); },
+          onRefreshPoll: () => { this.pollQidLoginOnce(0); },
+          onCancelPoll: () => { this.stopQidPolling(); },
+          onSkipLogin: () => { this.skipOnboardingLogin(); },
+          onOpenLegal: (docId: LegalDocId) => { this.openLegalDocument(docId); },
+          onAgreedChange: (agreed: boolean) => { this.onboardingLegalAgreed = agreed; }
+        }).width('100%').height('100%')
+      } else {
+        Stack() {}
+          .width('100%').height('100%')
+          .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .hitTestBehavior(HitTestMode.None)
+        this.contentLayer()
+        this.bridgeUpgradeBanner()
+      }
     }.width('100%').height('100%')
   }
 }

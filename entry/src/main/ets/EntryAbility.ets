@@ -4,7 +4,8 @@ import { window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { updateSystemUiLanguage } from './i18n/UiLanguage';
+import { initializeUiLanguage, updateSystemUiLanguage } from './i18n/UiLanguage';
+import { OnboardingPreferences } from './legal/OnboardingPreferences';
 import { BackgroundPlayback } from './player/BackgroundPlayback';
 import { BridgePreferences } from './player/BridgePreferences';
 import { QtubeQidService } from './qid/QtubeQidService';
@@ -220,6 +221,8 @@ export default class EntryAbility extends UIAbility {
       try {
         await BridgePreferences.load(this.context).catch(() => {});
         await QtubeQidService.init(this.context).catch(() => {});
+        await OnboardingPreferences.load(this.context).catch(() => {});
+        await initializeUiLanguage(this.context).catch(() => {});
         await stage.loadContent('pages/Index');
         if (!main) {
           main = await stage.getMainWindow();

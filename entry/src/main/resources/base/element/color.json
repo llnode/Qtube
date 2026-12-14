@@ -71,6 +71,14 @@
     {
       "name": "settings_badge_information",
       "value": "#4473C0"
+    },
+    {
+      "name": "welcome_bg_top",
+      "value": "#F2F2F7"
+    },
+    {
+      "name": "welcome_bg_bottom",
+      "value": "#F2F2F7"
     }
   ]
 }
