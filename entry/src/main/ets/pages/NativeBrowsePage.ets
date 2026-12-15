@@ -669,11 +669,11 @@ export struct NativeBrowsePage {
   }
 
   @Builder
-  mineQuickTile(icon: Resource, bgHex: string, label: string, onTap: () => void) {
+  mineQuickTile(icon: Resource, label: string, onTap: () => void) {
     Column({ space: 6 }) {
       Column() {
-        SymbolGlyph(icon).fontSize(17).fontColor([Color.White])
-      }.width(36).height(36).borderRadius(11).backgroundColor(bgHex)
+        SymbolGlyph(icon).fontSize(21).fontColor([TEXT])
+      }.width(32).height(32)
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
       Text(label).fontSize(12).fontWeight(FontWeight.Medium).fontColor(TEXT)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -693,14 +693,10 @@ export struct NativeBrowsePage {
               .draggable(false).sourceSize({ width: 156, height: 156 })
           } else {
             Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph($r('sys.symbol.person_fill')).fontSize(24).fontColor([Color.White])
+              SymbolGlyph($r('sys.symbol.person')).fontSize(22).fontColor([TEXT])
             }.width(52).height(52).borderRadius(26)
-              .linearGradient({
-                angle: 135,
-                colors: this.snapshot?.signedIn
-                  ? [['#EF4444', 0.0], ['#DC2626', 1.0]]
-                  : [['#64748B', 0.0], ['#475569', 1.0]]
-              })
+              .backgroundColor($r('app.color.page_raised'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
           }
           Column({ space: 3 }) {
             Row({ space: 6 }) {
@@ -743,18 +739,18 @@ export struct NativeBrowsePage {
 
         Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
 
-        // Clean 4-column Library Quick Grid (no messy scrolling pills or duplicate links)
+        // Clean 4-column Library Quick Grid (monochrome outline icons)
         Row({ space: 4 }) {
-          this.mineQuickTile($r('sys.symbol.clock'), '#0A59F7', tr('历史记录', this.uiLocale), () => {
+          this.mineQuickTile($r('sys.symbol.clock'), tr('历史记录', this.uiLocale), () => {
             this.onBrowse('/feed/history', tr('历史记录', this.uiLocale));
           })
-          this.mineQuickTile($r('sys.symbol.star_fill'), '#7C3AED', tr('稍后观看', this.uiLocale), () => {
+          this.mineQuickTile($r('sys.symbol.star'), tr('稍后观看', this.uiLocale), () => {
             this.onBrowse('/playlist?list=WL', tr('稍后观看', this.uiLocale));
           })
-          this.mineQuickTile($r('sys.symbol.hand_thumbsup_fill'), '#EF4444', this.uiLocale.startsWith('zh') ? '赞过的' : 'Liked', () => {
+          this.mineQuickTile($r('sys.symbol.hand_thumbsup'), this.uiLocale.startsWith('zh') ? '赞过的' : 'Liked', () => {
             this.onBrowse('/playlist?list=LL', this.uiLocale.startsWith('zh') ? '赞过的视频' : 'Liked videos');
           })
-          this.mineQuickTile($r('sys.symbol.arrow_down_to_line'), '#059669', tr('下载', this.uiLocale), () => {
+          this.mineQuickTile($r('sys.symbol.arrow_down_to_line'), tr('下载', this.uiLocale), () => {
             this.onDownloads();
           })
         }.width('100%').padding({ left: 8, right: 8, top: 6, bottom: 8 })

@@ -3081,7 +3081,7 @@ struct Index {
           Row({ space: 8 }) {
             Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               Row({ space: 12 }) {
-                SymbolGlyph($r('sys.symbol.play_round_triangle')).fontSize(25).fontColor([this.accent])
+                SymbolGlyph($r('sys.symbol.play_circle')).fontSize(21).fontColor([INK])
                 Column({ space: 4 }) {
                   Text(video.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
                     .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3317,6 +3317,11 @@ struct Index {
             if (this.profileDetails?.avatar) {
               Image(this.profileDetails.avatar).width(72).height(72).borderRadius(36).objectFit(ImageFit.Cover)
                 .sourceSize({ width: 216, height: 216 }).draggable(false)
+            } else {
+              Stack({ alignContent: Alignment.Center }) {
+                SymbolGlyph($r('sys.symbol.person')).fontSize(28).fontColor([INK])
+              }.width(64).height(64).borderRadius(32).backgroundColor(LIGHT)
+                .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
             }
             Text(this.profileDetails?.title || tr('YouTube 账号', this.uiLocale)).fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK)
             if (this.profileDetails?.subtitle) {
@@ -3391,7 +3396,8 @@ struct Index {
                 })
               }, (choice: SettingChoice) => choice.value)
               Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-              Row({ space: 10 }) {
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.clock'))
                 Column({ space: 4 }) {
                   Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
                   Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
@@ -3404,7 +3410,8 @@ struct Index {
                 }.width('100%').padding(14).backgroundColor(SETTINGS_CARD).borderRadius(18)
                   .border({ width: 0.5, color: $r('app.color.settings_group_edge') }).margin({ top: 10 })
               if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
-                Row({ space: 10 }) {
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.display'))
                   Column({ space: 4 }) {
                     Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
                     Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
@@ -3531,7 +3538,7 @@ struct Index {
               // Card 0: Guided From-Zero VPS Deployment & IP->Domain HTTPS Upgrade + API Update Alert
               Column({ space: 10 }) {
                 Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.cloud_and_stars'), '#0A59F7')
+                  this.qmartRowIconBadge($r('sys.symbol.cloud'))
                   Column({ space: 2 }) {
                     Text(this.l10n('从 0 一键引导部署私人 VPS', 'Guided VPS Setup from Scratch'))
                       .fontSize(15.5).fontWeight(FontWeight.Bold).fontColor(INK)
@@ -3573,14 +3580,15 @@ struct Index {
                 }
 
                 if (this.resolveWebHubUrl()) {
-                  Row({ space: 8 }) {
+                  Row({ space: 10 }) {
+                    SymbolGlyph($r('sys.symbol.link')).fontSize(18).fontColor([INK])
                     Column({ space: 2 }) {
                       Text(this.l10n('打开 Q-Cloud Web 管理后台（QID 登录）', 'Open Q-Cloud Web Admin Console'))
-                        .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor('#0A59F7')
+                        .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor(INK)
                       Text(this.resolveWebHubUrl())
                         .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor(['#0A59F7'])
+                    this.qmartChevron()
                   }
                   .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
                   .borderRadius(12).backgroundColor(LIGHT)
@@ -3588,10 +3596,11 @@ struct Index {
                 }
 
                 if (isIpOnlyBridgeUrl(this.bridgeUrl)) {
-                  Row({ space: 8 }) {
+                  Row({ space: 10 }) {
+                    SymbolGlyph($r('sys.symbol.lock')).fontSize(18).fontColor([INK])
                     Text(this.l10n('当前为明文 IP，点击一键补绑域名与自动 HTTPS', 'Plain IP detected — tap to upgrade to Domain + HTTPS'))
                       .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor('#B26A00').layoutWeight(1)
-                    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(13).fontColor(['#B26A00'])
+                    this.qmartChevron()
                   }
                   .width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 })
                   .borderRadius(12).backgroundColor(LIGHT)
@@ -3644,7 +3653,7 @@ struct Index {
                 this.qmartSectionLabel(this.l10n('QID 云端凭据', 'QID Cloud Credentials'))
                 Column({ space: 0 }) {
                   Row({ space: 12 }) {
-                    this.qmartRowIconBadge($r('sys.symbol.checkmark_shield_fill'), this.qidSignedIn ? '#0A59F7' : '#64748B')
+                    this.qmartRowIconBadge($r('sys.symbol.checkmark_shield'))
                     Column({ space: 2 }) {
                       Text(this.qidSignedIn
                         ? (this.qidName || this.qidEmail || 'QID')
@@ -3670,7 +3679,7 @@ struct Index {
                     }
                   }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
 
-                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
                   // Bidirectional credential action row
                   Row({ space: 10 }) {
@@ -3695,7 +3704,7 @@ struct Index {
                 this.qmartSectionLabel(this.l10n('私人服务器连接', 'Private Server Connection'))
                 Column({ space: 0 }) {
                   Row({ space: 12 }) {
-                    this.qmartRowIconBadge($r('sys.symbol.cloud_and_stars'), '#0A59F7')
+                    this.qmartRowIconBadge($r('sys.symbol.cloud'))
                     Column({ space: 2 }) {
                       Text(this.l10n('启用双引擎云端中继', 'Enable Cloud Dual-Engine'))
                         .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -3717,10 +3726,10 @@ struct Index {
                       })
                   }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
 
-                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
                   Row({ space: 12 }) {
-                    this.qmartRowIconBadge($r('sys.symbol.link'), '#64748B')
+                    this.qmartRowIconBadge($r('sys.symbol.link'))
                     Column({ space: 2 }) {
                       Text(this.l10n('服务器地址与访问令牌', 'Server URL & Token'))
                         .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -3733,7 +3742,9 @@ struct Index {
                         .fontSize(12).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                     Text(this.showServerConfigEditor ? this.l10n('收起', 'Hide') : this.l10n('展开', 'Edit'))
-                      .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accent)
+                      .fontSize(13).fontColor(MUTED)
+                    SymbolGlyph(this.showServerConfigEditor ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                      .fontSize(13).fontColor([MUTED])
                   }
                   .width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
                   .onClick(() => { this.showServerConfigEditor = !this.showServerConfigEditor; })
@@ -3767,7 +3778,7 @@ struct Index {
                   this.qmartSectionLabel(this.l10n('其他 Qtube 终端授权', 'Other Qtube Terminals'))
                   Column({ space: 0 }) {
                     Row({ space: 12 }) {
-                      this.qmartRowIconBadge($r('sys.symbol.checkmark_shield_fill'), '#7C3AED')
+                      this.qmartRowIconBadge($r('sys.symbol.lock'))
                       Column({ space: 2 }) {
                         Text(this.l10n('为其他 Qtube 终端生成新令牌', 'Generate Token for Another Qtube'))
                           .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -3780,7 +3791,9 @@ struct Index {
                           .fontSize(12).fontColor(MUTED).maxLines(2)
                       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                       Text(this.showClientTokensPanel ? this.l10n('收起', 'Hide') : this.l10n('管理', 'Manage'))
-                        .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accent)
+                        .fontSize(13).fontColor(MUTED)
+                      SymbolGlyph(this.showClientTokensPanel ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                        .fontSize(13).fontColor([MUTED])
                     }
                     .width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
                     .onClick(() => {
@@ -3947,7 +3960,7 @@ struct Index {
                 this.qmartSectionLabel(this.l10n('传输与画质', 'Media Relay & Quality'))
                 Column({ space: 0 }) {
                   Row({ space: 12 }) {
-                    this.qmartRowIconBadge($r('sys.symbol.play_circle'), '#059669')
+                    this.qmartRowIconBadge($r('sys.symbol.play_circle'))
                     Column({ space: 2 }) {
                       Text(this.l10n('通过服务器中继视频与封面流', 'Proxy Video & Thumbnail Streams'))
                         .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -3961,7 +3974,7 @@ struct Index {
                       })
                   }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
 
-                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
                   Column({ space: 10 }) {
                     Row() {
@@ -4021,7 +4034,8 @@ struct Index {
               Column({ space: 6 }) {
                 this.qmartSectionLabel(this.l10n('服务端 API 版本与免 SSH 热更新', 'Server API Version & Zero-SSH OTA'))
                 Column({ space: 0 }) {
-                  Row({ space: 10 }) {
+                  Row({ space: 12 }) {
+                    this.qmartRowIconBadge($r('sys.symbol.arrow_clockwise'))
                     Column({ space: 2 }) {
                       Text(this.l10n('API 版本升级（云端 OTA / SSH 兜底）', 'API Upgrade (Cloud OTA / SSH Fallback)'))
                         .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -4040,7 +4054,9 @@ struct Index {
                     Text(this.showApiUpgradePanel
                       ? this.l10n('收起', 'Hide')
                       : (this.hasBridgeApiUpdate() ? this.l10n('升级', 'Upgrade') : this.l10n('管理', 'Manage')))
-                      .fontSize(13).fontWeight(FontWeight.Medium).fontColor(this.accent)
+                      .fontSize(13).fontColor(this.hasBridgeApiUpdate() ? '#B26A00' : MUTED)
+                    SymbolGlyph(this.showApiUpgradePanel ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                      .fontSize(13).fontColor([MUTED])
                   }
                   .width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
                   .onClick(() => { this.showApiUpgradePanel = !this.showApiUpgradePanel; })
@@ -5444,16 +5460,14 @@ struct Index {
   }
 
   @Builder
-  qmartRowIconBadge(symbol: Resource, bgHex: string) {
+  qmartRowIconBadge(symbol: Resource) {
     Column() {
       SymbolGlyph(symbol)
-        .fontSize(16)
-        .fontColor([Color.White])
+        .fontSize(21)
+        .fontColor([INK])
     }
-    .width(32)
-    .height(32)
-    .borderRadius(9)
-    .backgroundColor(bgHex)
+    .width(24)
+    .height(24)
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
     .accessibilityLevel('no-hide-descendants')
@@ -5462,7 +5476,7 @@ struct Index {
   @Builder
   qmartChevron() {
     SymbolGlyph($r('sys.symbol.chevron_right'))
-      .fontSize(14)
+      .fontSize(13)
       .fontColor([$r('app.color.settings_chevron')])
   }
 
@@ -5473,22 +5487,18 @@ struct Index {
         Stack({ alignContent: Alignment.Center }) {
           if (this.qidSignedIn && this.qidAvatar) {
             Image(this.qidAvatar)
-              .width(52).height(52).borderRadius(26).objectFit(ImageFit.Cover).clip(true).draggable(false)
+              .width(48).height(48).borderRadius(24).objectFit(ImageFit.Cover).clip(true).draggable(false)
           } else if (this.qidSignedIn && (this.qidName || this.qidEmail)) {
             Text((this.qidName || this.qidEmail).slice(0, 1).toUpperCase())
-              .fontSize(21).fontWeight(FontWeight.Bold).fontColor(Color.White)
+              .fontSize(19).fontWeight(FontWeight.Bold).fontColor(SURFACE)
           } else {
-            SymbolGlyph($r('sys.symbol.checkmark_shield_fill'))
-              .fontSize(24).fontColor([Color.White])
+            SymbolGlyph($r('sys.symbol.person'))
+              .fontSize(22).fontColor([INK])
           }
         }
-        .width(52).height(52).borderRadius(26)
-        .linearGradient({
-          angle: 135,
-          colors: this.qidSignedIn
-            ? [['#0A59F7', 0.0], ['#3B82F6', 1.0]]
-            : [['#475569', 0.0], ['#64748B', 1.0]]
-        })
+        .width(48).height(48).borderRadius(24)
+        .backgroundColor(this.qidSignedIn ? this.accent : LIGHT)
+        .border({ width: this.qidSignedIn ? 0 : 0.5, color: $r('app.color.settings_group_edge') })
 
         Column({ space: 3 }) {
           Row({ space: 6 }) {
@@ -5595,12 +5605,12 @@ struct Index {
       // 1. Qmart-style QID Passport & Cloud Credential Hero Card
       this.qmartQidHeroCard()
 
-      // 2. Cloud Server & Relay Group (YouTube account lives cleanly at the top card)
+      // 2. Cloud Server & Relay Group (minimalist monochrome outline icons)
       Column({ space: 6 }) {
         this.qmartSectionLabel(this.l10n('云端中继', 'Cloud Relay'))
         Column({ space: 0 }) {
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.cloud_and_stars'), '#0A59F7')
+            this.qmartRowIconBadge($r('sys.symbol.cloud'))
             Column({ space: 2 }) {
               Text(this.l10n('私人服务器与云端同步', 'Private Server & Cloud Sync'))
                 .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -5620,9 +5630,9 @@ struct Index {
           }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
             .onClick(() => this.pushRoute(BRIDGE_ROUTE))
           if (!isBridgeActiveNow()) {
-            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
             Row({ space: 12 }) {
-              this.qmartRowIconBadge($r('sys.symbol.paperplane_fill'), '#10B981')
+              this.qmartRowIconBadge($r('sys.symbol.paperplane'))
               Column({ space: 2 }) {
                 Text(this.l10n('从 0 一键部署私人 VPS', 'Guided VPS Setup'))
                   .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -5638,69 +5648,64 @@ struct Index {
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       }.width('100%').alignItems(HorizontalAlign.Start)
 
-      // 3. Appearance & Personalization Group (Qmart Settings style)
+      // 3. Appearance & Personalization Group (minimalist monochrome outline icons)
       Column({ space: 6 }) {
         this.qmartSectionLabel(tr('个性化', this.uiLocale))
         Column({ space: 0 }) {
           Row({ space: 12 }) {
-            Image(appIconResource(this.appIconId))
-              .width(34).height(34).borderRadius(9).objectFit(ImageFit.Cover).clip(true).draggable(false)
-            Column({ space: 2 }) {
-              Text(tr('应用图标', this.uiLocale))
-                .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
-              Text(this.l10n('24 款 3D 液态玻璃桌面图标可选', '24 Liquid Glass launcher icons'))
-                .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            this.qmartRowIconBadge($r('sys.symbol.square_grid_2x2'))
+            Text(tr('应用图标', this.uiLocale))
+              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
               .fontSize(13).fontColor(MUTED).maxLines(1)
             this.qmartChevron()
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
             .onClick(() => this.pushRoute(APP_ICON_ROUTE))
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.paintpalette'), '#7C3AED')
+            this.qmartRowIconBadge($r('sys.symbol.paintpalette'))
             Text(tr('外观', this.uiLocale))
               .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             Text(tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale))
               .fontSize(13).fontColor(MUTED)
             this.qmartChevron()
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
             .onClick(() => this.pushRoute(APPEARANCE_ROUTE))
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.translate'), '#0284C7')
+            this.qmartRowIconBadge($r('sys.symbol.translate'))
             Text(tr('语言与地区', this.uiLocale))
               .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             this.qmartChevron()
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
             .onClick(() => this.pushRoute(LOCALE_ROUTE))
         }.width('100%').borderRadius(22).clip(true)
           .backgroundColor($r('app.color.settings_group_surface'))
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       }.width('100%').alignItems(HorizontalAlign.Start)
 
-      // 4. Playback & Cache Management Group (Qmart StorageGroup style)
+      // 4. Playback & Cache Management Group (minimalist monochrome outline icons)
       Column({ space: 6 }) {
         this.qmartSectionLabel(tr('播放', this.uiLocale))
         Column({ space: 0 }) {
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.play_circle'), '#059669')
+            this.qmartRowIconBadge($r('sys.symbol.play_circle'))
             Text(tr('播放设置', this.uiLocale))
               .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             Text(tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale))
               .fontSize(13).fontColor(MUTED)
             this.qmartChevron()
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
             .onClick(() => this.pushRoute(PLAYBACK_ROUTE))
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.trash'), '#DC2626')
+            this.qmartRowIconBadge($r('sys.symbol.trash'))
             Column({ space: 2 }) {
               Text(this.l10n('缓存管理', 'Cache Management'))
                 .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -5718,45 +5723,40 @@ struct Index {
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       }.width('100%').alignItems(HorizontalAlign.Start)
 
-      // 5. About Qtube & Legal Group (Qmart AboutQmartGroup style)
+      // 5. About Qtube & Legal Group (minimalist monochrome outline icons)
       Column({ space: 6 }) {
         this.qmartSectionLabel(tr('应用信息', this.uiLocale))
         Column({ space: 0 }) {
-          if (this.appVersion) {
-            Row({ space: 14 }) {
-              Image(appIconResource(this.appIconId))
-                .width(50).height(50).borderRadius(13).objectFit(ImageFit.Cover).clip(true).draggable(false)
-              Column({ space: 3 }) {
-                Text('Qtube').fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-                Text(tr('应用版本', this.uiLocale) + ' v' + this.appVersion).fontSize(12.5).fontColor(MUTED)
-              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Text(this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('双引擎 VPS', 'Cloud Bridge') : this.l10n('本地原生引擎', 'Local Native'))
-                .fontSize(11.5).fontWeight(FontWeight.Medium)
-                .fontColor(this.bridgeEnabled && isBridgeActiveNow() ? '#0A59F7' : '#10B981')
-                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                .backgroundColor(LIGHT).borderRadius(12)
-            }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-
-            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
-          }
-
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.checkmark_shield'), '#4473C0')
+            this.qmartRowIconBadge($r('sys.symbol.lock'))
             Text(qtubeLegalTitle('privacy', this.uiLocale))
               .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             this.qmartChevron()
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
             .onClick(() => this.openLegalDocument('privacy'))
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 60, right: 16 })
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
           Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.doc_plaintext'), '#6366F1')
+            this.qmartRowIconBadge($r('sys.symbol.doc_plaintext'))
             Text(qtubeLegalTitle('terms', this.uiLocale))
               .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             this.qmartChevron()
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
             .onClick(() => this.openLegalDocument('terms'))
+
+          if (this.appVersion) {
+            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+
+            Row({ space: 12 }) {
+              this.qmartRowIconBadge($r('sys.symbol.info_circle'))
+              Text(tr('应用版本', this.uiLocale))
+                .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+              Text(this.appVersion + ' · ' +
+                (this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('云端双引擎', 'Cloud Bridge') : this.l10n('本地引擎', 'Local')))
+                .fontSize(13).fontColor(MUTED).maxLines(1)
+            }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
+          }
         }.width('100%').borderRadius(22).clip(true)
           .backgroundColor($r('app.color.settings_group_surface'))
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
