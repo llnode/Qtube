@@ -1,0 +1,505 @@
+{
+  "generatedVariants" : 32,
+  "icons" : [
+    {
+      "enName" : "Original Pearl",
+      "file" : "qtube-logo-01-liquid-sculpt.png",
+      "hexes" : [
+        "#FFFFFF"
+      ],
+      "id" : "qtube-01-v00-original",
+      "kind" : "原色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 0,
+      "zhName" : "珍珠白"
+    },
+    {
+      "enName" : "Qtube Crimson",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v01-qtube-crimson.png",
+      "hexes" : [
+        "#F02849"
+      ],
+      "id" : "qtube-01-v01-qtube-crimson",
+      "kind" : "单色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 1,
+      "zhName" : "影院绯红"
+    },
+    {
+      "enName" : "Sunset Amber",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v02-sunset-amber.png",
+      "hexes" : [
+        "#FF6B2B"
+      ],
+      "id" : "qtube-01-v02-sunset-amber",
+      "kind" : "单色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 2,
+      "zhName" : "落日暖橙"
+    },
+    {
+      "enName" : "Champagne Titanium",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v03-champagne-titanium.png",
+      "hexes" : [
+        "#EBC68A"
+      ],
+      "id" : "qtube-01-v03-champagne-titanium",
+      "kind" : "单色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 3,
+      "zhName" : "香槟钛金"
+    },
+    {
+      "enName" : "Crimson Amber",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v04-crimson-amber.png",
+      "hexes" : [
+        "#F02849",
+        "#FF9A3C"
+      ],
+      "id" : "qtube-01-v04-crimson-amber",
+      "kind" : "双色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 4,
+      "zhName" : "绯红琥珀"
+    },
+    {
+      "enName" : "Starlight Indigo",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v05-starlight-indigo.png",
+      "hexes" : [
+        "#8B5CF6",
+        "#38BDF8"
+      ],
+      "id" : "qtube-01-v05-starlight-indigo",
+      "kind" : "双色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 5,
+      "zhName" : "星辰蓝紫"
+    },
+    {
+      "enName" : "Jade Mint",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v06-jade-mint.png",
+      "hexes" : [
+        "#10B981",
+        "#38E8D8"
+      ],
+      "id" : "qtube-01-v06-jade-mint",
+      "kind" : "双色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 6,
+      "zhName" : "翡翠青碧"
+    },
+    {
+      "enName" : "Sunset Glow",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v07-sunset-glow.png",
+      "hexes" : [
+        "#EC3B78",
+        "#FB7A38",
+        "#FCD34D"
+      ],
+      "id" : "qtube-01-v07-sunset-glow",
+      "kind" : "三色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 7,
+      "zhName" : "晚霞流光"
+    },
+    {
+      "enName" : "Aurora Prism",
+      "file" : "variants\/01-liquid-sculpt\/qtube-01-v08-aurora-prism.png",
+      "hexes" : [
+        "#F472B6",
+        "#8B5CF6",
+        "#38BDF8"
+      ],
+      "id" : "qtube-01-v08-aurora-prism",
+      "kind" : "三色",
+      "prototype" : "01",
+      "prototypeTitle" : "方案 01 · 液态晶雕",
+      "variantIndex" : 8,
+      "zhName" : "极光幻彩"
+    },
+    {
+      "enName" : "Original Pearl",
+      "file" : "qtube-logo-02-layered-prism.png",
+      "hexes" : [
+        "#FFFFFF"
+      ],
+      "id" : "qtube-02-v00-original",
+      "kind" : "原色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 0,
+      "zhName" : "珍珠白"
+    },
+    {
+      "enName" : "Cinema Ruby",
+      "file" : "variants\/02-layered-prism\/qtube-02-v01-cinema-ruby.png",
+      "hexes" : [
+        "#F03E58"
+      ],
+      "id" : "qtube-02-v01-cinema-ruby",
+      "kind" : "单色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 1,
+      "zhName" : "徕卡绯红"
+    },
+    {
+      "enName" : "Glacier Cobalt",
+      "file" : "variants\/02-layered-prism\/qtube-02-v02-glacier-cobalt.png",
+      "hexes" : [
+        "#3B82F6"
+      ],
+      "id" : "qtube-02-v02-glacier-cobalt",
+      "kind" : "单色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 2,
+      "zhName" : "冰川钴蓝"
+    },
+    {
+      "enName" : "Warm Bronze",
+      "file" : "variants\/02-layered-prism\/qtube-02-v03-warm-bronze.png",
+      "hexes" : [
+        "#E49C64"
+      ],
+      "id" : "qtube-02-v03-warm-bronze",
+      "kind" : "单色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 3,
+      "zhName" : "暖砂古铜"
+    },
+    {
+      "enName" : "Amber Rose",
+      "file" : "variants\/02-layered-prism\/qtube-02-v04-amber-rose.png",
+      "hexes" : [
+        "#F43F68",
+        "#FBAD38"
+      ],
+      "id" : "qtube-02-v04-amber-rose",
+      "kind" : "双色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 4,
+      "zhName" : "琥珀玫瑰"
+    },
+    {
+      "enName" : "Arctic Cyan",
+      "file" : "variants\/02-layered-prism\/qtube-02-v05-arctic-cyan.png",
+      "hexes" : [
+        "#3B82F6",
+        "#22D3EE"
+      ],
+      "id" : "qtube-02-v05-arctic-cyan",
+      "kind" : "双色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 5,
+      "zhName" : "冰川蓝青"
+    },
+    {
+      "enName" : "Twilight Violet",
+      "file" : "variants\/02-layered-prism\/qtube-02-v06-twilight-violet.png",
+      "hexes" : [
+        "#C084FC",
+        "#6366F1"
+      ],
+      "id" : "qtube-02-v06-twilight-violet",
+      "kind" : "双色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 6,
+      "zhName" : "暮光紫罗"
+    },
+    {
+      "enName" : "Film Sunset",
+      "file" : "variants\/02-layered-prism\/qtube-02-v07-film-sunset.png",
+      "hexes" : [
+        "#C048E8",
+        "#FB6882",
+        "#FBBF24"
+      ],
+      "id" : "qtube-02-v07-film-sunset",
+      "kind" : "三色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 7,
+      "zhName" : "胶片夕阳"
+    },
+    {
+      "enName" : "Prism Teal Gold",
+      "file" : "variants\/02-layered-prism\/qtube-02-v08-prism-teal-gold.png",
+      "hexes" : [
+        "#FB7185",
+        "#FBBF24",
+        "#2DD4BF"
+      ],
+      "id" : "qtube-02-v08-prism-teal-gold",
+      "kind" : "三色",
+      "prototype" : "02",
+      "prototypeTitle" : "方案 02 · 琉璃叠层",
+      "variantIndex" : 8,
+      "zhName" : "棱镜青金"
+    },
+    {
+      "enName" : "Original Pearl",
+      "file" : "qtube-logo-03-liquid-pool.png",
+      "hexes" : [
+        "#FFFFFF"
+      ],
+      "id" : "qtube-03-v00-original",
+      "kind" : "原色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 0,
+      "zhName" : "珍珠白"
+    },
+    {
+      "enName" : "Neon Crimson",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v01-neon-crimson.png",
+      "hexes" : [
+        "#F43062"
+      ],
+      "id" : "qtube-03-v01-neon-crimson",
+      "kind" : "单色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 1,
+      "zhName" : "霓虹绯红"
+    },
+    {
+      "enName" : "Ice Sky",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v02-ice-sky.png",
+      "hexes" : [
+        "#38BDF8"
+      ],
+      "id" : "qtube-03-v02-ice-sky",
+      "kind" : "单色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 2,
+      "zhName" : "极冰天青"
+    },
+    {
+      "enName" : "Turquoise Mint",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v03-turquoise-mint.png",
+      "hexes" : [
+        "#2DD4BF"
+      ],
+      "id" : "qtube-03-v03-turquoise-mint",
+      "kind" : "单色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 3,
+      "zhName" : "松石薄荷"
+    },
+    {
+      "enName" : "Coral Peach",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v04-coral-peach.png",
+      "hexes" : [
+        "#FB6A86",
+        "#FDBA74"
+      ],
+      "id" : "qtube-03-v04-coral-peach",
+      "kind" : "双色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 4,
+      "zhName" : "珊瑚蜜桃"
+    },
+    {
+      "enName" : "Cyber Rose Blue",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v05-cyber-rose-blue.png",
+      "hexes" : [
+        "#F44898",
+        "#38BDF8"
+      ],
+      "id" : "qtube-03-v05-cyber-rose-blue",
+      "kind" : "双色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 5,
+      "zhName" : "赛博蓝粉"
+    },
+    {
+      "enName" : "Emerald Aqua",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v06-emerald-aqua.png",
+      "hexes" : [
+        "#10B981",
+        "#38BDF8"
+      ],
+      "id" : "qtube-03-v06-emerald-aqua",
+      "kind" : "双色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 6,
+      "zhName" : "森林极光"
+    },
+    {
+      "enName" : "Qtube Signature",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v07-qtube-signature.png",
+      "hexes" : [
+        "#F02849",
+        "#FB7A38",
+        "#FCD34D"
+      ],
+      "id" : "qtube-03-v07-qtube-signature",
+      "kind" : "三色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 7,
+      "zhName" : "经典虹彩"
+    },
+    {
+      "enName" : "Harmony Spectrum",
+      "file" : "variants\/03-liquid-pool\/qtube-03-v08-harmony-spectrum.png",
+      "hexes" : [
+        "#34D399",
+        "#38BDF8",
+        "#A855F7"
+      ],
+      "id" : "qtube-03-v08-harmony-spectrum",
+      "kind" : "三色",
+      "prototype" : "03",
+      "prototypeTitle" : "方案 03 · 晶璃银幕",
+      "variantIndex" : 8,
+      "zhName" : "鸿蒙幻彩"
+    },
+    {
+      "enName" : "Original Pearl",
+      "file" : "qtube-logo-04-optical-prism.png",
+      "hexes" : [
+        "#FFFFFF"
+      ],
+      "id" : "qtube-04-v00-original",
+      "kind" : "原色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 0,
+      "zhName" : "珍珠彩膜"
+    },
+    {
+      "enName" : "Rose Ruby Glass",
+      "file" : "variants\/04-optical-prism\/qtube-04-v01-rose-ruby.png",
+      "hexes" : [
+        "#F24472"
+      ],
+      "id" : "qtube-04-v01-rose-ruby",
+      "kind" : "单色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 1,
+      "zhName" : "玫瑰绯晶"
+    },
+    {
+      "enName" : "Frost Sapphire",
+      "file" : "variants\/04-optical-prism\/qtube-04-v02-frost-sapphire.png",
+      "hexes" : [
+        "#4B96FF"
+      ],
+      "id" : "qtube-04-v02-frost-sapphire",
+      "kind" : "单色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 2,
+      "zhName" : "冰霜蓝晶"
+    },
+    {
+      "enName" : "Amethyst Crystal",
+      "file" : "variants\/04-optical-prism\/qtube-04-v03-amethyst-crystal.png",
+      "hexes" : [
+        "#9B6DFF"
+      ],
+      "id" : "qtube-04-v03-amethyst-crystal",
+      "kind" : "单色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 3,
+      "zhName" : "紫晶琉璃"
+    },
+    {
+      "enName" : "Mother of Pearl",
+      "file" : "variants\/04-optical-prism\/qtube-04-v04-mother-of-pearl.png",
+      "hexes" : [
+        "#F76EB4",
+        "#4CC9FF"
+      ],
+      "id" : "qtube-04-v04-mother-of-pearl",
+      "kind" : "双色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 4,
+      "zhName" : "珍珠母贝"
+    },
+    {
+      "enName" : "Gilded Rose",
+      "file" : "variants\/04-optical-prism\/qtube-04-v05-gilded-rose.png",
+      "hexes" : [
+        "#F43B72",
+        "#FBBF24"
+      ],
+      "id" : "qtube-04-v05-gilded-rose",
+      "kind" : "双色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 5,
+      "zhName" : "金霞玫红"
+    },
+    {
+      "enName" : "Abyssal Teal",
+      "file" : "variants\/04-optical-prism\/qtube-04-v06-abyssal-teal.png",
+      "hexes" : [
+        "#6B66F8",
+        "#1AD1BA"
+      ],
+      "id" : "qtube-04-v06-abyssal-teal",
+      "kind" : "双色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 6,
+      "zhName" : "深海星辉"
+    },
+    {
+      "enName" : "Iris Aurora",
+      "file" : "variants\/04-optical-prism\/qtube-04-v07-iris-aurora.png",
+      "hexes" : [
+        "#F45CA8",
+        "#8B6CFA",
+        "#2DD4BF"
+      ],
+      "id" : "qtube-04-v07-iris-aurora",
+      "kind" : "三色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 7,
+      "zhName" : "虹膜极光"
+    },
+    {
+      "enName" : "Dawn Prism",
+      "file" : "variants\/04-optical-prism\/qtube-04-v08-dawn-prism.png",
+      "hexes" : [
+        "#9D4EDD",
+        "#F43F7A",
+        "#FACC15"
+      ],
+      "id" : "qtube-04-v08-dawn-prism",
+      "kind" : "三色",
+      "prototype" : "04",
+      "prototypeTitle" : "方案 04 · 光学彩膜",
+      "variantIndex" : 8,
+      "zhName" : "晨曦金霞"
+    }
+  ],
+  "preservedOriginals" : 4,
+  "style" : "Edge-to-edge full-bleed Apple iOS 26 \/ Qgram-grade 3D Liquid Glass (thick pillowy refractive glass body, zero outer black border, vivid syrupy liquid-glass colorways)",
+  "totalIcons" : 36,
+  "version" : "3.1-fullbleed-liquid-glass"
+}

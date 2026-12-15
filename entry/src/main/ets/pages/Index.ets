@@ -5408,11 +5408,19 @@ struct Index {
       Column({ space: 4 }) {
         Text(tr('当前应用图标', this.uiLocale)).fontSize(12).fontColor(MUTED)
         Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
-          .fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1)
-        Text('#' + findAppIconById(this.appIconId).index.toString().padStart(2, '0') + ' · ' +
-          tr(findAppIconById(this.appIconId).badgeKey, this.uiLocale))
-          .fontSize(12).fontColor(MUTED)
+          .fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1)
+        Text(this.appIconId === DEFAULT_APP_ICON_ID
+          ? this.l10n('浅色珍珠白 · 暗黑暖砂古铜', 'Light Pearl · Dark Warm Bronze')
+          : '#' + findAppIconById(this.appIconId).index.toString().padStart(2, '0') + ' · ' +
+            tr(findAppIconById(this.appIconId).badgeKey, this.uiLocale))
+          .fontSize(12).fontColor(MUTED).maxLines(1)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      if (this.appIconId !== DEFAULT_APP_ICON_ID) {
+        Button(this.l10n('恢复默认', 'Default'), { type: ButtonType.Capsule })
+          .height(32).padding({ left: 12, right: 12 }).fontSize(12).fontWeight(FontWeight.Medium)
+          .fontColor(INK).backgroundColor(LIGHT)
+          .onClick(() => this.chooseAppIcon(DEFAULT_APP_ICON_ID))
+      }
     }.width('100%').padding(14).borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
       .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
   }
@@ -5422,7 +5430,7 @@ struct Index {
     Column({ space: 5 }) {
       Stack({ alignContent: Alignment.BottomEnd }) {
         Image(option.resource)
-          .width('100%').height('100%').borderRadius(15).objectFit(ImageFit.Cover).clip(true).draggable(false)
+          .width('100%').height('100%').borderRadius(16).objectFit(ImageFit.Cover).clip(true).draggable(false)
           .border({
             width: this.appIconId === option.id ? 2.5 : 0.8,
             color: this.appIconId === option.id ? this.accent : $r('app.color.page_rule')
@@ -5433,7 +5441,7 @@ struct Index {
           }.width(18).height(18).borderRadius(9).backgroundColor(this.accent)
             .border({ width: 1.5, color: SURFACE }).margin({ right: -2, bottom: -2 })
         }
-      }.width('100%').constraintSize({ maxWidth: 60 }).aspectRatio(1)
+      }.width('100%').constraintSize({ maxWidth: 68 }).aspectRatio(1)
       Text(appIconDisplayName(option, this.uiLocale))
         .fontSize(11.5)
         .fontWeight(this.appIconId === option.id ? FontWeight.Bold : FontWeight.Medium)

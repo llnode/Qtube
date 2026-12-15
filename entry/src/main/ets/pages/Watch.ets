@@ -424,10 +424,6 @@ export struct WatchPage {
     style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
     colorInvert: false, applyShadow: false, interactive: false
   }) : undefined;
-  private menuGlass: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.THICK, materialColor: $r('app.color.popup_material'),
-    colorInvert: false, interactive: false
-  }) : undefined;
   private readonly transportGlassModifier: SystemGlassModifier = new SystemGlassModifier(this.transportGlass, VIDEO_CONTROL_FALLBACK);
   private readonly playGlassModifier: SystemGlassModifier = new SystemGlassModifier(this.playGlass, VIDEO_CONTROL_FALLBACK);
   private readonly watchOwnerId: string = 'watch-' + (++nextWatchOwnerSeq).toString();
@@ -5907,6 +5903,10 @@ export struct WatchPage {
   }
 
   private handleBack(): boolean {
+    if (this.menu) {
+      this.closePlayerMenu();
+      return true;
+    }
     if (this.liveChatOpen && !this.fullscreen) {
       this.closeLiveChat();
       return true;
@@ -6556,26 +6556,29 @@ export struct WatchPage {
 
   @Builder
   speedMenu() {
-    Column({ space: 5 }) {
-      Text(tr('播放速度', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).margin({ bottom: 4 })
-      ForEach(this.rates, (rate: number) => {
-        Button(rate.toString() + '×' + (this.rate === rate ? '  ✓' : ''), { buttonStyle: ButtonStyleMode.TEXTUAL })
-          .width('100%').height(36).fontColor(this.rate === rate ? this.accent : INK)
-          .onClick(() => {
-            this.rate = rate;
-            if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive()) {
-              this.nativeControl.setSpeed(rate);
-              this.backgroundPlayback?.reportTimeline(this.playbackTime, this.isLiveStream ? this.liveEdge : this.duration, rate, this.isLiveStream);
-            } else if (this.nativeControl instanceof NativeControlPlayer && this.nativeControl.isActive()) {
-              this.nativeControl.setPlaybackRate(rate);
-            } else {
-              this.controlPlayer('window.videoLinkPlayer?.setRate(' + rate.toString() + ')');
-            }
-            this.menu = '';
-            this.showVideoControls();
-          })
-      }, (rate: number) => rate.toString())
-    }.width(155).padding(12)
+    Column({ space: 4 }) {
+      Text(tr('播放速度', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).margin({ bottom: 4 })
+      Scroll() {
+        Column({ space: 2 }) {
+          ForEach(this.rates, (rate: number) => {
+            Button(rate.toString() + '×' + (this.rate === rate ? '  ✓' : ''), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .width('100%').height(34).fontSize(14).fontColor(this.rate === rate ? this.accent : INK)
+              .onClick(() => {
+                this.rate = rate;
+                if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive()) {
+                  this.nativeControl.setSpeed(rate);
+                  this.backgroundPlayback?.reportTimeline(this.playbackTime, this.isLiveStream ? this.liveEdge : this.duration, rate, this.isLiveStream);
+                } else if (this.nativeControl instanceof NativeControlPlayer && this.nativeControl.isActive()) {
+                  this.nativeControl.setPlaybackRate(rate);
+                } else {
+                  this.controlPlayer('window.videoLinkPlayer?.setRate(' + rate.toString() + ')');
+                }
+                this.closePlayerMenu();
+              })
+          }, (rate: number) => rate.toString())
+        }.width('100%')
+      }.width('100%').constraintSize({ maxHeight: this.playerMenuMaxListHeight() }).scrollBar(BarState.Auto)
+    }.width(164).padding(12)
   }
 
   private usesNativeCaptionOverlay(): boolean {
@@ -6912,7 +6915,7 @@ export struct WatchPage {
                   .onClick(() => this.selectAutoTranslateLanguage(lang))
               }, (lang: BridgeCaptionTranslationLang) => lang.langCode)
             }.width('100%')
-          }.width('100%').constraintSize({ maxHeight: 230 }).scrollBar(BarState.Auto)
+          }.width('100%').constraintSize({ maxHeight: this.playerMenuMaxListHeight() }).scrollBar(BarState.Auto)
         } else {
           Row({ space: 6 }) {
             Text(tr('字幕', this.uiLocale)).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
@@ -6967,7 +6970,7 @@ export struct WatchPage {
                     .onClick(() => { this.captionMenuView = 'translate'; })
                 }
               }.width('100%')
-            }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto)
+            }.width('100%').constraintSize({ maxHeight: Math.max(100, this.playerMenuMaxListHeight() - 56) }).scrollBar(BarState.Auto)
 
             Divider().color(COMMENT_LINE).margin({ top: 2, bottom: 2 })
             Text(tr('字号', this.uiLocale)).fontSize(12).fontColor(SECONDARY).width('100%')
@@ -7172,38 +7175,136 @@ export struct WatchPage {
     return true;
   }
 
-  @Builder
-  qualityOption(value: string, label: string) {
-    Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      Row() {
-        Text(label).fontSize(14).fontColor(INK)
-        Blank()
-        if (value === this.activeQualityPreference()) {
-          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(15).fontColor([this.accent])
+  private togglePlayerMenu(target: 'quality' | 'speed' | 'cc'): void {
+    if (this.menu === target) {
+      this.closePlayerMenu();
+      return;
+    }
+    clearTimeout(this.controlsTimer);
+    this.controlsTimer = -1;
+    if (target === 'cc') {
+      this.captionMenuView = 'tracks';
+      if (this.usesNativeCaptionOverlay()) {
+        this.loadCaptionTracks(false);
+      }
+    }
+    this.menu = target;
+  }
+
+  private closePlayerMenu(): void {
+    if (this.menu === '') {
+      return;
+    }
+    this.menu = '';
+    this.captionMenuView = 'tracks';
+    this.showVideoControls();
+  }
+
+  private playerMenuMaxListHeight(): number {
+    const avail = this.availableHeight > 0 ? this.availableHeight - 136 : 210;
+    return Math.max(124, Math.min(220, avail));
+  }
+
+  private safeQualityChoices(): SettingChoice[] {
+    const list: SettingChoice[] = [];
+    const seen = new Set<string>();
+    const raw = this.supportedQualities;
+    if (Array.isArray(raw)) {
+      for (let i = 0; i < raw.length; i++) {
+        const item = raw[i];
+        if (!item || typeof item.value !== 'string' || item.value.length === 0 || seen.has(item.value)) {
+          continue;
         }
-      }.width('100%')
-    }.height(34).width('100%')
-      .accessibilityText(label + (value === this.activeQualityPreference() ? tr('，已选中', this.uiLocale) : ''))
-      .onClick(() => this.choosePlaybackQuality(value))
+        seen.add(item.value);
+        list.push({
+          value: item.value,
+          label: (typeof item.label === 'string' && item.label.length > 0) ? item.label : item.value
+        });
+      }
+    }
+    return list;
   }
 
   @Builder
   qualityMenu() {
     Column({ space: 4 }) {
-      Text(this.nativeVideoHeight > 0 ? tr('当前画质 · ', this.uiLocale) + this.nativeVideoHeight.toString() + 'p' + (this.nativeHdrOutput ? ' HDR' : '') : tr('画质', this.uiLocale))
-        .fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).margin({ bottom: 4 })
+      Text(this.nativeVideoHeight > 0
+        ? tr('当前画质 · ', this.uiLocale) + this.nativeVideoHeight.toString() + 'p' + (this.nativeHdrOutput ? ' HDR' : '')
+        : tr('画质', this.uiLocale))
+        .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).margin({ bottom: 4 })
       Scroll() {
         Column({ space: 2 }) {
-          this.qualityOption('auto', tr('自动', this.uiLocale))
-          ForEach(this.supportedQualities, (option: SettingChoice) => {
-            this.qualityOption(option.value, option.label)
+          Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+            Row({ space: 6 }) {
+              Text(tr('自动', this.uiLocale))
+                .fontSize(14)
+                .fontWeight(this.activeQualityPreference() === 'auto' ? FontWeight.Bold : FontWeight.Normal)
+                .fontColor(this.activeQualityPreference() === 'auto' ? this.accent : INK)
+                .layoutWeight(1)
+              if (this.activeQualityPreference() === 'auto') {
+                SymbolGlyph($r('sys.symbol.checkmark')).fontSize(15).fontColor([this.accent])
+              }
+            }.width('100%')
+          }.height(34).width('100%')
+            .accessibilityText(tr('自动', this.uiLocale) + (this.activeQualityPreference() === 'auto' ? tr('，已选中', this.uiLocale) : ''))
+            .onClick(() => this.choosePlaybackQuality('auto'))
+
+          ForEach(this.safeQualityChoices(), (option: SettingChoice) => {
+            Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+              Row({ space: 6 }) {
+                Text(option.label)
+                  .fontSize(14)
+                  .fontWeight(option.value === this.activeQualityPreference() ? FontWeight.Bold : FontWeight.Normal)
+                  .fontColor(option.value === this.activeQualityPreference() ? this.accent : INK)
+                  .layoutWeight(1)
+                if (option.value === this.activeQualityPreference()) {
+                  SymbolGlyph($r('sys.symbol.checkmark')).fontSize(15).fontColor([this.accent])
+                }
+              }.width('100%')
+            }.height(34).width('100%')
+              .accessibilityText(option.label + (option.value === this.activeQualityPreference() ? tr('，已选中', this.uiLocale) : ''))
+              .onClick(() => this.choosePlaybackQuality(option.value))
           }, (option: SettingChoice) => option.value)
         }.width('100%')
-      }.width('100%').constraintSize({ maxHeight: 190 }).scrollBar(BarState.Auto)
-      if (this.supportedQualities.length === 0) {
+      }.width('100%').constraintSize({ maxHeight: this.playerMenuMaxListHeight() }).scrollBar(BarState.Auto)
+      if (this.safeQualityChoices().length === 0) {
         Text(tr('等待片源提供可选清晰度', this.uiLocale)).fontSize(12).fontColor(SECONDARY)
       }
-    }.width(185).padding(12)
+    }.width(196).padding(12)
+  }
+
+  @Builder
+  playerMenuOverlay() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#01000000')
+        .onClick(() => this.closePlayerMenu())
+
+      Column() {
+        if (this.menu === 'quality') {
+          this.qualityMenu()
+        } else if (this.menu === 'speed') {
+          this.speedMenu()
+        } else if (this.menu === 'cc') {
+          this.captionsMenu()
+        }
+      }
+      .backgroundColor($r('app.color.popup_material'))
+      .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
+      .borderRadius(18)
+      .border({ width: 0.75, color: DETAIL_GLASS_BORDER })
+      .shadow({ radius: 24, color: '#40000000', offsetY: 8 })
+      .clip(true)
+      .margin({
+        top: IS_PC_DEVICE ? 54 : (this.fullscreen ? 64 : 56),
+        right: IS_PC_DEVICE ? (16 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 16
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .zIndex(12)
   }
 
   @Builder
@@ -7219,44 +7320,23 @@ export struct WatchPage {
         })
     }
     if (!this.params?.localPath) {
-    Button(tr('画质', this.uiLocale), { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13).fontColor(SURFACE)
+    Button(tr('画质', this.uiLocale), { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
+      .fontColor(this.menu === 'quality' ? this.accent : SURFACE)
+      .fontWeight(this.menu === 'quality' ? FontWeight.Bold : FontWeight.Normal)
       .backgroundColor(Color.Transparent).enabled(this.playerReady && (!this.usesNativePlayback() || this.nativeVisible))
-      .onClick(() => { this.menu = 'quality'; })
-      .bindPopup(this.menu === 'quality', {
-        builder: this.qualityMenu, placement: Placement.Bottom, enableArrow: false,
-        systemMaterial: this.menuGlass,
-        onStateChange: event => { if (!event.isVisible && this.menu === 'quality') { this.menu = ''; this.showVideoControls(); } }
-      })
+      .onClick(() => { this.togglePlayerMenu('quality'); })
     Button(this.rate.toString() + '×', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
-      .fontColor(SURFACE).backgroundColor(Color.Transparent)
+      .fontColor(this.menu === 'speed' ? this.accent : SURFACE)
+      .fontWeight(this.menu === 'speed' ? FontWeight.Bold : FontWeight.Normal)
+      .backgroundColor(Color.Transparent)
       .enabled(this.playerReady).accessibilityText(tr('播放速度', this.uiLocale))
-      .onClick(() => { this.menu = 'speed'; })
-      .bindPopup(this.menu === 'speed', {
-        builder: this.speedMenu, placement: Placement.Bottom, enableArrow: false,
-        systemMaterial: this.menuGlass,
-        onStateChange: event => { if (!event.isVisible && this.menu === 'speed') { this.menu = ''; this.showVideoControls(); } }
-      })
+      .onClick(() => { this.togglePlayerMenu('speed'); })
     Button('CC', { type: ButtonType.Capsule }).height(40).padding({ left: 9, right: 9 }).fontSize(13)
-      .fontColor(this.activeCaptionVssId ? this.accent : SURFACE)
-      .fontWeight(this.activeCaptionVssId ? FontWeight.Bold : FontWeight.Normal)
+      .fontColor((this.activeCaptionVssId || this.menu === 'cc') ? this.accent : SURFACE)
+      .fontWeight((this.activeCaptionVssId || this.menu === 'cc') ? FontWeight.Bold : FontWeight.Normal)
       .backgroundColor(Color.Transparent).enabled(this.playerReady)
       .accessibilityText(tr('字幕', this.uiLocale)).onClick(() => {
-        this.captionMenuView = 'tracks';
-        this.menu = 'cc';
-        if (this.usesNativeCaptionOverlay()) {
-          this.loadCaptionTracks(false);
-        }
-      })
-      .bindPopup(this.menu === 'cc', {
-        builder: this.captionsMenu, placement: Placement.Bottom, enableArrow: false,
-        systemMaterial: this.menuGlass,
-        onStateChange: event => {
-          if (!event.isVisible && this.menu === 'cc') {
-            this.menu = '';
-            this.captionMenuView = 'tracks';
-            this.showVideoControls();
-          }
-        }
+        this.togglePlayerMenu('cc');
       })
     }
     Button({ type: ButtonType.Circle }) {
@@ -8038,6 +8118,9 @@ export struct WatchPage {
           this.commentsPanel()
         }.width('100%').height('68%').borderRadius({ topLeft: 24, topRight: 24 })
           .clip(true).backgroundColor($r('app.color.page_surface')).zIndex(5)
+      }
+      if (this.menu && !this.minimized && !this.systemPip && !this.standby) {
+        this.playerMenuOverlay()
       }
     }.width('100%').height('100%')
   }

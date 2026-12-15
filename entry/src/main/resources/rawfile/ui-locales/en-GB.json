@@ -206,5 +206,9 @@
   "已更新应用内与任务栏图标（当前系统暂不支持桌面图标切换）": "In-app and taskbar icons updated (home screen icon switching is not supported on this system)",
   "已更新应用内图标（当前系统暂不支持桌面图标切换）": "In-app icon updated (home screen icon switching is not supported on this system)",
   "应用图标本次有效，暂时无法保存": "Icon applied for this session, could not be saved",
-  "选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。": "Choose a 3D liquid glass icon to update your home screen, taskbar, and in-app icons together."
+  "选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。": "Choose a 3D liquid glass icon to update your home screen, taskbar, and in-app icons together.",
+  "方案 01 · 液态晶雕": "Series 01 · Liquid Crystal",
+  "方案 02 · 琉璃叠层": "Series 02 · Layered Prism",
+  "方案 03 · 晶璃银幕": "Series 03 · Liquid Cinema",
+  "方案 04 · 光学彩膜": "Series 04 · Optical Prism"
 }
