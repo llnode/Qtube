@@ -458,9 +458,6 @@ if [ -z "$DOMAIN" ] && [ -n "$EXISTING_DOMAIN" ] && [ "$UPGRADE_SERVICE" = "1" ]
   DOMAIN="$(normalize_domain "$EXISTING_DOMAIN")"
   log "保留已有域名与 HTTPS 配置（${DOMAIN}），无损原地升级。"
 fi
-if [ -z "$DOMAIN" ] && [ "$SHARED_GATEWAY" = "1" ] && [ -n "$GATEWAY_CLOUD_DOMAIN" ]; then
-  DOMAIN="$(normalize_domain "$GATEWAY_CLOUD_DOMAIN")"
-fi
 
 if [ "$LEGACY_STANDALONE_CADDY" = "1" ]; then
   SHARED_GATEWAY="0"
@@ -470,8 +467,12 @@ elif [ -n "$DOMAIN" ] && [ -n "$HUB_CLIENT_ID" ]; then
   SHARED_GATEWAY="1"
 elif [ -n "$DOMAIN" ] && ($SUDO docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'q-cloud-caddy' || [ -f "$GATEWAY_DIR/hub.env" ]); then
   SHARED_GATEWAY="1"
-elif [ "$UPGRADE_SERVICE" = "1" ] && ([ -f "$GATEWAY_DIR/routes.d/qtube.caddy" ] || [ -f "$GATEWAY_DIR/apps.d/qtube.json" ] || printf '%s' "$EXISTING_PUBLIC_URL" | grep -Eq '^https?://[^/]+/qtube(/|$)'); then
+elif [ "$UPGRADE_SERVICE" = "1" ] && (printf '%s' "$EXISTING_PUBLIC_URL" | grep -Eq '^https?://[^/]+/qtube(/|$)' || ([ -n "$EXISTING_DOMAIN" ] && ([ -f "$GATEWAY_DIR/routes.d/qtube.caddy" ] || [ -f "$GATEWAY_DIR/apps.d/qtube.json" ]))); then
   SHARED_GATEWAY="1"
+fi
+
+if [ -z "$DOMAIN" ] && [ "$SHARED_GATEWAY" = "1" ] && [ -n "$GATEWAY_CLOUD_DOMAIN" ]; then
+  DOMAIN="$(normalize_domain "$GATEWAY_CLOUD_DOMAIN")"
 fi
 
 if [ "$SHARED_GATEWAY" = "1" ] && [ -z "$DOMAIN" ]; then
@@ -686,10 +687,10 @@ if [ "$SHARED_GATEWAY" = "1" ]; then
   upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}${PATH_PREFIX}"
   if [ "$KEEP_HTTP_PORT" = "1" ]; then
     upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
-  elif [ "$UPGRADE_SERVICE" = "1" ] && [ -n "$EXISTING_BIND_ADDR" ]; then
-    upsert_env "BRIDGE_BIND_ADDR" "$EXISTING_BIND_ADDR"
-  else
+  elif [ "$SHARED_GATEWAY_SET" = "1" ] || [ "$UPGRADE_DOMAIN" = "1" ] || [ -z "$EXISTING_BIND_ADDR" ]; then
     upsert_env "BRIDGE_BIND_ADDR" "127.0.0.1"
+  else
+    upsert_env "BRIDGE_BIND_ADDR" "$EXISTING_BIND_ADDR"
   fi
 elif [ -n "$DOMAIN" ]; then
   PORT_CONFLICT_OWNER="$(detect_https_port_conflict || true)"
@@ -700,6 +701,13 @@ elif [ -n "$DOMAIN" ]; then
       log "检测到同机共享反代（${PORT_CONFLICT_OWNER}）已承载 https://${DOMAIN}，直接保持域名配置原地无感升级。"
       upsert_env "BRIDGE_DOMAIN" "$DOMAIN"
       upsert_env "PUBLIC_BASE_URL" "https://${DOMAIN}"
+      if [ "$KEEP_HTTP_PORT" = "1" ]; then
+        upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
+      elif [ "$UPGRADE_SERVICE" = "1" ] && [ -n "$EXISTING_BIND_ADDR" ]; then
+        upsert_env "BRIDGE_BIND_ADDR" "$EXISTING_BIND_ADDR"
+      else
+        upsert_env "BRIDGE_BIND_ADDR" "127.0.0.1"
+      fi
     else
       warn "检测到端口 80/443 已被 ${PORT_CONFLICT_OWNER} 占用，跳过独立 qtube-caddy 容器以避免端口冲突。"
       upsert_env "BRIDGE_DOMAIN" ""
@@ -708,8 +716,8 @@ elif [ -n "$DOMAIN" ]; then
       else
         upsert_env "PUBLIC_BASE_URL" ""
       fi
+      upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
     fi
-    upsert_env "BRIDGE_BIND_ADDR" "0.0.0.0"
   else
     USE_OWN_CADDY="1"
     upsert_env "BRIDGE_DOMAIN" "$DOMAIN"

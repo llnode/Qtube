@@ -30,6 +30,7 @@ function toPublicItem(entry) {
     activatedDevice: entry.activatedDevice || '',
     createdAt: Number(entry.createdAt || 0),
     lastUsedAt: Number(entry.lastUsedAt || 0),
+    lastQidVerifiedAt: Number(entry.lastQidVerifiedAt || 0),
     createdBy: entry.createdBy || ''
   };
 }
@@ -123,6 +124,7 @@ export class ClientTokenStore {
       activatedDevice: '',
       createdAt: now,
       lastUsedAt: 0,
+      lastQidVerifiedAt: 0,
       createdBy: cleanText(createdBy, 48)
     };
     this.tokens.push(record);
@@ -173,11 +175,27 @@ export class ClientTokenStore {
       record.activatedDevice = cleanDev;
     }
     record.lastUsedAt = now;
+    record.lastQidVerifiedAt = now;
     this._persist();
     return {
       ok: true,
       item: toPublicItem(record)
     };
+  }
+
+  markQidVerified(record) {
+    if (!record) return;
+    const now = Date.now();
+    const firstVerification = !(Number(record.lastQidVerifiedAt || 0) > 0);
+    record.lastQidVerifiedAt = now;
+    if (firstVerification) {
+      this._persist();
+      return;
+    }
+    this.dirty = true;
+    if (now - this.lastPersistAt >= USAGE_FLUSH_INTERVAL_MS) {
+      this.flush();
+    }
   }
 
   touchUsage(record) {

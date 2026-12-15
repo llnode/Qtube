@@ -10,6 +10,7 @@ const ALLOWED_QID_CLIENTS = new Set(
     .filter(Boolean)
 );
 const JWKS_TTL_MS = 10 * 60_000;
+const USERINFO_CACHE_TTL_MS = Math.max(0, Number(process.env.QID_USERINFO_CACHE_TTL_MS ?? 30_000) || 0);
 
 function base64UrlDecode(str) {
   let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
@@ -35,6 +36,7 @@ export class QidVault {
     this.vaultPath = path.join(dataDir, 'vault.json');
     this.encKey = crypto.createHash('sha256').update(`qtube-vault-v1:${bridgeToken}`).digest();
     this.jwksCache = { at: 0, keys: [] };
+    this.userInfoCache = new Map();
     this.data = this._load();
   }
 
@@ -135,9 +137,21 @@ export class QidVault {
   }
 
   async _fetchUserInfo(accessToken) {
+    const cleanToken = String(accessToken || '').trim();
+    const tokenHash = crypto.createHash('sha256').update(cleanToken, 'utf8').digest('hex');
+    if (USERINFO_CACHE_TTL_MS > 0) {
+      const cached = this.userInfoCache.get(tokenHash);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.user;
+      }
+      if (cached) {
+        this.userInfoCache.delete(tokenHash);
+      }
+    }
+
     const resp = await fetch(`${QID_ISSUER}/oauth2/userinfo`, {
       headers: {
-        Authorization: `Bearer ${accessToken}`,
+        Authorization: `Bearer ${cleanToken}`,
         Accept: 'application/json'
       },
       signal: AbortSignal.timeout(10_000)
@@ -150,12 +164,29 @@ export class QidVault {
     if (!sub) {
       throw new Error('QID userinfo missing sub');
     }
-    return {
+    const user = {
       sub,
       name: String(u?.name || u?.preferred_username || '').trim(),
       email: String(u?.email || '').trim(),
       picture: String(u?.picture || '').trim()
     };
+    if (USERINFO_CACHE_TTL_MS > 0) {
+      let expiresAt = Date.now() + USERINFO_CACHE_TTL_MS;
+      const decoded = decodeJwtUnverified(cleanToken);
+      const expSec = Number(decoded?.payload?.exp || 0);
+      if (Number.isFinite(expSec) && expSec > 0) {
+        expiresAt = Math.min(expiresAt, expSec * 1000);
+      }
+      if (expiresAt > Date.now()) {
+        this.userInfoCache.set(tokenHash, { user, expiresAt });
+        while (this.userInfoCache.size > 64) {
+          const oldest = this.userInfoCache.keys().next().value;
+          if (oldest === undefined) break;
+          this.userInfoCache.delete(oldest);
+        }
+      }
+    }
+    return user;
   }
 
   /**
@@ -165,6 +196,7 @@ export class QidVault {
     const rawId = String(idToken || '').trim();
     const rawAccess = String(accessToken || '').trim();
     const nowSec = Math.floor(Date.now() / 1000);
+    let rejectedAsIdToken = false;
 
     // 1. Prefer id_token verification via JWKS (stateless, fast, checks aud against allowed QID clients)
     if (rawId) {
@@ -177,7 +209,14 @@ export class QidVault {
         const sub = String(decoded.payload.sub || '').trim();
         const audOk = aud.some(a => ALLOWED_QID_CLIENTS.has(String(a || '')));
         if (iss === QID_ISSUER && sub && exp > nowSec - 30 && (typ === 'JWT' || typ === '') && audOk) {
-          const sigOk = await this._verifyJwtSignature(decoded);
+          let sigOk = false;
+          try {
+            sigOk = await this._verifyJwtSignature(decoded);
+          } catch (err) {
+            if (!rawAccess || rawAccess === rawId) {
+              throw err;
+            }
+          }
           if (sigOk) {
             return {
               sub,
@@ -186,17 +225,20 @@ export class QidVault {
               picture: String(decoded.payload.picture || '').trim()
             };
           }
+          rejectedAsIdToken = true;
+        } else if (typ === 'JWT' || (iss === QID_ISSUER && audOk && (typ === 'JWT' || typ === ''))) {
+          rejectedAsIdToken = true;
         }
       }
     }
 
     // 2. Fall back to verifying access_token via QID /oauth2/userinfo (handles at+jwt and refreshed sessions)
-    const tokenForUserInfo = rawAccess || rawId;
-    if (tokenForUserInfo) {
+    const tokenForUserInfo = rawAccess || (!rejectedAsIdToken ? rawId : '');
+    if (tokenForUserInfo && !(rejectedAsIdToken && tokenForUserInfo === rawId)) {
       return await this._fetchUserInfo(tokenForUserInfo);
     }
 
-    throw new Error('Missing QID token');
+    throw new Error(rejectedAsIdToken ? 'Invalid or expired QID id_token' : 'Missing QID token');
   }
 
   getPublicSummary(fallbackSignedIn = false) {

@@ -1,4 +1,4 @@
-# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.7)
+# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.10)
 
 Self-hosted personal YouTube relay bridge for **Qtube (HarmonyOS)**.
 Runs a lightweight `node:22-alpine` + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.
@@ -31,7 +31,7 @@ Default HTTP port is `8788` (coexists cleanly with `qwitter-bridge` on `8787`).
 
 ## Key API Endpoints
 
-Authenticated routes accept `Authorization: Bearer <BRIDGE_TOKEN>` or `X-Bridge-Token: <BRIDGE_TOKEN>` (except public `/api/v1/health` and QID-authenticated `/api/v1/qid/accounts`, `/api/v1/session/pull`, `/api/v1/vault/credentials`).
+Authenticated JSON routes accept `Authorization: Bearer <BRIDGE_TOKEN>` or `X-Bridge-Token: <BRIDGE_TOKEN>` headers only (URL `?token=` is restricted strictly to `/api/v1/media/proxy` and `/api/v1/stream/:id/master.m3u8`; set `ALLOW_LEGACY_QUERY_TOKEN=1` only for temporary legacy rollback). Secondary `qtc_...` client tokens also support continuous `X-QID-Token` / `X-QID-Id-Token` / `X-QID-Access-Token` re-verification (`REQUIRE_CLIENT_QID_REVERIFY=1` enforces it strictly after client rollout). CORS omits wildcard `*` by default and only reflects `PUBLIC_BASE_URL` / `BRIDGE_DOMAIN` same-origin or explicit `CORS_ALLOW_ORIGIN` entries. In `--shared-gateway` mode, `BRIDGE_BIND_ADDR` defaults to `127.0.0.1` (`0.0.0.0` is retained for standalone IP mode).
 
 - **Health, Version & Zero-SSH OTA**
   - `GET /health` / `GET /api/v1/health` — Public health, `version`, `otaCapable`, `otaActive`, `domain`, `httpsConfigured`

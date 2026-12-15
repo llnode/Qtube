@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     mem_limit: "${BRIDGE_MEM_LIMIT:-768m}"
     ports:
+      # Shared-gateway / HTTPS deployments set BRIDGE_BIND_ADDR=127.0.0.1 via install.sh; standalone IP mode keeps 0.0.0.0.
       - "${BRIDGE_BIND_ADDR:-0.0.0.0}:${BRIDGE_PORT:-8788}:8788"
     environment:
       - PORT=8788
@@ -13,7 +14,11 @@ services:
       - BRIDGE_TOKEN=${BRIDGE_TOKEN:?Set BRIDGE_TOKEN in .env}
       - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - CORS_ALLOW_ORIGIN=${CORS_ALLOW_ORIGIN:-}
+      - ALLOW_LEGACY_QUERY_TOKEN=${ALLOW_LEGACY_QUERY_TOKEN:-0}
+      - REQUIRE_CLIENT_QID_REVERIFY=${REQUIRE_CLIENT_QID_REVERIFY:-0}
       - QID_ISSUER=${QID_ISSUER:-https://account.qabc.net}
+      - QID_ALLOWED_CLIENTS=${QID_ALLOWED_CLIENTS:-qid_app_qflick,qid_app_qtube,qid_app_qmart,qid_app_qwitter,qid_app_qly}
       - UPSTREAM_PROXY=${UPSTREAM_PROXY:-}
       - NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=384}
       - HEAD_CACHE_MAX_MB=${HEAD_CACHE_MAX_MB:-64}

@@ -12,6 +12,7 @@ import {
 import { LocalInnerTubeClient } from './LocalInnerTubeClient';
 import { LocalStreamSolver } from './LocalStreamSolver';
 import { LocalCaptionClient } from './LocalCaptionClient';
+import { QtubeQidService } from '../qid/QtubeQidService';
 
 type JsonObj = Record<string, Object | null | undefined>;
 
@@ -555,6 +556,25 @@ export class RemoteBridgeClient {
     }
     return entry.manifest;
   }
+  private static applyQidHeaders(
+    headers: Record<string, string>,
+    qidIdToken?: string,
+    qidAccessToken?: string
+  ): void {
+    const idTok = (qidIdToken || '').trim();
+    const accTok = (qidAccessToken || '').trim();
+    if (idTok) {
+      headers['X-QID-Id-Token'] = idTok;
+    }
+    if (accTok) {
+      headers['X-QID-Access-Token'] = accTok;
+    }
+    const primaryQid = accTok || idTok;
+    if (primaryQid && !headers['X-QID-Token']) {
+      headers['X-QID-Token'] = primaryQid;
+    }
+  }
+
   private static async requestJson(
     serverUrl: string,
     token: string,
@@ -585,6 +605,17 @@ export class RemoteBridgeClient {
         for (let i = 0; i < keys.length; i++) {
           headers[keys[i]] = extraHeaders[keys[i]];
         }
+      }
+      const hasExplicitQid = Boolean(
+        headers['X-QID-Token'] || headers['X-QID-Id-Token'] || headers['X-QID-Access-Token']
+      );
+      if (cleanTok && isClientTerminalToken(cleanTok) && !hasExplicitQid) {
+        try {
+          const qid = await QtubeQidService.getValidTokens();
+          if (qid) {
+            RemoteBridgeClient.applyQidHeaders(headers, qid.idToken, qid.accessToken);
+          }
+        } catch (_) {}
       }
       const resp = await client.request(base + path, {
         method,
@@ -641,12 +672,7 @@ export class RemoteBridgeClient {
     deviceName?: string
   ): Promise<BridgeStatusInfo> {
     const extra: Record<string, string> = {};
-    if (qidIdToken && qidIdToken.trim()) {
-      extra['X-QID-Id-Token'] = qidIdToken.trim();
-    }
-    if (qidAccessToken && qidAccessToken.trim()) {
-      extra['X-QID-Access-Token'] = qidAccessToken.trim();
-    }
+    RemoteBridgeClient.applyQidHeaders(extra, qidIdToken, qidAccessToken);
     if (deviceName && deviceName.trim()) {
       extra['X-Qtube-Device'] = deviceName.trim();
     }
@@ -716,8 +742,7 @@ export class RemoteBridgeClient {
     qidAccessToken: string
   ): Promise<BridgeClientTokensListResult> {
     const extra: Record<string, string> = {};
-    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
-    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    RemoteBridgeClient.applyQidHeaders(extra, qidIdToken, qidAccessToken);
     const data = await RemoteBridgeClient.requestJson(
       serverUrl,
       token,
@@ -754,8 +779,7 @@ export class RemoteBridgeClient {
     createdBy: string
   ): Promise<BridgeCreateTokenResult> {
     const extra: Record<string, string> = {};
-    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
-    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    RemoteBridgeClient.applyQidHeaders(extra, qidIdToken, qidAccessToken);
     if (createdBy.trim()) extra['X-Qtube-Device'] = createdBy.trim();
     const payload: Record<string, Object> = {};
     payload['label'] = label.trim();
@@ -790,8 +814,7 @@ export class RemoteBridgeClient {
     tokenId: string
   ): Promise<boolean> {
     const extra: Record<string, string> = {};
-    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
-    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    RemoteBridgeClient.applyQidHeaders(extra, qidIdToken, qidAccessToken);
     const payload: Record<string, Object> = {};
     payload['id'] = tokenId.trim();
     const data = await RemoteBridgeClient.requestJson(
@@ -814,8 +837,7 @@ export class RemoteBridgeClient {
     deviceName: string
   ): Promise<BridgeActivateTokenResult> {
     const extra: Record<string, string> = {};
-    if (qidIdToken.trim()) extra['X-QID-Id-Token'] = qidIdToken.trim();
-    if (qidAccessToken.trim()) extra['X-QID-Access-Token'] = qidAccessToken.trim();
+    RemoteBridgeClient.applyQidHeaders(extra, qidIdToken, qidAccessToken);
     if (deviceName.trim()) extra['X-Qtube-Device'] = deviceName.trim();
     const payload: Record<string, Object> = {};
     payload['deviceName'] = deviceName.trim();
@@ -990,14 +1012,23 @@ export class RemoteBridgeClient {
   ): Promise<BridgeQidAccountsResult> {
     const cfg = readBridgeConfigFromStorage();
     const base = normalizeBridgeUrl(serverUrl || cfg.serverUrl);
-    const idTok = (qidIdToken || '').trim();
-    const accTok = (qidAccessToken || '').trim();
+    let idTok = (qidIdToken || '').trim();
+    let accTok = (qidAccessToken || '').trim();
     const brTok = (bridgeToken || '').trim();
     if (!base || (!idTok && !accTok && brTok.length < 16)) {
       return {
         ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
         signedIn: false, accounts: [], error: '未配置服务器地址或 QID 登录态'
       };
+    }
+    if (brTok && isClientTerminalToken(brTok) && !idTok && !accTok) {
+      try {
+        const qid = await QtubeQidService.getValidTokens();
+        if (qid) {
+          idTok = (qid.idToken || '').trim();
+          accTok = (qid.accessToken || '').trim();
+        }
+      } catch (_) {}
     }
     const client = http.createHttp();
     try {
@@ -1007,8 +1038,7 @@ export class RemoteBridgeClient {
       } else if (accTok || idTok) {
         headers['Authorization'] = 'Bearer ' + (accTok || idTok);
       }
-      if (idTok) headers['X-QID-Id-Token'] = idTok;
-      if (accTok) headers['X-QID-Access-Token'] = accTok;
+      RemoteBridgeClient.applyQidHeaders(headers, idTok, accTok);
       const resp = await client.request(base + '/api/v1/qid/accounts', {
         method: http.RequestMethod.GET,
         header: headers,
@@ -1152,8 +1182,7 @@ export class RemoteBridgeClient {
     if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;
     if (params.qidAccessToken) payload['qidAccessToken'] = params.qidAccessToken;
     const extraHeaders: Record<string, string> = {};
-    if (params.qidIdToken) extraHeaders['X-QID-Id-Token'] = params.qidIdToken;
-    if (params.qidAccessToken) extraHeaders['X-QID-Access-Token'] = params.qidAccessToken;
+    RemoteBridgeClient.applyQidHeaders(extraHeaders, params.qidIdToken, params.qidAccessToken);
     const data = await RemoteBridgeClient.requestJson(
       url,
       (params.bridgeToken || '').trim(),

@@ -19,7 +19,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.9';
+export const BRIDGE_VERSION = '1.3.10';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -29,6 +29,9 @@ const OTA_ACTIVE = process.env.QTUBE_OTA_ACTIVE === '1';
 const BRIDGE_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
 const BRIDGE_DOMAIN = (process.env.BRIDGE_DOMAIN || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+const CORS_ALLOW_ORIGIN = (process.env.CORS_ALLOW_ORIGIN || '').trim();
+const ALLOW_LEGACY_QUERY_TOKEN = process.env.ALLOW_LEGACY_QUERY_TOKEN === '1' || process.env.ALLOW_LEGACY_QUERY_TOKEN === 'true';
+const REQUIRE_CLIENT_QID_REVERIFY = process.env.REQUIRE_CLIENT_QID_REVERIFY === '1' || process.env.REQUIRE_CLIENT_QID_REVERIFY === 'true';
 let otaUpgradeInProgress = false;
 
 if (!BRIDGE_TOKEN || BRIDGE_TOKEN.length < 16) {
@@ -57,24 +60,105 @@ function extractBearerToken(req) {
   return '';
 }
 
-function authenticateRequest(req, parsedUrl, allowQueryToken = true) {
+function parseOriginSafe(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.origin.toLowerCase();
+    }
+  } catch (_) {}
+  return '';
+}
+
+function buildCorsConfig() {
+  let allowWildcard = false;
+  const allowedOrigins = new Set();
+  if (CORS_ALLOW_ORIGIN) {
+    for (const part of CORS_ALLOW_ORIGIN.split(',')) {
+      const item = part.trim();
+      if (!item) continue;
+      if (item === '*') {
+        allowWildcard = true;
+        continue;
+      }
+      const parsed = parseOriginSafe(item);
+      if (parsed) allowedOrigins.add(parsed);
+    }
+  }
+  const pubOrigin = parseOriginSafe(PUBLIC_BASE_URL);
+  if (pubOrigin) allowedOrigins.add(pubOrigin);
+  if (BRIDGE_DOMAIN) {
+    const domOrigin = parseOriginSafe(`https://${BRIDGE_DOMAIN}`);
+    if (domOrigin) allowedOrigins.add(domOrigin);
+  }
+  return { allowWildcard, allowedOrigins };
+}
+
+const CORS_CONFIG = buildCorsConfig();
+const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, X-Bridge-Token, X-QID-Token, X-QID-Id-Token, X-QID-Access-Token, X-Qtube-Device';
+const CORS_ALLOW_METHODS = 'GET, POST, PUT, DELETE, HEAD, OPTIONS';
+
+function applyCorsHeaders(req, res) {
+  if (CORS_CONFIG.allowWildcard) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Headers', CORS_ALLOW_HEADERS);
+    res.setHeader('Access-Control-Allow-Methods', CORS_ALLOW_METHODS);
+    return true;
+  }
+  const rawOrigin = String(req.headers.origin || '').trim();
+  if (!rawOrigin) {
+    return false;
+  }
+  res.setHeader('Vary', 'Origin');
+  const parsedOrigin = parseOriginSafe(rawOrigin);
+  if (parsedOrigin && CORS_CONFIG.allowedOrigins.has(parsedOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', parsedOrigin);
+    res.setHeader('Access-Control-Allow-Headers', CORS_ALLOW_HEADERS);
+    res.setHeader('Access-Control-Allow-Methods', CORS_ALLOW_METHODS);
+    return true;
+  }
+  return false;
+}
+
+function isMediaStreamQueryAuthRoute(method, pathname) {
+  const m = String(method || '').toUpperCase();
+  if (m !== 'GET' && m !== 'HEAD') return false;
+  if (pathname === '/api/v1/media/proxy') return true;
+  return /^\/api\/v1\/stream\/[A-Za-z0-9_-]{11}\/master\.m3u8$/.test(pathname);
+}
+
+function authenticateRequest(req, parsedUrl, allowQueryToken = false) {
   const candidates = [];
-  const bearer = extractBearerToken(req);
-  if (bearer) candidates.push(bearer);
-  const headerToken = String(req.headers['x-bridge-token'] || '').trim();
-  if (headerToken && !candidates.includes(headerToken)) candidates.push(headerToken);
+  const seen = new Set();
+  const pushCandidate = (tok, source) => {
+    const clean = String(tok || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    candidates.push({ token: clean, source });
+  };
+  pushCandidate(extractBearerToken(req), 'header');
+  pushCandidate(req.headers['x-bridge-token'], 'header');
   if (allowQueryToken) {
-    const queryToken = (parsedUrl.searchParams.get('token') || '').trim();
-    if (queryToken && !candidates.includes(queryToken)) candidates.push(queryToken);
+    pushCandidate(parsedUrl.searchParams.get('token'), 'query');
   }
 
   for (const candidate of candidates) {
-    if (safeTokenEqual(candidate)) {
-      return { ok: true, role: 'admin', isAdmin: true, activated: true, token: candidate, record: null };
+    if (safeTokenEqual(candidate.token)) {
+      return {
+        ok: true,
+        role: 'admin',
+        isAdmin: true,
+        activated: true,
+        token: candidate.token,
+        authSource: candidate.source,
+        record: null
+      };
     }
   }
   for (const candidate of candidates) {
-    const record = tokenStore.findByRawToken(candidate);
+    const record = tokenStore.findByRawToken(candidate.token);
     if (record) {
       if (!vault.data.ownerQidSub || record.ownerQidSub !== vault.data.ownerQidSub) {
         return {
@@ -89,7 +173,8 @@ function authenticateRequest(req, parsedUrl, allowQueryToken = true) {
         role: 'client',
         isAdmin: false,
         activated: Boolean(record.activated),
-        token: candidate,
+        token: candidate.token,
+        authSource: candidate.source,
         record
       };
     }
@@ -97,11 +182,120 @@ function authenticateRequest(req, parsedUrl, allowQueryToken = true) {
   return { ok: false, status: 401, error: 'Unauthorized', message: '访问令牌无效或已撤销。' };
 }
 
+function looksLikeIdJwt(raw) {
+  const parts = String(raw || '').trim().split('.');
+  if (parts.length !== 3) return false;
+  try {
+    let b64 = parts[0].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    const header = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+    const typ = String(header?.typ || '');
+    return typ === 'JWT' || typ === '';
+  } catch (_) {
+    return false;
+  }
+}
+
 function extractQidTokensFromReq(req, body = null) {
   const b = body && typeof body === 'object' ? body : {};
-  const qidIdToken = String(b.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
-  const qidAccessToken = String(b.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
+  const qidTokenHeader = String(req.headers['x-qid-token'] || '').trim();
+  const explicitIdToken = String(b.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
+  const qidIdToken = explicitIdToken || (qidTokenHeader && looksLikeIdJwt(qidTokenHeader) ? qidTokenHeader : '');
+  const qidAccessToken = String(b.qidAccessToken || req.headers['x-qid-access-token'] || qidTokenHeader).trim();
   return { qidIdToken, qidAccessToken };
+}
+
+const qidTransitionWarned = new Map();
+const QID_TRANSITION_WARN_INTERVAL_MS = 30 * 60_000;
+
+async function verifyClientQidReauth(req, auth, pathname, { allowActivateOnVerify = false, allowMediaActivatedFallback = false } = {}) {
+  if (!auth || auth.role !== 'client') {
+    return { ok: true };
+  }
+  const rec = auth.record;
+  if (!rec || !vault.data.ownerQidSub || rec.ownerQidSub !== vault.data.ownerQidSub) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'token_owner_mismatch',
+      message: '该终端令牌绑定的 QID 已变更或解绑，请重新签发。'
+    };
+  }
+  const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req);
+  if (qidIdToken || qidAccessToken) {
+    const verified = await vault.verifyOwnerQidToken({ qidIdToken, qidAccessToken });
+    if (!verified.ok) {
+      return {
+        ok: false,
+        status: verified.status || 403,
+        error: verified.error || 'qid_verification_failed',
+        message: verified.message || 'QID 令牌校验失败，请重新登录 QID。'
+      };
+    }
+    if (verified.sub !== rec.ownerQidSub) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'qid_sub_mismatch',
+        message: '当前终端登录的 QID 与签发令牌的 QID 不一致，必须使用同一个 QID 才能连接成功。'
+      };
+    }
+    if (!rec.activated) {
+      if (allowActivateOnVerify) {
+        tokenStore.activateToken(rec, {
+          verifiedSub: verified.sub,
+          deviceName: String(req.headers['x-qtube-device'] || '').trim()
+        });
+      } else {
+        return {
+          ok: false,
+          status: 403,
+          error: 'qid_activation_required',
+          message: '该终端令牌须在登录相同 QID 的 Qtube 上激活验证后方可使用。'
+        };
+      }
+    }
+    tokenStore.markQidVerified(rec);
+    return { ok: true, qidVerified: true, sub: verified.sub };
+  }
+
+  if (!rec.activated) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'qid_activation_required',
+      message: '该终端令牌尚未通过同 QID 验证，请先在当前 Qtube 登录相同的 QID 账号后再测试连接。'
+    };
+  }
+
+  if (allowMediaActivatedFallback) {
+    if (REQUIRE_CLIENT_QID_REVERIFY && !(Number(rec.lastQidVerifiedAt || 0) > 0)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'qid_reverify_required',
+        message: '服务端已要求同 QID 持续校验，请先在 Qtube 客户端刷新或升级客户端。'
+      };
+    }
+    return { ok: true, qidVerified: false };
+  }
+
+  if (REQUIRE_CLIENT_QID_REVERIFY) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'qid_reverify_required',
+      message: '服务端已开启副令牌持续 QID 校验，请升级 Qtube 客户端并登录相同 QID 后重试。'
+    };
+  }
+
+  const lastWarn = qidTransitionWarned.get(rec.id) || 0;
+  if (Date.now() - lastWarn >= QID_TRANSITION_WARN_INTERVAL_MS) {
+    if (qidTransitionWarned.size >= 128) qidTransitionWarned.clear();
+    qidTransitionWarned.set(rec.id, Date.now());
+    console.warn(`[QID_REVERIFY] Activated client token ${rec.id} called ${req.method} ${pathname} without X-QID-Token (allowed in transition mode).`);
+  }
+  return { ok: true, qidVerified: false };
 }
 
 function readRawBody(req, maxBytes = MAX_OTA_BUNDLE_BYTES) {
@@ -184,10 +378,11 @@ const server = http.createServer(async (req, res) => {
   const reqStart = Date.now();
   const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const pathname = parsedUrl.pathname;
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Bridge-Token, X-QID-Token, X-QID-Id-Token, X-QID-Access-Token, X-Qtube-Device');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, HEAD, OPTIONS');
+  const corsAllowed = applyCorsHeaders(req, res);
   if (req.method === 'OPTIONS') {
+    if (req.headers.origin && !corsAllowed) {
+      return sendJson(res, 403, { ok: false, error: 'cors_origin_not_allowed' });
+    }
     res.writeHead(204);
     res.end();
     return;
@@ -223,8 +418,18 @@ const server = http.createServer(async (req, res) => {
       const list = vault.listCloudAccounts(engine.signedIn);
       const vaultSummary = vault.getPublicSummary(engine.signedIn);
       const acctAuth = authenticateRequest(req, parsedUrl, false);
-      if (acctAuth.ok && acctAuth.activated) {
-        if (acctAuth.role === 'client') tokenStore.touchUsage(acctAuth.record);
+      if (acctAuth.ok) {
+        if (acctAuth.role === 'client') {
+          const qidCheck = await verifyClientQidReauth(req, acctAuth, pathname, { allowActivateOnVerify: false });
+          if (!qidCheck.ok) {
+            return sendJson(res, qidCheck.status || 403, {
+              ok: false,
+              error: qidCheck.error || 'qid_verification_failed',
+              message: qidCheck.message || ''
+            });
+          }
+          tokenStore.touchUsage(acctAuth.record);
+        }
         return sendJson(res, 200, {
           ok: true,
           authMethod: acctAuth.isAdmin ? 'bridge_token' : 'client_token',
@@ -237,11 +442,10 @@ const server = http.createServer(async (req, res) => {
           ...list
         });
       }
-      const qidIdToken = String(req.headers['x-qid-id-token'] || '').trim();
-      const qidAccessToken = String(req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
+      const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req);
       const bearerCandidate = extractBearerToken(req);
       const verified = await vault.verifyOwnerQidToken({
-        qidIdToken: qidIdToken || (bearerCandidate.split('.').length === 3 ? bearerCandidate : ''),
+        qidIdToken: qidIdToken || (looksLikeIdJwt(bearerCandidate) ? bearerCandidate : ''),
         qidAccessToken: qidAccessToken || bearerCandidate
       });
       if (!verified.ok) {
@@ -272,14 +476,16 @@ const server = http.createServer(async (req, res) => {
       (req.method === 'GET' && pathname === '/api/v1/vault/credentials')) {
     try {
       const body = req.method === 'POST' ? await readJsonBody(req) : {};
-      const pullAuth = authenticateRequest(req, parsedUrl, true);
+      const pullAuth = authenticateRequest(req, parsedUrl, ALLOW_LEGACY_QUERY_TOKEN);
+      if (pullAuth.ok && pullAuth.authSource === 'query') {
+        console.warn(`[AUTH_COMPAT] Deprecated URL query ?token= accepted on ${req.method} ${pathname} (ALLOW_LEGACY_QUERY_TOKEN=1).`);
+      }
       const hasBridgeToken = pullAuth.ok && pullAuth.isAdmin;
-      const qidIdToken = String(body.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
-      const qidAccessToken = String(body.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
+      const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req, body);
       const bearerCandidate = !pullAuth.ok ? extractBearerToken(req) : '';
       const result = await vault.authorizeAndPull({
         hasBridgeToken,
-        qidIdToken: qidIdToken || (bearerCandidate.split('.').length === 3 ? bearerCandidate : ''),
+        qidIdToken: qidIdToken || (looksLikeIdJwt(bearerCandidate) ? bearerCandidate : ''),
         qidAccessToken: qidAccessToken || bearerCandidate,
         bridgeToken: BRIDGE_TOKEN,
         fallbackCookie: engine.getCookieHeader()
@@ -290,14 +496,22 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // All other /api/v1/* routes require either Admin BRIDGE_TOKEN or an issued Same-QID Client Token
-  const auth = authenticateRequest(req, parsedUrl, true);
+  // All other /api/v1/* routes require either Admin BRIDGE_TOKEN or an issued Same-QID Client Token.
+  // URL ?token= is strictly restricted to media streaming routes (/api/v1/media/proxy and master.m3u8) unless ALLOW_LEGACY_QUERY_TOKEN=1.
+  const isMediaRoute = isMediaStreamQueryAuthRoute(req.method, pathname);
+  const auth = authenticateRequest(req, parsedUrl, isMediaRoute || ALLOW_LEGACY_QUERY_TOKEN);
   if (!auth.ok) {
+    if (!isMediaRoute && !ALLOW_LEGACY_QUERY_TOKEN && parsedUrl.searchParams.has('token')) {
+      console.warn(`[AUTH] Rejected URL query ?token= on JSON route ${req.method} ${pathname}; use Authorization Bearer or X-Bridge-Token header.`);
+    }
     return sendJson(res, auth.status || 401, {
       ok: false,
       error: auth.error || 'Unauthorized',
       message: auth.message || ''
     });
+  }
+  if (!isMediaRoute && auth.authSource === 'query') {
+    console.warn(`[AUTH_COMPAT] Deprecated URL query ?token= accepted on JSON route ${req.method} ${pathname} (ALLOW_LEGACY_QUERY_TOKEN=1).`);
   }
 
   try {
@@ -337,37 +551,15 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // Status (for client tokens: verifies QID headers when supplied, auto-activates on matching QID, blocks unactivated tokens)
+    // Status (for client tokens: verifies QID headers when supplied, auto-activates on matching QID, enforces continuous QID re-verification when REQUIRE_CLIENT_QID_REVERIFY=1)
     if (req.method === 'GET' && pathname === '/api/v1/status') {
       if (auth.role === 'client') {
-        const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req);
-        if (qidIdToken || qidAccessToken) {
-          const verified = await vault.verifyOwnerQidToken({ qidIdToken, qidAccessToken });
-          if (!verified.ok) {
-            return sendJson(res, verified.status || 403, {
-              ok: false,
-              error: verified.error || 'qid_verification_failed',
-              message: verified.message || ''
-            });
-          }
-          if (verified.sub !== auth.record.ownerQidSub) {
-            return sendJson(res, 403, {
-              ok: false,
-              error: 'qid_sub_mismatch',
-              message: '当前终端登录的 QID 与签发令牌的 QID 不一致，必须使用同一个 QID 才能连接成功。'
-            });
-          }
-          if (!auth.record.activated) {
-            tokenStore.activateToken(auth.record, {
-              verifiedSub: verified.sub,
-              deviceName: String(req.headers['x-qtube-device'] || '').trim()
-            });
-          }
-        } else if (!auth.record.activated) {
-          return sendJson(res, 403, {
+        const qidCheck = await verifyClientQidReauth(req, auth, pathname, { allowActivateOnVerify: true });
+        if (!qidCheck.ok) {
+          return sendJson(res, qidCheck.status || 403, {
             ok: false,
-            error: 'qid_activation_required',
-            message: '该终端令牌尚未通过同 QID 验证，请先在当前 Qtube 登录相同的 QID 账号后再测试连接。'
+            error: qidCheck.error || 'qid_verification_failed',
+            message: qidCheck.message || ''
           });
         }
         tokenStore.touchUsage(auth.record);
@@ -388,7 +580,8 @@ const server = http.createServer(async (req, res) => {
         tokenRole: auth.role,
         activeTokenLabel: auth.record?.label || '',
         clientTokenCount: tokenStore.count(vault.data.ownerQidSub),
-        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches', 'client_tokens', 'qid_bound_tokens'],
+        qidReverifyRequired: REQUIRE_CLIENT_QID_REVERIFY,
+        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches', 'client_tokens', 'qid_bound_tokens', 'qid_continuous_reverify', 'strict_cors'],
         vault: vault.getPublicSummary(st.signedIn),
         defaultAccountId: acctList.defaultAccountId,
         accountCount: acctList.accounts.length,
@@ -398,13 +591,17 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    // All remaining routes require activated tokens when using an issued client token
+    // All remaining routes require activated client tokens and re-verify QID headers when supplied (or strictly when REQUIRE_CLIENT_QID_REVERIFY=1)
     if (auth.role === 'client') {
-      if (!auth.record?.activated) {
-        return sendJson(res, 403, {
+      const qidCheck = await verifyClientQidReauth(req, auth, pathname, {
+        allowActivateOnVerify: false,
+        allowMediaActivatedFallback: isMediaRoute
+      });
+      if (!qidCheck.ok) {
+        return sendJson(res, qidCheck.status || 403, {
           ok: false,
-          error: 'qid_activation_required',
-          message: '该终端令牌须在登录相同 QID 的 Qtube 上激活验证后方可使用。'
+          error: qidCheck.error || 'qid_verification_failed',
+          message: qidCheck.message || ''
         });
       }
       tokenStore.touchUsage(auth.record);
@@ -574,8 +771,7 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readJsonBody(req);
       let qidUser = null;
-      const qidIdToken = String(body.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
-      const qidAccessToken = String(body.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
+      const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req, body);
       if (qidIdToken || qidAccessToken) {
         try {
           qidUser = await vault.verifyQidToken(qidIdToken, qidAccessToken);
@@ -604,8 +800,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 403, { ok: false, error: 'admin_token_required', message: '仅主令牌可绑定 QID。' });
       }
       const body = await readJsonBody(req);
-      const qidIdToken = String(body.qidIdToken || req.headers['x-qid-id-token'] || '').trim();
-      const qidAccessToken = String(body.qidAccessToken || req.headers['x-qid-access-token'] || req.headers['x-qid-token'] || '').trim();
+      const { qidIdToken, qidAccessToken } = extractQidTokensFromReq(req, body);
       if (!qidIdToken && !qidAccessToken) {
         return sendJson(res, 400, { ok: false, error: 'Missing QID token' });
       }
