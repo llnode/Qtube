@@ -153,37 +153,47 @@ export class FastTvSolver {
 
   async _ensureEjsScripts() {
     if (this.jsc) return this.jsc;
-    if (!fs.existsSync(this.ejsLibPath) || !fs.existsSync(this.ejsCorePath)) {
-      const py = [
-        'import zipfile, sys',
-        'with zipfile.ZipFile("/usr/local/bin/yt-dlp") as z:',
-        '  open(sys.argv[1], "wb").write(z.read("yt_dlp_ejs/yt/solver/lib.min.js"))',
-        '  open(sys.argv[2], "wb").write(z.read("yt_dlp_ejs/yt/solver/core.min.js"))'
-      ].join('\n');
-      await execFileAsync('python3', ['-c', py, this.ejsLibPath, this.ejsCorePath], { timeout: 15_000 });
-    }
-    const libCode = fs.readFileSync(this.ejsLibPath, 'utf8');
-    const coreCode = fs.readFileSync(this.ejsCorePath, 'utf8');
-    const ctx = vm.createContext({
-      console,
-      URL,
-      URLSearchParams,
-      TextEncoder,
-      TextDecoder,
-      structuredClone,
-      Buffer,
-      setTimeout,
-      clearTimeout
+    if (this._ejsPromise) return await this._ejsPromise;
+    this._ejsPromise = (async () => {
+      if (!fs.existsSync(this.ejsLibPath) || !fs.existsSync(this.ejsCorePath)) {
+        const tmpLib = `${this.ejsLibPath}.${process.pid}.${Date.now()}.tmp`;
+        const tmpCore = `${this.ejsCorePath}.${process.pid}.${Date.now()}.tmp`;
+        const py = [
+          'import zipfile, sys',
+          'with zipfile.ZipFile("/usr/local/bin/yt-dlp") as z:',
+          '  open(sys.argv[1], "wb").write(z.read("yt_dlp_ejs/yt/solver/lib.min.js"))',
+          '  open(sys.argv[2], "wb").write(z.read("yt_dlp_ejs/yt/solver/core.min.js"))'
+        ].join('\n');
+        await execFileAsync('python3', ['-c', py, tmpLib, tmpCore], { timeout: 15_000 });
+        fs.renameSync(tmpLib, this.ejsLibPath);
+        fs.renameSync(tmpCore, this.ejsCorePath);
+      }
+      const libCode = fs.readFileSync(this.ejsLibPath, 'utf8');
+      const coreCode = fs.readFileSync(this.ejsCorePath, 'utf8');
+      const ctx = vm.createContext({
+        console,
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        structuredClone,
+        Buffer,
+        setTimeout,
+        clearTimeout
+      });
+      vm.runInContext(
+        `${libCode}\nfunction require(n){ const r=(lib?.lib??lib)[n]; if(!r) throw new Error('Missing EJS lib: '+n); return r; }\n${coreCode}\nglobalThis.__jsc = jsc.default;`,
+        ctx
+      );
+      if (typeof ctx.__jsc !== 'function') {
+        throw new Error('EJS solver export missing');
+      }
+      this.jsc = ctx.__jsc;
+      return this.jsc;
+    })().finally(() => {
+      this._ejsPromise = null;
     });
-    vm.runInContext(
-      `${libCode}\nfunction require(n){ const r=(lib?.lib??lib)[n]; if(!r) throw new Error('Missing EJS lib: '+n); return r; }\n${coreCode}\nglobalThis.__jsc = jsc.default;`,
-      ctx
-    );
-    if (typeof ctx.__jsc !== 'function') {
-      throw new Error('EJS solver export missing');
-    }
-    this.jsc = ctx.__jsc;
-    return this.jsc;
+    return await this._ejsPromise;
   }
 
   async _discoverPlayerId() {

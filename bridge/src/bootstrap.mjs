@@ -17,13 +17,27 @@ const PREV_CLEANUP_DELAY_MS = 15000;
 let child = null;
 let prevCleanupTimer = null;
 let shuttingDown = false;
+let consecutiveFastCrashes = 0;
+
+function isChildAlive(proc) {
+  return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
+}
 
 function forwardSignal(sig) {
+  if (shuttingDown) return;
   shuttingDown = true;
-  if (child && !child.killed) {
+  if (isChildAlive(child)) {
+    const proc = child;
     try {
-      child.kill(sig);
+      proc.kill(sig);
     } catch {}
+    const killTimer = setTimeout(() => {
+      if (isChildAlive(proc)) {
+        try { proc.kill('SIGKILL'); } catch {}
+      }
+      process.exit(0);
+    }, 6000);
+    if (typeof killTimer.unref === 'function') killTimer.unref();
   } else {
     process.exit(0);
   }
@@ -71,6 +85,10 @@ function startChild() {
     }
   }
 
+  child.on('error', (err) => {
+    console.error('[qtube-bootstrap] spawn error:', err?.message || err);
+  });
+
   child.on('exit', (code, signal) => {
     if (prevCleanupTimer) {
       clearTimeout(prevCleanupTimer);
@@ -83,23 +101,28 @@ function startChild() {
     }
 
     if (code === OTA_RELOAD_EXIT_CODE) {
+      consecutiveFastCrashes = 0;
       console.log('[qtube-bootstrap] OTA reload requested (exit 75), spawning updated server…');
       setTimeout(startChild, 150);
       return;
     }
 
     const aliveMs = Date.now() - startedAt;
+    if (aliveMs > 30_000) consecutiveFastCrashes = 0;
+    else consecutiveFastCrashes += 1;
+
     if (active.isOta && aliveMs < CRASH_ROLLBACK_WINDOW_MS) {
       const rb = rollbackLiveApp({ dataDir: DATA_DIR, bakedDir: BAKED_DIR });
       console.error(
         `[qtube-bootstrap] OTA crashed after ${aliveMs}ms (code=${code}, sig=${signal}); rolled back to ${rb.rolledBackTo} (v${rb.version})`
       );
-      setTimeout(startChild, 300);
+      setTimeout(startChild, 500);
       return;
     }
 
-    console.error(`[qtube-bootstrap] server exited (code=${code}, sig=${signal}); restarting in 1s…`);
-    setTimeout(startChild, 1000);
+    const delayMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(5, Math.max(0, consecutiveFastCrashes - 1))));
+    console.error(`[qtube-bootstrap] server exited (code=${code}, sig=${signal}); restarting in ${Math.round(delayMs / 1000)}s…`);
+    setTimeout(startChild, delayMs);
   });
 }
 

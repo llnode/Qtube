@@ -147,8 +147,25 @@ function headCacheKeyFor(rawUrl) {
   return '';
 }
 
+let activeWarmCount = 0;
+const warmWaitQueue = [];
+const MAX_CONCURRENT_WARMS = 4;
+
+async function acquireWarmSlot() {
+  if (activeWarmCount >= MAX_CONCURRENT_WARMS) {
+    await new Promise((r) => warmWaitQueue.push(r));
+  }
+  activeWarmCount += 1;
+}
+
+function releaseWarmSlot() {
+  activeWarmCount = Math.max(0, activeWarmCount - 1);
+  const next = warmWaitQueue.shift();
+  if (next) next();
+}
+
 function putHeadCache(key, entry) {
-  if (!key || !entry?.data?.length) return;
+  if (!key || !entry?.data?.length || entry.data.length > HEAD_CACHE_MAX_BYTES) return;
   const prev = headCache.get(key);
   if (prev) {
     headCacheBytes = Math.max(0, headCacheBytes - (prev.data?.length || 0));
@@ -156,7 +173,7 @@ function putHeadCache(key, entry) {
   }
   headCache.set(key, entry);
   headCacheBytes += entry.data.length;
-  while (headCache.size > HEAD_CACHE_MAX_ENTRIES || (headCacheBytes > HEAD_CACHE_MAX_BYTES && headCache.size > 1)) {
+  while (headCache.size > HEAD_CACHE_MAX_ENTRIES || headCacheBytes > HEAD_CACHE_MAX_BYTES) {
     const oldestKey = headCache.keys().next().value;
     const oldest = headCache.get(oldestKey);
     headCacheBytes = Math.max(0, headCacheBytes - (oldest?.data?.length || 0));
@@ -205,6 +222,7 @@ export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WAR
     return false;
   }
   warmingKeys.add(cacheKey);
+  await acquireWarmSlot();
   try {
     const endByte = clen > 0 ? Math.min(clen - 1, desiredBytes - 1) : (desiredBytes - 1);
     const controller = new AbortController();
@@ -221,10 +239,38 @@ export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WAR
         return false;
       }
       const crTotal = parseTotalFromContentRange(resp.headers.get('content-range'));
-      const totalSize = crTotal > 0 ? crTotal : clen;
+      const clHdr = Number(resp.headers.get('content-length') || 0);
+      const totalSize = crTotal > 0 ? crTotal : (resp.status === 200 && clHdr > 0 ? clHdr : clen);
       const contentType = resp.headers.get('content-type') || 'video/mp4';
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length > 0) {
+      // Stream-read strictly up to desiredBytes (guards against HTTP 200 full-video OOM!)
+      let buf;
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let got = 0;
+        try {
+          while (got < desiredBytes) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            const take = Math.min(value.byteLength, desiredBytes - got);
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, take));
+            got += take;
+            if (got >= desiredBytes) {
+              await reader.cancel().catch(() => {});
+              break;
+            }
+          }
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+        buf = Buffer.concat(chunks);
+      } else {
+        if (clHdr > desiredBytes * 2) return false;
+        const rawBuf = Buffer.from(await resp.arrayBuffer());
+        buf = rawBuf.length > desiredBytes ? rawBuf.subarray(0, desiredBytes) : rawBuf;
+      }
+      if (buf.length > 0 && buf.length <= WARM_HEAD_MAX_BYTES) {
         putHeadCache(cacheKey, { at: Date.now(), totalSize, contentType, data: buf });
         return true;
       }
@@ -235,6 +281,7 @@ export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WAR
   } catch (_) {
     return false;
   } finally {
+    releaseWarmSlot();
     warmingKeys.delete(cacheKey);
   }
 }
@@ -409,6 +456,7 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
         signal: ctrl.signal
       });
       if (!probe.ok && probe.status !== 206) {
+        try { await probe.body?.cancel(); } catch (_) {}
         res.writeHead(probe.status, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end();
         return;
@@ -640,6 +688,8 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
       }
       isFirstChunk = false;
       if (totalSize > 0 && pos >= totalSize) break;
+      // Guard against infinite re-fetch loop if upstream ignored Range (HTTP 200 without Content-Range & clen=0)
+      if (totalSize === 0 && upstream?.status === 200) break;
     }
 
     if (!res.destroyed && !res.writableEnded) {
@@ -684,12 +734,25 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   }
 
   const controller = new AbortController();
+  let nodeStream = null;
+  let streamWatchdog = null;
+  const clearWatchdog = () => {
+    if (streamWatchdog) {
+      clearTimeout(streamWatchdog);
+      streamWatchdog = null;
+    }
+  };
   const onClose = () => {
-    if (!res.writableEnded) controller.abort();
+    clearWatchdog();
+    if (!res.writableEnded) {
+      try { controller.abort(); } catch {}
+      try { nodeStream?.destroy(); } catch {}
+    }
   };
   res.on('close', onClose);
   req.on('aborted', onClose);
 
+  const connectTimer = setTimeout(() => controller.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
   let upstream;
   try {
     upstream = await fetchImpl(targetUrl, {
@@ -698,7 +761,9 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
       redirect: 'follow',
       signal: controller.signal
     });
+    clearTimeout(connectTimer);
   } catch (err) {
+    clearTimeout(connectTimer);
     res.off('close', onClose);
     req.off('aborted', onClose);
     if (!res.headersSent) {
@@ -712,8 +777,34 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   const isHls = contentType.includes('mpegurl') || targetUrl.includes('.m3u8') || targetUrl.includes('/playlist/index.m3u8');
 
   if (isHls && upstream.ok && req.method !== 'HEAD') {
+    const hlsTimer = setTimeout(() => controller.abort(), 15_000);
     try {
-      const text = await upstream.text();
+      const MAX_HLS_BYTES = 8 * 1024 * 1024;
+      let text;
+      if (upstream.body && typeof upstream.body.getReader === 'function') {
+        const reader = upstream.body.getReader();
+        const chunks = [];
+        let got = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            got += value.byteLength;
+            if (got > MAX_HLS_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error('hls_playlist_too_large');
+            }
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+          }
+        } finally {
+          try { reader.releaseLock(); } catch {}
+        }
+        text = Buffer.concat(chunks).toString('utf8');
+      } else {
+        text = await upstream.text();
+        if (text.length > MAX_HLS_BYTES) throw new Error('hls_playlist_too_large');
+      }
       const rewritten = rewriteHlsPlaylist(text, upstream.url || targetUrl, proxyOrigin, token);
       const buf = Buffer.from(rewritten, 'utf8');
       res.writeHead(200, {
@@ -728,6 +819,7 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
         res.end(JSON.stringify({ ok: false, error: `HLS rewrite failed: ${err?.message || 'unknown'}` }));
       }
     } finally {
+      clearTimeout(hlsTimer);
       res.off('close', onClose);
       req.off('aborted', onClose);
     }
@@ -748,19 +840,34 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
 
   res.writeHead(upstream.status, outHeaders);
   if (req.method === 'HEAD' || !upstream.body) {
+    try { await upstream.body?.cancel(); } catch (_) {}
     res.off('close', onClose);
     req.off('aborted', onClose);
     res.end();
     return;
   }
 
-  const nodeStream = Readable.fromWeb(upstream.body);
-  nodeStream.on('error', () => {
-    try { res.destroy(); } catch (_) {}
-  });
-  res.on('finish', () => {
+  nodeStream = Readable.fromWeb(upstream.body);
+  const armStreamWatchdog = () => {
+    clearWatchdog();
+    streamWatchdog = setTimeout(() => {
+      try { controller.abort(); } catch {}
+      try { nodeStream?.destroy(new Error('upstream_read_stall')); } catch {}
+    }, UPSTREAM_READ_STALL_TIMEOUT_MS);
+    if (streamWatchdog.unref) streamWatchdog.unref();
+  };
+  armStreamWatchdog();
+  nodeStream.on('data', armStreamWatchdog);
+  const cleanup = () => {
+    clearWatchdog();
     res.off('close', onClose);
     req.off('aborted', onClose);
+  };
+  nodeStream.on('error', () => {
+    cleanup();
+    try { res.destroy(); } catch (_) {}
   });
+  nodeStream.once('end', cleanup);
+  res.once('finish', cleanup);
   nodeStream.pipe(res);
 }

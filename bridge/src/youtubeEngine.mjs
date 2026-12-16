@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
 import { warmMediaHead, sweepExpiredHeadCache } from './mediaProxy.mjs';
@@ -2188,6 +2188,7 @@ export class YouTubeEngine {
     const ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
     const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
+      signal: AbortSignal.timeout(8_000),
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': ua,
@@ -2215,6 +2216,7 @@ export class YouTubeEngine {
       })
     });
     if (!resp.ok) {
+      try { await resp.body?.cancel(); } catch {}
       // Bad/expired visitorData causes HTTP 400 on VISIONOS (~25% of fresh sessions); rotate once.
       this.iosClientPromise = null;
       if (attempt < 2) {
@@ -2309,6 +2311,11 @@ export class YouTubeEngine {
   }
 
   async _withYtDlpLock(fn) {
+    this.ytDlpQueueDepth = (this.ytDlpQueueDepth || 0);
+    if (this.ytDlpQueueDepth >= 4) {
+      throw new Error('yt_dlp_queue_busy');
+    }
+    this.ytDlpQueueDepth += 1;
     const prev = this.ytDlpQueue;
     let release;
     this.ytDlpQueue = new Promise((resolve) => { release = resolve; });
@@ -2316,8 +2323,63 @@ export class YouTubeEngine {
       await prev;
       return await fn();
     } finally {
+      this.ytDlpQueueDepth = Math.max(0, this.ytDlpQueueDepth - 1);
       release();
     }
+  }
+
+  _spawnYtDlpJson(args, timeoutMs = 25_000, maxBytes = 16 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+      const child = spawn('yt-dlp', args, {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=128' },
+      });
+      const chunks = [];
+      let total = 0;
+      let settled = false;
+      const killTree = (sig) => {
+        try { if (child.pid) process.kill(-child.pid, sig); } catch {
+          try { child.kill(sig); } catch {}
+        }
+      };
+      const abortChild = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        killTree('SIGTERM');
+        const hard = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) killTree('SIGKILL');
+        }, 2000);
+        if (hard.unref) hard.unref();
+        reject(err);
+      };
+      const timer = setTimeout(() => abortChild(new Error('yt_dlp_timeout')), timeoutMs);
+      child.stdout.on('data', (c) => {
+        total += c.length;
+        if (total > maxBytes) {
+          abortChild(new Error('yt_dlp_stdout_overflow'));
+          return;
+        }
+        chunks.push(c);
+      });
+      child.stderr.resume();
+      child.on('error', (err) => abortChild(err));
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(new Error(`yt_dlp_exit_${code}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
   }
 
   async resolveStream({ id, maxHeight = 1080, fastOnly = false, forceRefresh = false }) {
@@ -2397,11 +2459,7 @@ export class YouTubeEngine {
           args.push('--proxy', process.env.UPSTREAM_PROXY);
         }
         args.push(`https://www.youtube.com/watch?v=${id}`);
-        const { stdout } = await execFileAsync('yt-dlp', args, {
-          timeout: 25_000,
-          maxBuffer: 16 * 1024 * 1024
-        });
-        return JSON.parse(stdout);
+        return await this._spawnYtDlpJson(args, 25_000, 16 * 1024 * 1024);
       });
 
       let info;

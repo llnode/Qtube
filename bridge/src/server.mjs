@@ -18,7 +18,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.11';
+export const BRIDGE_VERSION = '1.3.12';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -297,25 +297,47 @@ async function verifyClientQidReauth(req, auth, pathname, { allowActivateOnVerif
   return { ok: true, qidVerified: false };
 }
 
-function readRawBody(req, maxBytes = MAX_OTA_BUNDLE_BYTES) {
+function readRawBody(req, maxBytes = MAX_OTA_BUNDLE_BYTES, timeoutMs = 60_000) {
   return new Promise((resolveBuf, reject) => {
     const chunks = [];
     let total = 0;
-    req.on('data', (chunk) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onErr);
+      req.off('aborted', onAbort);
+      req.off('close', onClose);
+      if (err) reject(err);
+      else resolveBuf(val);
+    };
+    const timer = setTimeout(() => finish(new Error('request_body_timeout')), timeoutMs);
+    const onData = (chunk) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('payload_too_large'));
-        req.destroy();
+        req.pause();
+        finish(new Error('payload_too_large'));
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => resolveBuf(Buffer.concat(chunks)));
-    req.on('error', reject);
+    };
+    const onEnd = () => finish(null, Buffer.concat(chunks));
+    const onErr = (err) => finish(err);
+    const onAbort = () => finish(new Error('client_aborted'));
+    const onClose = () => { if (!req.complete) onAbort(); };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onErr);
+    req.on('aborted', onAbort);
+    req.on('close', onClose);
   });
 }
 
 function sendJson(res, status, payload) {
+  if (res.headersSent || res.destroyed) return;
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -325,32 +347,14 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-async function readJsonBody(req, maxBytes = 256 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on('data', (chunk) => {
-      total += chunk.length;
-      if (total > maxBytes) {
-        reject(new Error('Body too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve({});
-        return;
-      }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch (err) {
-        reject(new Error('Invalid JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
+async function readJsonBody(req, maxBytes = 256 * 1024, timeoutMs = 15_000) {
+  const buf = await readRawBody(req, maxBytes, timeoutMs);
+  if (buf.length === 0) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new Error('Invalid JSON');
+  }
 }
 
 function proxyOriginFor(req) {
@@ -374,9 +378,15 @@ function publicBaseUrlFor(req) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const reqStart = Date.now();
-  const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  const pathname = parsedUrl.pathname;
+  try {
+    const reqStart = Date.now();
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return sendJson(res, 400, { ok: false, error: 'invalid_url' });
+    }
+    const pathname = parsedUrl.pathname;
   const corsAllowed = applyCorsHeaders(req, res);
   if (req.method === 'OPTIONS') {
     if (req.headers.origin && !corsAllowed) {
@@ -1038,8 +1048,22 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { ok: false, code: 'SIGN_IN_REQUIRED', error: 'YouTube sign-in required on bridge server' });
     }
     engine.lastError = msg;
-    return sendJson(res, 502, { ok: false, error: msg });
+    if (!res.headersSent && !res.destroyed) {
+      return sendJson(res, 502, { ok: false, error: msg });
+    }
+    try { res.destroy(); } catch {}
   }
+  } catch (outerErr) {
+    if (!res.headersSent && !res.destroyed) {
+      sendJson(res, 500, { ok: false, error: String(outerErr?.message || outerErr || 'Internal error') });
+    } else {
+      try { res.destroy(); } catch {}
+    }
+  }
+});
+
+process.on('unhandledRejection', (err) => {
+  console.error('[qtube-bridge] unhandledRejection:', err?.message || err);
 });
 
 // Never cut off long-running /api/v1/media/proxy video/audio Range streams after Node 22's default 5-min requestTimeout.

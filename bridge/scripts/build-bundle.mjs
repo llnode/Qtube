@@ -80,7 +80,7 @@ async function bundleAndObfuscate({ entrySource, label, appendVersionExport = fa
     stringArrayEncoding: ['base64'],
     stringArrayRotate: true,
     stringArrayShuffle: true,
-    stringArrayThreshold: 0.8,
+    stringArrayThreshold: 1,
     stringArrayCallsTransform: true,
     stringArrayCallsTransformThreshold: 0.75,
     stringArrayWrappersCount: 2,
