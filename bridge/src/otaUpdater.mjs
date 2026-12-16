@@ -287,20 +287,3 @@ export function stageAndApplyOtaBundle({ bundleBuffer, dataDir, bakedDir }) {
     try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
   }
 }
-
-export async function downloadGithubBridgeArchive(
-  url = process.env.REPO_ARCHIVE_URL || 'https://github.com/llnode/Qtube/archive/refs/heads/main.tar.gz',
-  { fetcher = fetch } = {}
-) {
-  const resp = await fetcher(url, {
-    method: 'GET',
-    redirect: 'follow',
-    headers: { 'user-agent': 'qtube-bridge-ota/1.0' },
-    signal: AbortSignal.timeout(25_000),
-  });
-  if (!resp || !resp.ok) {
-    throw new Error(`github_download_http_${resp ? resp.status : 0}`);
-  }
-  const ab = await resp.arrayBuffer();
-  return Buffer.from(ab);
-}

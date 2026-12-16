@@ -904,7 +904,7 @@ export class RemoteBridgeClient {
     if (!bundleBytes || bundleBytes.byteLength < 100) {
       return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '内置服务端升级包无效' };
     }
-    if (onStage) onStage('正在通过云端 API 免 SSH 上传最新服务端代码包…');
+    if (onStage) onStage('正在通过云端 API 免 SSH 上传最新服务端升级包…');
     const client = http.createHttp();
     let respCode = 0;
     let parsed: JsonObj | null = null;

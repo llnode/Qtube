@@ -1,4 +1,4 @@
-# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.10)
+# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.11)
 
 Self-hosted personal YouTube relay bridge for **Qtube (HarmonyOS)**.
 Runs a lightweight `node:22-alpine` + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.
@@ -11,23 +11,15 @@ Runs a lightweight `node:22-alpine` + `youtubei.js` (InnerTube) + in-process mul
 - **Shared-Domain Q-Cloud Gateway (`v1.3.7`)**: Supports `--shared-gateway` / `--path-prefix /qtube` behind `q-cloud-gateway` (`https://<domain>/qtube/` + QID-authenticated Web Admin Hub at `https://<domain>/`), honoring `PUBLIC_BASE_URL` and `X-Forwarded-Prefix` across `/status`, `/version`, `/tokens`, `/stream*`, `master.m3u8`, and HLS `media/proxy`, with automatic 7-day legacy root-path compatibility.
 - **QID Encrypted Credential Vault & Loginless Mode**: AES-256-GCM encrypted YouTube credential vault bound to your verified QID `sub` (`POST /api/v1/session/pull`, `GET /api/v1/qid/accounts`). All read/search/Shorts/stream APIs also work cleanly without YouTube sign-in.
 
-## Quick Deployment & Lossless Upgrades
+## App-Managed Deployment & Lossless Upgrades
 
-```bash
-# 1. Custom Domain + Automatic HTTPS (Caddy 2 + Let's Encrypt, Cloudflare & co-hosted Caddy compatible)
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com
+`qtube-bridge` is deployed and upgraded exclusively from within the **Qtube HarmonyOS App** (**Me → Personal Server & Cloud Sync**):
 
-# 2. IP-only mode on port 8788 (interactive prompt allows adding a domain)
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash
+1. **QID-Managed Server One-Click Deploy**: Sign in with QID to automatically reuse your encrypted cloud server profile and deploy to `https://<your-domain>/qtube/` (with the Q-Cloud Web Hub at `https://<your-domain>/`).
+2. **In-App SSH One-Click Deploy**: Enter your Linux VPS host, SSH username, and password/key inside Qtube to build and start `qtube-bridge` automatically (ephemeral build directory; zero source files retained on the VPS host).
+3. **Zero-SSH OTA & In-App Lossless Upgrades**: Subsequent bridge API updates are pushed directly from Qtube via `POST /api/v1/system/upgrade` (no SSH needed, preserving your domain, HTTPS certificates, tokens, cookies, and QID vault), with in-app SSH fallback when a container rebuild or domain upgrade is required.
 
-# 3. Upgrade an existing IP-only VPS to Domain + HTTPS (preserves token, cookies & QID vault)
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com --upgrade-domain
-
-# 4. In-place lossless API upgrade (preserves domain, HTTPS, token, cookies & QID vault)
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service
-```
-
-Default HTTP port is `8788` (coexists cleanly with `qwitter-bridge` on `8787`).
+Default HTTP port is `8788`.
 
 ## Key API Endpoints
 
@@ -37,7 +29,7 @@ Authenticated JSON routes accept `Authorization: Bearer <BRIDGE_TOKEN>` or `X-Br
   - `GET /health` / `GET /api/v1/health` — Public health, `version`, `otaCapable`, `otaActive`, `domain`, `httpsConfigured`
   - `GET /api/v1/version` — Authenticated version, OTA capability & upgrade info
   - `GET /api/v1/status` — Service version, OTA status, memory, `yt-dlp` version, login, accounts, QID vault & head-cache stats
-  - `POST /api/v1/system/upgrade` — Zero-SSH Cloud API OTA upgrade (`Content-Type: application/gzip`, JSON `{ bundleBase64 }`, or `{ source: "github" }`)
+  - `POST /api/v1/system/upgrade` — Zero-SSH Cloud API OTA upgrade (`Content-Type: application/gzip` or JSON `{ bundleBase64 }`, uploaded by Qtube App)
 - **QID Cloud Vault, Same-QID Terminal Tokens & Session Sync**
   - `GET /api/v1/qid/accounts` — QID-authenticated cloud account list (verified against QID JWKS / `userinfo` & bound `sub`, or `BRIDGE_TOKEN`)
   - `GET /api/v1/tokens` / `POST /api/v1/tokens` / `POST /api/v1/tokens/revoke` / `DELETE /api/v1/tokens/:id` — Issue & manage per-terminal `qtc_...` access tokens (requires Admin `BRIDGE_TOKEN` + verified same QID)

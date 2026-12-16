@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,8 +12,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const BAKED_DIR = resolve(__dirname, '..');
 const DATA_DIR = resolve(process.env.DATA_DIR || './data');
 const CRASH_ROLLBACK_WINDOW_MS = 8000;
+const PREV_CLEANUP_DELAY_MS = 15000;
 
 let child = null;
+let prevCleanupTimer = null;
 let shuttingDown = false;
 
 function forwardSignal(sig) {
@@ -51,7 +54,28 @@ function startChild() {
     },
   });
 
+  if (prevCleanupTimer) {
+    clearTimeout(prevCleanupTimer);
+    prevCleanupTimer = null;
+  }
+  const prevDir = join(DATA_DIR, 'live-app-prev');
+  if (existsSync(prevDir)) {
+    prevCleanupTimer = setTimeout(() => {
+      prevCleanupTimer = null;
+      try {
+        rmSync(prevDir, { recursive: true, force: true });
+      } catch {}
+    }, PREV_CLEANUP_DELAY_MS);
+    if (typeof prevCleanupTimer.unref === 'function') {
+      prevCleanupTimer.unref();
+    }
+  }
+
   child.on('exit', (code, signal) => {
+    if (prevCleanupTimer) {
+      clearTimeout(prevCleanupTimer);
+      prevCleanupTimer = null;
+    }
     child = null;
     if (shuttingDown) {
       process.exit(0);

@@ -1,6 +1,6 @@
 services:
   qtube-bridge:
-    build: .
+    image: qtube-bridge:local
     container_name: qtube-bridge
     restart: unless-stopped
     mem_limit: "${BRIDGE_MEM_LIMIT:-768m}"
@@ -22,6 +22,5 @@ services:
       - UPSTREAM_PROXY=${UPSTREAM_PROXY:-}
       - NODE_OPTIONS=${NODE_OPTIONS:---max-old-space-size=384}
       - HEAD_CACHE_MAX_MB=${HEAD_CACHE_MAX_MB:-64}
-      - REPO_ARCHIVE_URL=${REPO_ARCHIVE_URL:-https://github.com/llnode/Qtube/archive/refs/heads/main.tar.gz}
     volumes:
       - ./data:/data

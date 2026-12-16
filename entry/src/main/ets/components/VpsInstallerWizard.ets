@@ -14,7 +14,6 @@ import {
 import { RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import {
   buildHubUrlFromBridgeUrl,
-  buildStandaloneInstallCommand,
   BUNDLED_BRIDGE_API_VERSION,
   deployBridgeViaSsh,
   DnsCheckResult,
@@ -74,7 +73,6 @@ export struct VpsInstallerWizard {
   @State private saveSshForAutoUpgrade: boolean = true;
   @State private saveToQidVault: boolean = true;
   @State private consentAccepted: boolean = false;
-  @State private showStandaloneCmd: boolean = false;
 
   @State private qidServerLoading: boolean = false;
   @State private qidServers: QidCloudServerSummary[] = [];
@@ -1146,36 +1144,6 @@ export struct VpsInstallerWizard {
           .enabled(!this.sshTesting)
           .onClick(() => this.proceedFromStep1())
       }
-
-      Column({ space: 8 }) {
-        Row({ space: 10 }) {
-          SymbolGlyph($r('sys.symbol.doc_plaintext')).fontSize(20).fontColor([INK])
-          Text(this.l10n('想在服务器终端自行手动部署？（无需在 App 输入密码）', 'Prefer manual terminal install? (No SSH password needed)'))
-            .fontSize(13).fontColor(INK).layoutWeight(1)
-          SymbolGlyph(this.showStandaloneCmd ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
-            .fontSize(13).fontColor([MUTED])
-        }
-        .width('100%').alignItems(VerticalAlign.Center)
-        .onClick(() => { this.showStandaloneCmd = !this.showStandaloneCmd; })
-
-        if (this.showStandaloneCmd) {
-          Text(buildStandaloneInstallCommand(this.domainInput, this.upgradeDomainOnly, true))
-            .fontSize(12).lineHeight(18).fontColor(INK)
-            .padding(10).borderRadius(10).backgroundColor(SOFT)
-            .border({ width: 0.5, color: RULE })
-            .width('100%')
-          Button(this.l10n('复制一键部署脚本命令', 'Copy One-Click Install Command'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-            .width('100%').height(36).fontSize(13)
-            .fontColor(INK).backgroundColor(SOFT)
-            .onClick(() => this.copyText(
-              buildStandaloneInstallCommand(this.domainInput, this.upgradeDomainOnly, true),
-              this.l10n('已复制一键部署命令', 'Install command copied')
-            ))
-        }
-      }
-      .width('100%').alignItems(HorizontalAlign.Start)
-      .padding(14).borderRadius(18).backgroundColor(CARD)
-      .border({ width: 0.5, color: CARD_EDGE })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 

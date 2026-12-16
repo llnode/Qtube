@@ -9,7 +9,6 @@ import { ClientTokenStore, MAX_ISSUED_CLIENT_TOKENS } from './tokenStore.mjs';
 import {
   MAX_OTA_BUNDLE_BYTES,
   OTA_RELOAD_EXIT_CODE,
-  downloadGithubBridgeArchive,
   stageAndApplyOtaBundle,
 } from './otaUpdater.mjs';
 import {
@@ -19,7 +18,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.10';
+export const BRIDGE_VERSION = '1.3.11';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -581,7 +580,7 @@ const server = http.createServer(async (req, res) => {
         activeTokenLabel: auth.record?.label || '',
         clientTokenCount: tokenStore.count(vault.data.ownerQidSub),
         qidReverifyRequired: REQUIRE_CLIENT_QID_REVERIFY,
-        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'bounded_caches', 'client_tokens', 'qid_bound_tokens', 'qid_continuous_reverify', 'strict_cors'],
+        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'app_managed_deploy', 'bounded_caches', 'client_tokens', 'qid_bound_tokens', 'qid_continuous_reverify', 'strict_cors'],
         vault: vault.getPublicSummary(st.signedIn),
         defaultAccountId: acctList.defaultAccountId,
         accountCount: acctList.accounts.length,
@@ -696,11 +695,13 @@ const server = http.createServer(async (req, res) => {
           const body = await readJsonBody(req, MAX_OTA_BUNDLE_BYTES);
           if (typeof body.bundleBase64 === 'string' && body.bundleBase64.trim().length > 0) {
             bundleBuffer = Buffer.from(body.bundleBase64.trim(), 'base64');
-          } else if (body.source === 'github' || Object.keys(body).length === 0) {
-            bundleBuffer = await downloadGithubBridgeArchive();
           } else {
             otaUpgradeInProgress = false;
-            return sendJson(res, 400, { ok: false, error: 'missing_upgrade_bundle' });
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'missing_upgrade_bundle',
+              message: '请通过 Qtube App 下发升级包完成热更新。',
+            });
           }
         }
 
@@ -760,7 +761,7 @@ const server = http.createServer(async (req, res) => {
         domain: BRIDGE_DOMAIN,
         publicBaseUrl: publicBaseUrlFor(req),
         httpsConfigured: Boolean(BRIDGE_DOMAIN || PUBLIC_BASE_URL.startsWith('https://') || proxyOriginFor(req).startsWith('https://')),
-        upgradeCommand: 'curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service'
+        appManagedOnly: true
       });
     }
 

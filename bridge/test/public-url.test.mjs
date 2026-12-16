@@ -404,7 +404,7 @@ test('server.mjs POST /tokens returns X-Forwarded-Prefix subpath when PUBLIC_BAS
   }
 });
 
-test('packed rawfile qtube-bridge.tar.gz passes OTA stageAndApplyOtaBundle with v1.3.10, publicUrl.mjs, and captions.mjs', () => {
+test('packed rawfile qtube-bridge.tar.gz passes legacy OTA stageAndApplyOtaBundle with bundled obfuscated v1.3.11', () => {
   const tarPath = resolve(BRIDGE_DIR, '..', 'entry/src/main/resources/rawfile/qtube-bridge.tar.gz');
   const bundleBuffer = readFileSync(tarPath);
   const tmpData = mkdtempSync(join(tmpdir(), 'qtube-ota-test-'));
@@ -418,9 +418,14 @@ test('packed rawfile qtube-bridge.tar.gz passes OTA stageAndApplyOtaBundle with 
     mkdirSync(join(bakedDir, 'node_modules'), { recursive: true });
     const res = stageAndApplyOtaBundle({ bundleBuffer, dataDir: tmpData, bakedDir });
     assert.equal(res.ok, true, res.error || 'OTA staging failed');
-    assert.equal(res.toVersion, '1.3.10');
-    assert.equal(existsSync(join(res.liveDir, 'src', 'publicUrl.mjs')), true);
-    assert.equal(existsSync(join(res.liveDir, 'src', 'captions.mjs')), true);
+    assert.equal(res.toVersion, '1.3.11');
+    assert.equal(existsSync(join(res.liveDir, 'src', 'server.mjs')), true);
+    assert.equal(existsSync(join(res.liveDir, 'src', 'bootstrap.mjs')), true);
+    // Bundled & obfuscated single-file build must NOT leak individual plaintext modules
+    assert.equal(existsSync(join(res.liveDir, 'src', 'youtubeEngine.mjs')), false);
+    assert.equal(existsSync(join(res.liveDir, 'src', 'fastTvSolver.mjs')), false);
+    assert.equal(existsSync(join(res.liveDir, 'src', 'publicUrl.mjs')), false);
+    assert.equal(existsSync(join(res.liveDir, 'src', 'captions.mjs')), false);
   } finally {
     rmSync(tmpData, { recursive: true, force: true });
     rmSync(bakedDir, { recursive: true, force: true });

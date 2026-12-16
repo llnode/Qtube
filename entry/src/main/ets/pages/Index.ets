@@ -51,7 +51,6 @@ import { MAX_SHORTS_PROGRESS_CACHE, ShortsProgressCache } from '../player/Shorts
 import {
   buildHubUrlFromBridgeUrl,
   BUNDLED_BRIDGE_API_VERSION,
-  buildStandaloneUpgradeCommand,
   extractHostFromBridgeUrl,
   formatSshHostWithPort,
   hasSavedVpsSshCredentials,
@@ -3620,7 +3619,7 @@ struct Index {
                           ? this.l10n('支持免 SSH 云端 API 热更新，点击 2 秒完成无损升级', 'Zero-SSH Cloud OTA ready — tap to hot-reload in ~2s')
                           : (this.hasAnySavedSshInfo()
                             ? this.l10n('已保存服务器 SSH 信息，点击即可一键无损升级', 'Saved SSH ready — tap for one-click upgrade')
-                            : this.l10n('旧版服务端需填写一次 SSH 或运行终端命令升级至 v1.3.0+，升级后永久支持免 SSH 热更', 'Legacy server — upgrade once via SSH/terminal for permanent Zero-SSH OTA'))))
+                            : this.l10n('旧版服务端请在 App 内填写一次 SSH 信息升级至 v1.3.0+，升级后永久支持免 SSH 热更', 'Legacy server — enter SSH once in Qtube to upgrade for permanent Zero-SSH OTA'))))
                         .fontSize(11.5).fontColor(MUTED)
                     }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
@@ -4065,10 +4064,10 @@ struct Index {
                     Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
                     Column({ space: 10 }) {
                       Text(this.bridgeOtaCapable
-                        ? this.l10n('当前 VPS 已启用免 SSH 云端 API 热更新（OTA）：App 更新后打开会自动通过加密接口上传新版代码、语法校验并 2 秒无感热重启（异常 8 秒内自动回滚），无需保存 SSH 密码。',
-                          'Zero-SSH Cloud OTA is active on your VPS: when Qtube updates, it uploads, syntax-checks, and hot-reloads in ~2s (auto-rollbacks on crash) with no SSH password required.')
-                        : this.l10n('App 更新后打开时会自动检查云端 API 版本：升级一次至 v1.3.0+ 后即可永久开启免 SSH 云端热更新；旧版服务端可通过下方 SSH 或终端命令一键无损升级（保留 Token、YouTube 登录态、QID 保险库与 HTTPS 证书）。',
-                          'On launch, Qtube checks your VPS API version. Upgrade once to v1.3.0+ to unlock permanent Zero-SSH Cloud OTA; legacy servers can upgrade via SSH or terminal without data loss.'))
+                        ? this.l10n('当前 VPS 已启用免 SSH 云端 API 热更新（OTA）：App 更新后打开会自动通过加密接口上传新版升级包、语法校验并 2 秒无感热重启（异常 8 秒内自动回滚），无需保存 SSH 密码。',
+                          'Zero-SSH Cloud OTA is active on your VPS: when Qtube updates, it uploads, verifies, and hot-reloads in ~2s (auto-rollbacks on crash) with no SSH password required.')
+                        : this.l10n('App 更新后打开时会自动检查云端 API 版本：在下方填写一次 SSH 一键升级至 v1.3.0+ 后即可永久开启免 SSH 云端热更新（无损保留 Token、YouTube 登录态、QID 保险库与 HTTPS 证书）。',
+                          'On launch, Qtube checks your VPS API version. Enter SSH below once to upgrade to v1.3.0+ and unlock permanent Zero-SSH Cloud OTA without data loss.'))
                         .fontSize(12).lineHeight(17).fontColor(MUTED).width('100%')
 
                       if (this.apiUpgrading && this.apiUpgradeStage) {
@@ -4136,20 +4135,15 @@ struct Index {
                         }.width('100%')
                       }
 
-                      Row({ space: 8 }) {
-                        Button(this.l10n('复制终端手动升级命令', 'Copy Terminal Upgrade Cmd'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                          .layoutWeight(1.4).height(36).fontSize(12.5)
-                          .fontColor(INK).backgroundColor(LIGHT)
-                          .onClick(() => this.copyStandaloneUpgradeCmd())
-
-                        if (this.hasAnySavedSshInfo()) {
-                          Button(this.l10n('清除 SSH', 'Clear SSH'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                            .layoutWeight(0.8).height(36).fontSize(12.5)
+                      if (this.hasAnySavedSshInfo()) {
+                        Row({ space: 8 }) {
+                          Button(this.l10n('清除已保存 SSH', 'Clear Saved SSH'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                            .width('100%').height(36).fontSize(12.5)
                             .fontColor('#DC2626').backgroundColor(LIGHT)
                             .enabled(!this.apiUpgrading)
                             .onClick(() => this.clearSshServerInfo())
-                        }
-                      }.width('100%')
+                        }.width('100%')
+                      }
                     }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 16 })
                   }
                 }.width('100%').borderRadius(22).clip(true)
@@ -5245,7 +5239,7 @@ struct Index {
       this.showApiUpgradePanel = true;
       this.showSshEditor = true;
       this.apiUpgradeOk = false;
-      this.apiUpgradeNote = this.l10n('当前服务端尚未开启云端热更新，请填写一次 SSH 信息升级至 v1.3.0+（或复制下方终端命令），升级后永久支持免 SSH 云端自动热更', 'Legacy server — upgrade once via SSH or terminal to v1.3.0+ to enable permanent Zero-SSH Cloud OTA');
+      this.apiUpgradeNote = this.l10n('当前服务端尚未开启云端热更新，请在下方填写一次 SSH 信息一键升级至 v1.3.0+，升级后永久支持免 SSH 云端自动热更', 'Legacy server — enter SSH once below to upgrade to v1.3.0+ and enable permanent Zero-SSH Cloud OTA');
       return;
     }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -5254,8 +5248,8 @@ struct Index {
     this.apiUpgradeOk = false;
     this.apiUpgradeNote = '';
     this.apiUpgradeStage = canCloudOta
-      ? this.l10n('正在通过云端 API 免 SSH 上传最新版代码…', 'Uploading bundle via Zero-SSH Cloud OTA...')
-      : this.l10n('正在连接服务器并上传内置最新版服务端代码…', 'Uploading latest bridge code via SSH...');
+      ? this.l10n('正在通过云端 API 免 SSH 上传最新版升级包…', 'Uploading upgrade bundle via Zero-SSH Cloud OTA...')
+      : this.l10n('正在连接服务器并上传内置最新版服务端部署包…', 'Uploading latest bridge bundle via SSH...');
     try {
       let needSshFallback = !canCloudOta;
       let outVersion = '';
@@ -5295,7 +5289,7 @@ struct Index {
         });
         if (!out.ok) {
           this.apiUpgradeOk = false;
-          this.apiUpgradeNote = out.error || this.l10n('升级失败，请检查 SSH 凭据或改用终端命令升级', 'Upgrade failed');
+          this.apiUpgradeNote = out.error || this.l10n('升级失败，请检查 SSH 凭据后重试', 'Upgrade failed, please check SSH credentials and retry');
           return;
         }
         await BridgePreferences.save(context, {
@@ -5323,15 +5317,6 @@ struct Index {
       this.apiUpgrading = false;
       this.apiUpgradeStage = '';
     }
-  }
-
-  private copyStandaloneUpgradeCmd(): void {
-    try {
-      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, buildStandaloneUpgradeCommand());
-      pasteboard.getSystemPasteboard().setData(data).then(() => {
-        this.getUIContext().getPromptAction().showToast({ message: this.l10n('已复制 VPS 无损升级命令', 'Upgrade command copied') });
-      }).catch(() => {});
-    } catch (_) {}
   }
 
   @Builder

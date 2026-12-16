@@ -1,6 +1,6 @@
 {
   "name": "qtube-bridge",
-  "version": "1.3.10",
+  "version": "1.3.11",
   "private": true,
   "type": "module",
   "description": "Self-hosted personal YouTube relay bridge for Qtube HarmonyOS",

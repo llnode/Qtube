@@ -360,7 +360,7 @@ bool UploadViaSftp(LIBSSH2_SESSION* session, const std::string& remotePath, cons
         reinterpret_cast<const char*>(bytes.data() + offset),
         bytes.size() - offset);
     if (written < 0) {
-      errOut = "上传服务端源码包失败（SFTP 写入中断）";
+      errOut = "上传服务端部署包失败（SFTP 写入中断）";
       libssh2_sftp_close(handle);
       libssh2_sftp_shutdown(sftp);
       return false;
@@ -422,16 +422,16 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
   libssh2_keepalive_config(session, 1, 20);
   EmitLogLine(job, "[SSH] 认证成功，连接已建立");
 
-  // Upload offline bundle tarball via SFTP if provided (avoids any GitHub dependency on VPS!)
+  // Upload app-managed deploy bundle tarball via SFTP (zero external repo dependency on VPS)
   if (!job->remoteBundlePath.empty() && !job->bundleBytes.empty()) {
-    EmitLogLine(job, "[SSH] 正在上传 Qtube Bridge 源码包 (" + std::to_string(job->bundleBytes.size() / 1024) + " KB)...");
+    EmitLogLine(job, "[SSH] 正在上传 Qtube Bridge 部署包 (" + std::to_string(job->bundleBytes.size() / 1024) + " KB)...");
     if (!UploadViaSftp(session, job->remoteBundlePath, job->bundleBytes, job->error)) {
       libssh2_session_disconnect(session, "sftp failed");
       libssh2_session_free(session);
       close(sock);
       return;
     }
-    EmitLogLine(job, "[SSH] 源码包上传完成，开始执行部署脚本...");
+    EmitLogLine(job, "[SSH] 部署包上传完成，开始构建并启动服务...");
   }
 
   LIBSSH2_CHANNEL* channel = libssh2_channel_open_session(session);

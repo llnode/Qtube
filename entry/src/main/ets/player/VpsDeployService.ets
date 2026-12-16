@@ -2,11 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import qtubeSsh, { SshExecResult, SshTestResult } from 'libqtube_ssh.so';
 
-export const STANDALONE_INSTALL_SCRIPT_URL: string =
-  'https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh';
-
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.10';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.11';
 
 export const QTUBE_APP_SLUG: string = 'qtube';
 export const QTUBE_PATH_PREFIX: string = '/qtube';
@@ -214,29 +211,6 @@ function normalizePathPrefixInput(raw?: string): string {
   return `/${clean}`;
 }
 
-export function buildStandaloneInstallCommand(
-  domain: string,
-  upgradeDomain: boolean,
-  sharedGateway: boolean = true
-): string {
-  const cleanDomain = normalizeDomainInput(domain);
-  if (cleanDomain && upgradeDomain) {
-    return sharedGateway
-      ? `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --upgrade-domain --shared-gateway`
-      : `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --upgrade-domain`;
-  }
-  if (cleanDomain) {
-    return sharedGateway
-      ? `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain} --shared-gateway`
-      : `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --domain ${cleanDomain}`;
-  }
-  return `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash`;
-}
-
-export function buildStandaloneUpgradeCommand(): string {
-  return `curl -fsSL ${STANDALONE_INSTALL_SCRIPT_URL} | sudo bash -s -- --upgrade-service`;
-}
-
 export function buildRemoteDeployCommand(
   domain: string,
   upgradeDomain: boolean,
@@ -246,7 +220,7 @@ export function buildRemoteDeployCommand(
 ): string {
   const cleanDomain = normalizeDomainInput(domain);
   const safeBundle = /^\/tmp\/[a-zA-Z0-9._-]+$/.test(bundlePath) ? bundlePath : '/tmp/qtube-bridge.tar.gz';
-  const args: string[] = ['--non-interactive', '--bundle', safeBundle];
+  const args: string[] = ['--app-managed', '--non-interactive', '--bundle', safeBundle];
   if (upgradeService) {
     args.push('--upgrade-service');
   }
@@ -283,7 +257,7 @@ export function buildRemoteDeployCommand(
     }
   }
   const argStr = args.join(' ');
-  return `set -e; TMPD=$(mktemp -d); trap 'rm -rf "$TMPD" ${safeBundle}' EXIT; (tar -xzf ${safeBundle} -C "$TMPD" ./install.sh 2>/dev/null || tar -xzf ${safeBundle} -C "$TMPD" install.sh); chmod +x "$TMPD/install.sh"; if [ "$(id -u)" -eq 0 ]; then bash "$TMPD/install.sh" ${argStr}; else sudo bash "$TMPD/install.sh" ${argStr}; fi`;
+  return `set -e; TMPD=$(mktemp -d); trap 'rm -rf "$TMPD" ${safeBundle}' EXIT; if ! command -v bash >/dev/null 2>&1; then if command -v apk >/dev/null 2>&1; then (apk add --no-cache bash 2>/dev/null || sudo apk add --no-cache bash); fi; fi; (tar -xzf ${safeBundle} -C "$TMPD" ./install.sh 2>/dev/null || tar -xzf ${safeBundle} -C "$TMPD" install.sh); chmod +x "$TMPD/install.sh"; if [ "$(id -u)" -eq 0 ]; then bash "$TMPD/install.sh" ${argStr}; else sudo bash "$TMPD/install.sh" ${argStr}; fi`;
 }
 
 export function summarizeSshError(execRes: SshExecResult, fallback: string): string {
@@ -475,11 +449,11 @@ export async function deployBridgeViaSsh(
   } catch (_) {
     return {
       ok: false, url: '', token: '', domain: cleanDomain, https: false, httpsVerified: false, ip: '', port: 8788, version: '',
-      error: '读取内置服务端源码包失败'
+      error: '读取内置服务端部署包失败'
     };
   }
 
-  const remoteBundle = '/tmp/qtube-bridge.tar.gz';
+  const remoteBundle = `/tmp/qtube-bridge-${Date.now()}.tar.gz`;
   const cmd = buildRemoteDeployCommand(cleanDomain, upgradeDomain, remoteBundle, false, gatewayOpts);
   const execRes: SshExecResult = await qtubeSsh.uploadAndExec(
     parsed.host,
@@ -546,11 +520,11 @@ export async function upgradeBridgeServiceViaSsh(
   } catch (_) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: parsed.host, port: 8788, version: '',
-      error: '读取内置服务端源码包失败'
+      error: '读取内置服务端部署包失败'
     };
   }
 
-  const remoteBundle = '/tmp/qtube-bridge.tar.gz';
+  const remoteBundle = `/tmp/qtube-bridge-upg-${Date.now()}.tar.gz`;
   const cmd = buildRemoteDeployCommand('', false, remoteBundle, true);
   const execRes: SshExecResult = await qtubeSsh.uploadAndExec(
     parsed.host,

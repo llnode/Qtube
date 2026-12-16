@@ -27,20 +27,13 @@ Qtube 是面向 **HarmonyOS NEXT（API 24–26）** 手机、平板、智慧屏/
 
 ## 快速部署私人云端中继（可选）
 
-可在 Qtube 内 **「我的 → 私人服务器与云端同步 → 从 0 一键部署私人 VPS」** 图形化完成，或在任意 Linux VPS 终端运行：
+私人云端中继仅支持在 Qtube App 内 **「我的 → 私人服务器与云端同步」** 一键完成部署与升级（不提供独立终端脚本）：
 
-```bash
-# 带域名与自动 HTTPS（推荐，兼容 Cloudflare 灰云/橙云及同机已有 Caddy）
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --domain yt.example.com
+- **QID 托管服务器一键部署**：登录 QID 后自动同步已加密托管的服务器与自定义域名，点击一次即可完成部署并自动连接。
+- **App 内提供服务器信息一键部署**：填写自有 Linux VPS 的 IP、SSH 账号与密码/私钥及可选域名，由 App 自动完成临时镜像构建、HTTPS 证书配置与连接（构建完成后自动清理临时文件，宿主机不保留服务端源码）。
+- **免 SSH 云端热更新与无损升级**：后续服务端版本更新可直接由 App 推送升级包无感热更新（完整保留已有域名、HTTPS 证书、Token、YouTube 登录态与 QID 凭据库）。
 
-# 纯 IP 模式（默认端口 8788，后续可随时 --upgrade-domain 无损补绑域名）
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash
-
-# 无损原地升级服务端 API（保留域名、HTTPS、Token、YouTube 登录态与 QID 保险库）
-curl -fsSL https://raw.githubusercontent.com/llnode/Qtube/main/bridge/install.sh | sudo bash -s -- --upgrade-service
-```
-
-更多接口与部署说明见 [bridge/README.md](bridge/README.md)。
+更多架构与接口说明见 [bridge/README.md](bridge/README.md)。
 
 ## 构建
 

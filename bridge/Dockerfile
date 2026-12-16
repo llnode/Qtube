@@ -18,7 +18,10 @@ ENV NODE_ENV=production \
     DATA_DIR=/data
 
 COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund --maxsockets=4 \
+RUN (NODE_OPTIONS="${NODE_OPTIONS} --dns-result-order=ipv4first" \
+      npm install --omit=dev --no-audit --no-fund --maxsockets=4 --fetch-timeout=30000 --fetch-retries=2 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=8000 \
+    || NODE_OPTIONS="${NODE_OPTIONS} --dns-result-order=ipv4first" \
+      npm install --omit=dev --no-audit --no-fund --maxsockets=4 --registry=https://registry.npmmirror.com --fetch-timeout=30000 --fetch-retries=2) \
     && rm -rf /root/.npm /root/.cache
 
 COPY src ./src
