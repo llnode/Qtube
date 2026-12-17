@@ -211,5 +211,16 @@
   "方案 02 · 琉璃叠层": "Series 02 · Layered Prism",
   "方案 03 · 晶璃银幕": "Series 03 · Liquid Cinema",
   "方案 04 · 光学彩膜": "Series 04 · Optical Prism",
-  "问题与故障反馈": "Comunicar um problema"
+  "问题与故障反馈": "Comunicar um problema",
+  "蓝牙音画自动同步": "Sincronização automática Bluetooth",
+  "自动补偿蓝牙与星闪耳机延迟": "Compensa automaticamente a latência de auscultadores Bluetooth e NearLink",
+  "当前输出": "Saída",
+  "蓝牙耳机": "Bluetooth",
+  "星闪耳机": "NearLink",
+  "有线耳机": "Com fios",
+  "扬声器": "Altifalante",
+  "音画同步微调": "Ajuste fino de sincronização",
+  "声音慢往负值调，声音快往正值调": "Negativo se o áudio atrasar, positivo se adiantar",
+  "当前生效": "Ativo",
+  "重置": "Repor"
 }

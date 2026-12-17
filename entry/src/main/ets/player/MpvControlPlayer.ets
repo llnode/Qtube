@@ -3,6 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
+import { AudioSyncManager } from './AudioSyncManager';
 
 const TAG = 'QtubeMpv';
 
@@ -12,6 +13,7 @@ export function isHardwareDecodeAllowed(): boolean {
 }
 
 export class MpvControlPlayer {
+  private static activePlayingIds: Set<number> = new Set();
   private id: number;
   private timer: number = -1;
   private playing: boolean = false;
@@ -24,6 +26,8 @@ export class MpvControlPlayer {
   private height: number = 0;
   private displayHeight: number = 0;
   private dropped: number = 0;
+  private avsyncMs: number = 0;
+  private appliedAudioDelaySec: number = 0;
   private hdrOutput: boolean = false;
   private aspect: number = 0;
   private cover: boolean = false;
@@ -49,6 +53,13 @@ export class MpvControlPlayer {
   private onCompleted?: () => void;
   private onFailure?: () => void;
   private onPlaybackStateChange?: (playing: boolean) => void;
+  private readonly onAudioSyncChanged = (delaySec: number, _routeKind: string): void => {
+    this.applyAudioDelay(delaySec);
+  };
+
+  static hasActivePlaying(): boolean {
+    return MpvControlPlayer.activePlayingIds.size > 0;
+  }
 
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
     start: number, width: number, height: number, background?: BackgroundPlayback, _useTvHardware: boolean = false,
@@ -59,6 +70,9 @@ export class MpvControlPlayer {
     this.surfaceWidth = width;
     this.surfaceHeight = height;
     this.videoOutputEnabled = videoOutputEnabled;
+    AudioSyncManager.init();
+    const initialAudioDelaySec = AudioSyncManager.getEffectiveDelaySec();
+    this.appliedAudioDelaySec = initialAudioDelaySec;
     // OHCodec copy can produce corrupt frames on HarmonyOS PCs and TVs, and can be toggled off in settings
     // or explicitly disabled by SABR capability probing.
     const hardwareDecode = isHardwareDecodeAllowed() && !outputFrameRateLimit && allowHardwareOverride !== false;
@@ -66,7 +80,13 @@ export class MpvControlPlayer {
     const waitAudioFocus = autoplay && !muted && this.background !== undefined && !BackgroundPlayback.isAudioSessionReady();
     const initialPlay = autoplay && !waitAudioFocus;
     this.id = bridge.create(url, surfaceId, initialPlay, Math.max(0, start - base), width, height,
-      hardwareDecode, muted, outputFrameRateLimit, shaderCacheDir, videoOutputEnabled, audioUrl);
+      hardwareDecode, muted, outputFrameRateLimit, shaderCacheDir, videoOutputEnabled, audioUrl, initialAudioDelaySec);
+    if (this.id > 0) {
+      AudioSyncManager.subscribe(this.onAudioSyncChanged);
+      if (initialPlay) {
+        MpvControlPlayer.activePlayingIds.add(this.id);
+      }
+    }
     this.wantsPlay = autoplay;
     this.settleUntilMs = Date.now() + 1000;
     this.clock = Math.max(base, start);
@@ -122,6 +142,9 @@ export class MpvControlPlayer {
       return;
     }
     this.dropped = sample.droppedFrames + sample.decoderDroppedFrames;
+    if (sample.avsync !== undefined && Number.isFinite(sample.avsync)) {
+      this.avsyncMs = Math.round(sample.avsync * 1000);
+    }
     this.hdrOutput = sample.hdrOutput;
     if (sample.height > 0) {
       this.height = sample.height;
@@ -144,6 +167,7 @@ export class MpvControlPlayer {
       this.wantsPlay = false;
       this.playing = false;
       this.seeking = false;
+      MpvControlPlayer.activePlayingIds.delete(this.id);
       this.onCompleted?.();
       return;
     }
@@ -158,6 +182,11 @@ export class MpvControlPlayer {
       this.lastTickAt = 0;
     }
     this.playing = !sample.paused && !sample.buffering;
+    if (this.playing) {
+      MpvControlPlayer.activePlayingIds.add(this.id);
+    } else {
+      MpvControlPlayer.activePlayingIds.delete(this.id);
+    }
     if (this.playing) {
       this.hasPlayedOnce = true;
       if (this.wantsPlay) {
@@ -210,8 +239,10 @@ export class MpvControlPlayer {
     const logGap = AppStorage.get<boolean>('qtubeInBackground') === true ? 30 : 3;
     if (this.playing && this.clock - this.lastLog >= logGap) {
       this.lastLog = this.clock;
-      hilog.info(0, TAG, 'Position %{public}d ms, output drops %{public}d, decoder drops %{public}d',
-        Math.round(this.clock * 1000), sample.droppedFrames, sample.decoderDroppedFrames);
+      hilog.info(0, TAG,
+        'Position %{public}d ms, avsync %{public}d ms, delay %{public}d ms (%{public}s), output drops %{public}d, decoder drops %{public}d',
+        Math.round(this.clock * 1000), this.avsyncMs, Math.round(this.appliedAudioDelaySec * 1000),
+        AudioSyncManager.getRouteKind(), sample.droppedFrames, sample.decoderDroppedFrames);
     }
     this.schedulePoll();
   }
@@ -326,6 +357,19 @@ export class MpvControlPlayer {
     }
   }
 
+  applyAudioDelay(seconds: number): void {
+    if (this.id <= 0 || !Number.isFinite(seconds)) {
+      return;
+    }
+    const clamped = Math.max(-1.0, Math.min(1.0, seconds));
+    if (Math.abs(this.appliedAudioDelaySec - clamped) < 0.0005) {
+      return;
+    }
+    if (bridge.setAudioDelay(this.id, clamped)) {
+      this.appliedAudioDelaySec = clamped;
+    }
+  }
+
   shouldPlay(): boolean {
     return this.wantsPlay;
   }
@@ -423,6 +467,7 @@ export class MpvControlPlayer {
     if (!bridge.replaceMedia(this.id, url, audioUrl || '', target)) {
       return false;
     }
+    this.applyAudioDelay(AudioSyncManager.getEffectiveDelaySec());
     this.base = 0;
     this.started = false;
     this.hasPlayedOnce = false;
@@ -470,7 +515,9 @@ export class MpvControlPlayer {
     this.onCompleted = undefined;
     this.onFailure = undefined;
     this.onPlaybackStateChange = undefined;
+    AudioSyncManager.unsubscribe(this.onAudioSyncChanged);
     if (this.id > 0) {
+      MpvControlPlayer.activePlayingIds.delete(this.id);
       bridge.release(this.id);
       this.id = 0;
     }

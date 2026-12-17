@@ -48,6 +48,15 @@ import {
 } from '../player/RemoteBridgeClient';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
+import {
+  AUDIO_AUTO_DELAY_MS_KEY,
+  AUDIO_DELAY_MS_KEY,
+  AUDIO_EFFECTIVE_DELAY_MS_KEY,
+  AUDIO_OUTPUT_ROUTE_KEY,
+  AudioSyncManager,
+  BLUETOOTH_AUTO_SYNC_KEY
+} from '../player/AudioSyncManager';
+import { clampManualAudioDelayMs, MAX_MANUAL_AUDIO_DELAY_MS, MIN_MANUAL_AUDIO_DELAY_MS } from '../player/LocalApiHelpers';
 import { MAX_SHORTS_PROGRESS_CACHE, ShortsProgressCache } from '../player/ShortsProgressCache';
 import {
   buildHubUrlFromBridgeUrl,
@@ -330,6 +339,11 @@ struct Index {
   @StorageLink('qtubePlaybackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
   @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
+  @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
+  @StorageLink(AUDIO_DELAY_MS_KEY) audioDelayMs: number = 0;
+  @StorageProp(AUDIO_OUTPUT_ROUTE_KEY) audioOutputRoute: string = 'speaker';
+  @StorageProp(AUDIO_AUTO_DELAY_MS_KEY) audioAutoDelayMs: number = 0;
+  @StorageProp(AUDIO_EFFECTIVE_DELAY_MS_KEY) audioEffectiveDelayMs: number = 0;
   @State shortsError: boolean = false;
   @State shortsBusy: boolean = false;
   @State shortsRefreshing: boolean = false;
@@ -948,6 +962,8 @@ struct Index {
       const resume = await store.get('resumeEnabled', true);
       const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
       const hardwareDecode = await store.get('hardwareDecodeV2', false);
+      const bluetoothAutoSync = await store.get('bluetoothAutoSync', true);
+      const storedAudioDelayMs = await store.get('audioDelayMs', 0);
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
         this.contentLanguage = language;
       }
@@ -959,6 +975,9 @@ struct Index {
       }
       this.resumeEnabled = resume !== false;
       this.hardwareDecode = hardwareDecodeAllowed && hardwareDecode === true;
+      this.bluetoothAutoSync = bluetoothAutoSync !== false;
+      this.audioDelayMs = typeof storedAudioDelayMs === 'number' ? clampManualAudioDelayMs(storedAudioDelayMs) : 0;
+      AudioSyncManager.refreshSettings(this.bluetoothAutoSync, this.audioDelayMs);
       const stored = await store.get('accent', ACCENTS[0].value);
       if (typeof stored === 'string') {
         const current = LEGACY_ACCENTS.get(stored) ?? stored;
@@ -1017,7 +1036,7 @@ struct Index {
     }
   }
 
-  private async storeSetting(key: string, value: string | boolean): Promise<void> {
+  private async storeSetting(key: string, value: string | boolean | number): Promise<void> {
     this.settingsMessage = '';
     try {
       const store = await this.ensureAppearance();
@@ -1026,6 +1045,46 @@ struct Index {
     } catch (_) {
       this.settingsMessage = tr('本次设置已生效，暂时无法保存', this.uiLocale);
     }
+  }
+
+  private formatAudioDelayMs(ms: number): string {
+    const rounded = Math.round(ms);
+    if (rounded > 0) {
+      return '+' + rounded.toString() + ' ms';
+    }
+    return rounded.toString() + ' ms';
+  }
+
+  private audioOutputRouteLabel(): string {
+    if (this.audioOutputRoute === 'bt_a2dp' || this.audioOutputRoute === 'bt_sco') {
+      return tr('蓝牙耳机', this.uiLocale);
+    }
+    if (this.audioOutputRoute === 'nearlink') {
+      return tr('星闪耳机', this.uiLocale);
+    }
+    if (this.audioOutputRoute === 'wired') {
+      return tr('有线耳机', this.uiLocale);
+    }
+    return tr('扬声器', this.uiLocale);
+  }
+
+  private adjustAudioDelayMs(delta: number): void {
+    const next = clampManualAudioDelayMs(this.audioDelayMs + delta);
+    if (next === this.audioDelayMs) {
+      return;
+    }
+    this.audioDelayMs = next;
+    AudioSyncManager.refreshSettings(this.bluetoothAutoSync, next);
+    this.storeSetting('audioDelayMs', next);
+  }
+
+  private resetAudioDelayMs(): void {
+    if (this.audioDelayMs === 0) {
+      return;
+    }
+    this.audioDelayMs = 0;
+    AudioSyncManager.refreshSettings(this.bluetoothAutoSync, 0);
+    this.storeSetting('audioDelayMs', 0);
   }
 
   private chooseLocale(language: boolean, value: string): void {
@@ -3483,6 +3542,74 @@ struct Index {
                       })
                   }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
                 }
+                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.bluetooth'))
+                  Column({ space: 4 }) {
+                    Text(tr('蓝牙音画自动同步', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(
+                      tr('自动补偿蓝牙与星闪耳机延迟', this.uiLocale) + ' · ' +
+                      tr('当前输出', this.uiLocale) + '：' + this.audioOutputRouteLabel() +
+                      (this.audioAutoDelayMs !== 0 ? (' (' + this.formatAudioDelayMs(this.audioAutoDelayMs) + ')') : '')
+                    ).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.bluetoothAutoSync }).selectedColor(this.accent)
+                    .accessibilityText(tr('蓝牙音画自动同步', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.bluetoothAutoSync = enabled;
+                      AudioSyncManager.refreshSettings(enabled, this.audioDelayMs);
+                      this.storeSetting('bluetoothAutoSync', enabled);
+                    })
+                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+                Column({ space: 10 }) {
+                  Row({ space: 12 }) {
+                    this.qmartRowIconBadge($r('sys.symbol.waveform'))
+                    Column({ space: 4 }) {
+                      Text(tr('音画同步微调', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                      Text(
+                        tr('声音慢往负值调，声音快往正值调', this.uiLocale) + ' · ' +
+                        tr('当前生效', this.uiLocale) + ' ' + this.formatAudioDelayMs(this.audioEffectiveDelayMs)
+                      ).fontSize(13).fontColor(MUTED)
+                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                    if (this.audioDelayMs !== 0) {
+                      Button(tr('重置', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
+                        .fontSize(12)
+                        .fontColor(this.accent)
+                        .backgroundColor(SURFACE)
+                        .height(28)
+                        .padding({ left: 10, right: 10 })
+                        .onClick(() => this.resetAudioDelayMs())
+                    }
+                  }.width('100%')
+                  Row({ space: 10 }) {
+                    Button({ type: ButtonType.Circle, stateEffect: true }) {
+                      SymbolGlyph($r('sys.symbol.minus')).fontSize(15).fontColor([INK])
+                    }
+                      .width(34)
+                      .height(34)
+                      .backgroundColor(SURFACE)
+                      .enabled(this.audioDelayMs > MIN_MANUAL_AUDIO_DELAY_MS)
+                      .opacity(this.audioDelayMs > MIN_MANUAL_AUDIO_DELAY_MS ? 1 : 0.4)
+                      .accessibilityText('-25 ms')
+                      .onClick(() => this.adjustAudioDelayMs(-25))
+                    Text(this.formatAudioDelayMs(this.audioDelayMs))
+                      .fontSize(14)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(INK)
+                      .layoutWeight(1)
+                      .textAlign(TextAlign.Center)
+                    Button({ type: ButtonType.Circle, stateEffect: true }) {
+                      SymbolGlyph($r('sys.symbol.plus')).fontSize(15).fontColor([INK])
+                    }
+                      .width(34)
+                      .height(34)
+                      .backgroundColor(SURFACE)
+                      .enabled(this.audioDelayMs < MAX_MANUAL_AUDIO_DELAY_MS)
+                      .opacity(this.audioDelayMs < MAX_MANUAL_AUDIO_DELAY_MS ? 1 : 0.4)
+                      .accessibilityText('+25 ms')
+                      .onClick(() => this.adjustAudioDelayMs(25))
+                  }.width('100%').padding({ left: 36 })
+                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
               }.width('100%').backgroundColor(SETTINGS_CARD).borderRadius(22).clip(true)
                 .border({ width: 0.5, color: $r('app.color.settings_group_edge') }).margin({ top: 10 })
               if (this.settingsMessage) {

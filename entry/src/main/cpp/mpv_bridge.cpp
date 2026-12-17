@@ -74,6 +74,8 @@ struct Player {
     double lastTimePos = -1;
     int64_t droppedFrames = 0;
     int64_t decoderDroppedFrames = 0;
+    double avsync = 0;
+    double audioDelay = 0;
     bool started = false;
     bool videoOutputEnabled = true;
     bool paused = false;
@@ -326,8 +328,8 @@ const char* HwDecCodecsWhitelist()
 
 napi_value Create(napi_env env, napi_callback_info info)
 {
-    size_t count = 12;
-    napi_value args[12];
+    size_t count = 13;
+    napi_value args[13];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
     if (count < 7) {
         return Number(env, 0);
@@ -335,6 +337,12 @@ napi_value Create(napi_env env, napi_callback_info info)
     const auto url = String(env, args[0]);
     const auto surface = String(env, args[1]);
     const auto audioUrl = count >= 12 ? String(env, args[11]) : std::string();
+    double audioDelay = 0;
+    if (count >= 13 && napi_get_value_double(env, args[12], &audioDelay) == napi_ok && std::isfinite(audioDelay)) {
+        audioDelay = std::clamp(audioDelay, -1.0, 1.0);
+    } else {
+        audioDelay = 0;
+    }
     const bool liveHls = url.size() >= 10 && url.compare(url.size() - 10, 10, "/live.m3u8") == 0;
     const bool dvrHls = url.size() >= 9 && url.compare(url.size() - 9, 9, "/dvr.m3u8") == 0;
     const bool isBridgeUrl = (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
@@ -383,13 +391,13 @@ napi_value Create(napi_env env, napi_callback_info info)
         {"ao", "ohaudio"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
         {"vd-lavc-threads", "0"},
         {"hwdec-codecs", HwDecCodecsWhitelist()},
-        {"video-sync", "audio"}, {"framedrop", "vo"},
+        {"video-sync", "audio"}, {"framedrop", hardwareDecode ? "vo" : "decoder+vo"},
         // Lightweight libplacebo pipeline and persistent shader cache reduce startup and GPU stalls on all streams.
         {"scale", "bilinear"}, {"cscale", "bilinear"}, {"dscale", "bilinear"},
         {"dither", "no"}, {"deband", "no"},
         {"correct-downscaling", "no"}, {"linear-downscaling", "no"}, {"sigmoid-upscaling", "no"},
         {"hdr-compute-peak", "no"}, {"gpu-shader-cache", "yes"},
-        {"audio-buffer", "0.5"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
+        {"audio-buffer", "0.2"}, {"demuxer-readahead-secs", dash ? "8" : "12"}, {"network-timeout", dash ? "25" : "12"},
         {"cache", dash ? "yes" : "auto"},
         {"hr-seek", "yes"}, {"hr-seek-demuxer-offset", dash ? "1" : "7"},
         {"pause", playing ? "no" : "yes"}, {"idle", "yes"},
@@ -403,9 +411,13 @@ napi_value Create(napi_env env, napi_callback_info info)
             OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "MPV option %{public}s: %{public}s", name, mpv.error(result));
         }
     }
-    if (!hardwareDecode && outputFrameRateLimit > 0) {
-        // Only skip loop filter on non-reference frames during high-res software fallback.
-        mpv.option(handle, "vd-lavc-skiploopfilter", "nonref");
+    if (!hardwareDecode) {
+        // Reduce software decode CPU overhead so video never drifts behind Bluetooth/system audio.
+        mpv.option(handle, "vd-lavc-skiploopfilter", outputFrameRateLimit > 0 ? "nonkey" : "nonref");
+    }
+    if (std::abs(audioDelay) >= 0.0005) {
+        const auto delayStr = std::to_string(audioDelay);
+        mpv.option(handle, "audio-delay", delayStr.c_str());
     }
     if (rollingHls || liveHls || dvrHls) {
         mpv.option(handle, "demuxer-lavf-o", liveHls ? "live_start_index=-3" : "live_start_index=0");
@@ -535,6 +547,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     mpv.observe(handle, 12, "audio-out-params/samplerate", MPV_FORMAT_INT64);
     mpv.observe(handle, 13, "volume", MPV_FORMAT_DOUBLE);
     mpv.observe(handle, 14, "mute", MPV_FORMAT_FLAG);
+    mpv.observe(handle, 15, "avsync", MPV_FORMAT_DOUBLE);
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
@@ -550,6 +563,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     player.position = std::max(0.0, offset);
     player.paused = !playing;
     player.videoOutputEnabled = videoOutputEnabled;
+    player.audioDelay = audioDelay;
     if (!audioOptionAttached && !audioUrl.empty() &&
         (audioUrl.rfind("http://", 0) == 0 || audioUrl.rfind("https://", 0) == 0 || IsPrivateShortsCache(audioUrl))) {
         player.pendingAudioUrl = audioUrl;
@@ -598,6 +612,11 @@ void ReadProperty(Player& player, const mpv_event_property* property, uint64_t i
             *static_cast<double*>(property->data));
     } else if (id == 14 && property->format == MPV_FORMAT_FLAG) {
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Audio mute %{public}d", *static_cast<int*>(property->data));
+    } else if (id == 15 && property->format == MPV_FORMAT_DOUBLE) {
+        const double sync = *static_cast<double*>(property->data);
+        if (std::isfinite(sync)) {
+            player.avsync = sync;
+        }
     } else if ((id == 9 || id == 10) && property->format == MPV_FORMAT_STRING) {
         const char* transfer = *static_cast<char**>(property->data);
         if (id == 10) {
@@ -758,6 +777,7 @@ napi_value Poll(napi_env env, napi_callback_info info)
     napi_set_named_property(env, result, "completed", Boolean(env, player.completed));
     napi_set_named_property(env, result, "droppedFrames", Number(env, player.droppedFrames));
     napi_set_named_property(env, result, "decoderDroppedFrames", Number(env, player.decoderDroppedFrames));
+    napi_set_named_property(env, result, "avsync", Number(env, player.avsync));
     napi_set_named_property(env, result, "height", Number(env, player.height));
     napi_set_named_property(env, result, "displayHeight", Number(env, player.displayHeight));
     napi_set_named_property(env, result, "hdrOutput", Boolean(env, player.hdrOutput));
@@ -807,6 +827,26 @@ napi_value SetSpeed(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     return Boolean(env, mpv.property(it->second.handle, 0, "speed", MPV_FORMAT_DOUBLE, &speed) >= 0);
+}
+
+napi_value SetAudioDelay(napi_env env, napi_callback_info info)
+{
+    size_t count = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    double seconds = 0;
+    if (it == players.end() || napi_get_value_double(env, args[1], &seconds) != napi_ok ||
+        !std::isfinite(seconds)) {
+        return Boolean(env, false);
+    }
+    seconds = std::clamp(seconds, -1.0, 1.0);
+    const int status = mpv.property(it->second.handle, 0, "audio-delay", MPV_FORMAT_DOUBLE, &seconds);
+    if (status >= 0) {
+        it->second.audioDelay = seconds;
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Audio delay %{public}.0f ms", seconds * 1000.0);
+    }
+    return Boolean(env, status >= 0);
 }
 
 napi_value Resize(napi_env env, napi_callback_info info)
@@ -1033,6 +1073,7 @@ napi_value Register(napi_env env, napi_value exports)
         {"setPlaying", nullptr, Playing, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setVolume", nullptr, SetVolume, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSpeed", nullptr, SetSpeed, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setAudioDelay", nullptr, SetAudioDelay, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resize", nullptr, Resize, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setCover", nullptr, SetCover, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setZoom", nullptr, SetZoom, nullptr, nullptr, nullptr, napi_default, nullptr},

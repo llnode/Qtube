@@ -7,6 +7,13 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { QmartBugSdk } from '@qmart/bug-sdk';
 import { initializeUiLanguage, updateSystemUiLanguage } from './i18n/UiLanguage';
 import { OnboardingPreferences } from './legal/OnboardingPreferences';
+import {
+  AUDIO_DELAY_MS_KEY,
+  AUDIO_EFFECTIVE_DELAY_MS_KEY,
+  AUDIO_OUTPUT_ROUTE_KEY,
+  AudioSyncManager,
+  BLUETOOTH_AUTO_SYNC_KEY
+} from './player/AudioSyncManager';
 import { BackgroundPlayback } from './player/BackgroundPlayback';
 import {
   BRIDGE_MAX_HEIGHT_KEY,
@@ -43,6 +50,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
     this.syncResolvedDark();
+    AudioSyncManager.init();
     BridgePreferences.load(this.context).catch(() => {});
     QtubeQidService.init(this.context).catch(() => {});
     QmartBugSdk.init(this.context, {
@@ -61,6 +69,10 @@ export default class EntryAbility extends UIAbility {
         'qCloudRemoteVersion': AppStorage.get<string>(BRIDGE_REMOTE_API_VERSION_KEY) ?? '',
         'playerMode': isBridgeActiveNow() ? 'qCloud-native' : (AppStorage.get<string>('qtubeMseSource') || 'local-native'),
         'hardwareDecode': AppStorage.get<boolean>('qtubeHardwareDecode') === true,
+        'audioRoute': AppStorage.get<string>(AUDIO_OUTPUT_ROUTE_KEY) ?? 'speaker',
+        'bluetoothAutoSync': AppStorage.get<boolean>(BLUETOOTH_AUTO_SYNC_KEY) !== false,
+        'audioDelayMs': AppStorage.get<number>(AUDIO_DELAY_MS_KEY) ?? 0,
+        'effectiveAudioDelayMs': AppStorage.get<number>(AUDIO_EFFECTIVE_DELAY_MS_KEY) ?? 0,
         'playbackQuality': AppStorage.get<string>('qtubePlaybackQuality') ?? '',
         'qidSignedIn': AppStorage.get<boolean>(QID_SIGNED_IN_KEY) === true,
         'bigScreenLandscape': AppStorage.get<boolean>('qtubeBigScreenLandscape') === true

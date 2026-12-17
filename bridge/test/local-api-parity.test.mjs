@@ -138,7 +138,41 @@ test('LocalApiHelpers prefers original default audio over auto-dubbed tracks and
 
   const avcMp4 = local.scoreVideoCandidate('video/mp4; codecs="avc1.640028"', 'avc1.640028', 30, 2_000_000);
   const vp9Webm = local.scoreVideoCandidate('video/webm; codecs="vp9"', 'vp9', 60, 4_000_000);
+  const av1Mp4 = local.scoreVideoCandidate('video/mp4; codecs="av01.0.08M.08"', 'av01.0.08M.08', 60, 5_000_000);
   assert.ok(avcMp4 > vp9Webm);
+  assert.ok(vp9Webm > av1Mp4, 'Default software-safe scoring must prefer VP9 over AV1 at 1440p/2160p');
+
+  const av1Preferred = local.scoreVideoCandidate('video/mp4; codecs="av01.0.08M.08"', 'av01.0.08M.08', 60, 5_000_000, true);
+  assert.ok(av1Preferred > vp9Webm);
+  assert.ok(avcMp4 > av1Preferred);
+});
+
+test('LocalApiHelpers extracts escaped/unescaped YouTube player IDs and computes Bluetooth A/V sync delays', async () => {
+  const local = await loadLocalApiHelpers();
+
+  assert.equal(local.extractYouTubePlayerId('scriptUrl = "https:\\/\\/www.youtube.com\\/s\\/player\\/1ba5f3ca\\/www-widgetapi.vflset\\/www-widgetapi.js"'), '1ba5f3ca');
+  assert.equal(local.extractYouTubePlayerId('src="/s/player/A1B2C3D4/tv-player-ias.vflset/tv-player-ias.js"'), 'a1b2c3d4');
+  assert.equal(local.extractYouTubePlayerId('no player hash here'), '');
+
+  assert.equal(local.audioRouteKindFromDeviceType(local.AUDIO_DEVICE_BLUETOOTH_A2DP), 'bt_a2dp');
+  assert.equal(local.audioRouteKindFromDeviceType(local.AUDIO_DEVICE_BLUETOOTH_SCO), 'bt_sco');
+  assert.equal(local.audioRouteKindFromDeviceType(local.AUDIO_DEVICE_NEARLINK), 'nearlink');
+  assert.equal(local.audioRouteKindFromDeviceType(local.AUDIO_DEVICE_WIRED_HEADSET), 'wired');
+  assert.equal(local.audioRouteKindFromDeviceType(local.AUDIO_DEVICE_SPEAKER), 'speaker');
+
+  // Negative mpv audio-delay advances audio (= delays video) to compensate late Bluetooth A2DP output
+  assert.equal(local.computeAutoAudioDelayMs(local.AUDIO_DEVICE_BLUETOOTH_A2DP, true), -160);
+  assert.equal(local.computeAutoAudioDelayMs(local.AUDIO_DEVICE_BLUETOOTH_SCO, true), -100);
+  assert.equal(local.computeAutoAudioDelayMs(local.AUDIO_DEVICE_NEARLINK, true), -35);
+  assert.equal(local.computeAutoAudioDelayMs(local.AUDIO_DEVICE_SPEAKER, true), 0);
+  assert.equal(local.computeAutoAudioDelayMs(local.AUDIO_DEVICE_BLUETOOTH_A2DP, false), 0);
+
+  assert.equal(local.clampManualAudioDelayMs(720), 500);
+  assert.equal(local.clampManualAudioDelayMs(-999), -500);
+  assert.equal(local.clampManualAudioDelayMs(23), 25);
+  assert.equal(local.computeEffectiveAudioDelayMs(local.AUDIO_DEVICE_BLUETOOTH_A2DP, true, -50), -210);
+  assert.equal(local.computeEffectiveAudioDelayMs(local.AUDIO_DEVICE_BLUETOOTH_A2DP, false, -50), -50);
+  assert.equal(local.computeEffectiveAudioDelayMs(local.AUDIO_DEVICE_SPEAKER, true, 75), 75);
 });
 
 test('LocalApiHelpers extracts modern engagementToolbarSurfaceEntityPayload comment actions + cleans Home labels + parses VTT', async () => {
@@ -230,4 +264,17 @@ test('Local engine structural parity: zero circular imports, unified dispatch, i
   // SearchPage must use unified RemoteBridgeClient.fetchSearchSuggestions without separate local HTTP branch
   assert.equal(searchSrc.includes('suggestqueries.google.com'), false);
   assert.ok(searchSrc.includes('RemoteBridgeClient.fetchSearchSuggestions'));
+
+  // A/V sync & local playback stability invariants
+  const mpvBridgeSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/cpp/mpv_bridge.cpp'), 'utf8');
+  const audioSyncSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'AudioSyncManager.ets'), 'utf8');
+  assert.ok(mpvBridgeSrc.includes('"setAudioDelay"'));
+  assert.ok(mpvBridgeSrc.includes('"avsync"'));
+  assert.ok(mpvBridgeSrc.includes('hardwareDecode ? "vo" : "decoder+vo"'));
+  assert.ok(mpvBridgeSrc.includes('{"audio-buffer", "0.2"}'));
+  assert.ok(audioSyncSrc.includes("on('preferOutputDeviceChangeForRendererInfo'"));
+  assert.ok(streamSrc.includes('verifyPreparedEjsSolver'));
+  assert.ok(streamSrc.includes('isPlaybackBusy'));
+  assert.ok(streamSrc.includes('EJS solve produced no solution'));
+  assert.ok(streamSrc.includes('_v4.json'));
 });

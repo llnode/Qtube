@@ -7,6 +7,7 @@ import {
   buildLocalSolverClients,
   buildUpstreamMediaHeaders,
   computeLateProbeByte,
+  extractYouTubePlayerId,
   LATE_CUTOFF_MIN_DURATION_SEC,
   LocalSolverClientDef,
   parseClenFromUrl,
@@ -23,6 +24,7 @@ import {
 } from './LocalYouTubeAuth';
 import { isBridgeActiveNow } from './BridgePreferences';
 import { LocalMediaProxy } from './LocalMediaProxy';
+import { MpvControlPlayer } from './MpvControlPlayer';
 import type { BridgeStreamFormat, BridgeStreamManifest } from './RemoteBridgeClient';
 
 type JsonObj = Record<string, Object | null | undefined>;
@@ -63,6 +65,7 @@ interface StoredEjsDiskCache {
 
 interface SolverResponseItem {
   type?: string;
+  error?: string;
   data?: Record<string, string>;
 }
 
@@ -387,7 +390,34 @@ export class LocalStreamSolver {
 
   private static ejsCacheFilePath(variant: string): string {
     const clean = variant === 'tcl' ? 'tcl' : 'tv';
-    return LocalStreamSolver.cacheDir ? (LocalStreamSolver.cacheDir + '/yt_ejs_player_' + clean + '_v3.json') : '';
+    return LocalStreamSolver.cacheDir ? (LocalStreamSolver.cacheDir + '/yt_ejs_player_' + clean + '_v4.json') : '';
+  }
+
+  private static isPlaybackBusy(): boolean {
+    return AppStorage.get<boolean>('qtubePlaybackActive') === true || MpvControlPlayer.hasActivePlaying();
+  }
+
+  private static async verifyPreparedEjsSolver(solverKey: string): Promise<boolean> {
+    try {
+      const probeToken = 'QtubeSelfTestN0';
+      const reply = JSON.parse(await liveSolver.decodeBatch(solverKey, [], [probeToken])) as SolverReply;
+      if (reply.type === 'error') {
+        return false;
+      }
+      const responses = reply.responses ?? [];
+      for (let i = 0; i < responses.length; i++) {
+        const item = responses[i];
+        if (item.type === 'result' && item.data) {
+          const solved = item.data[probeToken];
+          if (solved && solved !== probeToken && /^[\x21-\x7e]+$/.test(solved)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   private static async discoverPlayerId(client: http.HttpRequest): Promise<string> {
@@ -403,10 +433,9 @@ export class LocalStreamSolver {
         readTimeout: 8000
       });
       if (apiResp.responseCode === 200 && typeof apiResp.result === 'string') {
-        const m = /\/s\/player\/([0-9a-f]{8})\//.exec(apiResp.result) ??
-          /([0-9a-f]{8})\/www-widgetapi/.exec(apiResp.result);
-        if (m && m[1]) {
-          return m[1];
+        const pid = extractYouTubePlayerId(apiResp.result);
+        if (pid) {
+          return pid;
         }
       }
     } catch (_) {}
@@ -423,9 +452,9 @@ export class LocalStreamSolver {
         readTimeout: 8000
       });
       if (tvResp.responseCode === 200 && typeof tvResp.result === 'string') {
-        const m2 = /\/s\/player\/([0-9a-f]{8})\//.exec(tvResp.result);
-        if (m2 && m2[1]) {
-          return m2[1];
+        const pid = extractYouTubePlayerId(tvResp.result);
+        if (pid) {
+          return pid;
         }
       }
     } catch (_) {}
@@ -437,6 +466,15 @@ export class LocalStreamSolver {
     const current = LocalStreamSolver.ejsStates.get(key);
     if (!forceRefresh && current && Date.now() - current.savedAt < PLAYER_CACHE_TTL_MS) {
       return current;
+    }
+    // Reuse an already-verified fresh 'tv' player state for 'tcl' so we never pay double JSVM startup CPU/RAM
+    // when embedded EJS relies on tv-player-ias.js (which carries the exact same signatureTimestamp).
+    if (!forceRefresh && key === 'tcl') {
+      const tvState = LocalStreamSolver.ejsStates.get('tv');
+      if (tvState && Date.now() - tvState.savedAt < PLAYER_CACHE_TTL_MS) {
+        LocalStreamSolver.ejsStates.set('tcl', tvState);
+        return tvState;
+      }
     }
     const existingPromise = LocalStreamSolver.ejsInitPromises.get(key);
     if (existingPromise && !forceRefresh) {
@@ -454,7 +492,7 @@ export class LocalStreamSolver {
             Date.now() - Number(parsed.savedAt || 0) < PLAYER_CACHE_TTL_MS) {
             const solverKey = key + '_' + parsed.version;
             const prep = await liveSolver.preparePlayer(solverKey, parsed.preprocessed);
-            if (prep.prepared) {
+            if (prep.prepared && await LocalStreamSolver.verifyPreparedEjsSolver(solverKey)) {
               const st: EjsPlayerState = {
                 variant: key,
                 solverKey,
@@ -475,8 +513,11 @@ export class LocalStreamSolver {
       const client = http.createHttp();
       try {
         const playerId = await LocalStreamSolver.discoverPlayerId(client);
+        // Prefer tv-player-ias.js first (proven solvable for both n & sig on the embedded EJS bundle),
+        // with tcl variants as fallback whenever YouTube/bundle changes.
         const candidatePaths: string[] = key === 'tcl'
           ? [
+              '/s/player/' + playerId + '/tv-player-ias.vflset/tv-player-ias.js',
               '/s/player/' + playerId + '/player_es6_tcl.vflset/en_US/base.js',
               '/s/player/' + playerId + '/tv-player-es6-tcl.vflset/tv-player-es6-tcl.js',
               '/s/player/' + playerId + '/player_ias_tcl.vflset/en_US/base.js'
@@ -486,15 +527,14 @@ export class LocalStreamSolver {
               '/s/player/' + playerId + '/player_ias.vflset/en_US/base.js'
             ];
 
-        let jsPath = '';
-        let playerJs = '';
         for (let i = 0; i < candidatePaths.length; i++) {
-          const p = candidatePaths[i];
+          const jsPath = candidatePaths[i];
           const hdrs: Record<string, string> = {};
-          hdrs['User-Agent'] = key === 'tcl' ? WEB_UA : TV_COBALT_UA;
+          hdrs['User-Agent'] = jsPath.includes('tv-player') ? TV_COBALT_UA : WEB_UA;
           hdrs['Accept-Language'] = 'en-US,en;q=0.9';
+          let playerJs = '';
           try {
-            const jsResp = await client.request(YT_ORIGIN + p, {
+            const jsResp = await client.request(YT_ORIGIN + jsPath, {
               method: http.RequestMethod.GET,
               header: hdrs,
               expectDataType: http.HttpDataType.STRING,
@@ -503,51 +543,63 @@ export class LocalStreamSolver {
               readTimeout: 12000
             });
             if (jsResp.responseCode === 200 && typeof jsResp.result === 'string' && jsResp.result.length > 1000) {
-              jsPath = p;
               playerJs = jsResp.result;
-              break;
             }
           } catch (_) {}
-        }
-        if (!playerJs) {
-          hilog.warn(0, TAG, 'EJS player JS fetch failed variant=%{public}s pid=%{public}s', key, playerId);
-          return undefined;
-        }
-        const stsMatch = /signatureTimestamp:(\d+)/.exec(playerJs);
-        const sts = stsMatch ? (Number.parseInt(stsMatch[1], 10) || 0) : 0;
-        const preReply = JSON.parse(await liveSolver.preprocessPlayer(playerJs)) as SolverReply;
-        if (preReply.type !== 'result' || !preReply.preprocessed_player) {
-          return undefined;
-        }
-        const solverKey = key + '_' + playerId;
-        const prep = await liveSolver.preparePlayer(solverKey, preReply.preprocessed_player);
-        if (!prep.prepared) {
-          return undefined;
-        }
-        const now = Date.now();
-        const st: EjsPlayerState = { variant: key, solverKey, version: playerId, jsPath, sts, savedAt: now };
-        LocalStreamSolver.ejsStates.set(key, st);
-        if (diskPath) {
+          if (!playerJs) {
+            continue;
+          }
+          const stsMatch = /signatureTimestamp:(\d+)/.exec(playerJs);
+          const sts = stsMatch ? (Number.parseInt(stsMatch[1], 10) || 0) : 0;
           try {
-            const diskObj: StoredEjsDiskCache = {
-              variant: key,
-              version: playerId,
-              jsPath,
-              sts,
-              preprocessed: preReply.preprocessed_player,
-              savedAt: now
-            };
-            const file = fs.openSync(diskPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
-            try {
-              fs.writeSync(file.fd, JSON.stringify(diskObj));
-            } finally {
-              fs.closeSync(file);
+            const preReply = JSON.parse(await liveSolver.preprocessPlayer(playerJs)) as SolverReply;
+            if (preReply.type !== 'result' || !preReply.preprocessed_player) {
+              continue;
             }
-          } catch (_) {}
+            const solverKey = key + '_' + playerId + '_' + i.toString();
+            const prep = await liveSolver.preparePlayer(solverKey, preReply.preprocessed_player);
+            if (!prep.prepared) {
+              continue;
+            }
+            const selfOk = await LocalStreamSolver.verifyPreparedEjsSolver(solverKey);
+            if (!selfOk) {
+              hilog.warn(0, TAG, 'EJS self-test rejected %{public}s; trying next variant', jsPath);
+              continue;
+            }
+            const now = Date.now();
+            const st: EjsPlayerState = { variant: key, solverKey, version: playerId, jsPath, sts, savedAt: now };
+            LocalStreamSolver.ejsStates.set(key, st);
+            if (key === 'tv' && !LocalStreamSolver.ejsStates.has('tcl')) {
+              LocalStreamSolver.ejsStates.set('tcl', st);
+            }
+            if (diskPath) {
+              try {
+                const diskObj: StoredEjsDiskCache = {
+                  variant: key,
+                  version: playerId,
+                  jsPath,
+                  sts,
+                  preprocessed: preReply.preprocessed_player,
+                  savedAt: now
+                };
+                const file = fs.openSync(diskPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+                try {
+                  fs.writeSync(file.fd, JSON.stringify(diskObj));
+                } finally {
+                  fs.closeSync(file);
+                }
+              } catch (_) {}
+            }
+            hilog.warn(0, TAG, 'EJS preprocessed %{public}s %{public}s sts=%{public}d in %{public}dms',
+              key, jsPath, sts, Date.now() - t0);
+            return st;
+          } catch (candErr) {
+            hilog.warn(0, TAG, 'EJS candidate %{public}s failed: %{public}s',
+              jsPath, String((candErr as Error)?.message || candErr));
+          }
         }
-        hilog.warn(0, TAG, 'EJS preprocessed %{public}s %{public}s sts=%{public}d in %{public}dms',
-          key, jsPath, sts, Date.now() - t0);
-        return st;
+        hilog.warn(0, TAG, 'EJS player JS failed all variants key=%{public}s pid=%{public}s', key, playerId);
+        return undefined;
       } catch (err) {
         hilog.warn(0, TAG, 'EJS bootstrap failed variant=%{public}s: %{public}s', key, String((err as Error)?.message || err));
         return undefined;
@@ -612,9 +664,14 @@ export class LocalStreamSolver {
     }
     const sigMap = new Map<string, string>();
     const nMap = new Map<string, string>();
+    const itemErrors: string[] = [];
     const responses = reply.responses ?? [];
     for (let i = 0; i < responses.length; i++) {
       const item = responses[i];
+      if (item.type === 'error') {
+        itemErrors.push(item.error || 'item error');
+        continue;
+      }
       if (item.type !== 'result' || !item.data) continue;
       const keys = Object.keys(item.data);
       for (let k = 0; k < keys.length; k++) {
@@ -624,6 +681,10 @@ export class LocalStreamSolver {
         if (sigSet.has(key)) sigMap.set(key, val);
         if (nSet.has(key)) nMap.set(key, val);
       }
+    }
+
+    if ((sigs.length > 0 && sigMap.size === 0) || (nTokens.length > 0 && nMap.size === 0)) {
+      throw new Error('EJS solve produced no solution: ' + (itemErrors.join('; ') || 'empty response'));
     }
 
     if (rawHls) {
@@ -658,8 +719,13 @@ export class LocalStreamSolver {
         }
         if (u) {
           const nc = extractNChallenge(u);
-          const solvedN = nc ? (nMap.get(nc) || '') : '';
-          if (solvedN) {
+          if (nc) {
+            const solvedN = nMap.get(nc) || '';
+            if (!solvedN) {
+              // Never emit an unsolved n= throttled URL (~40 KB/s) into the player.
+              o['url'] = '';
+              continue;
+            }
             u = replaceNChallenge(u, solvedN);
           }
           o['url'] = u;
@@ -1350,7 +1416,8 @@ export class LocalStreamSolver {
 
     const warmQueue: WarmQueueItem[] = [];
     let idx = 0;
-    const workerCount = Math.min(5, cleanIds.length);
+    const playingNow = LocalStreamSolver.isPlaybackBusy();
+    const workerCount = Math.min(playingNow ? 2 : 4, cleanIds.length);
     const workers: Promise<void>[] = [];
     for (let w = 0; w < workerCount; w++) {
       workers.push((async () => {
@@ -1380,7 +1447,7 @@ export class LocalStreamSolver {
     if (deferred.length > 0) {
       setTimeout(() => {
         let dIdx = 0;
-        const bgWorkers = Math.min(3, deferred.length);
+        const bgWorkers = Math.min(LocalStreamSolver.isPlaybackBusy() ? 1 : 2, deferred.length);
         const bgList: Promise<void>[] = [];
         for (let b = 0; b < bgWorkers; b++) {
           bgList.push((async () => {
@@ -1398,7 +1465,8 @@ export class LocalStreamSolver {
 
   /**
    * Fire-and-forget background prefetch after Home / Shorts feeds load
-   * (matches `bridge/src/youtubeEngine.mjs#_prefetchStreams`).
+   * (matches `bridge/src/youtubeEngine.mjs#_prefetchStreams`), yielding automatically
+   * while a video is actively playing so software decoding and audio sync are never starved.
    */
   static prefetchIds(
     ids: string[],
@@ -1406,6 +1474,9 @@ export class LocalStreamSolver {
     warmHeadCount: number = 2,
     warmBytes: number = 512 * 1024
   ): void {
+    if (LocalStreamSolver.isPlaybackBusy()) {
+      return;
+    }
     const targets: string[] = [];
     for (let i = 0; i < ids.length && targets.length < maxCount; i++) {
       const id = (ids[i] || '').trim();
@@ -1417,12 +1488,18 @@ export class LocalStreamSolver {
       return;
     }
     setTimeout(() => {
+      if (LocalStreamSolver.isPlaybackBusy()) {
+        return;
+      }
       let cursor = 0;
-      const workers = Math.min(3, targets.length);
+      const workers = Math.min(2, targets.length);
       const list: Promise<void>[] = [];
       for (let w = 0; w < workers; w++) {
         list.push((async () => {
           while (cursor < targets.length) {
+            if (LocalStreamSolver.isPlaybackBusy()) {
+              break;
+            }
             const pos = cursor++;
             const vid = targets[pos];
             let manifest = LocalStreamSolver.getCachedManifest(vid, 1080);
@@ -1435,6 +1512,9 @@ export class LocalStreamSolver {
               } finally {
                 LocalStreamSolver.prefetchInFlight.delete(vid);
               }
+            }
+            if (LocalStreamSolver.isPlaybackBusy()) {
+              break;
             }
             if (manifest && pos < warmHeadCount && !manifest.isLive) {
               await LocalStreamSolver.warmManifestHead(manifest, warmBytes).catch(() => {});

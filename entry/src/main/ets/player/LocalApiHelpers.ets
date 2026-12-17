@@ -44,6 +44,25 @@ export const SMALL_STREAM_THRESHOLD_BYTES: number = 16 * 1024 * 1024;
 export const LATE_CUTOFF_MIN_DURATION_SEC: number = 70;
 export const LATE_CUTOFF_TARGET_SEC: number = 95;
 
+// HarmonyOS audio.DeviceType numeric values (from @kit.AudioKit)
+export const AUDIO_DEVICE_SPEAKER: number = 2;
+export const AUDIO_DEVICE_WIRED_HEADSET: number = 3;
+export const AUDIO_DEVICE_WIRED_HEADPHONES: number = 4;
+export const AUDIO_DEVICE_BLUETOOTH_SCO: number = 7;
+export const AUDIO_DEVICE_BLUETOOTH_A2DP: number = 8;
+export const AUDIO_DEVICE_USB_HEADSET: number = 22;
+export const AUDIO_DEVICE_NEARLINK: number = 31;
+
+// Negative mpv audio-delay advances audio (= delays video) to compensate for wireless output latency
+// that libmpv's ao_ohaudio backend (~40ms hardcoded base) does not report via OH_AudioRenderer timestamps.
+export const BLUETOOTH_A2DP_AUTO_DELAY_MS: number = -160;
+export const BLUETOOTH_SCO_AUTO_DELAY_MS: number = -100;
+export const NEARLINK_AUTO_DELAY_MS: number = -35;
+export const MIN_MANUAL_AUDIO_DELAY_MS: number = -500;
+export const MAX_MANUAL_AUDIO_DELAY_MS: number = 500;
+export const MIN_EFFECTIVE_AUDIO_DELAY_MS: number = -1000;
+export const MAX_EFFECTIVE_AUDIO_DELAY_MS: number = 1000;
+
 export interface LocalSolverClientDef {
   key: string;
   name: string;
@@ -351,20 +370,87 @@ export function scoreAudioCandidate(
 }
 
 /**
- * Prefers H.264/AVC MP4 for universal HarmonyOS hardware decoding, then higher fps & bitrate.
- * Matches `bridge/src/fastTvSolver.mjs` lines 427-429.
+ * Prefers H.264/AVC first (universal HW + lightest SW decode), then VP9 (much lighter than AV1 in
+ * HarmonyOS software decoding when hardware decoding is OFF), then AV1 last unless explicitly preferred.
  */
 export function scoreVideoCandidate(
   mimeType: string,
   vcodec: string,
   fps: number,
-  bitrate: number
+  bitrate: number,
+  preferAv1: boolean = false
 ): number {
   const lowMime = (mimeType || '').toLowerCase();
   const lowCodec = (vcodec || '').toLowerCase();
   const isAvc = lowMime.includes('avc1') || lowCodec.includes('avc1') || lowCodec.includes('h264');
+  const isVp9 = lowMime.includes('vp9') || lowMime.includes('vp09') || lowCodec.includes('vp9') || lowCodec.includes('vp09');
+  const isAv1 = lowMime.includes('av01') || lowCodec.includes('av01') || lowCodec.includes('av1');
   const isMp4 = lowMime.startsWith('video/mp4');
-  return (isAvc ? 20000 : 0) + (isMp4 ? 5000 : 0) + (fps || 30) * 10 + (bitrate || 0) / 10000;
+  let codecTier = isMp4 ? 5000 : 0;
+  if (isAvc) {
+    codecTier = 30000;
+  } else if (isVp9) {
+    codecTier = 20000;
+  } else if (isAv1) {
+    codecTier = preferAv1 ? 25000 : 10000;
+  }
+  return codecTier + (fps || 30) * 10 + (bitrate || 0) / 10000;
+}
+
+/**
+ * Extracts YouTube's 8-hex player hash from `/iframe_api` or `/tv` HTML,
+ * supporting both raw `/s/player/<id>/` and JSON-escaped `\/s\/player\/<id>\/`.
+ */
+export function extractYouTubePlayerId(rawText: string): string {
+  const txt = rawText || '';
+  const m = /\\?\/s\\?\/player\\?\/([0-9a-f]{8})\\?\//i.exec(txt) ??
+    /([0-9a-f]{8})\\?\/www-widgetapi/i.exec(txt);
+  return m && m[1] ? m[1].toLowerCase() : '';
+}
+
+export function audioRouteKindFromDeviceType(deviceType: number): string {
+  if (deviceType === AUDIO_DEVICE_BLUETOOTH_A2DP) return 'bt_a2dp';
+  if (deviceType === AUDIO_DEVICE_BLUETOOTH_SCO) return 'bt_sco';
+  if (deviceType === AUDIO_DEVICE_NEARLINK) return 'nearlink';
+  if (deviceType === AUDIO_DEVICE_WIRED_HEADSET || deviceType === AUDIO_DEVICE_WIRED_HEADPHONES ||
+    deviceType === AUDIO_DEVICE_USB_HEADSET) {
+    return 'wired';
+  }
+  return 'speaker';
+}
+
+export function computeAutoAudioDelayMs(deviceType: number, bluetoothAutoSync: boolean): number {
+  if (!bluetoothAutoSync) {
+    return 0;
+  }
+  if (deviceType === AUDIO_DEVICE_BLUETOOTH_A2DP) {
+    return BLUETOOTH_A2DP_AUTO_DELAY_MS;
+  }
+  if (deviceType === AUDIO_DEVICE_BLUETOOTH_SCO) {
+    return BLUETOOTH_SCO_AUTO_DELAY_MS;
+  }
+  if (deviceType === AUDIO_DEVICE_NEARLINK) {
+    return NEARLINK_AUTO_DELAY_MS;
+  }
+  return 0;
+}
+
+export function clampManualAudioDelayMs(rawMs: number): number {
+  if (!Number.isFinite(rawMs)) {
+    return 0;
+  }
+  const snapped = Math.round(rawMs / 5) * 5;
+  return Math.max(MIN_MANUAL_AUDIO_DELAY_MS, Math.min(MAX_MANUAL_AUDIO_DELAY_MS, snapped));
+}
+
+export function computeEffectiveAudioDelayMs(
+  deviceType: number,
+  bluetoothAutoSync: boolean,
+  manualDelayMs: number
+): number {
+  const autoMs = computeAutoAudioDelayMs(deviceType, bluetoothAutoSync);
+  const manualMs = clampManualAudioDelayMs(manualDelayMs);
+  return Math.max(MIN_EFFECTIVE_AUDIO_DELAY_MS, Math.min(MAX_EFFECTIVE_AUDIO_DELAY_MS, autoMs + manualMs));
 }
 
 export function isAllChipLabel(label: string): boolean {
