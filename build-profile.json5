@@ -13,5 +13,8 @@
     "name": "entry",
     "srcPath": "./entry",
     "targets": [{ "name": "default", "applyToProducts": ["default"] }]
+  }, {
+    "name": "qmart_bug_sdk",
+    "srcPath": "./vendor/qmart-bug-sdk"
   }]
 }

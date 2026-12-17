@@ -909,7 +909,7 @@ export struct NativeBrowsePage {
       Refresh({ refreshing: $$this.refreshing }) {
         Grid(this.browseScroller, this.browseGridOptions) {
           GridItem() {
-            Column({ space: 13 }) {
+            Column({ space: this.section === 'mine' ? 14 : 13 }) {
               this.profileHeader()
               if (!this.snapshot?.signedIn && this.section === 'subscriptions') {
                 Column({ space: 8 }) {

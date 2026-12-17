@@ -168,6 +168,10 @@ export class QtubeQidService {
     QtubeQidService.activePollCancel = true;
   }
 
+  static async getBearerToken(): Promise<string | null> {
+    return await QidSdk.getBearerToken();
+  }
+
   static async getValidTokens(): Promise<QidTokenBundle | null> {
     const access = await QidSdk.getBearerToken();
     const sess = QidSdk.getSession();

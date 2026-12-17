@@ -6846,8 +6846,8 @@ export struct WatchPage {
         this.activeCaptionTlang = '';
         this.activeCaptionLabel = '';
         this.showPipMessage(this.uiLocale.startsWith('zh')
-          ? '云端服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「云端配置」热更新）'
-          : 'Upgrade cloud bridge to v1.3.9 for subtitles');
+          ? 'qCloud 服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「qCloud」热更新）'
+          : 'Upgrade qCloud server to v1.3.9 for subtitles');
         return;
       }
       if (res.cues.length === 0) {
@@ -6926,8 +6926,8 @@ export struct WatchPage {
 
           if (this.captionUpgradeNeeded) {
             Text(this.uiLocale.startsWith('zh')
-              ? '当前云端服务端尚未升级到 v1.3.9，暂不支持云端字幕与自动翻译。请前往「我的」→「云端配置」一键热更新（当前视频不受影响）。'
-              : 'Your cloud bridge server needs v1.3.9+ for native subtitles & auto-translate. Upgrade in Me → Cloud Bridge.')
+              ? '当前 qCloud 服务端尚未升级到 v1.3.9，暂不支持云端字幕与自动翻译。请前往「我的」→「qCloud」一键热更新（当前视频不受影响）。'
+              : 'Your qCloud server needs v1.3.9+ for native subtitles & auto-translate. Upgrade in You → qCloud.')
               .fontSize(12).lineHeight(18).fontColor(SECONDARY)
           } else if (this.captionTracksLoading && this.captionTracks.length === 0) {
             Text(this.uiLocale.startsWith('zh') ? '正在获取可用字幕…' : 'Loading available captions…')

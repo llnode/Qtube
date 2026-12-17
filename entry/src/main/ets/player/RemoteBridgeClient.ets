@@ -899,7 +899,7 @@ export class RemoteBridgeClient {
     const base = normalizeBridgeUrl(overrideUrl !== undefined ? overrideUrl : cfg.serverUrl);
     const tok = (overrideToken !== undefined ? overrideToken : cfg.token).trim();
     if (!base || tok.length < 16) {
-      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '未配置服务器地址或访问令牌' };
+      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '未配置 qCloud 节点地址或访问令牌' };
     }
     if (!bundleBytes || bundleBytes.byteLength < 100) {
       return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '内置服务端升级包无效' };
@@ -949,7 +949,7 @@ export class RemoteBridgeClient {
         fromVersion: '',
         toVersion: '',
         requiresDockerRebuild: true,
-        error: '当前 VPS 版本尚不支持云端免 SSH 热更新，需通过 SSH 或终端升级一次至 v1.3.0+'
+        error: '当前 qCloud 服务端版本尚不支持免 SSH 热更新，需通过 SSH 升级一次至 v1.3.0+'
       };
     }
     if (respCode === 409) {
@@ -1056,8 +1056,8 @@ export class RemoteBridgeClient {
       if (resp.responseCode < 200 || resp.responseCode >= 300 || !parsed) {
         const errCode = parsed ? asStr(parsed['error']) : '';
         let msg = (parsed ? asStr(parsed['message']) : '') || errCode || ('HTTP ' + resp.responseCode.toString());
-        if (errCode === 'qid_not_bound_on_vps') msg = 'VPS 尚未绑定当前 QID，请先在已登录设备上传一次凭据';
-        else if (errCode === 'qid_sub_mismatch') msg = '当前登录的 QID 与该 VPS 绑定的所有者不一致';
+        if (errCode === 'qid_not_bound_on_vps') msg = 'qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据';
+        else if (errCode === 'qid_sub_mismatch') msg = '当前登录的 QID 与该 qCloud 节点绑定的所有者不一致';
         else if (resp.responseCode === 401) msg = 'QID 登录令牌已失效，请重新登录 QID';
         return {
           ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
@@ -1116,7 +1116,7 @@ export class RemoteBridgeClient {
     const url = normalizeBridgeUrl(overrideUrl || cfg.serverUrl);
     const tok = (overrideToken || cfg.token).trim();
     if (!url || tok.length < 16) {
-      throw new Error('请先配置私人服务器地址与访问令牌');
+      throw new Error('请先配置 qCloud 节点地址与访问令牌');
     }
     const payload: Record<string, Object> = {};
     if (params.cookie !== undefined) payload['cookie'] = params.cookie;
@@ -1150,7 +1150,7 @@ export class RemoteBridgeClient {
     const url = normalizeBridgeUrl(overrideUrl || cfg.serverUrl);
     const tok = (overrideToken || cfg.token).trim();
     if (!url || tok.length < 16) {
-      throw new Error('请先配置私人服务器地址与访问令牌');
+      throw new Error('请先配置 qCloud 节点地址与访问令牌');
     }
     const payload: Record<string, Object> = {};
     if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;
@@ -1176,7 +1176,7 @@ export class RemoteBridgeClient {
   static async pullCredentials(params: BridgePullParams): Promise<BridgePullResult> {
     const url = normalizeBridgeUrl(params.serverUrl);
     if (!url) {
-      throw new Error('请先填写私人服务器地址');
+      throw new Error('请先填写 qCloud 节点地址');
     }
     const payload: Record<string, Object> = {};
     if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;

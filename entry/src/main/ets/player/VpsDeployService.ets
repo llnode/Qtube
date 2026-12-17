@@ -388,7 +388,7 @@ export async function verifyDomainDns(rawDomain: string, expectedVpsIp: string =
   } else if (likelyCloudflare) {
     summary = `✓ 检测到 Cloudflare 代理 IP（${ips.join(', ')}），可直接部署 HTTPS（兼容 CF 自动/灵活/完全模式，无需改严格模式）`;
   } else if (cleanIp) {
-    summary = `已解析到 ${ips.join(', ')}（与当前 VPS IP ${cleanIp} 不同；若使用了 CDN/反代请确认源站已指向 ${cleanIp}）`;
+    summary = `已解析到 ${ips.join(', ')}（与当前服务器 IP ${cleanIp} 不同；若使用了 CDN/反代请确认源站已指向 ${cleanIp}）`;
   } else {
     summary = `✓ DNS 已解析到 ${ips.join(', ')}`;
   }
@@ -408,7 +408,7 @@ export async function testVpsSshConnection(
 ): Promise<SshTestResult> {
   const parsed = parseHostAndPort(rawHost);
   if (!parsed.host) {
-    return { ok: false, banner: '', error: '请输入 VPS IP 地址' };
+    return { ok: false, banner: '', error: '请输入 qCloud 服务器 IP 地址' };
   }
   return await qtubeSsh.testConnection(
     parsed.host,
@@ -432,7 +432,7 @@ export async function deployBridgeViaSsh(
   if (!parsed.host) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: '', port: 8788, version: '',
-      error: '请输入有效的 VPS IP 地址'
+      error: '请输入有效的 qCloud 服务器 IP 地址'
     };
   }
   const cleanDomain = normalizeDomainInput(rawDomain);
@@ -510,7 +510,7 @@ export async function upgradeBridgeServiceViaSsh(
   if (!parsed.host || !(username || '').trim() || !password) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: parsed.host, port: 8788, version: '',
-      error: '缺少完整的 VPS SSH 服务器信息（IP、用户名与密码）'
+      error: '缺少完整的 qCloud SSH 服务器信息（IP、用户名与密码）'
     };
   }
 
@@ -553,6 +553,6 @@ export async function upgradeBridgeServiceViaSsh(
     ip: parsed.host,
     port: 8788,
     version: '',
-    error: summarizeSshError(execRes, '自动升级 VPS API 未完成，请检查 SSH 凭据或稍后重试')
+    error: summarizeSshError(execRes, '自动升级 qCloud 服务端未完成，请检查 SSH 凭据或稍后重试')
   };
 }

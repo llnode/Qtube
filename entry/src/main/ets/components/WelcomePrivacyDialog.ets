@@ -88,8 +88,8 @@ export struct WelcomePrivacyDialog {
         Scroll() {
           Column({ space: 12 }) {
             Text(this.isZh()
-              ? '使用 Qtube 及登录 QID 前，请先阅读隐私条款和使用条款。浏览与播放会请求 YouTube 服务；登录 QID 后仅获取基本资料用于账号识别，可选的私人服务器配置将经 AES-256-GCM 加密托管于你的 QID 保险库。'
-              : 'Before using Qtube or signing in with QID, please review the Privacy Policy and Terms of Use. Browsing and playback send requests to YouTube; QID sign-in retrieves only your basic profile, and optional private server settings are encrypted with AES-256-GCM in your QID vault.')
+              ? '使用 Qtube 及登录 QID 前，请先阅读隐私条款和使用条款。浏览与播放会请求 YouTube 服务；登录 QID 后仅获取基本资料用于账号识别，可选的 qCloud 配置将经 AES-256-GCM 加密托管于你的 QID 保险库。'
+              : 'Before using Qtube or signing in with QID, please review the Privacy Policy and Terms of Use. Browsing and playback send requests to YouTube; QID sign-in retrieves only your basic profile, and optional qCloud settings are encrypted with AES-256-GCM in your QID vault.')
               .fontSize($r('sys.float.Body_M'))
               .lineHeight(20)
               .fontColor($r('app.color.page_text'))

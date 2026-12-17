@@ -261,7 +261,7 @@ export struct VpsInstallerWizard {
     if (clean.startsWith('QTUBE_INSTALL_RESULT=') || clean.startsWith('QCLOUD_GATEWAY_RESULT=')) {
       safeLine = '[qtube-installer] 已拉取服务端配置与访问密钥';
     } else if (clean.includes('--hub-secret')) {
-      safeLine = '[qtube-installer] 正在应用 Q-Cloud Hub OIDC 认证配置…';
+      safeLine = '[qtube-installer] 正在应用 qCloud Web 后台 OIDC 认证配置…';
     }
     if (safeLine.includes('[STEP]')) {
       this.deployStage = safeLine.replace(/^.*\[STEP\]\s*/, '');
@@ -396,7 +396,7 @@ export struct VpsInstallerWizard {
     if (this.sshTesting || !this.selectedQidServer) return;
     if (!this.upgradeDomainOnly && !this.consentAccepted) {
       this.sshTestOk = false;
-      this.sshTestNote = this.l10n('请先勾选确认将 YouTube 会话托管到你自己的 VPS', 'Please accept the privacy disclosure first');
+      this.sshTestNote = this.l10n('请先勾选确认将 YouTube 会话托管到你自己的 qCloud 服务器', 'Please accept the privacy disclosure first');
       return;
     }
 
@@ -471,7 +471,7 @@ export struct VpsInstallerWizard {
     const host = this.parsedHost();
     if (!host) {
       this.sshTestOk = false;
-      this.sshTestNote = this.l10n('请填写 VPS IP 地址', 'Enter your VPS IP address');
+      this.sshTestNote = this.l10n('请填写 qCloud 服务器 IP 地址', 'Enter your qCloud server IP address');
       return;
     }
     const cleanUser = this.userInput.trim();
@@ -492,7 +492,7 @@ export struct VpsInstallerWizard {
     }
     if (!this.upgradeDomainOnly && !this.consentAccepted) {
       this.sshTestOk = false;
-      this.sshTestNote = this.l10n('请先勾选确认将 YouTube 会话托管到你自己的 VPS', 'Please accept the privacy disclosure first');
+      this.sshTestNote = this.l10n('请先勾选确认将 YouTube 会话托管到你自己的 qCloud 服务器', 'Please accept the privacy disclosure first');
       return;
     }
 
@@ -592,8 +592,8 @@ export struct VpsInstallerWizard {
     this.deployedHubUrl = '';
     this.deployLogs = [];
     this.deployStage = this.upgradeDomainOnly
-      ? this.l10n('正在为已有 VPS 接入共享域名网关与自动 HTTPS…', 'Configuring shared-domain gateway & HTTPS on your VPS...')
-      : this.l10n('正在连接 VPS 并自动部署 Qtube Bridge…', 'Connecting to VPS and deploying Qtube Bridge...');
+      ? this.l10n('正在为已有 qCloud 节点接入共享域名网关与自动 HTTPS…', 'Configuring shared-domain gateway & HTTPS on your qCloud server...')
+      : this.l10n('正在连接服务器并自动部署 qCloud 节点…', 'Connecting to server and deploying qCloud node...');
 
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -728,7 +728,7 @@ export struct VpsInstallerWizard {
     if (this.loginSyncBusy || !this.installOutput) return;
     this.loginSyncBusy = true;
     this.loginNeedLocalWeb = false;
-    this.loginStatusNote = this.l10n('正在将本机 YouTube 登录态上传至你的私人 VPS…', 'Uploading local YouTube session to your VPS...');
+    this.loginStatusNote = this.l10n('正在将本机 YouTube 登录态上传至你的 qCloud 节点…', 'Uploading local YouTube session to your qCloud node...');
     try {
       const cookie = QtubeQidService.readLocalYouTubeCookies();
       if (!cookie) {
@@ -803,7 +803,7 @@ export struct VpsInstallerWizard {
       this.getUIContext().getPromptAction().showToast({
         message: finalUrl.startsWith('https://')
           ? this.l10n('✓ 已保存并切换至 HTTPS 域名服务：', '✓ Switched to HTTPS domain: ') + finalUrl
-          : this.l10n('✓ 私人云端中继服务器已启用！', '✓ Private cloud bridge enabled!')
+          : this.l10n('✓ qCloud 私有云已启用！', '✓ qCloud enabled!')
       });
       this.onCompleted(finalUrl, finalToken, this.installOutput.version, Boolean(this.installOutput.otaCapable));
     } finally {
@@ -908,7 +908,7 @@ export struct VpsInstallerWizard {
             .select(this.consentAccepted)
             .selectedColor(this.accent)
             .onChange((checked: boolean) => { this.consentAccepted = checked; })
-          Text(this.l10n('我已知晓并同意将 YouTube 会话托管到我自己提供的 VPS', 'I understand and agree to host my session on my own VPS'))
+          Text(this.l10n('我已知晓并同意将 YouTube 会话托管到我自己提供的 qCloud 服务器', 'I understand and agree to host my session on my own qCloud server'))
             .fontSize(12.5).lineHeight(18).fontColor(INK).layoutWeight(1)
         }
         .width('100%')
@@ -969,15 +969,15 @@ export struct VpsInstallerWizard {
         Row({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.cloud')).fontSize(21).fontColor([INK])
           Text(this.upgradeDomainOnly
-            ? this.l10n('为已有 VPS 补绑共享域名与自动 HTTPS', 'Upgrade Existing VPS to Shared Domain + HTTPS')
-            : this.l10n('从 0 一键部署你的私人云端服务器（VPS）', 'Guided VPS Deployment from Scratch'))
+            ? this.l10n('为已有 qCloud 节点补绑共享域名与自动 HTTPS', 'Upgrade qCloud Node to Shared Domain + HTTPS')
+            : this.l10n('一键部署你的 qCloud 私有云', 'Guided qCloud Deployment'))
             .fontSize(16).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Center)
         Text(this.upgradeDomainOnly
-          ? this.l10n('将接入 Q-Cloud 统一域名网关（https://域名/qtube）与 Web 管理后台（https://域名/），自动平滑迁移旧版证书并保留 7 天根路径兼容，零数据丢失。',
-            'Connects your VPS to Q-Cloud shared gateway (https://domain/qtube) and Web Admin Console (https://domain/) with 7-day legacy root-path compatibility.')
-          : this.l10n('输入或同步你的 Linux VPS SSH 与自定义域名，Qtube 将自动部署服务并挂载至 https://域名/qtube，同时启用 https://域名/ QID Web 管理后台。',
-            'Enter or sync your Linux VPS SSH & custom domain. Qtube deploys under https://domain/qtube and enables the https://domain/ Web Admin Console.'))
+          ? this.l10n('将接入 qCloud 统一域名网关（https://域名/qtube）与 Web 管理后台（https://域名/），自动平滑迁移旧版证书并保留 7 天根路径兼容，零数据丢失。',
+            'Connects your server to qCloud shared gateway (https://domain/qtube) and Web Admin Console (https://domain/) with 7-day legacy root-path compatibility.')
+          : this.l10n('输入或同步你的 Linux 服务器 SSH 与自定义域名，Qtube 将自动部署 qCloud 服务并挂载至 https://域名/qtube，同时启用 https://域名/ QID Web 管理后台。',
+            'Enter or sync your Linux server SSH & custom domain. Qtube deploys qCloud under https://domain/qtube and enables the https://domain/ Web Admin Console.'))
           .fontSize(13).lineHeight(19).fontColor(MUTED)
       }
       .width('100%').alignItems(HorizontalAlign.Start)
@@ -1000,20 +1000,19 @@ export struct VpsInstallerWizard {
         Row({ space: 10 }) {
           SymbolGlyph($r('sys.symbol.person')).fontSize(21).fontColor([INK])
           Column({ space: 2 }) {
-            Text(this.l10n('登录 QID 共享同一域名一键部署', 'Sign in with QID for Shared-Domain Deploy'))
-              .fontSize(13.5).fontWeight(FontWeight.Bold).fontColor(INK)
-            Text(this.l10n('登录后可读取已保存的 VPS（免重填 IP/密码/域名），并在 https://域名/ 启用 QID Web 后台。',
-              'Sync saved VPS credentials across Q apps and unlock the https://domain/ Web Console.'))
+            Text(this.l10n('未登录 QID · 前往「设置 → QID」登录', 'Not signed in · Go to Settings → QID'))
+              .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
+            Text(this.l10n('登录 QID 后可读取已托管的 qCloud 节点（免重填 IP/密码/域名）',
+              'Sign in to QID to sync saved qCloud servers across Q apps'))
               .fontSize(12).lineHeight(17).fontColor(MUTED)
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
-          Button(this.l10n('登录 QID', 'Sign in'), { type: ButtonType.Capsule })
-            .height(34).fontSize(12.5).fontColor(SURFACE).backgroundColor(this.accent)
-            .padding({ left: 14, right: 14 })
-            .onClick(() => this.onRequestQidLogin())
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(13).fontColor([$r('app.color.settings_chevron')])
         }
         .width('100%').padding(14).borderRadius(16).backgroundColor(CARD)
         .border({ width: 0.5, color: CARD_EDGE })
+        .onClick(() => this.onRequestQidLogin())
       }
 
       if (this.qidServerError && this.showManualForm) {
@@ -1039,7 +1038,7 @@ export struct VpsInstallerWizard {
         }
 
         Column({ space: 6 }) {
-          Text(this.l10n('VPS IP 地址（非 22 端口可写 IP:端口）', 'VPS IP Address (or IP:Port)')).fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
+          Text(this.l10n('qCloud 服务器 IP 地址（非 22 端口可写 IP:端口）', 'qCloud Server IP Address (or IP:Port)')).fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
           TextInput({ text: this.hostInput, placeholder: '例如 203.0.113.10 或 203.0.113.10:2222' })
             .width('100%').height(42).fontColor(INK).backgroundColor(CARD).borderRadius(12)
             .onChange((v: string) => { this.hostInput = v; })
@@ -1098,8 +1097,8 @@ export struct VpsInstallerWizard {
             .select(this.saveSshForAutoUpgrade)
             .selectedColor(this.accent)
             .onChange((checked: boolean) => { this.saveSshForAutoUpgrade = checked; })
-          Text(this.l10n('仅在本机保存备用 SSH 信息（v1.3.0+ 日常升级已支持免 SSH 云端 API 热更新，SSH 仅作容器依赖重建兜底）',
-            'Save fallback SSH info locally only (v1.3.0+ upgrades via Zero-SSH Cloud OTA; SSH is only for Docker rebuilds)'))
+          Text(this.l10n('仅在本机保存备用 SSH 信息（v1.3.0+ 日常升级已支持免 SSH qCloud 热更新，SSH 仅作容器依赖重建兜底）',
+            'Save fallback SSH info locally only (v1.3.0+ upgrades via Zero-SSH qCloud OTA; SSH is only for Docker rebuilds)'))
             .fontSize(12.5).lineHeight(18).fontColor(INK).layoutWeight(1)
         }
         .width('100%').padding({ left: 10, right: 10, top: 8, bottom: 8 }).borderRadius(14).backgroundColor(CARD)
@@ -1109,15 +1108,15 @@ export struct VpsInstallerWizard {
         if (!this.upgradeDomainOnly) {
           Column({ space: 8 }) {
             Text(this.l10n('隐私与安全告知', 'Privacy & Security Notice')).fontSize(14).fontWeight(FontWeight.Bold).fontColor('#B26A00')
-            Text(this.l10n('1. 部署完成后，你可将本机 YouTube 登录信息上传至你自己提供的这台私人 VPS，以解锁个性化首页、Shorts 与点赞/评论。\n2. 若勾选「加密保存至 QID」，服务器连接信息将采用 AES-256-GCM 独立密钥加密托管于你的 QID 账号，仅限第一方官方应用访问。',
-              '1. After deployment, you can sync your YouTube session to your own VPS for personalized Home, Shorts, likes & comments.\n2. When saved to QID, server details are encrypted with AES-256-GCM and accessible only by first-party Q Studio apps signed in to your account.'))
+            Text(this.l10n('1. 部署完成后，你可将本机 YouTube 登录信息上传至你自己提供的这台 qCloud 节点，以解锁个性化首页、Shorts 与点赞/评论。\n2. 若勾选「加密保存至 QID」，服务器连接信息将采用 AES-256-GCM 独立密钥加密托管于你的 QID 账号，仅限第一方官方应用访问。',
+              '1. After deployment, you can sync your YouTube session to your own qCloud server for personalized Home, Shorts, likes & comments.\n2. When saved to QID, server details are encrypted with AES-256-GCM and accessible only by first-party Q Studio apps signed in to your account.'))
               .fontSize(12.5).lineHeight(18).fontColor(INK)
             Row({ space: 8 }) {
               Checkbox({ name: 'qtube_vps_consent' })
                 .select(this.consentAccepted)
                 .selectedColor(this.accent)
                 .onChange((checked: boolean) => { this.consentAccepted = checked; })
-              Text(this.l10n('我已知晓并同意将 YouTube 会话托管到我自己提供的 VPS', 'I understand and agree to host my session on my own VPS'))
+              Text(this.l10n('我已知晓并同意将 YouTube 会话托管到我自己提供的 qCloud 服务器', 'I understand and agree to host my session on my own qCloud server'))
                 .fontSize(13).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
             }
             .width('100%')
@@ -1173,7 +1172,7 @@ export struct VpsInstallerWizard {
           Text(this.parsedHost()).fontSize(14).fontWeight(FontWeight.Bold).fontColor(this.accent).layoutWeight(1)
           Button(this.l10n('复制 IP', 'Copy IP'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
             .height(30).fontSize(12).fontColor(INK).backgroundColor(SOFT)
-            .onClick(() => this.copyText(this.parsedHost(), this.l10n('已复制 VPS IP', 'VPS IP copied')))
+            .onClick(() => this.copyText(this.parsedHost(), this.l10n('已复制服务器 IP', 'Server IP copied')))
         }.width('100%').alignItems(VerticalAlign.Center)
       }
       .width('100%').padding(14).borderRadius(18).backgroundColor(CARD)
@@ -1181,8 +1180,8 @@ export struct VpsInstallerWizard {
 
       Column({ space: 4 }) {
         Text(this.l10n('共享域名与 Cloudflare 说明', 'Shared Domain & Cloudflare Notes')).fontSize(13.5).fontWeight(FontWeight.Bold).fontColor(INK)
-        Text(this.l10n('• 同一域名可同时挂载 /qtube/、/qwitter/、/qly/，并在根路径 / 自动启用 QID 登录 Web 管理后台。\n• 支持 Cloudflare「仅 DNS（灰云）」与「代理（橙云）」，SSL/TLS 保持自动/灵活/完全均可直接兼容。\n• 请确认 VPS 安全组已放行 TCP 80 与 443 端口。',
-          '• One domain hosts /qtube/, /qwitter/, /qly/ plus the QID Web Admin Console at /.\n• Works with both Cloudflare DNS-only and Proxied modes.\n• Ensure TCP ports 80 & 443 are open in your VPS firewall/security group.'))
+        Text(this.l10n('• 同一域名可同时挂载 /qtube/、/qwitter/、/qly/，并在根路径 / 自动启用 QID 登录 Web 管理后台。\n• 支持 Cloudflare「仅 DNS（灰云）」与「代理（橙云）」，SSL/TLS 保持自动/灵活/完全均可直接兼容。\n• 请确认服务器安全组已放行 TCP 80 与 443 端口。',
+          '• One domain hosts /qtube/, /qwitter/, /qly/ plus the QID Web Admin Console at /.\n• Works with both Cloudflare DNS-only and Proxied modes.\n• Ensure TCP ports 80 & 443 are open in your server firewall/security group.'))
           .fontSize(12.5).lineHeight(18).fontColor(MUTED)
       }
       .width('100%').alignItems(HorizontalAlign.Start)
@@ -1297,10 +1296,10 @@ export struct VpsInstallerWizard {
           Text(this.l10n('自动上传本机已登录的 YouTube 会话', 'Upload Local YouTube Session'))
             .fontSize(14.5).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Center)
-        Text(this.l10n('若已在 Qtube 内登录过 YouTube，点击下方按钮即可一键上传至私人 VPS（若已登录 QID 将同步加密绑定至云端保险库）。',
-          'If signed in to YouTube locally, tap below to sync to your VPS (auto-binds QID vault if signed in to QID).'))
+        Text(this.l10n('若已在 Qtube 内登录过 YouTube，点击下方按钮即可一键上传至 qCloud 节点（若已登录 QID 将同步加密绑定至云端保险库）。',
+          'If signed in to YouTube locally, tap below to sync to your qCloud server (auto-binds QID vault if signed in to QID).'))
           .fontSize(12.5).lineHeight(18).fontColor(MUTED)
-        Button(this.loginSyncBusy ? this.l10n('正在上传本机登录态…', 'Uploading...') : this.l10n('一键上传本机 YouTube 登录态到 VPS', 'Upload Local YouTube Session'),
+        Button(this.loginSyncBusy ? this.l10n('正在上传本机登录态…', 'Uploading...') : this.l10n('一键上传本机 YouTube 登录态到 qCloud', 'Upload Local YouTube Session to qCloud'),
           { type: ButtonType.Capsule })
           .width('100%').height(42).fontSize(14).fontWeight(FontWeight.Medium)
           .fontColor(SURFACE).backgroundColor(this.accent)
@@ -1333,10 +1332,10 @@ export struct VpsInstallerWizard {
       Column({ space: 6 }) {
         Text(this.upgradeDomainOnly
           ? this.l10n('✓ 共享域名 HTTPS 与证书自动轮换已就绪', '✓ Shared Domain HTTPS & Auto-Renewal Ready')
-          : this.l10n('✓ 你的私人云端服务器已部署完成', '✓ Private Cloud Bridge Ready'))
+          : this.l10n('✓ 你的 qCloud 私有云已部署完成', '✓ qCloud Ready'))
           .fontSize(17).fontWeight(FontWeight.Bold).fontColor('#188038')
-        Text(this.l10n('请确认以下连接信息，点击下方按钮立即启用云端双引擎并结束引导：',
-          'Review your connection details and tap below to activate Cloud Dual-Engine:'))
+        Text(this.l10n('请确认以下连接信息，点击下方按钮立即启用 qCloud 双引擎并结束引导：',
+          'Review your connection details and tap below to activate qCloud Dual-Engine:'))
           .fontSize(13).fontColor(MUTED)
       }.width('100%').alignItems(HorizontalAlign.Start)
 
@@ -1394,7 +1393,7 @@ export struct VpsInstallerWizard {
           Column({ space: 8 }) {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.link')).fontSize(21).fontColor([INK])
-              Text(this.l10n('Q-Cloud Web 管理后台（QID 登录）', 'Q-Cloud Web Admin Console (QID Sign-In)'))
+              Text(this.l10n('qCloud Web 管理后台（QID 登录）', 'qCloud Web Admin Console (QID Sign-In)'))
                 .fontSize(14.5).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
             }.width('100%').alignItems(VerticalAlign.Center)
             Text(this.resolvedHubUrl())
@@ -1422,7 +1421,7 @@ export struct VpsInstallerWizard {
 
       Button(this.finishing
         ? this.l10n('正在启用…', 'Enabling...')
-        : (this.upgradeDomainOnly ? this.l10n('确认切换为共享域名服务', 'Switch to Shared Domain') : this.l10n('确认开始服务', 'Start Using Private Server')),
+        : (this.upgradeDomainOnly ? this.l10n('确认切换为共享域名服务', 'Switch to Shared Domain') : this.l10n('确认启用 qCloud', 'Start Using qCloud')),
         { type: ButtonType.Capsule })
         .width('100%').height(46).fontSize(15).fontWeight(FontWeight.Bold)
         .fontColor(SURFACE).backgroundColor(this.accent)

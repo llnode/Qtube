@@ -62,8 +62,8 @@ export struct WelcomeOnboardingPage {
               .textAlign(TextAlign.Center)
               .width('100%')
             Text(this.isZh()
-              ? '登录 QID 统一通行证，自动同步个人云端服务器、加密凭据与多端配置；也可先以本地模式开始体验。'
-              : 'Sign in with QID to sync your private cloud server, encrypted credentials, and preferences across devices, or start in local mode.')
+              ? '登录 QID 统一通行证，自动同步 qCloud 私有云、加密凭据与多端配置；也可先以本地模式开始体验。'
+              : 'Sign in with QID to sync your qCloud setup, encrypted credentials, and preferences across devices, or start in local mode.')
               .fontSize($r('sys.float.Body_L'))
               .lineHeight(22)
               .fontColor($r('app.color.page_secondary'))
@@ -74,8 +74,8 @@ export struct WelcomeOnboardingPage {
           // 3. Privacy Policy & Terms of Use Card (Qly paper card + interactive consent)
           Column({ space: 10 }) {
             Text(this.isZh()
-              ? '开始使用前，请阅读隐私条款和使用条款。浏览与播放将直接请求 YouTube 服务；登录 QID 后仅获取基本资料，可选的私人服务器信息会经 AES-256-GCM 加密托管于你的 QID 保险库。'
-              : 'Before getting started, please review our Privacy Policy and Terms of Use. Browsing and playback request content from YouTube; QID sign-in retrieves only your basic profile, and optional private server credentials are encrypted with AES-256-GCM in your QID vault.')
+              ? '开始使用前，请阅读隐私条款和使用条款。浏览与播放将直接请求 YouTube 服务；登录 QID 后仅获取基本资料，可选的 qCloud 节点信息会经 AES-256-GCM 加密托管于你的 QID 保险库。'
+              : 'Before getting started, please review our Privacy Policy and Terms of Use. Browsing and playback request content from YouTube; QID sign-in retrieves only your basic profile, and optional qCloud credentials are encrypted with AES-256-GCM in your QID vault.')
               .fontSize($r('sys.float.Body_M'))
               .lineHeight(20)
               .fontColor($r('app.color.page_text'))
@@ -199,8 +199,8 @@ export struct WelcomeOnboardingPage {
           // 5. Footer assurance note (Qly bottom disclaimer)
           Column({ space: 8 }) {
             Text(this.isZh()
-              ? 'Qtube 支持本地原生播放与可选私人服务器，不会收集你的 YouTube 密码或观看历史。'
-              : 'Qtube supports native playback and optional self-hosted servers without collecting your YouTube password or watch history.')
+              ? 'Qtube 支持本地原生播放与可选 qCloud 私有云，不会收集你的 YouTube 密码或观看历史。'
+              : 'Qtube supports native playback and optional self-hosted qCloud without collecting your YouTube password or watch history.')
               .fontSize($r('sys.float.Body_M'))
               .lineHeight(19)
               .fontColor($r('app.color.page_secondary'))

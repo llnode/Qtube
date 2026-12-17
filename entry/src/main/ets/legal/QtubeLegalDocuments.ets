@@ -36,7 +36,7 @@ export function qtubeLegalSections(docId: LegalDocId, locale: string): LegalSect
       return [
         new LegalSection(
           '1. 适用范围与运营主体',
-          'Qtube 是由 CEX LIMITED（香港）提供的第三方鸿蒙 YouTube 客户端。应用支持本地原生播放、QID 统一通行证登录以及可选的自建私人中继服务器（VPS Bridge）。本条款说明 Qtube 如何处理你的信息以及你可以作出的选择。'
+          'Qtube 是由 CEX LIMITED（香港）提供的第三方鸿蒙 YouTube 客户端。应用支持本地原生播放、QID 统一通行证登录以及可选的自托管 qCloud 私有云服务。本条款说明 Qtube 如何处理你的信息以及你可以作出的选择。'
         ),
         new LegalSection(
           '2. 与 YouTube 和 Google 服务的通信',
@@ -47,8 +47,8 @@ export function qtubeLegalSections(docId: LegalDocId, locale: string): LegalSect
           '你可以选择登录 QID（account.qabc.net）以同步账号身份与云端服务器配置。授权后，Qtube 仅获取你的 QID 基本资料（用户标识、昵称、邮箱、头像）用于展示与绑定验证。若你主动使用 QID 云主机托管或跨端一键部署功能，你的服务器连接信息与服务访问令牌会在端侧采用 AES-256-GCM 加密后存储于 QID 保险库，且仅你本人账号可解密读取。'
         ),
         new LegalSection(
-          '4. 可选私人中继服务器（VPS Bridge）',
-          '如果你选择配置或一键部署个人中继服务器，相关的播放解析、域名反代与凭据同步请求仅发往你指定的自有服务器地址。CEX LIMITED 不运营你的私人中继节点，不会向开发者服务器上传你的 YouTube 密码、网站 Cookie 或观看历史。'
+          '4. 可选 qCloud 私有云服务',
+          '如果你选择配置或一键部署个人 qCloud 节点，相关的播放解析、域名反代与凭据同步请求仅发往你指定的自有服务器地址。CEX LIMITED 不运营你的 qCloud 节点，不会向开发者服务器上传你的 YouTube 密码、网站 Cookie 或观看历史。'
         ),
         new LegalSection(
           '5. 设备本地存储与鸿蒙系统能力',
@@ -71,7 +71,7 @@ export function qtubeLegalSections(docId: LegalDocId, locale: string): LegalSect
       ),
       new LegalSection(
         '3. QID 账户与自建服务器责任',
-        '请妥善保管你的 QID 登录状态、私人服务器 SSH 凭据及访问令牌。通过自有服务器部署的网关域名、HTTPS 证书与流量转发完全归属于你个人控制，你需对自有服务器的合规运行与安全维护自行负责。'
+        '请妥善保管你的 QID 登录状态、qCloud 节点 SSH 凭据及访问令牌。通过自有服务器部署的网关域名、HTTPS 证书与流量转发完全归属于你个人控制，你需对自有服务器的合规运行与安全维护自行负责。'
       ),
       new LegalSection(
         '4. 服务可用性与免责说明',
@@ -88,7 +88,7 @@ export function qtubeLegalSections(docId: LegalDocId, locale: string): LegalSect
     return [
       new LegalSection(
         '1. Scope & Operator',
-        'Qtube is a third-party YouTube client for HarmonyOS published by CEX LIMITED (Hong Kong). It supports local native playback, QID unified sign-in, and an optional self-hosted VPS Bridge. This policy explains what information Qtube handles and the choices available to you.'
+        'Qtube is a third-party YouTube client for HarmonyOS published by CEX LIMITED (Hong Kong). It supports local native playback, QID unified sign-in, and an optional self-hosted qCloud service. This policy explains what information Qtube handles and the choices available to you.'
       ),
       new LegalSection(
         '2. YouTube & Google Requests',
@@ -99,8 +99,8 @@ export function qtubeLegalSections(docId: LegalDocId, locale: string): LegalSect
         'You may sign in with QID (account.qabc.net) to identify your account and sync server deployments across devices. Qtube retrieves your basic QID profile (user ID, display name, email, and avatar). If you use QID Cloud Vault to store private server details or app tokens, credentials are encrypted with AES-256-GCM before storage and can only be decrypted by your own QID account.'
       ),
       new LegalSection(
-        '4. Optional Self-Hosted VPS Bridge',
-        'If you configure or deploy a private VPS Bridge, playback and credential-sync requests go only to the server address you control. CEX LIMITED does not operate your private bridge and does not collect your YouTube password, cookies, or watch history on developer servers.'
+        '4. Optional Self-Hosted qCloud Service',
+        'If you configure or deploy a qCloud node, playback and credential-sync requests go only to the server address you control. CEX LIMITED does not operate your qCloud node and does not collect your YouTube password, cookies, or watch history on developer servers.'
       ),
       new LegalSection(
         '5. Local Storage & HarmonyOS Features',
@@ -123,7 +123,7 @@ export function qtubeLegalSections(docId: LegalDocId, locale: string): LegalSect
     ),
     new LegalSection(
       '3. QID Account & Self-Hosted Servers',
-      'You are responsible for safeguarding your QID session, private server credentials, and bridge access tokens. Domains, TLS certificates, and traffic routed through any self-hosted server you deploy are operated under your own control and responsibility.'
+      'You are responsible for safeguarding your QID session, qCloud server credentials, and access tokens. Domains, TLS certificates, and traffic routed through any self-hosted server you deploy are operated under your own control and responsibility.'
     ),
     new LegalSection(
       '4. Availability & Disclaimer',

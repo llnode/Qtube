@@ -1,14 +1,21 @@
 import { webview } from '@kit.ArkWeb';
-import { AbilityConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { QmartBugSdk } from '@qmart/bug-sdk';
 import { initializeUiLanguage, updateSystemUiLanguage } from './i18n/UiLanguage';
 import { OnboardingPreferences } from './legal/OnboardingPreferences';
 import { BackgroundPlayback } from './player/BackgroundPlayback';
-import { BridgePreferences } from './player/BridgePreferences';
-import { QtubeQidService } from './qid/QtubeQidService';
+import {
+  BRIDGE_MAX_HEIGHT_KEY,
+  BRIDGE_PROXY_MEDIA_KEY,
+  BRIDGE_REMOTE_API_VERSION_KEY,
+  BridgePreferences,
+  isBridgeActiveNow
+} from './player/BridgePreferences';
+import { QID_SIGNED_IN_KEY, QtubeQidService } from './qid/QtubeQidService';
 import {
   CONTINUE_KEY_KIDS,
   CONTINUE_KEY_POSITION,
@@ -35,8 +42,31 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('qtubeWatchFullscreen', false);
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
+    this.syncResolvedDark();
     BridgePreferences.load(this.context).catch(() => {});
     QtubeQidService.init(this.context).catch(() => {});
+    QmartBugSdk.init(this.context, {
+      endpoint: 'https://mart.qabc.net',
+      ingestKey: 'qmb_live_WojYb_d_VW8yHO1Vfk43_eRso1_Rm9Je',
+      authTokenProvider: () => QtubeQidService.getBearerToken(),
+      localeProvider: () => AppStorage.get<string>('qtubeUiLocale') ?? 'zh-Hans',
+      diagnosticProvider: () => ({
+        'app': 'Qtube',
+        'locale': AppStorage.get<string>('qtubeUiLocale') ?? 'zh-Hans',
+        'colorMode': AppStorage.get<string>('qtubeColorMode') ?? 'system',
+        'darkMode': AppStorage.get<boolean>('qtubeResolvedDark') === true,
+        'qCloudEnabled': isBridgeActiveNow(),
+        'qCloudProxyMedia': AppStorage.get<boolean>(BRIDGE_PROXY_MEDIA_KEY) !== false,
+        'qCloudMaxHeight': AppStorage.get<number>(BRIDGE_MAX_HEIGHT_KEY) ?? 1080,
+        'qCloudRemoteVersion': AppStorage.get<string>(BRIDGE_REMOTE_API_VERSION_KEY) ?? '',
+        'playerMode': isBridgeActiveNow() ? 'qCloud-native' : (AppStorage.get<string>('qtubeMseSource') || 'local-native'),
+        'hardwareDecode': AppStorage.get<boolean>('qtubeHardwareDecode') === true,
+        'playbackQuality': AppStorage.get<string>('qtubePlaybackQuality') ?? '',
+        'qidSignedIn': AppStorage.get<boolean>(QID_SIGNED_IN_KEY) === true,
+        'bigScreenLandscape': AppStorage.get<boolean>('qtubeBigScreenLandscape') === true
+      })
+    });
+    QmartBugSdk.addBreadcrumb('app', 'EntryAbility created');
     this.context.setMissionContinueState(AbilityConstant.ContinueState.INACTIVE).catch(() => {});
     this.sweepStaleRelayDirs();
     const shaderCacheDir = this.context.cacheDir + '/mpv-shaders';
@@ -103,8 +133,19 @@ export default class EntryAbility extends UIAbility {
     return AbilityConstant.OnContinueResult.AGREE;
   }
 
+  private syncResolvedDark(colorMode?: ConfigurationConstant.ColorMode): void {
+    const mode = colorMode !== undefined ? colorMode : this.context.config.colorMode;
+    AppStorage.setOrCreate('qtubeResolvedDark', mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    this.syncResolvedDark(newConfig.colorMode);
+    updateSystemUiLanguage(this.context);
+  }
+
   onForeground(): void {
     AppStorage.setOrCreate('qtubeInBackground', false);
+    this.syncResolvedDark();
     updateSystemUiLanguage(this.context);
     WindowDisplayAdapter.scheduleRefresh(true);
   }
