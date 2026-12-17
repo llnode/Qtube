@@ -537,6 +537,7 @@ export class RemoteBridgeClient {
     RemoteBridgeClient.captionCuesCache.clear();
     LocalStreamSolver.clearCaches();
     LocalInnerTubeClient.clearCaches();
+    LocalCaptionClient.clearCaches();
   }
 
   static getCachedStreamManifest(videoId: string, maxHeight?: number): BridgeStreamManifest | undefined {
@@ -1509,6 +1510,7 @@ export class RemoteBridgeClient {
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
     RemoteBridgeClient.streamManifestCache.delete(cacheKey);
+    LocalStreamSolver.invalidate(videoId);
   }
 
   static async fetchStreamManifest(
@@ -1581,7 +1583,7 @@ export class RemoteBridgeClient {
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
     const result = new Map<string, BridgeStreamManifest>();
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
-      const localMap = await LocalStreamSolver.preloadBatch(ids, targetHeight);
+      const localMap = await LocalStreamSolver.preloadBatch(ids, targetHeight, warmBytes);
       const lKeys = Object.keys(localMap);
       for (let i = 0; i < lKeys.length; i++) {
         result.set(lKeys[i], localMap[lKeys[i]]);

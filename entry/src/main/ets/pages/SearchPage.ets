@@ -1,11 +1,9 @@
 import { tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { isBridgeActiveNow } from '../player/BridgePreferences';
-import { youtubeLocaleParams, youtubeLocalizedUrl } from '../player/PlaybackPreferences';
+import { youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { NativeBrowsePage } from './NativeBrowsePage';
 
@@ -45,7 +43,6 @@ export struct SearchPage {
   private historyCleared: boolean = false;
   private timer: number = -1;
   private generation: number = 0;
-  private request?: http.HttpRequest;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -96,8 +93,6 @@ export struct SearchPage {
   private cancelSuggestions(): void {
     ++this.generation;
     clearTimeout(this.timer);
-    this.request?.destroy();
-    this.request = undefined;
   }
 
   private edit(value: string): void {
@@ -118,45 +113,16 @@ export struct SearchPage {
   }
 
   private async fetchSuggestions(query: string, generation: number): Promise<void> {
-    if (isBridgeActiveNow()) {
-      try {
-        const locale = parseBridgeLocale(youtubeLocaleParams());
-        const words = await RemoteBridgeClient.fetchSearchSuggestions(query, locale.hl, locale.gl);
-        if (generation === this.generation) {
-          this.suggestions = Array.from(new Set(words.filter(w => w.trim().length > 0))).slice(0, 8);
-          hilog.info(0, 'QtubeSearch', 'Bridge suggestions count=%{public}d', this.suggestions.length);
-        }
-        return;
-      } catch (_) {
-        if (generation !== this.generation) {
-          return;
-        }
-      }
-    }
-    const request = http.createHttp();
-    this.request = request;
     try {
-      const url = youtubeLocalizedUrl('https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=' +
-        encodeURIComponent(query));
-      const response = await request.request(url, {
-        expectDataType: http.HttpDataType.STRING, connectTimeout: 3500, readTimeout: 4500
-      });
-      if (generation === this.generation && response.responseCode === 200 && typeof response.result === 'string') {
-        const result = JSON.parse(response.result) as Object[];
-        const words = result[1] as string[];
-        this.suggestions = Array.isArray(words)
-          ? Array.from(new Set(words.filter(word => typeof word === 'string' && word.trim().length > 0))).slice(0, 8)
-          : [];
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const words = await RemoteBridgeClient.fetchSearchSuggestions(query, locale.hl, locale.gl);
+      if (generation === this.generation) {
+        this.suggestions = Array.from(new Set(words.filter(w => w.trim().length > 0))).slice(0, 8);
         hilog.info(0, 'QtubeSearch', 'Suggestions count=%{public}d', this.suggestions.length);
       }
     } catch (_) {
       if (generation === this.generation) {
         hilog.warn(0, 'QtubeSearch', 'Suggestions unavailable');
-      }
-    } finally {
-      if (this.request === request) {
-        this.request = undefined;
-        request.destroy();
       }
     }
   }

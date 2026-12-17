@@ -1,0 +1,233 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripTypeScriptTypes } from 'node:module';
+
+import {
+  TV_COBALT_UA,
+  TV_SAMSUNG_UA,
+  TV_CLIENT_VERSION,
+  WEB_UA,
+  WEB_CREATOR_VERSION,
+  VISIONOS_UA,
+  VISIONOS_CLIENT_VERSION,
+  IOS_UA,
+  IOS_CLIENT_VERSION
+} from '../src/fastTvSolver.mjs';
+import { selectChunkSize, buildUpstreamHeaders } from '../src/mediaProxy.mjs';
+import { parseVttCues } from '../src/captions.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '../..');
+const ETS_PLAYER_DIR = path.join(ROOT, 'entry/src/main/ets/player');
+
+async function loadLocalApiHelpers() {
+  const srcPath = path.join(ETS_PLAYER_DIR, 'LocalApiHelpers.ets');
+  const rawTs = fs.readFileSync(srcPath, 'utf8');
+  const jsCode = stripTypeScriptTypes(rawTs, { mode: 'strip' });
+  const tmpFile = path.join(os.tmpdir(), `qtube-local-api-helpers-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpFile, jsCode, 'utf8');
+  try {
+    return await import(pathToFileURL(tmpFile).href);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
+test('LocalApiHelpers client cascade, versions, and UAs match Cloud fastTvSolver.mjs 1-to-1', async () => {
+  const local = await loadLocalApiHelpers();
+
+  assert.equal(local.TV_COBALT_UA, TV_COBALT_UA);
+  assert.equal(local.TV_SAMSUNG_UA, TV_SAMSUNG_UA);
+  assert.equal(local.TV_CLIENT_VERSION, TV_CLIENT_VERSION);
+  assert.equal(local.WEB_UA, WEB_UA);
+  assert.equal(local.WEB_CREATOR_VERSION, WEB_CREATOR_VERSION);
+  assert.equal(local.VISIONOS_UA, VISIONOS_UA);
+  assert.equal(local.VISIONOS_CLIENT_VERSION, VISIONOS_CLIENT_VERSION);
+  assert.equal(local.IOS_UA, IOS_UA);
+  assert.equal(local.IOS_CLIENT_VERSION, IOS_CLIENT_VERSION);
+
+  const authed = local.buildLocalSolverClients(true);
+  assert.deepEqual(
+    authed.map(c => c.key),
+    ['TV_DOWNGRADED', 'VISIONOS', 'TV_SAMSUNG', 'WEB_CREATOR', 'IOS', 'ANDROID_VR']
+  );
+  // TVHTML5 MUST NOT send Web Origin/Referer; WEB_CREATOR MUST send Web Origin & cool down on late 403
+  const tvDowngraded = authed.find(c => c.key === 'TV_DOWNGRADED');
+  const tvSamsung = authed.find(c => c.key === 'TV_SAMSUNG');
+  const webCreator = authed.find(c => c.key === 'WEB_CREATOR');
+  assert.equal(tvDowngraded.sendWebOrigin, false);
+  assert.equal(tvDowngraded.playerVariant, 'tcl');
+  assert.equal(tvDowngraded.useSts, true);
+  assert.equal(tvSamsung.sendWebOrigin, false);
+  assert.equal(tvSamsung.playerVariant, 'tv');
+  assert.equal(tvSamsung.osName, 'Tizen');
+  assert.equal(webCreator.sendWebOrigin, true);
+  assert.equal(webCreator.cooldownOnLate403, true);
+
+  const guest = local.buildLocalSolverClients(false);
+  assert.deepEqual(
+    guest.map(c => c.key),
+    ['VISIONOS', 'TV_SAMSUNG', 'IOS', 'ANDROID_VR']
+  );
+  assert.equal(guest.find(c => c.key === 'TV_SAMSUNG').useCookie, false);
+});
+
+test('LocalApiHelpers late-byte cutoff probe & clen parsing match Cloud fastTvSolver.mjs', async () => {
+  const local = await loadLocalApiHelpers();
+
+  assert.equal(local.parseClenFromUrl('https://rr1---sn.googlevideo.com/videoplayback?itag=140&clen=4812345&c=TVHTML5'), 4812345);
+  assert.equal(local.parseClenFromUrl('https://rr1---sn.googlevideo.com/videoplayback?itag=140'), 0);
+
+  // Too small -> -1
+  assert.equal(local.computeLateProbeByte(32768, 120), -1);
+  // 300s 100MB video -> max(at95s = 31.66MB, 65% = 65MB) = 65,000,000
+  assert.equal(local.computeLateProbeByte(100_000_000, 300), 65_000_000);
+  // 100s 10MB video -> at95s clamped at 85% = 8.5MB > 65%
+  assert.equal(local.computeLateProbeByte(10_000_000, 100), 8_500_000);
+});
+
+test('LocalApiHelpers adaptive chunk sizes & upstream media headers match Cloud mediaProxy.mjs', async () => {
+  const local = await loadLocalApiHelpers();
+
+  const audioUrl = 'https://rr1---sn.googlevideo.com/videoplayback?mime=audio%2Fmp4&itag=140';
+  const videoUrl = 'https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=137';
+
+  assert.equal(local.selectLocalChunkSize(audioUrl, 'audio/mp4', 50_000_000, true), selectChunkSize(audioUrl, 50_000_000, true));
+  assert.equal(local.selectLocalChunkSize(audioUrl, 'audio/mp4', 50_000_000, false), selectChunkSize(audioUrl, 50_000_000, false));
+  assert.equal(local.selectLocalChunkSize(videoUrl, 'video/mp4', 8_000_000, true), selectChunkSize(videoUrl, 8_000_000, true));
+  assert.equal(local.selectLocalChunkSize(videoUrl, 'video/mp4', 8_000_000, false), selectChunkSize(videoUrl, 8_000_000, false));
+  assert.equal(local.selectLocalChunkSize(videoUrl, 'video/mp4', 80_000_000, true), selectChunkSize(videoUrl, 80_000_000, true));
+  assert.equal(local.selectLocalChunkSize(videoUrl, 'video/mp4', 80_000_000, false), selectChunkSize(videoUrl, 80_000_000, false));
+
+  // Native Apple/TV streams MUST strip Web Cookie/Origin/Referer
+  const visUrl = 'https://rr2---sn.googlevideo.com/videoplayback?c=VISIONOS&itag=137';
+  const localVisHdrs = local.buildUpstreamMediaHeaders(visUrl, WEB_UA, 'SID=secret', true, 'bytes=0-1023');
+  const cloudVisHdrs = buildUpstreamHeaders(visUrl, 'SID=secret');
+  assert.equal(localVisHdrs['User-Agent'], cloudVisHdrs['User-Agent']);
+  assert.equal(localVisHdrs['Cookie'], undefined);
+  assert.equal(localVisHdrs['Origin'], undefined);
+  assert.equal(localVisHdrs['Range'], 'bytes=0-1023');
+
+  const iosUrl = 'https://rr2---sn.googlevideo.com/videoplayback?c=IOS&itag=140';
+  const localIosHdrs = local.buildUpstreamMediaHeaders(iosUrl, WEB_UA, 'SID=secret', true, '');
+  const cloudIosHdrs = buildUpstreamHeaders(iosUrl, 'SID=secret');
+  assert.equal(localIosHdrs['User-Agent'], cloudIosHdrs['User-Agent']);
+  assert.equal(localIosHdrs['Cookie'], undefined);
+
+  // Web streams keep Cookie + Origin + Referer when sendWebOrigin=true
+  const webUrl = 'https://rr2---sn.googlevideo.com/videoplayback?c=WEB_CREATOR&itag=137';
+  const localWebHdrs = local.buildUpstreamMediaHeaders(webUrl, WEB_UA, 'SID=secret', true, '');
+  const cloudWebHdrs = buildUpstreamHeaders(webUrl, 'SID=secret');
+  assert.equal(localWebHdrs['User-Agent'], cloudWebHdrs['User-Agent']);
+  assert.equal(localWebHdrs['Cookie'], 'SID=secret');
+  assert.equal(localWebHdrs['Origin'], 'https://www.youtube.com');
+});
+
+test('LocalApiHelpers prefers original default audio over auto-dubbed tracks and H.264 MP4 for video', async () => {
+  const local = await loadLocalApiHelpers();
+
+  const defaultAac = local.scoreAudioCandidate(true, true, 'audio/mp4; codecs="mp4a.40.2"', 'mp4a.40.2', 128000);
+  const autoDubHighBitrate = local.scoreAudioCandidate(false, true, 'audio/mp4; codecs="mp4a.40.2"', 'mp4a.40.2', 256000);
+  const untaggedOpus = local.scoreAudioCandidate(false, false, 'audio/webm; codecs="opus"', 'opus', 160000);
+  assert.ok(defaultAac > untaggedOpus);
+  assert.ok(untaggedOpus > autoDubHighBitrate);
+
+  const avcMp4 = local.scoreVideoCandidate('video/mp4; codecs="avc1.640028"', 'avc1.640028', 30, 2_000_000);
+  const vp9Webm = local.scoreVideoCandidate('video/webm; codecs="vp9"', 'vp9', 60, 4_000_000);
+  assert.ok(avcMp4 > vp9Webm);
+});
+
+test('LocalApiHelpers extracts modern engagementToolbarSurfaceEntityPayload comment actions + cleans Home labels + parses VTT', async () => {
+  const local = await loadLocalApiHelpers();
+
+  const surface = {
+    likeCommand: { innertubeCommand: { performCommentActionEndpoint: { action: 'ACT_LIKE_1' } } },
+    unlikeCommand: { innertubeCommand: { performCommentActionEndpoint: { action: 'ACT_UNLIKE_1' } } },
+    dislikeCommand: { innertubeCommand: { performCommentActionEndpoint: { action: 'ACT_DISLIKE_1' } } },
+    undislikeCommand: { innertubeCommand: { performCommentActionEndpoint: { action: 'ACT_UNDISLIKE_1' } } },
+    replyCommand: {
+      innertubeCommand: {
+        createCommentReplyDialogEndpoint: {
+          dialog: {
+            commentReplyDialogRenderer: {
+              replyButton: {
+                buttonRenderer: {
+                  serviceEndpoint: {
+                    createCommentReplyEndpoint: { createReplyParams: 'REPLY_PARAM_XYZ' }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  const acts = local.extractCommentToolbarActions(surface, {});
+  assert.equal(acts.likeAction, 'ACT_LIKE_1');
+  assert.equal(acts.unlikeAction, 'ACT_UNLIKE_1');
+  assert.equal(acts.dislikeAction, 'ACT_DISLIKE_1');
+  assert.equal(acts.undislikeAction, 'ACT_UNDISLIKE_1');
+  assert.equal(acts.replyParams, 'REPLY_PARAM_XYZ');
+
+  // Home labels: remove Custom Feed, keep 全部 first, preserve 新发现/音乐
+  assert.deepEqual(
+    local.cleanHomeLabels(['音乐', '自定义信息流', '全部', '新发现', 'Custom Feed', '音乐']),
+    ['全部', '音乐', '新发现']
+  );
+
+  // Caption URL allowlist & VTT parity with captions.mjs
+  assert.equal(local.isAllowedTimedTextUrl('https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ'), true);
+  assert.equal(local.isAllowedTimedTextUrl('https://evil.example.com/api/timedtext?v=dQw4w9WgXcQ'), false);
+  const vttSample = 'WEBVTT\n\n00:00:01.000 --> 00:00:03.500\n<b>Hello</b> world\n\n00:00:04.000 --> 00:00:06.000\nSecond line\n';
+  const localVtt = local.parseVttCueBlocks(vttSample);
+  const cloudVtt = parseVttCues(vttSample);
+  assert.equal(localVtt.length, cloudVtt.length);
+  assert.equal(localVtt[0].startMs, cloudVtt[0].startMs);
+  assert.equal(localVtt[0].endMs, cloudVtt[0].endMs);
+  assert.equal(localVtt[0].text, cloudVtt[0].text);
+});
+
+test('Local engine structural parity: zero circular imports, unified dispatch, invalidation, and cloud isolation', () => {
+  const streamSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'LocalStreamSolver.ets'), 'utf8');
+  const proxySrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'LocalMediaProxy.ets'), 'utf8');
+  const innerTubeSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'LocalInnerTubeClient.ets'), 'utf8');
+  const captionSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'LocalCaptionClient.ets'), 'utf8');
+  const remoteSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'RemoteBridgeClient.ets'), 'utf8');
+  const searchSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/SearchPage.ets'), 'utf8');
+
+  // LocalStreamSolver must NOT import LocalInnerTubeClient (breaks circularity) and must guard prewarm in Cloud mode
+  assert.equal(streamSrc.includes("from './LocalInnerTubeClient'"), false);
+  assert.ok(streamSrc.includes('if (isBridgeActiveNow())'));
+  assert.ok(streamSrc.includes('verifyVodPastCutoff'));
+  assert.ok(streamSrc.includes("ensureEjsReady('tcl'"));
+
+  // LocalMediaProxy must use adaptive chunking and mid-chunk retry recovery
+  assert.ok(proxySrc.includes('selectLocalChunkSize'));
+  assert.ok(proxySrc.includes('MAX_CHUNK_RETRIES'));
+  assert.ok(proxySrc.includes('parseClenFromUrl'));
+
+  // LocalInnerTubeClient must parse engagementToolbarSurfaceEntityPayload and prefetch streams
+  assert.ok(innerTubeSrc.includes('engagementToolbarSurfaceEntityPayload'));
+  assert.ok(innerTubeSrc.includes('LocalStreamSolver.prefetchIds'));
+  assert.ok(innerTubeSrc.includes('FEsubscriptions'));
+  assert.ok(innerTubeSrc.includes('FEtrending'));
+
+  // LocalCaptionClient must support 3 clients (VISIONOS/ANDROID/IOS), VTT, Cookie, and 3-worker translation
+  assert.ok(captionSrc.includes('TRANSLATE_CONCURRENCY = 3'));
+  assert.ok(captionSrc.includes('parseVttCueBlocks'));
+  assert.ok(captionSrc.includes("'IOS'"));
+
+  // RemoteBridgeClient must forward invalidation, warmBytes, and caption cache clear to local engine
+  assert.ok(remoteSrc.includes('LocalStreamSolver.invalidate(videoId)'));
+  assert.ok(remoteSrc.includes('LocalCaptionClient.clearCaches()'));
+  assert.ok(remoteSrc.includes('LocalStreamSolver.preloadBatch(ids, targetHeight, warmBytes)'));
+
+  // SearchPage must use unified RemoteBridgeClient.fetchSearchSuggestions without separate local HTTP branch
+  assert.equal(searchSrc.includes('suggestqueries.google.com'), false);
+  assert.ok(searchSrc.includes('RemoteBridgeClient.fetchSearchSuggestions'));
+});

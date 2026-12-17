@@ -1,4 +1,17 @@
 import { http } from '@kit.NetworkKit';
+import { QtubeQidService } from '../qid/QtubeQidService';
+import {
+  ANDROID_CLIENT_VERSION,
+  ANDROID_UA,
+  IOS_CLIENT_VERSION,
+  IOS_UA,
+  isAllowedTimedTextUrl,
+  parseVttCueBlocks,
+  VISIONOS_CLIENT_VERSION,
+  VISIONOS_UA,
+  WEB_UA
+} from './LocalApiHelpers';
+import { LocalYouTubeVisitor } from './LocalYouTubeAuth';
 import type {
   BridgeCaptionCatalog,
   BridgeCaptionCue,
@@ -9,13 +22,16 @@ import type {
 
 type JsonObj = Record<string, Object | null | undefined>;
 
-const VISIONOS_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
-const ANDROID_UA = 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip';
-const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
 const CATALOG_TTL_MS = 15 * 60 * 1000;
 const MAX_LOCAL_CATALOGS = 40;
 const TRANSLATE_BATCH_MAX_LINES = 36;
 const TRANSLATE_BATCH_MAX_CHARS = 2000;
+const TRANSLATE_CONCURRENCY = 3;
+
+interface TranslateBatchEntry {
+  index: number;
+  line: string;
+}
 
 interface InternalCaptionTrack extends BridgeCaptionTrack {
   baseUrl: string;
@@ -272,7 +288,11 @@ function appendQueryParam(rawUrl: string, key: string, value: string): string {
 
 export class LocalCaptionClient {
   private static catalogCache: Map<string, CachedLocalCatalog> = new Map();
-  private static visitorData: string = '';
+  private static cuesInFlight: Map<string, Promise<BridgeCaptionCuesResult>> = new Map();
+
+  static clearCaches(): void {
+    LocalCaptionClient.catalogCache.clear();
+  }
 
   private static async httpText(
     url: string,
@@ -298,32 +318,6 @@ export class LocalCaptionClient {
     } finally {
       client.destroy();
     }
-  }
-
-  private static async ensureVisitorData(): Promise<string> {
-    if (LocalCaptionClient.visitorData) {
-      return LocalCaptionClient.visitorData;
-    }
-    try {
-      const headers: Record<string, string> = { 'User-Agent': WEB_UA };
-      const resp = await LocalCaptionClient.httpText(
-        'https://www.youtube.com/sw.js_data',
-        http.RequestMethod.GET,
-        headers,
-        undefined,
-        6000
-      );
-      if (resp.status >= 200 && resp.status < 300) {
-        const m = /"(Cg[a-zA-Z0-9_%-]{20,})"/.exec(resp.body);
-        if (m && m[1]) {
-          LocalCaptionClient.visitorData = m[1];
-          return m[1];
-        }
-      }
-    } catch (_) {
-      // Best-effort visitor data
-    }
-    return '';
   }
 
   private static putCatalog(key: string, entry: CachedLocalCatalog): void {
@@ -418,37 +412,49 @@ export class LocalCaptionClient {
       return cached;
     }
 
-    const vd = await LocalCaptionClient.ensureVisitorData();
-    const attempts: number[] = [0, 1];
+    const vd = await LocalYouTubeVisitor.ensure(false).catch(() => '');
+    const cookieHeader = QtubeQidService.readLocalYouTubeCookies();
+    let bestEmpty: CachedLocalCatalog | undefined = undefined;
+
+    // 3-client cascade matching `bridge/src/captions.mjs`: VISIONOS -> ANDROID (+Cookie) -> IOS (+Cookie)
+    const attempts: number[] = [0, 1, 2];
     for (let i = 0; i < attempts.length; i++) {
-      const isAndroid = attempts[i] === 1;
+      const mode = attempts[i];
       try {
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
-          'User-Agent': isAndroid ? ANDROID_UA : VISIONOS_UA,
-          'X-YouTube-Client-Name': isAndroid ? '3' : '101',
-          'X-YouTube-Client-Version': isAndroid ? '20.10.38' : '1.02'
+          'User-Agent': mode === 0 ? VISIONOS_UA : (mode === 1 ? ANDROID_UA : IOS_UA),
+          'X-YouTube-Client-Name': mode === 0 ? '101' : (mode === 1 ? '3' : '5'),
+          'X-YouTube-Client-Version': mode === 0 ? VISIONOS_CLIENT_VERSION : (mode === 1 ? ANDROID_CLIENT_VERSION : IOS_CLIENT_VERSION)
         };
         if (vd) {
           headers['X-Goog-Visitor-Id'] = vd;
         }
+        if (cookieHeader && mode !== 0) {
+          headers['Cookie'] = cookieHeader;
+        }
         const clientObj: Record<string, Object> = {};
-        if (isAndroid) {
-          clientObj['clientName'] = 'ANDROID';
-          clientObj['clientVersion'] = '20.10.38';
-          clientObj['androidSdkVersion'] = 34;
-          clientObj['hl'] = cleanHl;
-          clientObj['gl'] = cleanGl;
-        } else {
+        if (mode === 0) {
           clientObj['clientName'] = 'VISIONOS';
-          clientObj['clientVersion'] = '1.02';
+          clientObj['clientVersion'] = VISIONOS_CLIENT_VERSION;
           clientObj['deviceMake'] = 'Apple';
           clientObj['deviceModel'] = 'RealityDevice17,1';
           clientObj['osName'] = 'visionOS';
           clientObj['osVersion'] = '26.5.23O471';
-          clientObj['hl'] = cleanHl;
-          clientObj['gl'] = cleanGl;
+        } else if (mode === 1) {
+          clientObj['clientName'] = 'ANDROID';
+          clientObj['clientVersion'] = ANDROID_CLIENT_VERSION;
+          clientObj['androidSdkVersion'] = 34;
+        } else {
+          clientObj['clientName'] = 'IOS';
+          clientObj['clientVersion'] = IOS_CLIENT_VERSION;
+          clientObj['deviceMake'] = 'Apple';
+          clientObj['deviceModel'] = 'iPhone16,2';
+          clientObj['osName'] = 'iPhone';
+          clientObj['osVersion'] = '18.3.2.22D82';
         }
+        clientObj['hl'] = cleanHl;
+        clientObj['gl'] = cleanGl;
         if (vd) {
           clientObj['visitorData'] = vd;
         }
@@ -469,19 +475,23 @@ export class LocalCaptionClient {
         if (resp.status >= 200 && resp.status < 300 && resp.body) {
           const parsed = JSON.parse(resp.body) as JsonObj;
           const catalog = LocalCaptionClient.parseCatalog(parsed, cleanHl);
-          if (catalog.tracks.length > 0 || i === attempts.length - 1) {
+          if (catalog.tracks.length > 0) {
             LocalCaptionClient.putCatalog(cacheKey, catalog);
             return catalog;
           }
+          const playability = asObj(parsed['playabilityStatus']);
+          if (!bestEmpty && asStr(playability?.['status']) === 'OK') {
+            bestEmpty = catalog;
+          }
         }
       } catch (_) {
-        // Try fallback client
+        // Try next InnerTube client
       }
     }
 
-    const empty: CachedLocalCatalog = { at: Date.now(), tracks: [], translationLanguages: [] };
-    LocalCaptionClient.putCatalog(cacheKey, empty);
-    return empty;
+    const finalCatalog: CachedLocalCatalog = bestEmpty ?? { at: Date.now(), tracks: [], translationLanguages: [] };
+    LocalCaptionClient.putCatalog(cacheKey, finalCatalog);
+    return finalCatalog;
   }
 
   static async fetchCaptionCatalog(videoId: string, hl: string, gl: string): Promise<BridgeCaptionCatalog> {
@@ -505,15 +515,22 @@ export class LocalCaptionClient {
     };
   }
 
-  private static async fetchTimedText(baseUrl: string, tlang: string): Promise<TimedTextResult> {
+  private static async fetchTimedText(baseUrl: string, tlang: string, cookieHeader: string): Promise<TimedTextResult> {
+    if (!isAllowedTimedTextUrl(baseUrl)) {
+      throw new Error('Invalid caption track URL');
+    }
     let url = appendQueryParam(baseUrl, 'fmt', 'json3');
     if (tlang) {
       url = appendQueryParam(url, 'tlang', tlang);
     }
     const headers: Record<string, string> = {
       'User-Agent': WEB_UA,
-      'Referer': 'https://www.youtube.com/'
+      'Referer': 'https://www.youtube.com/',
+      'Accept-Language': tlang ? (tlang + ',en;q=0.8') : 'en-US,en;q=0.9'
     };
+    if (cookieHeader) {
+      headers['Cookie'] = cookieHeader;
+    }
     const resp = await LocalCaptionClient.httpText(url, http.RequestMethod.GET, headers, undefined, 12000);
     if (resp.status < 200 || resp.status >= 300 || !resp.body.trim()) {
       return { ok: false, status: resp.status, cues: [] };
@@ -526,6 +543,18 @@ export class LocalCaptionClient {
       } catch (_) {
         return { ok: false, status: 500, cues: [] };
       }
+    }
+    if (trimmed.startsWith('WEBVTT')) {
+      const rawBlocks = parseVttCueBlocks(trimmed);
+      const vttCues: BridgeCaptionCue[] = [];
+      for (let i = 0; i < rawBlocks.length; i++) {
+        const cleaned = cleanCueText(rawBlocks[i].text);
+        if (cleaned) {
+          vttCues.push({ startMs: rawBlocks[i].startMs, endMs: rawBlocks[i].endMs, text: cleaned });
+        }
+      }
+      const cues = finalizeCues(vttCues);
+      return { ok: cues.length > 0, status: resp.status, cues };
     }
     if (trimmed.startsWith('<')) {
       const cues = parseXmlCues(trimmed);
@@ -599,31 +628,53 @@ export class LocalCaptionClient {
     if (!tl || cues.length === 0) {
       return cues;
     }
-    const out: BridgeCaptionCue[] = [];
-    let i = 0;
-    while (i < cues.length) {
-      const batchCues: BridgeCaptionCue[] = [];
-      const batchLines: string[] = [];
-      let chars = 0;
-      while (i < cues.length) {
-        const line = cues[i].text.replace(/\r?\n/g, ' ').trim();
-        if (batchLines.length > 0 &&
-          (batchLines.length >= TRANSLATE_BATCH_MAX_LINES || chars + line.length + 1 > TRANSLATE_BATCH_MAX_CHARS)) {
-          break;
+    const batches: TranslateBatchEntry[][] = [];
+    let current: TranslateBatchEntry[] = [];
+    let currentChars = 0;
+    for (let i = 0; i < cues.length; i++) {
+      const line = cues[i].text.replace(/\r?\n/g, ' ').trim();
+      if (current.length > 0 &&
+        (current.length >= TRANSLATE_BATCH_MAX_LINES || currentChars + line.length + 1 > TRANSLATE_BATCH_MAX_CHARS)) {
+        batches.push(current);
+        current = [];
+        currentChars = 0;
+      }
+      current.push({ index: i, line });
+      currentChars += line.length + 1;
+    }
+    if (current.length > 0) {
+      batches.push(current);
+    }
+
+    const translatedTexts: string[] = new Array<string>(cues.length);
+    let cursor = 0;
+    const workerCount = Math.min(TRANSLATE_CONCURRENCY, batches.length);
+    const workers: Promise<void>[] = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push((async () => {
+        while (cursor < batches.length) {
+          const batchIdx = cursor++;
+          const batch = batches[batchIdx];
+          const lines: string[] = [];
+          for (let j = 0; j < batch.length; j++) {
+            lines.push(batch[j].line);
+          }
+          const resultLines = await LocalCaptionClient.translateBatch(lines, sl, tl, 0);
+          for (let j = 0; j < batch.length; j++) {
+            translatedTexts[batch[j].index] = resultLines[j] || batch[j].line;
+          }
         }
-        batchCues.push(cues[i]);
-        batchLines.push(line);
-        chars += line.length + 1;
-        i++;
-      }
-      const translated = await LocalCaptionClient.translateBatch(batchLines, sl, tl, 0);
-      for (let j = 0; j < batchCues.length; j++) {
-        out.push({
-          startMs: batchCues[j].startMs,
-          endMs: batchCues[j].endMs,
-          text: translated[j] || batchCues[j].text
-        });
-      }
+      })());
+    }
+    await Promise.all(workers);
+
+    const out: BridgeCaptionCue[] = [];
+    for (let i = 0; i < cues.length; i++) {
+      out.push({
+        startMs: cues[i].startMs,
+        endMs: cues[i].endMs,
+        text: translatedTexts[i] || cues[i].text
+      });
     }
     return out;
   }
@@ -636,19 +687,45 @@ export class LocalCaptionClient {
     hl: string,
     gl: string
   ): Promise<BridgeCaptionCuesResult> {
-    const catalog = await LocalCaptionClient.getInternalCatalog(videoId, hl, gl);
     const cleanVss = vssId.trim();
     const cleanLang = lang.trim();
     const cleanTlang = tlang.trim();
+    const flightKey = videoId + '|' + cleanVss + '|' + cleanLang + '|' + cleanTlang + '|' + hl + '|' + gl;
+    const existing = LocalCaptionClient.cuesInFlight.get(flightKey);
+    if (existing) {
+      return await existing;
+    }
+    const task = LocalCaptionClient.fetchCaptionCuesInternal(videoId, cleanVss, cleanLang, cleanTlang, hl, gl);
+    LocalCaptionClient.cuesInFlight.set(flightKey, task);
+    try {
+      return await task;
+    } finally {
+      if (LocalCaptionClient.cuesInFlight.get(flightKey) === task) {
+        LocalCaptionClient.cuesInFlight.delete(flightKey);
+      }
+    }
+  }
+
+  private static async fetchCaptionCuesInternal(
+    videoId: string,
+    cleanVss: string,
+    cleanLang: string,
+    cleanTlang: string,
+    hl: string,
+    gl: string
+  ): Promise<BridgeCaptionCuesResult> {
+    const catalog = await LocalCaptionClient.getInternalCatalog(videoId, hl, gl);
     let selected: InternalCaptionTrack | undefined = undefined;
     if (cleanVss) {
       selected = catalog.tracks.find((t: InternalCaptionTrack): boolean => t.vssId === cleanVss);
     }
     if (!selected && cleanLang) {
       const lower = cleanLang.toLowerCase();
+      const baseLang = lower.split('-')[0];
       selected =
         catalog.tracks.find((t: InternalCaptionTrack): boolean => !t.isAuto && t.langCode.toLowerCase() === lower) ??
-        catalog.tracks.find((t: InternalCaptionTrack): boolean => t.langCode.toLowerCase() === lower);
+        catalog.tracks.find((t: InternalCaptionTrack): boolean => t.langCode.toLowerCase() === lower) ??
+        catalog.tracks.find((t: InternalCaptionTrack): boolean => t.langCode.toLowerCase().startsWith(baseLang));
     }
     if (!selected && catalog.tracks.length > 0) {
       selected = (cleanTlang ? catalog.tracks.find((t: InternalCaptionTrack): boolean => t.isTranslatable) : undefined) ??
@@ -667,10 +744,11 @@ export class LocalCaptionClient {
       };
     }
 
+    const cookieHeader = QtubeQidService.readLocalYouTubeCookies();
     const wantTranslate = cleanTlang.length > 0 && !isSameLanguage(selected.langCode, cleanTlang);
     if (wantTranslate) {
       try {
-        const directTr = await LocalCaptionClient.fetchTimedText(selected.baseUrl, cleanTlang);
+        const directTr = await LocalCaptionClient.fetchTimedText(selected.baseUrl, cleanTlang, cookieHeader);
         if (directTr.ok && directTr.cues.length > 0) {
           return {
             videoId,
@@ -688,12 +766,15 @@ export class LocalCaptionClient {
       }
     }
 
-    let orig = await LocalCaptionClient.fetchTimedText(selected.baseUrl, '');
+    let orig = await LocalCaptionClient.fetchTimedText(selected.baseUrl, '', cookieHeader);
     if (!orig.ok || orig.cues.length === 0) {
       const xmlHeaders: Record<string, string> = {
         'User-Agent': WEB_UA,
         'Referer': 'https://www.youtube.com/'
       };
+      if (cookieHeader) {
+        xmlHeaders['Cookie'] = cookieHeader;
+      }
       const xmlResp = await LocalCaptionClient.httpText(selected.baseUrl, http.RequestMethod.GET, xmlHeaders, undefined, 12000);
       if (xmlResp.status >= 200 && xmlResp.status < 300) {
         const xmlCues = parseXmlCues(xmlResp.body);

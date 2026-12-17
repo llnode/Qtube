@@ -1,5 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import {
+  ANDROID_VR_UA,
+  IOS_UA,
+  TV_COBALT_UA,
+  VISIONOS_UA,
+  WEB_UA
+} from './LocalApiHelpers';
 
 const STORE = 'qtube-bridge';
 
@@ -143,18 +150,18 @@ export function isNativeApiMode(): boolean {
 export function resolveDirectYouTubeUserAgent(rawUrl: string): string {
   const u = rawUrl || '';
   if (u.includes('c=VISIONOS') || u.includes('c%3DVISIONOS')) {
-    return 'com.google.ios.youtube/19.45.4 (RealityDevice14,1; U; CPU OS 18_1 like Mac OS X;)';
+    return VISIONOS_UA;
   }
   if (u.includes('c=IOS') || u.includes('c%3DIOS')) {
-    return 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+    return IOS_UA;
   }
   if (u.includes('c=ANDROID_VR') || u.includes('c%3DANDROID_VR')) {
-    return 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+    return ANDROID_VR_UA;
   }
   if (u.includes('c=TVHTML5') || u.includes('c%3DTVHTML5')) {
-    return 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
+    return TV_COBALT_UA;
   }
-  return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+  return WEB_UA;
 }
 
 function publishConfigToStorage(cfg: BridgeConfig): void {

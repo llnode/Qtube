@@ -1,11 +1,24 @@
 import { http } from '@kit.NetworkKit';
-import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { buffer } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HomeCard, HomeSnapshot } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
 import { RelatedVideo, WatchDetails, WebComment } from './WatchDetails';
 import { QtubeQidService } from '../qid/QtubeQidService';
+import {
+  cleanHomeLabels,
+  extractCommentToolbarActions,
+  isAllChipLabel,
+  WEB_CLIENT_VERSION,
+  WEB_UA,
+  YT_ORIGIN
+} from './LocalApiHelpers';
+import {
+  buildYouTubeSapisidAuthHeader,
+  extractYouTubeCookieValue,
+  isSignedInYouTubeCookie,
+  LocalYouTubeVisitor
+} from './LocalYouTubeAuth';
+import { LocalStreamSolver } from './LocalStreamSolver';
 import type {
   BridgeCommentPostResult,
   BridgeCommentsPageResult,
@@ -16,26 +29,75 @@ import type {
   BridgeWatchDetailsResult
 } from './RemoteBridgeClient';
 
+export { buildYouTubeSapisidAuthHeader };
+
 type JsonObj = Record<string, Object | null | undefined>;
 
 const TAG = 'QtubeLocalApi';
-const YT_ORIGIN = 'https://www.youtube.com';
-const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
-const WEB_CLIENT_VERSION = '2.20260401.00.00';
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const FEED_CACHE_TTL_MS = 180 * 1000;
+const WATCH_CACHE_TTL_MS = 180 * 1000;
+const ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000;
 const CONTINUATION_TTL_MS = 15 * 60 * 1000;
 const COMMENT_META_TTL_MS = 30 * 60 * 1000;
+const MAX_FEED_CACHE_ENTRIES = 24;
+const MAX_WATCH_CACHE_ENTRIES = 64;
 const MAX_CONTINUATION_ENTRIES = 24;
 const MAX_COMMENT_META_ENTRIES = 300;
-const MAX_SHORTS_SEEN = 400;
+const MAX_SHORTS_SEEN = 200;
+const SHORTS_FALLBACK_QUERIES: string[] = [
+  '#shorts',
+  'youtube shorts',
+  'trending shorts',
+  'viral shorts',
+  'funny shorts',
+  'music shorts'
+];
 
 interface TimedToken {
   token: string;
   at: number;
   page?: number;
   mode?: string;
+  endpoint?: string; // 'browse' | 'search'
   channelTitle?: string;
   channelAvatar?: string;
+}
+
+interface TimedHomeSnapshot {
+  at: number;
+  data: HomeSnapshot;
+}
+
+interface TimedLabels {
+  at: number;
+  labels: string[];
+}
+
+interface TimedShortsResult {
+  at: number;
+  data: BridgeShortsPageResult;
+}
+
+interface TimedBrowseSnapshot {
+  at: number;
+  data: BrowseSnapshot;
+}
+
+interface TimedWatchResult {
+  at: number;
+  data: BridgeWatchDetailsResult;
+}
+
+export interface LocalAccountSummary {
+  name: string;
+  handle: string;
+  avatar: string;
+}
+
+interface TimedAccountSummary {
+  at: number;
+  data: LocalAccountSummary;
 }
 
 interface HomeChipMeta {
@@ -56,20 +118,6 @@ interface CommentActionMeta {
 interface CommentParamsMeta {
   params: string;
   at: number;
-}
-
-interface CommentEntityData {
-  commentId: string;
-  author: string;
-  avatar: string;
-  message: string;
-  date: string;
-  likes: string;
-  likeAction: string;
-  unlikeAction: string;
-  dislikeAction: string;
-  undislikeAction: string;
-  replyParams: string;
 }
 
 interface ParsedCommentsOut {
@@ -215,83 +263,15 @@ function fallbackThumb(id: string, shorts: boolean): string {
 }
 
 function isCustomFeedLabel(label: string): boolean {
-  const low = (label || '').trim().toLowerCase();
-  if (!low) return true;
-  return low === 'custom feed' || low === 'custom feeds' || low === 'new to you' ||
-    low.includes('custom feed') || low.includes('自定义推荐') || low.includes('自定义信息流') ||
-    low.includes('自定义动态') || low === '为你推荐' || low === '新发现';
-}
-
-function isAllChipLabel(label: string): boolean {
-  const low = (label || '').trim().toLowerCase();
-  return low === 'all' || low === '全部' || low === 'すべて' || low === '전체' || low === 'todos' || low === 'tous';
-}
-
-function isSignedInCookie(cookie: string): boolean {
-  return /(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID|SID)=/.test(cookie || '');
-}
-
-function extractCookieValue(cookie: string, name: string): string {
-  const parts = (cookie || '').split(';');
-  for (let i = 0; i < parts.length; i++) {
-    const pair = parts[i].trim();
-    const eq = pair.indexOf('=');
-    if (eq <= 0) continue;
-    if (pair.slice(0, eq).trim() === name) {
-      return pair.slice(eq + 1).trim();
-    }
-  }
-  return '';
-}
-
-async function sha1Hex(input: string): Promise<string> {
-  try {
-    const md = cryptoFramework.createMd('SHA1');
-    const blob: cryptoFramework.DataBlob = {
-      data: new Uint8Array(buffer.from(input, 'utf-8').buffer)
-    };
-    await md.update(blob);
-    const digest = await md.digest();
-    const bytes = digest.data;
-    const hexChars = '0123456789abcdef';
-    let out = '';
-    for (let i = 0; i < bytes.length; i++) {
-      const b = bytes[i];
-      out += hexChars.charAt((b >> 4) & 0x0f) + hexChars.charAt(b & 0x0f);
-    }
-    return out;
-  } catch (_) {
-    return '';
-  }
-}
-
-export async function buildYouTubeSapisidAuthHeader(cookieHeader: string, origin: string = YT_ORIGIN): Promise<string> {
-  const sapisid = extractCookieValue(cookieHeader, 'SAPISID');
-  const p1 = extractCookieValue(cookieHeader, '__Secure-1PAPISID');
-  const p3 = extractCookieValue(cookieHeader, '__Secure-3PAPISID');
-  if (!sapisid && !p1 && !p3) {
-    return '';
-  }
-  const ts = Math.floor(Date.now() / 1000).toString();
-  const parts: string[] = [];
-  const mainKey = sapisid || p3;
-  if (mainKey) {
-    const h = await sha1Hex(ts + ' ' + mainKey + ' ' + origin);
-    if (h) parts.push('SAPISIDHASH ' + ts + '_' + h);
-  }
-  if (p1) {
-    const h1 = await sha1Hex(ts + ' ' + p1 + ' ' + origin);
-    if (h1) parts.push('SAPISID1PHASH ' + ts + '_' + h1);
-  }
-  if (p3) {
-    const h3 = await sha1Hex(ts + ' ' + p3 + ' ' + origin);
-    if (h3) parts.push('SAPISID3PHASH ' + ts + '_' + h3);
-  }
-  return parts.join(' ');
+  const s = (label || '').trim();
+  if (!s) return true;
+  return /custom\s*feed|自定义信息流|自訂動態消息/i.test(s);
 }
 
 function quickCookieSignature(cookie: string): string {
-  const sid = extractCookieValue(cookie, 'SAPISID') || extractCookieValue(cookie, '__Secure-3PAPISID') || extractCookieValue(cookie, 'SID');
+  const sid = extractYouTubeCookieValue(cookie, 'SAPISID') ||
+    extractYouTubeCookieValue(cookie, '__Secure-3PAPISID') ||
+    extractYouTubeCookieValue(cookie, 'SID');
   return sid ? sid.slice(0, 20) + ':' + cookie.length.toString() : 'guest';
 }
 
@@ -616,7 +596,7 @@ function collectRawChannels(node: Object | null | undefined, seen: Set<string>, 
     return;
   }
   const o = node as JsonObj;
-  const cr = asObj(o['channelRenderer']);
+  const cr = asObj(o['channelRenderer']) ?? asObj(o['gridChannelRenderer']) ?? asObj(o['compactChannelRenderer']);
   if (cr) {
     const p = extractBrowseChannelPathFromEndpoint(asObj(cr['navigationEndpoint'])) ||
       (asStr(cr['channelId']).startsWith('UC') ? ('/channel/' + asStr(cr['channelId'])) : '');
@@ -665,7 +645,7 @@ function collectRawPlaylists(node: Object | null | undefined, seen: Set<string>,
     return;
   }
   const o = node as JsonObj;
-  const pr = asObj(o['playlistRenderer']) ?? asObj(o['gridPlaylistRenderer']);
+  const pr = asObj(o['playlistRenderer']) ?? asObj(o['gridPlaylistRenderer']) ?? asObj(o['compactPlaylistRenderer']);
   if (pr) {
     const pid = asStr(pr['playlistId']).trim();
     if (pid && !VIDEO_ID_RE.test(pid)) {
@@ -717,13 +697,31 @@ function collectRawPlaylists(node: Object | null | undefined, seen: Set<string>,
           }
           if (countText) break;
         }
+        const metaParts: string[] = [];
+        const metaInner = asObj(asObj(metaVm?.['metadata'])?.['contentMetadataViewModel']);
+        const rows = asArr(metaInner?.['metadataRows']);
+        for (let r = 0; r < rows.length; r++) {
+          const mp = asArr(asObj(rows[r])?.['metadataParts']);
+          for (let m = 0; m < mp.length; m++) {
+            const s = textOf(asObj(mp[m])?.['text']);
+            if (s && !/查看完整播放列表|view full playlist/i.test(s)) {
+              metaParts.push(s);
+            }
+          }
+        }
+        const statsParts: string[] = [];
+        if (countText) statsParts.push(countText);
+        for (let m = 0; m < metaParts.length; m++) {
+          statsParts.push(metaParts[m]);
+        }
+        const plAuthor = metaParts.length > 0 ? metaParts[0] : '';
         links.push({ title, path: p, avatar: img });
         out.push({
           id: p,
           title,
-          author: '',
+          author: plAuthor,
           avatar: '',
-          stats: countText,
+          stats: statsParts.join(' · '),
           image: img,
           duration: '播放列表卡片',
           shorts: false,
@@ -866,7 +864,13 @@ function extractRawChannelTabs(data: JsonObj): ChannelTabSpec[] {
 
 export class LocalInnerTubeClient {
   private static lastCookieSig: string = '';
-  private static visitorData: string = '';
+  private static homeFeedCache: Map<string, TimedHomeSnapshot> = new Map();
+  private static homeLabelsByLocale: Map<string, TimedLabels> = new Map();
+  private static shortsFeedCache: Map<string, TimedShortsResult> = new Map();
+  private static searchFeedCache: Map<string, TimedBrowseSnapshot> = new Map();
+  private static watchCache: Map<string, TimedWatchResult> = new Map();
+  private static accountCache?: TimedAccountSummary = undefined;
+  private static shortsRefreshRound: number = 0;
   private static homeChips: Map<string, HomeChipMeta[]> = new Map();
   private static homeContinuations: Map<string, TimedToken> = new Map();
   private static shortsContinuations: Map<string, TimedToken> = new Map();
@@ -878,7 +882,14 @@ export class LocalInnerTubeClient {
   private static videoCommentParams: Map<string, CommentParamsMeta> = new Map();
 
   static clearCaches(): void {
-    LocalInnerTubeClient.visitorData = '';
+    LocalYouTubeVisitor.clear();
+    LocalInnerTubeClient.homeFeedCache.clear();
+    LocalInnerTubeClient.homeLabelsByLocale.clear();
+    LocalInnerTubeClient.shortsFeedCache.clear();
+    LocalInnerTubeClient.searchFeedCache.clear();
+    LocalInnerTubeClient.watchCache.clear();
+    LocalInnerTubeClient.accountCache = undefined;
+    LocalInnerTubeClient.shortsRefreshRound = 0;
     LocalInnerTubeClient.homeChips.clear();
     LocalInnerTubeClient.homeContinuations.clear();
     LocalInnerTubeClient.shortsContinuations.clear();
@@ -888,6 +899,79 @@ export class LocalInnerTubeClient {
     LocalInnerTubeClient.browseContinuations.clear();
     LocalInnerTubeClient.commentActionCache.clear();
     LocalInnerTubeClient.videoCommentParams.clear();
+  }
+
+  private static invalidateWatchCache(videoId: string): void {
+    const prefix = videoId + '|';
+    const keys = Array.from(LocalInnerTubeClient.watchCache.keys());
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].startsWith(prefix)) {
+        LocalInnerTubeClient.watchCache.delete(keys[i]);
+      }
+    }
+  }
+
+  private static mergeCommentAction(
+    videoId: string,
+    commentId: string,
+    likeAction: string,
+    unlikeAction: string,
+    dislikeAction: string,
+    undislikeAction: string,
+    replyParams: string,
+    repliesContinuation: string
+  ): void {
+    if (!videoId || !commentId) return;
+    const key = videoId + ':' + commentId;
+    const prev = LocalInnerTubeClient.commentActionCache.get(key);
+    const merged: CommentActionMeta = {
+      likeAction: likeAction || prev?.likeAction || '',
+      unlikeAction: unlikeAction || prev?.unlikeAction || '',
+      dislikeAction: dislikeAction || prev?.dislikeAction || '',
+      undislikeAction: undislikeAction || prev?.undislikeAction || '',
+      replyParams: replyParams || prev?.replyParams || '',
+      repliesContinuation: repliesContinuation || prev?.repliesContinuation || '',
+      at: Date.now()
+    };
+    LocalInnerTubeClient.putBounded<CommentActionMeta>(
+      LocalInnerTubeClient.commentActionCache,
+      key,
+      merged,
+      MAX_COMMENT_META_ENTRIES
+    );
+  }
+
+  static async getAccountSummary(hl: string = 'zh-CN', gl: string = 'US'): Promise<LocalAccountSummary | undefined> {
+    const cookie = LocalInnerTubeClient.syncCookieScope();
+    if (!isSignedInYouTubeCookie(cookie)) {
+      return undefined;
+    }
+    if (LocalInnerTubeClient.accountCache && Date.now() - LocalInnerTubeClient.accountCache.at < ACCOUNT_CACHE_TTL_MS) {
+      return LocalInnerTubeClient.accountCache.data;
+    }
+    try {
+      const accData = await LocalInnerTubeClient.postInnerTube('account/account_menu', {}, hl, gl, 10000);
+      const actions = asArr(accData['actions']);
+      for (let i = 0; i < actions.length; i++) {
+        const popup = asObj(asObj(asObj(actions[i])?.['openPopupAction'])?.['popup']);
+        const multi = asObj(popup?.['multiPageMenuRenderer']);
+        const hdr = asObj(asObj(multi?.['header'])?.['activeAccountHeaderRenderer']);
+        if (hdr) {
+          const name = textOf(hdr['accountName']);
+          const rawHandle = textOf(hdr['channelHandle']);
+          const handle = rawHandle && rawHandle !== 'N/A' ? rawHandle : '';
+          const avatar = bestThumb(hdr['accountPhoto']);
+          const summary: LocalAccountSummary = {
+            name: name || handle,
+            handle,
+            avatar
+          };
+          LocalInnerTubeClient.accountCache = { at: Date.now(), data: summary };
+          return summary;
+        }
+      }
+    } catch (_) {}
+    return undefined;
   }
 
   private static syncCookieScope(): string {
@@ -930,14 +1014,15 @@ export class LocalInnerTubeClient {
     timeoutMs: number = 14000
   ): Promise<JsonObj> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
+    const visitorData = LocalYouTubeVisitor.peek();
     const clientObj: Record<string, Object> = {};
     clientObj['clientName'] = 'WEB';
     clientObj['clientVersion'] = WEB_CLIENT_VERSION;
     clientObj['hl'] = hl || 'en';
     clientObj['gl'] = gl || 'US';
     clientObj['utcOffsetMinutes'] = -new Date().getTimezoneOffset();
-    if (LocalInnerTubeClient.visitorData) {
-      clientObj['visitorData'] = LocalInnerTubeClient.visitorData;
+    if (visitorData) {
+      clientObj['visitorData'] = visitorData;
     }
 
     const ctxObj: Record<string, Object> = {};
@@ -960,8 +1045,8 @@ export class LocalInnerTubeClient {
     headers['X-YouTube-Client-Name'] = '1';
     headers['X-YouTube-Client-Version'] = WEB_CLIENT_VERSION;
     headers['Accept-Language'] = (hl || 'en') + ',en;q=0.8';
-    if (LocalInnerTubeClient.visitorData) {
-      headers['X-Goog-Visitor-Id'] = LocalInnerTubeClient.visitorData;
+    if (visitorData) {
+      headers['X-Goog-Visitor-Id'] = visitorData;
     }
     if (cookie) {
       headers['Cookie'] = cookie;
@@ -989,7 +1074,7 @@ export class LocalInnerTubeClient {
       const parsed = JSON.parse(resp.result) as JsonObj;
       const vd = asStr(dig(parsed, ['responseContext', 'visitorData']));
       if (vd) {
-        LocalInnerTubeClient.visitorData = vd;
+        LocalYouTubeVisitor.update(vd);
       }
       return parsed;
     } finally {
@@ -1006,34 +1091,71 @@ export class LocalInnerTubeClient {
   ): Promise<HomeSnapshot> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
     const localeKey = hl + '|' + gl;
-    const cleanChip = (chip || '').trim();
-    const cacheKey = localeKey + '|' + cleanChip;
+    const rawChip = (chip || '').trim();
+    const normChip = isAllChipLabel(rawChip) ? '' : rawChip;
+    const cacheKey = localeKey + '|' + normChip;
+
+    const savedLabelsEntry = LocalInnerTubeClient.homeLabelsByLocale.get(localeKey);
+    const savedLocaleLabels: string[] = (savedLabelsEntry && Date.now() - savedLabelsEntry.at < COMMENT_META_TTL_MS)
+      ? savedLabelsEntry.labels
+      : [];
+
+    const cachedFeed = LocalInnerTubeClient.homeFeedCache.get(cacheKey);
+    if (!refresh && !more && cachedFeed && Date.now() - cachedFeed.at < FEED_CACHE_TTL_MS) {
+      const cachedLabels = cachedFeed.data.labels.length > 0 ? cachedFeed.data.labels : savedLocaleLabels;
+      if (cachedLabels.length > 0 || cachedFeed.data.cards.length > 0) {
+        return {
+          cards: cachedFeed.data.cards,
+          labels: cachedLabels,
+          officialChannel: cachedFeed.data.officialChannel,
+          hasMore: cachedFeed.data.hasMore
+        };
+      }
+    }
+
     const saved = LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.homeContinuations, cacheKey);
     const prevPage = saved?.page ?? 1;
+    let labels: string[] = cachedFeed?.data.labels.length ? cachedFeed.data.labels.slice() :
+      (savedLocaleLabels.length ? savedLocaleLabels.slice() :
+        cleanHomeLabels((LocalInnerTubeClient.homeChips.get(localeKey) ?? []).map(c => c.label)));
+
+    const canUseContinuation = Boolean(saved && saved.token) &&
+      prevPage < (more ? 16 : 6) &&
+      (more || labels.length > 0);
 
     let body: Record<string, Object> = {};
+    let endpoint = 'browse';
     let usedRefreshContinuation = false;
     let nextPageNum = 1;
-    if (more) {
-      if (!saved || !saved.token) {
-        return { cards: [], labels: [], officialChannel: false, hasMore: false };
-      }
+
+    if ((more || refresh) && canUseContinuation && saved) {
       body['continuation'] = saved.token;
+      endpoint = saved.endpoint === 'search' ? 'search' : 'browse';
+      usedRefreshContinuation = !more && refresh;
       nextPageNum = prevPage + 1;
-    } else if (refresh && saved && saved.token && prevPage < 8) {
-      // Just like Cloud Bridge: YouTube's FEwhat_to_watch repeats the same top cards on immediate
-      // re-fetch, so pull-to-refresh advances the saved continuation to deliver genuinely fresh videos.
-      body['continuation'] = saved.token;
-      usedRefreshContinuation = true;
-      nextPageNum = prevPage + 1;
-    } else if (cleanChip && !isAllChipLabel(cleanChip)) {
+    } else if (normChip) {
       let chipList = LocalInnerTubeClient.homeChips.get(localeKey) ?? [];
       if (chipList.length === 0) {
-        // Seed chip tokens from base home first
-        await LocalInnerTubeClient.fetchHomeFeed(hl, gl, '', false, false);
-        chipList = LocalInnerTubeClient.homeChips.get(localeKey) ?? [];
+        const rootData = await LocalInnerTubeClient.postInnerTube('browse', { 'browseId': 'FEwhat_to_watch' }, hl, gl, 14000);
+        const rootChips: HomeChipMeta[] = [];
+        collectHomeChips(rootData, rootChips, new Set<string>());
+        if (rootChips.length > 0) {
+          LocalInnerTubeClient.homeChips.set(localeKey, rootChips);
+          const cleaned = cleanHomeLabels(rootChips.map(c => c.label));
+          if (cleaned.length > 0) {
+            labels = cleaned;
+            LocalInnerTubeClient.putBounded<TimedLabels>(
+              LocalInnerTubeClient.homeLabelsByLocale,
+              localeKey,
+              { at: Date.now(), labels: cleaned },
+              12
+            );
+          }
+          chipList = rootChips;
+        }
       }
-      const target = chipList.find(c => c.label.toLowerCase() === cleanChip.toLowerCase());
+      const target = chipList.find(c => c.label === normChip) ??
+        chipList.find(c => c.label.toLowerCase() === normChip.toLowerCase());
       if (target && target.token) {
         body['continuation'] = target.token;
       } else {
@@ -1043,31 +1165,74 @@ export class LocalInnerTubeClient {
       body['browseId'] = 'FEwhat_to_watch';
     }
 
-    let data = await LocalInnerTubeClient.postInnerTube('browse', body, hl, gl, 14000);
+    let data = await LocalInnerTubeClient.postInnerTube(endpoint, body, hl, gl, 14000);
     const cards: HomeCard[] = [];
     const seen = new Set<string>();
     const continuations: string[] = [];
     const harvestedShorts: HomeCard[] = [];
     const harvestedSeen = new Set<string>(LocalInnerTubeClient.shortsPool.map(c => c.id));
 
+    if (!more && !usedRefreshContinuation && !normChip && endpoint === 'browse') {
+      const chips: HomeChipMeta[] = [];
+      collectHomeChips(data, chips, new Set<string>());
+      if (chips.length > 0) {
+        LocalInnerTubeClient.homeChips.set(localeKey, chips);
+        const cleaned = cleanHomeLabels(chips.map(c => c.label));
+        if (cleaned.length > 0) {
+          labels = cleaned;
+          LocalInnerTubeClient.putBounded<TimedLabels>(
+            LocalInnerTubeClient.homeLabelsByLocale,
+            localeKey,
+            { at: Date.now(), labels: cleaned },
+            12
+          );
+        }
+      }
+    }
+
     collectRawVideoCards(data, seen, cards, {
       forceShorts: false,
       skipShortsShelves: true,
       onlyShorts: false,
-      limit: 48,
+      limit: 60,
       continuations,
       shortsCollector: harvestedShorts,
       shortsSeen: harvestedSeen
     });
 
+    // If `more=1` had no fresh continuation (so we loaded root), advance one continuation so the user gets page 2
+    if (more && !canUseContinuation && continuations.length > 0) {
+      try {
+        const advBody: Record<string, Object> = {};
+        advBody['continuation'] = continuations[0];
+        const advData = await LocalInnerTubeClient.postInnerTube(endpoint, advBody, hl, gl, 12000);
+        cards.length = 0;
+        seen.clear();
+        const advConts: string[] = [];
+        collectRawVideoCards(advData, seen, cards, {
+          forceShorts: false,
+          skipShortsShelves: true,
+          onlyShorts: false,
+          limit: 60,
+          continuations: advConts,
+          shortsCollector: harvestedShorts,
+          shortsSeen: harvestedSeen
+        });
+        continuations.length = 0;
+        if (advConts.length > 0) continuations.push(advConts[0]);
+        nextPageNum = 2;
+      } catch (_) {}
+    }
+
     // If pull-to-refresh continuation expired/returned empty, fall back to a fresh root browse
     if (usedRefreshContinuation && cards.length === 0) {
       LocalInnerTubeClient.homeContinuations.delete(cacheKey);
       nextPageNum = 1;
+      endpoint = 'browse';
       const freshBody: Record<string, Object> = {};
-      if (cleanChip && !isAllChipLabel(cleanChip)) {
+      if (normChip) {
         const chipList = LocalInnerTubeClient.homeChips.get(localeKey) ?? [];
-        const target = chipList.find(c => c.label.toLowerCase() === cleanChip.toLowerCase());
+        const target = chipList.find(c => c.label.toLowerCase() === normChip.toLowerCase());
         if (target && target.token) {
           freshBody['continuation'] = target.token;
         } else {
@@ -1082,25 +1247,25 @@ export class LocalInnerTubeClient {
         forceShorts: false,
         skipShortsShelves: true,
         onlyShorts: false,
-        limit: 48,
+        limit: 60,
         continuations,
         shortsCollector: harvestedShorts,
         shortsSeen: harvestedSeen
       });
     }
 
-    // Auto-chain one continuation on initial/refresh load if the first fold is small (< 20 cards)
-    if (!more && cards.length > 0 && cards.length < 20 && continuations.length > 0) {
+    // Auto-chain one continuation on initial/refresh load if the first fold is small (< 22 cards)
+    if (!more && cards.length > 0 && cards.length < 22 && continuations.length > 0) {
       try {
         const chainBody: Record<string, Object> = {};
         chainBody['continuation'] = continuations[0];
-        const chainData = await LocalInnerTubeClient.postInnerTube('browse', chainBody, hl, gl, 10000);
+        const chainData = await LocalInnerTubeClient.postInnerTube(endpoint, chainBody, hl, gl, 10000);
         const nextConts: string[] = [];
         collectRawVideoCards(chainData, seen, cards, {
           forceShorts: false,
           skipShortsShelves: true,
           onlyShorts: false,
-          limit: 48,
+          limit: 60,
           continuations: nextConts,
           shortsCollector: harvestedShorts,
           shortsSeen: harvestedSeen
@@ -1117,42 +1282,98 @@ export class LocalInnerTubeClient {
       LocalInnerTubeClient.shortsPool = harvestedShorts.concat(LocalInnerTubeClient.shortsPool).slice(0, 80);
     }
 
+    // Cloud-parity guest/watch-history-off fallback cascade (saves continuation so guest infinite-scroll works!)
     let officialChannel = false;
-    if (!more && (!cleanChip || isAllChipLabel(cleanChip)) && cards.length === 0) {
-      // Guest / watch-history-off sessions return empty FEwhat_to_watch; fall back directly
-      // to official YouTube channel (70+ videos) without mounting a background WebView.
-      try {
-        const fbBody: Record<string, Object> = {};
-        fbBody['browseId'] = 'UCBR8-60-B28hp2BmDPdntcQ';
-        const fbData = await LocalInnerTubeClient.postInnerTube('browse', fbBody, hl, gl, 12000);
-        collectRawVideoCards(fbData, seen, cards, {
-          forceShorts: false,
-          skipShortsShelves: true,
-          onlyShorts: false,
-          limit: 48,
-          continuations,
-          shortsCollector: harvestedShorts,
-          shortsSeen: harvestedSeen
-        });
-        if (cards.length > 0) {
-          officialChannel = true;
-        }
-      } catch (_) {}
+    if (!more && cards.length === 0) {
+      if (normChip) {
+        try {
+          const topicBody: Record<string, Object> = {};
+          topicBody['query'] = normChip;
+          topicBody['params'] = 'EgIQAfABAQ==';
+          const topicData = await LocalInnerTubeClient.postInnerTube('search', topicBody, hl, gl, 12000);
+          const topicConts: string[] = [];
+          collectRawVideoCards(topicData, seen, cards, {
+            forceShorts: false,
+            skipShortsShelves: true,
+            onlyShorts: false,
+            limit: 36,
+            continuations: topicConts
+          });
+          if (cards.length > 0 && topicConts.length > 0) {
+            endpoint = 'search';
+            continuations.length = 0;
+            continuations.push(topicConts[0]);
+          }
+        } catch (_) {}
+      }
+      if (cards.length === 0) {
+        try {
+          const trData = await LocalInnerTubeClient.postInnerTube('browse', { 'browseId': 'FEtrending' }, hl, gl, 12000);
+          const trConts: string[] = [];
+          collectRawVideoCards(trData, seen, cards, {
+            forceShorts: false,
+            skipShortsShelves: true,
+            onlyShorts: false,
+            limit: 48,
+            continuations: trConts,
+            shortsCollector: harvestedShorts,
+            shortsSeen: harvestedSeen
+          });
+          if (cards.length > 0 && trConts.length > 0) {
+            endpoint = 'browse';
+            continuations.length = 0;
+            continuations.push(trConts[0]);
+          }
+        } catch (_) {}
+      }
+      if (cards.length === 0) {
+        try {
+          const exploreBody: Record<string, Object> = {};
+          exploreBody['query'] = 'music news tech';
+          exploreBody['params'] = 'EgIQAfABAQ==';
+          const exploreData = await LocalInnerTubeClient.postInnerTube('search', exploreBody, hl, gl, 12000);
+          const expConts: string[] = [];
+          collectRawVideoCards(exploreData, seen, cards, {
+            forceShorts: false,
+            skipShortsShelves: true,
+            onlyShorts: false,
+            limit: 36,
+            continuations: expConts
+          });
+          if (cards.length > 0) {
+            officialChannel = true;
+            if (expConts.length > 0) {
+              endpoint = 'search';
+              continuations.length = 0;
+              continuations.push(expConts[0]);
+            }
+          }
+        } catch (_) {}
+      }
+      if (cards.length === 0) {
+        try {
+          const fbData = await LocalInnerTubeClient.postInnerTube('browse', { 'browseId': 'UCBR8-60-B28hp2BmDPdntcQ' }, hl, gl, 12000);
+          collectRawVideoCards(fbData, seen, cards, {
+            forceShorts: false,
+            skipShortsShelves: true,
+            onlyShorts: false,
+            limit: 48,
+            continuations,
+            shortsCollector: harvestedShorts,
+            shortsSeen: harvestedSeen
+          });
+          if (cards.length > 0) {
+            officialChannel = true;
+          }
+        } catch (_) {}
+      }
       if (harvestedShorts.length > 0) {
         LocalInnerTubeClient.shortsPool = harvestedShorts.concat(LocalInnerTubeClient.shortsPool).slice(0, 80);
       }
     }
 
-    if (!more && !usedRefreshContinuation && (!cleanChip || isAllChipLabel(cleanChip))) {
-      const chips: HomeChipMeta[] = [];
-      collectHomeChips(data, chips, new Set<string>());
-      if (chips.length > 0) {
-        LocalInnerTubeClient.homeChips.set(localeKey, chips);
-      }
-    }
-
     if (continuations.length > 0) {
-      const nextTok: TimedToken = { token: continuations[0], at: Date.now(), page: nextPageNum };
+      const nextTok: TimedToken = { token: continuations[0], at: Date.now(), page: nextPageNum, endpoint };
       LocalInnerTubeClient.putBounded<TimedToken>(
         LocalInnerTubeClient.homeContinuations,
         cacheKey,
@@ -1163,17 +1384,27 @@ export class LocalInnerTubeClient {
       LocalInnerTubeClient.homeContinuations.delete(cacheKey);
     }
 
-    const labels = (LocalInnerTubeClient.homeChips.get(localeKey) ?? []).map(c => c.label);
-    hilog.warn(0, TAG, 'Local home chip=%{public}s refresh=%{public}s more=%{public}s cont=%{public}s cards=%{public}d chips=%{public}d signedIn=%{public}s',
-      cleanChip || 'all', refresh ? '1' : '0', more ? '1' : '0', usedRefreshContinuation ? '1' : '0',
-      cards.length, labels.length, isSignedInCookie(cookie) ? '1' : '0');
-
-    return {
+    const result: HomeSnapshot = {
       cards,
       labels,
       officialChannel,
       hasMore: continuations.length > 0
     };
+    if (!more && cards.length > 0) {
+      LocalInnerTubeClient.putBounded<TimedHomeSnapshot>(
+        LocalInnerTubeClient.homeFeedCache,
+        cacheKey,
+        { at: Date.now(), data: result },
+        MAX_FEED_CACHE_ENTRIES
+      );
+      LocalStreamSolver.prefetchIds(cards.map(c => c.id), 4, 2, 512 * 1024);
+    }
+
+    hilog.warn(0, TAG, 'Local home chip=%{public}s refresh=%{public}s more=%{public}s cont=%{public}s cards=%{public}d chips=%{public}d signedIn=%{public}s',
+      normChip || 'all', refresh ? '1' : '0', more ? '1' : '0', usedRefreshContinuation ? '1' : '0',
+      cards.length, labels.length, isSignedInYouTubeCookie(cookie) ? '1' : '0');
+
+    return result;
   }
 
   static async fetchShortsFeedPage(
@@ -1183,30 +1414,45 @@ export class LocalInnerTubeClient {
     more: boolean = false
   ): Promise<BridgeShortsPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
+    const signedIn = isSignedInYouTubeCookie(cookie);
     const key = hl + '|' + gl;
-    if (refresh) {
-      LocalInnerTubeClient.shortsContinuations.delete(key);
-      LocalInnerTubeClient.shortsPool = [];
+
+    const cached = LocalInnerTubeClient.shortsFeedCache.get(key);
+    if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS && cached.data.cards.length > 0) {
+      return cached.data;
     }
 
     const collected: HomeCard[] = [];
     const seen = new Set<string>();
-    const addFresh = (items: HomeCard[]): void => {
-      for (let i = 0; i < items.length; i++) {
+    const addCards = (items: HomeCard[]): void => {
+      for (let i = 0; i < items.length && collected.length < 36; i++) {
         const c = items[i];
         if (!c.id || seen.has(c.id)) continue;
-        if ((more || refresh) && LocalInnerTubeClient.recentShortsIds.has(c.id)) continue;
         seen.add(c.id);
-        collected.push(c);
+        collected.push({
+          id: c.id,
+          title: c.title,
+          author: c.author,
+          avatar: c.avatar,
+          stats: c.stats,
+          image: c.image,
+          duration: 'Shorts',
+          shorts: true
+        });
       }
     };
 
     if (!refresh && !more && LocalInnerTubeClient.shortsPool.length >= 12) {
-      addFresh(LocalInnerTubeClient.shortsPool);
+      addCards(LocalInnerTubeClient.shortsPool);
     }
 
-    let nextCont = LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.shortsContinuations, key)?.token || '';
-    const maxRounds = more ? 3 : 2;
+    // 1. Pull real personalized Shorts from Home ShortsLockupView shelves across continuations
+    const savedState = LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.shortsContinuations, key);
+    let nextCont = ((more || refresh) && savedState && savedState.token && (savedState.page ?? 1) < 12)
+      ? savedState.token
+      : '';
+    let curPage = nextCont ? ((savedState?.page ?? 1) + 1) : 1;
+    const maxRounds = 4;
     for (let round = 0; round < maxRounds && collected.length < 18; round++) {
       const body: Record<string, Object> = {};
       if (nextCont) {
@@ -1223,64 +1469,113 @@ export class LocalInnerTubeClient {
           forceShorts: false,
           skipShortsShelves: false,
           onlyShorts: true,
-          limit: 40,
+          limit: 36,
           continuations: conts
         });
-        addFresh(batch);
+        addCards(batch);
         nextCont = conts.length > 0 ? conts[0] : '';
-        if (!nextCont) break;
+        if (nextCont) {
+          LocalInnerTubeClient.putBounded<TimedToken>(
+            LocalInnerTubeClient.shortsContinuations,
+            key,
+            { token: nextCont, page: curPage, at: Date.now() },
+            MAX_CONTINUATION_ENTRIES
+          );
+          curPage++;
+        } else {
+          break;
+        }
       } catch (_) {
         break;
       }
     }
 
-    // Fallback via search('#shorts') if Home returned very few Shorts shelves (e.g. cold guest session)
+    // 2. Supplement with personalized Shorts from subscribed channels when signed in and batch is still small
+    if (signedIn && collected.length < 14 && !more) {
+      try {
+        const subData = await LocalInnerTubeClient.postInnerTube('browse', { 'browseId': 'FEsubscriptions' }, hl, gl, 12000);
+        const subBatch: HomeCard[] = [];
+        const subSeen = new Set<string>();
+        collectRawVideoCards(subData, subSeen, subBatch, {
+          forceShorts: false,
+          skipShortsShelves: false,
+          onlyShorts: true,
+          limit: 36,
+          continuations: []
+        });
+        addCards(subBatch);
+      } catch (_) {}
+    }
+
+    // 3. Rotating generic Shorts search fallback only when signed out or YouTube returned very few Shorts shelves
+    let usedGuestFallback = false;
     if (collected.length < 8) {
+      const roundIdx = (refresh || more) ? (++LocalInnerTubeClient.shortsRefreshRound) : 0;
+      const query = SHORTS_FALLBACK_QUERIES[roundIdx % SHORTS_FALLBACK_QUERIES.length];
       try {
         const searchBody: Record<string, Object> = {};
-        searchBody['query'] = '#shorts';
+        searchBody['query'] = query;
+        searchBody['params'] = 'EgIQAfABAQ==';
         const sData = await LocalInnerTubeClient.postInnerTube('search', searchBody, hl, gl, 12000);
         const sBatch: HomeCard[] = [];
         const sSeen = new Set<string>();
         collectRawVideoCards(sData, sSeen, sBatch, {
-          forceShorts: false,
+          forceShorts: true,
           skipShortsShelves: false,
-          onlyShorts: true,
-          limit: 30,
+          onlyShorts: false,
+          limit: 24,
           continuations: []
         });
-        addFresh(sBatch);
+        addCards(sBatch);
+        if (sBatch.length > 0) {
+          usedGuestFallback = true;
+        }
       } catch (_) {}
     }
 
-    if (nextCont) {
-      const nextTok: TimedToken = { token: nextCont, at: Date.now() };
-      LocalInnerTubeClient.putBounded<TimedToken>(
-        LocalInnerTubeClient.shortsContinuations,
-        key,
-        nextTok,
-        MAX_CONTINUATION_ENTRIES
-      );
+    // Soft deduplication matching cloud `youtubeEngine.mjs` L1480-1495 (never starves page to empty)
+    let finalCards = collected;
+    if ((refresh || more) && LocalInnerTubeClient.recentShortsIds.size > 0) {
+      const freshOnly = collected.filter(c => !LocalInnerTubeClient.recentShortsIds.has(c.id));
+      if (freshOnly.length >= 6) {
+        finalCards = freshOnly;
+      } else if (freshOnly.length > 0) {
+        finalCards = freshOnly.concat(collected.filter(c => LocalInnerTubeClient.recentShortsIds.has(c.id)));
+      }
     }
 
-    for (let i = 0; i < collected.length; i++) {
-      LocalInnerTubeClient.recentShortsIds.add(collected[i].id);
+    for (let i = 0; i < finalCards.length; i++) {
+      LocalInnerTubeClient.recentShortsIds.add(finalCards[i].id);
     }
-    if (LocalInnerTubeClient.recentShortsIds.size > MAX_SHORTS_SEEN) {
-      const arr = Array.from(LocalInnerTubeClient.recentShortsIds);
-      LocalInnerTubeClient.recentShortsIds = new Set(arr.slice(arr.length - 200));
+    while (LocalInnerTubeClient.recentShortsIds.size > MAX_SHORTS_SEEN) {
+      const oldest = LocalInnerTubeClient.recentShortsIds.values().next().value as string | undefined;
+      if (oldest === undefined) break;
+      LocalInnerTubeClient.recentShortsIds.delete(oldest);
     }
-    if (!more && collected.length > 0) {
-      LocalInnerTubeClient.shortsPool = collected.slice(0, 60);
+    if (!more && finalCards.length > 0) {
+      LocalInnerTubeClient.shortsPool = finalCards.slice(0, 60);
+    }
+
+    const res: BridgeShortsPageResult = {
+      cards: finalCards,
+      hasMore: Boolean(nextCont) || usedGuestFallback,
+      personalized: signedIn
+    };
+    if (!more && finalCards.length > 0) {
+      LocalInnerTubeClient.putBounded<TimedShortsResult>(
+        LocalInnerTubeClient.shortsFeedCache,
+        key,
+        { at: Date.now(), data: res },
+        12
+      );
+    }
+    if (finalCards.length > 0) {
+      LocalStreamSolver.prefetchIds(finalCards.map(c => c.id), 10, 8, 1024 * 1024);
     }
 
     hilog.info(0, TAG, 'Local shorts more=%{public}s count=%{public}d hasMore=%{public}s',
-      more ? '1' : '0', collected.length, nextCont ? '1' : '0');
-    return {
-      cards: collected,
-      hasMore: Boolean(nextCont) || collected.length > 0,
-      personalized: isSignedInCookie(cookie)
-    };
+      more ? '1' : '0', finalCards.length, res.hasMore ? '1' : '0');
+    return res;
   }
 
   static async fetchSearchSuggestions(query: string, hl: string, gl: string): Promise<string[]> {
@@ -1315,12 +1610,18 @@ export class LocalInnerTubeClient {
 
   static async fetchSearch(query: string, sp: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInCookie(cookie);
+    const signedIn = isSignedInYouTubeCookie(cookie);
     const q = (query || '').trim();
     if (!q) {
       return { title: '', subtitle: '', description: '', avatar: '', signedIn, ready: true, cards: [], links: [], hasMore: false };
     }
     const cacheKey = hl + '|' + gl + '|' + q + '|' + sp;
+    if (!more) {
+      const cached = LocalInnerTubeClient.searchFeedCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
+        return cached.data;
+      }
+    }
     const body: Record<string, Object> = {};
     if (more) {
       const saved = LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.searchContinuations, cacheKey);
@@ -1361,7 +1662,7 @@ export class LocalInnerTubeClient {
       LocalInnerTubeClient.searchContinuations.delete(cacheKey);
     }
 
-    return {
+    const res: BrowseSnapshot = {
       title: q,
       subtitle: '',
       description: '',
@@ -1372,6 +1673,15 @@ export class LocalInnerTubeClient {
       links: links.slice(0, 12),
       hasMore: conts.length > 0
     };
+    if (!more) {
+      LocalInnerTubeClient.putBounded<TimedBrowseSnapshot>(
+        LocalInnerTubeClient.searchFeedCache,
+        cacheKey,
+        { at: Date.now(), data: res },
+        MAX_FEED_CACHE_ENTRIES
+      );
+    }
+    return res;
   }
 
   private static async resolveChannelBrowseId(basePath: string, hl: string, gl: string): Promise<string> {
@@ -1417,7 +1727,7 @@ export class LocalInnerTubeClient {
 
   static async fetchBrowse(browsePath: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInCookie(cookie);
+    const signedIn = isSignedInYouTubeCookie(cookie);
     const isZh = (hl || '').toLowerCase().startsWith('zh');
     let cleanPath = (browsePath || '').trim();
     if (cleanPath === '/feed/watch_later') cleanPath = '/playlist?list=WL';
@@ -1511,27 +1821,15 @@ export class LocalInnerTubeClient {
       title = isZh ? '我的' : 'You';
       if (signedIn) {
         let ownChannelPath = '';
-        try {
-          const accData = await LocalInnerTubeClient.postInnerTube('account/account_menu', {}, hl, gl, 10000);
-          const actions = asArr(accData['actions']);
-          for (let i = 0; i < actions.length; i++) {
-            const popup = asObj(asObj(asObj(actions[i])?.['openPopupAction'])?.['popup']);
-            const multi = asObj(popup?.['multiPageMenuRenderer']);
-            const hdr = asObj(asObj(multi?.['header'])?.['activeAccountHeaderRenderer']);
-            if (hdr) {
-              const name = textOf(hdr['accountName']);
-              const handle = textOf(hdr['channelHandle']);
-              const photo = bestThumb(hdr['accountPhoto']);
-              if (name) title = name;
-              if (handle && handle !== 'N/A') {
-                subtitle = handle;
-                ownChannelPath = handle.startsWith('@') ? ('/' + handle) : ('/@' + handle);
-              }
-              if (photo) avatar = photo;
-              break;
-            }
+        const acc = await LocalInnerTubeClient.getAccountSummary(hl, gl);
+        if (acc) {
+          if (acc.name) title = acc.name;
+          if (acc.handle) {
+            subtitle = acc.handle;
+            ownChannelPath = acc.handle.startsWith('@') ? ('/' + acc.handle) : ('/@' + acc.handle);
           }
-        } catch (_) {}
+          if (acc.avatar) avatar = acc.avatar;
+        }
         if (ownChannelPath) {
           links.push({ title: title || ownChannelPath, path: ownChannelPath, avatar });
         }
@@ -1648,16 +1946,39 @@ export class LocalInnerTubeClient {
           });
         }
 
-        // Fallback to featured/home if Videos tab yielded 0 items
-        if (cards.length === 0 && tabData !== baseData) {
-          collectRawVideoCards(baseData, seen, cards, {
-            forceShorts: false,
-            skipShortsShelves: false,
-            onlyShorts: false,
-            limit: 48,
-            continuations: conts
-          });
-          activeMode = 'videos';
+        // Fallback if default Videos tab yielded 0 items (Shorts-only channel -> Shorts tab, then Home tab)
+        if (cards.length === 0 && (requestedTab === 'default' || requestedTab === 'videos')) {
+          if (activeMode !== 'shorts' && shortsSpec && shortsSpec.params) {
+            try {
+              const sBody: Record<string, Object> = {};
+              sBody['browseId'] = browseId;
+              sBody['params'] = shortsSpec.params;
+              const sData = await LocalInnerTubeClient.postInnerTube('browse', sBody, hl, gl, 14000);
+              const sConts: string[] = [];
+              collectRawVideoCards(sData, seen, cards, {
+                forceShorts: true,
+                skipShortsShelves: false,
+                onlyShorts: false,
+                limit: 48,
+                continuations: sConts
+              });
+              if (cards.length > 0) {
+                activeMode = 'shorts';
+                conts.length = 0;
+                if (sConts.length > 0) conts.push(sConts[0]);
+              }
+            } catch (_) {}
+          }
+          if (cards.length === 0 && tabData !== baseData) {
+            collectRawVideoCards(baseData, seen, cards, {
+              forceShorts: false,
+              skipShortsShelves: false,
+              onlyShorts: false,
+              limit: 48,
+              continuations: conts
+            });
+            activeMode = 'videos';
+          }
         }
 
         if (activeMode !== 'playlists' && title) {
@@ -1715,9 +2036,16 @@ export class LocalInnerTubeClient {
     };
   }
 
-  private static parseCommentsResponse(videoId: string, data: JsonObj, signedIn: boolean): ParsedCommentsOut {
-    const entityMap = new Map<string, CommentEntityData>();
-    const toolbarStateMap = new Map<string, string>();
+  private static parseCommentsResponse(
+    videoId: string,
+    data: JsonObj,
+    signedIn: boolean,
+    isReplies: boolean = false
+  ): ParsedCommentsOut {
+    const commentByKey = new Map<string, JsonObj>();
+    const stateByKey = new Map<string, JsonObj>();
+    const surfaceByKey = new Map<string, JsonObj>();
+
     const mutations = asArr(asObj(asObj(data['frameworkUpdates'])?.['entityBatchUpdate'])?.['mutations']);
     for (let i = 0; i < mutations.length; i++) {
       const m = asObj(mutations[i]);
@@ -1725,35 +2053,20 @@ export class LocalInnerTubeClient {
       if (!p) continue;
       const cp = asObj(p['commentEntityPayload']);
       if (cp) {
-        const props = asObj(cp['properties']);
-        const cid = asStr(props?.['commentId']);
-        if (cid) {
-          const auth = asObj(cp['author']);
-          const tb = asObj(cp['toolbar']);
-          const key = asStr(cp['key']) || cid;
-          const entry: CommentEntityData = {
-            commentId: cid,
-            author: asStr(auth?.['displayName']) || asStr(auth?.['handle']),
-            avatar: normalizeUrl(asStr(auth?.['avatarThumbnailUrl'])),
-            message: asStr(asObj(props?.['content'])?.['content']),
-            date: asStr(props?.['publishedTime']),
-            likes: asStr(tb?.['likeCountNotliked']) || asStr(tb?.['likeCountA11y']),
-            likeAction: asStr(dig(cp, ['toolbar', 'likeActiveCommand', 'performCommentActionEndpoint', 'action'])),
-            unlikeAction: asStr(dig(cp, ['toolbar', 'likeInactiveCommand', 'performCommentActionEndpoint', 'action'])),
-            dislikeAction: asStr(dig(cp, ['toolbar', 'dislikeActiveCommand', 'performCommentActionEndpoint', 'action'])),
-            undislikeAction: asStr(dig(cp, ['toolbar', 'dislikeInactiveCommand', 'performCommentActionEndpoint', 'action'])),
-            replyParams: asStr(dig(cp, ['toolbar', 'replyCommand', 'createCommentReplyDialogEndpoint', 'dialog', 'commentReplyDialogRenderer', 'replyButton', 'buttonRenderer', 'serviceEndpoint', 'createCommentReplyEndpoint', 'createReplyParams']))
-          };
-          entityMap.set(key, entry);
-          entityMap.set(cid, entry);
-        }
+        const key = asStr(cp['key']);
+        const cid = asStr(asObj(cp['properties'])?.['commentId']);
+        if (key) commentByKey.set(key, cp);
+        if (cid) commentByKey.set(cid, cp);
       }
       const ts = asObj(p['engagementToolbarStateEntityPayload']);
       if (ts) {
         const tKey = asStr(ts['key']);
-        if (tKey) {
-          toolbarStateMap.set(tKey, asStr(ts['likeState']));
-        }
+        if (tKey) stateByKey.set(tKey, ts);
+      }
+      const surf = asObj(p['engagementToolbarSurfaceEntityPayload']);
+      if (surf) {
+        const sKey = asStr(surf['key']);
+        if (sKey) surfaceByKey.set(sKey, surf);
       }
     }
 
@@ -1761,7 +2074,58 @@ export class LocalInnerTubeClient {
     const seen = new Set<string>();
     let commentCount = '';
     let nextContinuation = '';
-    let canComment = signedIn;
+    let canComment = false;
+
+    const extractCommentView = (vm: JsonObj | undefined, repliesContinuation: string, repliesBtnLabel: string): void => {
+      if (!vm) return;
+      const entKey = asStr(vm['commentKey']);
+      const vmCid = asStr(vm['commentId']);
+      const payload = commentByKey.get(entKey) ?? commentByKey.get(vmCid);
+      const props = asObj(payload?.['properties']);
+      const cid = vmCid || asStr(props?.['commentId']);
+      if (!cid || seen.has(cid)) return;
+      seen.add(cid);
+
+      const toolbarState = stateByKey.get(asStr(vm['toolbarStateKey']));
+      const toolbarSurface = surfaceByKey.get(asStr(vm['toolbarSurfaceKey']));
+      const likeState = asStr(toolbarState?.['likeState']);
+      const liked = likeState === 'TOOLBAR_LIKE_STATE_LIKED';
+      const disliked = likeState === 'TOOLBAR_LIKE_STATE_DISLIKED';
+
+      const auth = asObj(payload?.['author']);
+      const tb = asObj(payload?.['toolbar']);
+      const rawLikeCount = liked
+        ? (asStr(tb?.['likeCountLiked']) || asStr(tb?.['likeCountNotliked']) || asStr(tb?.['likeCountA11y']))
+        : (asStr(tb?.['likeCountNotliked']) || asStr(tb?.['likeCountA11y']));
+      const replyCountStr = asStr(tb?.['replyCount']).trim();
+      const finalRepliesLabel = isReplies
+        ? ''
+        : (repliesBtnLabel || (replyCountStr && replyCountStr !== '0' ? replyCountStr : ''));
+
+      const acts = extractCommentToolbarActions(toolbarSurface, payload);
+      LocalInnerTubeClient.mergeCommentAction(
+        videoId,
+        cid,
+        acts.likeAction,
+        acts.unlikeAction,
+        acts.dislikeAction,
+        acts.undislikeAction,
+        acts.replyParams,
+        repliesContinuation
+      );
+
+      comments.push({
+        id: cid,
+        author: asStr(auth?.['displayName']) || asStr(auth?.['handle']),
+        avatar: normalizeUrl(asStr(auth?.['avatarThumbnailUrl'])),
+        message: asStr(asObj(props?.['content'])?.['content']),
+        date: asStr(props?.['publishedTime']),
+        likes: rawLikeCount === '0' ? '' : rawLikeCount,
+        liked,
+        disliked,
+        repliesLabel: finalRepliesLabel
+      });
+    };
 
     const endpoints = asArr(data['onResponseReceivedEndpoints']);
     for (let e = 0; e < endpoints.length; e++) {
@@ -1774,7 +2138,7 @@ export class LocalInnerTubeClient {
         if (!item) continue;
         const hdr = asObj(item['commentsHeaderRenderer']);
         if (hdr) {
-          commentCount = textOf(hdr['countText']) || textOf(hdr['commentsCount']) || commentCount;
+          commentCount = textOf(hdr['countText']) || textOf(hdr['titleText']) || textOf(hdr['commentsCount']) || commentCount;
           const createParams = asStr(dig(hdr, ['createRenderer', 'commentSimpleboxRenderer', 'submitButton', 'buttonRenderer', 'serviceEndpoint', 'createCommentEndpoint', 'createCommentParams']));
           if (createParams) {
             canComment = true;
@@ -1796,16 +2160,9 @@ export class LocalInnerTubeClient {
           continue;
         }
         const thread = asObj(item['commentThreadRenderer']);
-        const vm = asObj(asObj(thread?.['commentViewModel'])?.['commentViewModel']) ?? asObj(item['commentViewModel']);
-        if (vm) {
-          const cid = asStr(vm['commentId']);
-          const entKey = asStr(vm['commentKey']);
-          const ent = entityMap.get(entKey) ?? entityMap.get(cid);
-          const id = ent?.commentId || cid;
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-
-          const repRenderer = asObj(asObj(thread?.['replies'])?.['commentRepliesRenderer']);
+        if (thread) {
+          const vm = asObj(asObj(thread['commentViewModel'])?.['commentViewModel']);
+          const repRenderer = asObj(asObj(thread['replies'])?.['commentRepliesRenderer']);
           const repContents = asArr(repRenderer?.['contents']);
           const repSub = asArr(repRenderer?.['subThreads']);
           let repTok = '';
@@ -1816,39 +2173,12 @@ export class LocalInnerTubeClient {
             repTok = asStr(dig(repContents[0], ['continuationItemRenderer', 'continuationEndpoint', 'continuationCommand', 'token']));
           }
           const repLabel = textOf(asObj(asObj(repRenderer?.['viewReplies'])?.['buttonRenderer'])?.['text']);
-
-          const stateKey = asStr(vm['toolbarStateKey']);
-          const likeState = toolbarStateMap.get(stateKey) || '';
-
-          if (ent || repTok) {
-            const actionEntry: CommentActionMeta = {
-              likeAction: ent?.likeAction || '',
-              unlikeAction: ent?.unlikeAction || '',
-              dislikeAction: ent?.dislikeAction || '',
-              undislikeAction: ent?.undislikeAction || '',
-              replyParams: ent?.replyParams || '',
-              repliesContinuation: repTok,
-              at: Date.now()
-            };
-            LocalInnerTubeClient.putBounded<CommentActionMeta>(
-              LocalInnerTubeClient.commentActionCache,
-              videoId + ':' + id,
-              actionEntry,
-              MAX_COMMENT_META_ENTRIES
-            );
-          }
-
-          comments.push({
-            id,
-            author: ent?.author || '',
-            avatar: ent?.avatar || '',
-            message: ent?.message || '',
-            date: ent?.date || '',
-            likes: ent?.likes || '',
-            liked: likeState === 'TOOLBAR_LIKE_STATE_INDIFFERENT' ? false : likeState === 'TOOLBAR_LIKE_STATE_LIKED',
-            disliked: likeState === 'TOOLBAR_LIKE_STATE_DISLIKED',
-            repliesLabel: repLabel
-          });
+          extractCommentView(vm, repTok, repLabel);
+          continue;
+        }
+        const standaloneVm = asObj(item['commentViewModel']);
+        if (standaloneVm) {
+          extractCommentView(standaloneVm, '', '');
         }
       }
     }
@@ -1858,7 +2188,7 @@ export class LocalInnerTubeClient {
       commentCount,
       continuation: nextContinuation,
       hasMore: Boolean(nextContinuation),
-      canComment
+      canComment: canComment || signedIn
     };
   }
 
@@ -1884,7 +2214,13 @@ export class LocalInnerTubeClient {
       throw new Error('Invalid video ID');
     }
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInCookie(cookie);
+    const signedIn = isSignedInYouTubeCookie(cookie);
+    const cacheKey = videoId + '|' + hl + '|' + gl;
+    const cached = LocalInnerTubeClient.watchCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < WATCH_CACHE_TTL_MS) {
+      return cached.data;
+    }
+
     const body: Record<string, Object> = {};
     body['videoId'] = videoId;
     const data = await LocalInnerTubeClient.postInnerTube('next', body, hl, gl, 14000);
@@ -1922,6 +2258,21 @@ export class LocalInnerTubeClient {
             const defBtn = asObj(asObj(toggleVm?.['defaultButtonViewModel'])?.['buttonViewModel']);
             const toggledBtn = asObj(asObj(toggleVm?.['toggledButtonViewModel'])?.['buttonViewModel']);
             likes = asStr(defBtn?.['title']) || asStr(toggledBtn?.['title']) || likes;
+            const lsInline = asStr(asObj(likeVm?.['likeStatusEntity'])?.['likeStatus']);
+            if (lsInline === 'LIKE') liked = true;
+            else if (lsInline === 'DISLIKE') disliked = true;
+          }
+          const segLegacy = asObj(btn?.['segmentedLikeDislikeButtonRenderer']);
+          if (segLegacy) {
+            const likeToggle = asObj(asObj(segLegacy['likeButton'])?.['toggleButtonRenderer']);
+            if (likeToggle) {
+              if (asBool(likeToggle['isToggled'])) liked = true;
+              likes = textOf(likeToggle['defaultText']) || textOf(likeToggle['toggledText']) || likes;
+            }
+            const dislikeToggle = asObj(asObj(segLegacy['dislikeButton'])?.['toggleButtonRenderer']);
+            if (dislikeToggle && asBool(dislikeToggle['isToggled'])) {
+              disliked = true;
+            }
           }
           const toggle = asObj(btn?.['toggleButtonRenderer']);
           if (toggle && asBool(toggle['isToggled'])) {
@@ -1947,6 +2298,13 @@ export class LocalInnerTubeClient {
           subscribed = asBool(subBtn['subscribed']);
           if (!channelId) channelId = asStr(subBtn['channelId']);
         }
+        const subVm = asObj(asObj(sec['subscribeButton'])?.['subscribeButtonViewModel']);
+        if (subVm) {
+          if (typeof subVm['isSubscribed'] === 'boolean') {
+            subscribed = subVm['isSubscribed'] === true;
+          }
+          if (!channelId) channelId = asStr(subVm['channelId']);
+        }
       }
     }
 
@@ -1963,14 +2321,14 @@ export class LocalInnerTubeClient {
       }
     }
 
-    // Related videos
+    // Related videos (up to 30, matching cloud `youtubeEngine.mjs` L1993)
     const relatedCards: HomeCard[] = [];
     const relSeen = new Set<string>([videoId]);
     collectRawVideoCards(twoCol?.['secondaryResults'], relSeen, relatedCards, {
       forceShorts: false,
       skipShortsShelves: false,
       onlyShorts: false,
-      limit: 24,
+      limit: 30,
       continuations: []
     });
     const related: RelatedVideo[] = relatedCards;
@@ -1987,7 +2345,7 @@ export class LocalInnerTubeClient {
         const cBody: Record<string, Object> = {};
         cBody['continuation'] = commentTok;
         const cData = await LocalInnerTubeClient.postInnerTube('next', cBody, hl, gl, 10000);
-        const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, cData, signedIn);
+        const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, cData, signedIn, false);
         comments = parsed.comments;
         commentCount = parsed.commentCount;
         commentsContinuation = parsed.continuation;
@@ -2015,7 +2373,7 @@ export class LocalInnerTubeClient {
       comments
     };
 
-    return {
+    const result: BridgeWatchDetailsResult = {
       details,
       channelId,
       commentsContinuation,
@@ -2023,11 +2381,18 @@ export class LocalInnerTubeClient {
       canComment,
       signedIn
     };
+    LocalInnerTubeClient.putBounded<TimedWatchResult>(
+      LocalInnerTubeClient.watchCache,
+      cacheKey,
+      { at: Date.now(), data: result },
+      MAX_WATCH_CACHE_ENTRIES
+    );
+    return result;
   }
 
   static async fetchCommentsPage(videoId: string, continuation: string, hl: string, gl: string): Promise<BridgeCommentsPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInCookie(cookie);
+    const signedIn = isSignedInYouTubeCookie(cookie);
     let tok = (continuation || '').trim();
     if (!tok) {
       const initBody: Record<string, Object> = {};
@@ -2041,16 +2406,20 @@ export class LocalInnerTubeClient {
     const body: Record<string, Object> = {};
     body['continuation'] = tok;
     const data = await LocalInnerTubeClient.postInnerTube('next', body, hl, gl, 12000);
-    return LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn);
+    return LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn, false);
   }
 
   static async fetchRepliesPage(videoId: string, commentId: string, continuation: string, hl: string, gl: string): Promise<BridgeRepliesPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInCookie(cookie);
+    const signedIn = isSignedInYouTubeCookie(cookie);
     let tok = (continuation || '').trim();
     if (!tok && commentId) {
-      const cached = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
-      if (cached && Date.now() - cached.at < COMMENT_META_TTL_MS) {
+      let cached = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
+      if (!cached || !cached.repliesContinuation || Date.now() - cached.at >= COMMENT_META_TTL_MS) {
+        await LocalInnerTubeClient.fetchCommentsPage(videoId, '', hl, gl).catch(() => {});
+        cached = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
+      }
+      if (cached && cached.repliesContinuation) {
         tok = cached.repliesContinuation;
       }
     }
@@ -2060,7 +2429,7 @@ export class LocalInnerTubeClient {
     const body: Record<string, Object> = {};
     body['continuation'] = tok;
     const data = await LocalInnerTubeClient.postInnerTube('next', body, hl, gl, 12000);
-    const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn);
+    const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn, true);
     return {
       replies: parsed.comments,
       continuation: parsed.continuation,
@@ -2069,16 +2438,25 @@ export class LocalInnerTubeClient {
   }
 
   static async interactRating(videoId: string, action: string): Promise<BridgeRatingResult> {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    if (!isSignedInCookie(cookie)) {
+    if (!isSignedInYouTubeCookie(cookie)) {
       throw new Error('SIGN_IN_REQUIRED');
     }
-    const endpoint = action === 'like' ? 'like/like' : (action === 'dislike' ? 'like/dislike' : 'like/removelike');
+    let endpoint = '';
+    if (action === 'like') endpoint = 'like/like';
+    else if (action === 'dislike') endpoint = 'like/dislike';
+    else if (action === 'remove' || action === 'unlike' || action === 'undislike') endpoint = 'like/removelike';
+    else throw new Error('Invalid rating action');
+
     const target: Record<string, Object> = {};
     target['videoId'] = videoId;
     const body: Record<string, Object> = {};
     body['target'] = target;
     await LocalInnerTubeClient.postInnerTube(endpoint, body, 'en', 'US', 10000);
+    LocalInnerTubeClient.invalidateWatchCache(videoId);
     return {
       ok: true,
       liked: action === 'like',
@@ -2093,23 +2471,26 @@ export class LocalInnerTubeClient {
     subscribe: boolean
   ): Promise<BridgeSubscribeResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    if (!isSignedInCookie(cookie)) {
+    if (!isSignedInYouTubeCookie(cookie)) {
       throw new Error('SIGN_IN_REQUIRED');
     }
     let cid = (channelId || '').trim();
-    if (!cid && channelPath) {
-      cid = await LocalInnerTubeClient.resolveChannelBrowseId(channelPath, 'en', 'US');
-    }
     if (!cid && VIDEO_ID_RE.test(videoId || '')) {
       const w = await LocalInnerTubeClient.fetchWatchDetailsExtended(videoId, 'en', 'US');
       cid = w.channelId;
     }
-    if (!cid) {
-      throw new Error('Channel ID not found');
+    if (!cid && channelPath) {
+      cid = await LocalInnerTubeClient.resolveChannelBrowseId(channelPath, 'en', 'US');
+    }
+    if (!cid || !cid.startsWith('UC')) {
+      throw new Error('Cannot resolve channelId');
     }
     const body: Record<string, Object> = {};
     body['channelIds'] = [cid];
     await LocalInnerTubeClient.postInnerTube(subscribe ? 'subscription/subscribe' : 'subscription/unsubscribe', body, 'en', 'US', 10000);
+    if (videoId) {
+      LocalInnerTubeClient.invalidateWatchCache(videoId);
+    }
     return {
       ok: true,
       subscribed: subscribe,
@@ -2118,8 +2499,15 @@ export class LocalInnerTubeClient {
   }
 
   static async interactComment(videoId: string, text: string): Promise<BridgeCommentPostResult> {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cleanText = (text || '').trim();
+    if (!cleanText) {
+      throw new Error('Comment text is empty');
+    }
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    if (!isSignedInCookie(cookie)) {
+    if (!isSignedInYouTubeCookie(cookie)) {
       throw new Error('SIGN_IN_REQUIRED');
     }
     let meta = LocalInnerTubeClient.videoCommentParams.get(videoId);
@@ -2132,15 +2520,21 @@ export class LocalInnerTubeClient {
     }
     const body: Record<string, Object> = {};
     body['createCommentParams'] = meta.params;
-    body['commentText'] = text.trim();
-    await LocalInnerTubeClient.postInnerTube('comment/create_comment', body, 'en', 'US', 12000);
+    body['commentText'] = cleanText;
+    const respData = await LocalInnerTubeClient.postInnerTube('comment/create_comment', body, 'en', 'US', 12000);
+    LocalInnerTubeClient.invalidateWatchCache(videoId);
+    const acc = await LocalInnerTubeClient.getAccountSummary('zh-CN', 'US');
+    const actions = asArr(respData['actions']);
+    const realCommentId = actions.length > 0
+      ? asStr(dig(actions[0], ['createCommentAction', 'contents', 'commentThreadRenderer', 'commentViewModel', 'commentViewModel', 'commentId']))
+      : '';
     return {
       ok: true,
       comment: {
-        id: 'local-' + Date.now().toString(),
-        author: 'You',
-        avatar: '',
-        message: text.trim(),
+        id: realCommentId || ('local-' + Date.now().toString()),
+        author: acc?.handle || acc?.name || 'You',
+        avatar: acc?.avatar || '',
+        message: cleanText,
         date: '刚刚',
         likes: '',
         liked: false,
@@ -2151,25 +2545,37 @@ export class LocalInnerTubeClient {
   }
 
   static async interactCommentReply(videoId: string, commentId: string, text: string): Promise<BridgeCommentPostResult> {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      throw new Error('Invalid video ID');
+    }
+    const cleanText = (text || '').trim();
+    if (!cleanText || !commentId) {
+      throw new Error('Missing commentId or reply text');
+    }
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    if (!isSignedInCookie(cookie)) {
+    if (!isSignedInYouTubeCookie(cookie)) {
       throw new Error('SIGN_IN_REQUIRED');
     }
-    const meta = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
+    let meta = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
+    if (!meta || !meta.replyParams || Date.now() - meta.at >= COMMENT_META_TTL_MS) {
+      await LocalInnerTubeClient.fetchCommentsPage(videoId, '', 'en', 'US').catch(() => {});
+      meta = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
+    }
     if (!meta || !meta.replyParams) {
-      throw new Error('Reply action unavailable');
+      throw new Error('Reply token unavailable for this comment; reload comments and retry');
     }
     const body: Record<string, Object> = {};
     body['createReplyParams'] = meta.replyParams;
-    body['commentText'] = text.trim();
+    body['commentText'] = cleanText;
     await LocalInnerTubeClient.postInnerTube('comment/create_comment_reply', body, 'en', 'US', 12000);
+    const acc = await LocalInnerTubeClient.getAccountSummary('zh-CN', 'US');
     return {
       ok: true,
       comment: {
-        id: 'local-reply-' + Date.now().toString(),
-        author: 'You',
-        avatar: '',
-        message: text.trim(),
+        id: 'reply-' + Date.now().toString(),
+        author: acc?.handle || acc?.name || 'You',
+        avatar: acc?.avatar || '',
+        message: cleanText,
         date: '刚刚',
         likes: '',
         liked: false,
@@ -2180,20 +2586,26 @@ export class LocalInnerTubeClient {
   }
 
   static async interactCommentAction(videoId: string, commentId: string, action: string): Promise<BridgeRatingResult> {
+    if (!VIDEO_ID_RE.test(videoId || '') || !commentId) {
+      throw new Error('Missing videoId or commentId');
+    }
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    if (!isSignedInCookie(cookie)) {
+    if (!isSignedInYouTubeCookie(cookie)) {
       throw new Error('SIGN_IN_REQUIRED');
     }
-    const meta = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
-    if (!meta) {
-      return { ok: false, liked: false, disliked: false };
+    let meta = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
+    if (!meta || Date.now() - meta.at >= COMMENT_META_TTL_MS) {
+      await LocalInnerTubeClient.fetchCommentsPage(videoId, '', 'en', 'US').catch(() => {});
+      meta = LocalInnerTubeClient.commentActionCache.get(videoId + ':' + commentId);
     }
-    const actionTok = action === 'like' ? meta.likeAction :
+    const actionTok = !meta ? '' : (
+      action === 'like' ? meta.likeAction :
       action === 'unlike' ? meta.unlikeAction :
       action === 'dislike' ? meta.dislikeAction :
-      action === 'undislike' ? meta.undislikeAction : '';
+      action === 'undislike' ? meta.undislikeAction : ''
+    );
     if (!actionTok) {
-      return { ok: false, liked: false, disliked: false };
+      throw new Error('Comment action token unavailable; reload comments and retry');
     }
     const body: Record<string, Object> = {};
     body['actions'] = [actionTok];
