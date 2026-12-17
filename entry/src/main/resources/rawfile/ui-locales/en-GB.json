@@ -222,5 +222,16 @@
   "音画同步微调": "Audio sync offset",
   "声音慢往负值调，声音快往正值调": "Use negative if audio lags behind video, positive if ahead",
   "当前生效": "Active",
-  "重置": "Reset"
+  "重置": "Reset",
+  "系列 01 · 柔弧枕屏叠卡": "Series 01 · Pillow Stack",
+  "系列 02 · 经典左上叠卡": "Series 02 · Classic Stack",
+  "系列 03 · 轻倾扇形叠卡": "Series 03 · Tilted Deck",
+  "系列 04 · 顶部三层播放栈": "Series 04 · Triple Queue",
+  "系列 05 · 柔光微质感叠卡": "Series 05 · Satin Glow",
+  "系列 06 · 极简浅底叠卡": "Series 06 · Light Minimal",
+  "招牌": "Signature",
+  "满版": "Full-bleed",
+  "极简": "Minimal",
+  "微光": "Glow",
+  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Choose your favourite app icon to update your home screen, taskbar, and in-app icons together."
 }

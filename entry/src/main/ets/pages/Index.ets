@@ -3701,7 +3701,7 @@ struct Index {
                 Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
                   .padding({ left: 4, right: 4 })
               }
-              Text(tr('选择你喜欢的 3D 液态玻璃图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
+              Text(tr('选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
                 .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
             }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
               .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
@@ -5066,7 +5066,7 @@ struct Index {
         Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
           .fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1)
         Text(this.appIconId === DEFAULT_APP_ICON_ID
-          ? this.l10n('浅色珍珠白 · 暗黑暖砂古铜', 'Light Pearl · Dark Warm Bronze')
+          ? this.l10n('深色默认 · 柔弧枕屏叠卡', 'Default Dark · Pillow Stack')
           : '#' + findAppIconById(this.appIconId).index.toString().padStart(2, '0') + ' · ' +
             tr(findAppIconById(this.appIconId).badgeKey, this.uiLocale))
           .fontSize(12).fontColor(MUTED).maxLines(1)
