@@ -42,6 +42,8 @@ test('install.sh enforces App-managed --bundle mode, ephemeral build cleanup, an
   const dockerfileText = readFileSync(join(BRIDGE_DIR, 'Dockerfile'), 'utf8');
   assert.match(dockerfileText, /--dns-result-order=ipv4first/);
   assert.match(dockerfileText, /registry\.npmmirror\.com/);
+  assert.match(dockerfileText, /curl -4 -fsSL/);
+  assert.match(installText, /run_compose_up\(\)/);
   assert.match(installText, /"\$INSTALL_DIR\/src"/);
   assert.match(installText, /"\$INSTALL_DIR\/Dockerfile"/);
   assert.match(installText, /"\$INSTALL_DIR\/install\.sh"/);
@@ -70,11 +72,18 @@ test('install.sh enforces App-managed --bundle mode, ephemeral build cleanup, an
     rmSync(dummyDir, { recursive: true, force: true });
   }
 
-  // docker-compose.yml uses prebuilt image and contains no build/GitHub URL
+  // docker-compose.yml uses prebuilt image, avoids 1-vCPU-breaking cpus cap, and uses lightweight curl healthcheck
   const composeText = readFileSync(join(BRIDGE_DIR, 'docker-compose.yml'), 'utf8');
   assert.match(composeText, /image:\s*qtube-bridge:local/);
   assert.doesNotMatch(composeText, /^\s*build:/m);
+  assert.doesNotMatch(composeText, /^\s*cpus:/m);
   assert.doesNotMatch(composeText, /REPO_ARCHIVE_URL/);
+  assert.match(composeText, /pids_limit:\s*256/);
+  assert.match(composeText, /"curl",\s*"-fsS"/);
+
+  const httpsComposeText = readFileSync(join(BRIDGE_DIR, 'docker-compose.https.yml'), 'utf8');
+  assert.doesNotMatch(httpsComposeText, /^\s*cpus:/m);
+  assert.match(httpsComposeText, /pids_limit:\s*256/);
 });
 
 test('HarmonyOS App removes standalone terminal install/upgrade flows and passes --app-managed', () => {
@@ -82,7 +91,7 @@ test('HarmonyOS App removes standalone terminal install/upgrade flows and passes
   const wizard = readFileSync(join(REPO_ROOT, 'entry/src/main/ets/components/VpsInstallerWizard.ets'), 'utf8');
   const indexPage = readFileSync(join(REPO_ROOT, 'entry/src/main/ets/pages/Index.ets'), 'utf8');
 
-  assert.match(deploySvc, /BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'1\.3\.12'/);
+  assert.match(deploySvc, /BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'1\.3\.13'/);
   assert.match(deploySvc, /'--app-managed'/);
   for (const text of [deploySvc, wizard, indexPage]) {
     assert.doesNotMatch(text, /raw\.githubusercontent\.com\/llnode\/Qtube/i);
@@ -130,7 +139,7 @@ test('packed obfuscated qtube-bridge.tar.gz boots via obfuscated bootstrap.mjs, 
     assert.equal(obfuscatedServer.includes('WEB_CREATOR'), false);
     assert.equal(obfuscatedServer.includes('downloadGithubBridgeArchive'), false);
     const verMatch = obfuscatedServer.match(/BRIDGE_VERSION\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+)['"]/);
-    assert.equal(verMatch?.[1], '1.3.12');
+    assert.equal(verMatch?.[1], '1.3.13');
 
     // Confirm legacy OTA staging compatibility
     const bundleBuffer = readFileSync(TAR_PATH);
@@ -138,7 +147,7 @@ test('packed obfuscated qtube-bridge.tar.gz boots via obfuscated bootstrap.mjs, 
     try {
       const staged = stageAndApplyOtaBundle({ bundleBuffer, dataDir: legacyStageData, bakedDir });
       assert.equal(staged.ok, true, staged.error || 'Legacy OTA stage failed');
-      assert.equal(staged.toVersion, '1.3.12');
+      assert.equal(staged.toVersion, '1.3.13');
     } finally {
       rmSync(legacyStageData, { recursive: true, force: true });
     }
@@ -197,7 +206,7 @@ registerHooks({
       throw new Error(`Health predicate timeout:\n${logs}`);
     }
 
-    const h1 = await waitForHealth((j) => j.ok === true && j.version === '1.3.12');
+    const h1 = await waitForHealth((j) => j.ok === true && j.version === '1.3.13');
     assert.equal(h1.otaCapable, true);
     assert.equal(h1.otaActive, false);
 
@@ -207,7 +216,7 @@ registerHooks({
     });
     assert.equal(vRes.status, 200);
     const vJson = await vRes.json();
-    assert.equal(vJson.version, '1.3.12');
+    assert.equal(vJson.version, '1.3.13');
     assert.equal(vJson.appManagedOnly, true);
     assert.equal('upgradeCommand' in vJson, false);
 
@@ -253,12 +262,12 @@ registerHooks({
     const otaJson = await otaRes.json();
     assert.equal(otaJson.ok, true);
     assert.equal(otaJson.mode, 'ota');
-    assert.equal(otaJson.toVersion, '1.3.12');
+    assert.equal(otaJson.toVersion, '1.3.13');
     assert.equal(otaJson.restarting, true);
 
     // Verify bootstrap.mjs catches exit code 75 and reloads from /data/live-app
     const h2 = await waitForHealth((j) => j.ok === true && j.otaActive === true, 12_000);
-    assert.equal(h2.version, '1.3.12');
+    assert.equal(h2.version, '1.3.13');
     assert.equal(h2.otaCapable, true);
     assert.equal(h2.otaActive, true);
   } finally {

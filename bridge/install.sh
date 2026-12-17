@@ -385,18 +385,22 @@ fi
 COMPOSE_CMD=""
 if $SUDO docker compose version >/dev/null 2>&1; then
   COMPOSE_CMD="$SUDO docker compose"
-elif command -v docker-compose >/dev/null 2>&1; then
-  COMPOSE_CMD="$SUDO docker-compose"
 else
-  log "正在安装 Docker Compose 插件…"
+  log "正在安装 Docker Compose v2 插件…"
   if command -v apt-get >/dev/null 2>&1; then
-    $SUDO apt-get update -qq
+    $SUDO apt-get update -qq || true
     $SUDO apt-get install -y -qq docker-compose-plugin || true
   elif command -v dnf >/dev/null 2>&1; then
     $SUDO dnf install -y -q docker-compose-plugin || true
+  elif command -v yum >/dev/null 2>&1; then
+    $SUDO yum install -y -q docker-compose-plugin || true
+  elif command -v apk >/dev/null 2>&1; then
+    $SUDO apk add --no-cache docker-cli-compose || true
   fi
   if $SUDO docker compose version >/dev/null 2>&1; then
     COMPOSE_CMD="$SUDO docker compose"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD="$SUDO docker-compose"
   else
     fail "Docker Compose 不可用，请先安装 docker-compose-plugin。"
   fi
@@ -692,7 +696,7 @@ elif [ "$HOST_MEM_MB" -le 1200 ]; then
   DEFAULT_HEAD_CACHE_MB="32"
 else
   DEFAULT_MEM_LIMIT="768m"
-  DEFAULT_NODE_OPTS="--max-old-space-size=384"
+  DEFAULT_NODE_OPTS="--max-old-space-size=320"
   DEFAULT_HEAD_CACHE_MB="64"
 fi
 if ! $SUDO grep -qE '^BRIDGE_MEM_LIMIT=' "$ENV_FILE" 2>/dev/null; then
@@ -791,24 +795,65 @@ fi
 
 step "5/6 启动容器服务与自动 HTTPS 证书轮换"
 cd "$INSTALL_DIR"
+run_compose_up() {
+  local out_log=""
+  out_log="$(mktemp)"
+  if $COMPOSE_CMD "$@" >"$out_log" 2>&1; then
+    cat "$out_log"
+    rm -f "$out_log"
+    return 0
+  fi
+  cat "$out_log" >&2
+  if grep -Eqi 'container name "/?(qtube-bridge|qtube-caddy)" is already in use|Conflict' "$out_log"; then
+    warn "检测到同名旧容器冲突，正在清理后重试启动…"
+    $SUDO docker rm -f qtube-bridge >/dev/null 2>&1 || true
+    if printf '%s ' "$@" | grep -q 'docker-compose\.https\.yml'; then
+      $SUDO docker rm -f qtube-caddy >/dev/null 2>&1 || true
+    fi
+    if $COMPOSE_CMD "$@" >"$out_log" 2>&1; then
+      cat "$out_log"
+      rm -f "$out_log"
+      return 0
+    fi
+    cat "$out_log" >&2
+  fi
+  if grep -Eqi 'pids|Range of CPUs|Unsupported config option|nano_cpus|cgroup|init' "$out_log"; then
+    warn "当前宿主机内核或 Compose 版本不支持部分容器配额参数（pids_limit/cpus/init），自动降级兼容配置并重试…"
+    for f in "$INSTALL_DIR/docker-compose.yml" "$INSTALL_DIR/docker-compose.https.yml"; do
+      if [ -f "$f" ]; then
+        $SUDO sed -i.bak -E '/^[[:space:]]*(pids_limit|cpus|init):/d' "$f"
+        $SUDO rm -f "${f}.bak"
+      fi
+    done
+    if $COMPOSE_CMD "$@" >"$out_log" 2>&1; then
+      cat "$out_log"
+      rm -f "$out_log"
+      return 0
+    fi
+    cat "$out_log" >&2
+  fi
+  rm -f "$out_log"
+  return 1
+}
+
 if [ "$SHARED_GATEWAY" = "1" ]; then
   log "启动 qtube-bridge（共享域名网关模式：https://${DOMAIN}${PATH_PREFIX}，不启动独立 qtube-caddy）…"
   # Preserve any legacy qtube-caddy container until install-gateway.sh migrates it with 7-day root compat.
-  $COMPOSE_CMD -f docker-compose.yml up -d --no-build --force-recreate qtube-bridge
+  run_compose_up -f docker-compose.yml up -d --no-build --force-recreate qtube-bridge
   $SUDO docker network create q-cloud-net >/dev/null 2>&1 || true
   $SUDO docker network connect q-cloud-net qtube-bridge >/dev/null 2>&1 || true
 elif [ "$USE_OWN_CADDY" = "1" ]; then
   log "启动 qtube-bridge + Caddy（自动签发 Let's Encrypt 证书并每 60 天自动轮换）…"
-  $COMPOSE_CMD -f docker-compose.yml -f docker-compose.https.yml up -d --no-build --force-recreate --remove-orphans
+  run_compose_up -f docker-compose.yml -f docker-compose.https.yml up -d --no-build --force-recreate --remove-orphans
 else
   log "启动 qtube-bridge（IP:${PORT} 模式）…"
-  $COMPOSE_CMD -f docker-compose.yml up -d --no-build --force-recreate --remove-orphans
+  run_compose_up -f docker-compose.yml up -d --no-build --force-recreate --remove-orphans
 fi
 
 step "6/6 健康检查与 DNS / HTTPS 连通性验证"
 LOCAL_OK="0"
 HEALTH_JSON=""
-for _ in $(seq 1 25); do
+for _ in $(seq 1 35); do
   HEALTH_JSON="$(curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
   if printf '%s' "$HEALTH_JSON" | grep -q '"qtube-bridge"'; then
     LOCAL_OK="1"

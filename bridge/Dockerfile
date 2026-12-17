@@ -5,13 +5,14 @@ RUN apk add --no-cache \
     curl \
     python3 \
     tar \
-    && curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+    && (curl -4 -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+        || curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp) \
     && chmod a+rx /usr/local/bin/yt-dlp
 
 WORKDIR /app
 
 ENV NODE_ENV=production \
-    NODE_OPTIONS=--max-old-space-size=384 \
+    NODE_OPTIONS=--max-old-space-size=320 \
     HEAD_CACHE_MAX_MB=64 \
     PORT=8788 \
     BIND_HOST=0.0.0.0 \

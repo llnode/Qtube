@@ -5,8 +5,7 @@ services:
     restart: unless-stopped
     init: true
     mem_limit: "${BRIDGE_MEM_LIMIT:-768m}"
-    pids_limit: 128
-    cpus: 1.5
+    pids_limit: 256
     ports:
       # Shared-gateway / HTTPS deployments set BRIDGE_BIND_ADDR=127.0.0.1 via install.sh; standalone IP mode keeps 0.0.0.0.
       - "${BRIDGE_BIND_ADDR:-0.0.0.0}:${BRIDGE_PORT:-8788}:8788"
@@ -28,9 +27,10 @@ services:
     volumes:
       - ./data:/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8788/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 20s
-      timeout: 3s
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8788/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
       retries: 3
     logging:
       driver: json-file

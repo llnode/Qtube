@@ -15,8 +15,8 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - qtube_caddy_data:/data
       - qtube_caddy_config:/config
-    mem_limit: 128m
-    pids_limit: 64
+    mem_limit: 192m
+    pids_limit: 256
     logging:
       driver: json-file
       options:
