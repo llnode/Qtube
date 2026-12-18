@@ -233,5 +233,19 @@
   "满版": "Volledig",
   "极简": "Minimaal",
   "微光": "Gloed",
-  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Kies je favoriete app-pictogram om startscherm-, taakbalk- en in-app-pictogrammen samen bij te werken."
+  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Kies je favoriete app-pictogram om startscherm-, taakbalk- en in-app-pictogrammen samen bij te werken.",
+  "翻译": "Vertalen",
+  "显示原文": "Origineel tonen",
+  "翻译中…": "Vertalen…",
+  "翻译失败，请重试": "Vertaling mislukt, probeer opnieuw",
+  "倍速播放中": "Snelheid",
+  "沉浸光感强度": "Immersieve glasintensiteit",
+  "强": "Sterk",
+  "均衡": "Gebalanceerd",
+  "弱": "Subtiel",
+  "沉浸光感关闭": "Uit",
+  "调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。": "Pas de transparantie van zwevende balken en bediening aan; lager of uit verbetert de leesbaarheid op lichte achtergronden.",
+  "沉浸光感设置本次有效，暂时无法保存": "Glasintensiteit toegepast voor deze sessie, maar kon niet worden opgeslagen.",
+  "自动连播": "Automatisch afspelen",
+  "视频播放结束时自动播放下一条（含后台播放）。": "Speel automatisch de volgende video af na afloop, ook op de achtergrond."
 }

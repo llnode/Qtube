@@ -8,7 +8,12 @@ import { FastTvSolver } from './fastTvSolver.mjs';
 import {
   fetchCaptionCatalogFromYouTube,
   fetchCaptionCuesFromTrack,
+  translateTextViaGoogle,
 } from './captions.mjs';
+import {
+  collectCustomEmojisFromHeader,
+  extractCommentRunsFromContent,
+} from './commentEmojis.mjs';
 
 Log.setLevel(Log.Level.NONE);
 
@@ -646,6 +651,18 @@ export class YouTubeEngine {
     let canComment = false;
     const comments = [];
     const seenIds = new Set();
+    const extraCustomEmojiMap = new Map();
+
+    const endpoints = cData?.onResponseReceivedEndpoints || [];
+    for (const ep of endpoints) {
+      const items = ep?.reloadContinuationItemsCommand?.continuationItems ||
+        ep?.appendContinuationItemsAction?.continuationItems || [];
+      for (const item of items) {
+        if (item?.commentsHeaderRenderer) {
+          collectCustomEmojisFromHeader(item.commentsHeaderRenderer, extraCustomEmojiMap);
+        }
+      }
+    }
 
     const extractCommentView = (vm, repliesContinuation = '', repliesBtnLabel = '') => {
       if (!vm) return;
@@ -680,6 +697,9 @@ export class YouTubeEngine {
         repliesContinuation
       });
 
+      const contentObj = payload?.properties?.content;
+      const message = String(contentObj?.content || '');
+      const runs = extractCommentRunsFromContent(contentObj, extraCustomEmojiMap);
       comments.push({
         id: cid,
         avatar: String(payload?.author?.avatarThumbnailUrl || ''),
@@ -687,13 +707,13 @@ export class YouTubeEngine {
         liked,
         disliked,
         author: String(payload?.author?.displayName || ''),
-        message: String(payload?.properties?.content?.content || ''),
+        message,
+        ...(runs ? { runs } : {}),
         date: String(payload?.properties?.publishedTime || ''),
         likes: likeCount === '0' ? '' : likeCount
       });
     };
 
-    const endpoints = cData?.onResponseReceivedEndpoints || [];
     for (const ep of endpoints) {
       const items = ep?.reloadContinuationItemsCommand?.continuationItems ||
         ep?.appendContinuationItemsAction?.continuationItems || [];
@@ -898,17 +918,19 @@ export class YouTubeEngine {
     }
     this._invalidateWatchCache(videoId);
     const acc = await this.getAccountSummary();
+    const runs = extractCommentRunsFromContent({ content: cleanText });
     return {
       ok: true,
       videoId,
       comment: {
         id: String(respData?.actions?.[0]?.createCommentAction?.contents?.commentThreadRenderer?.commentViewModel?.commentViewModel?.commentId || `local-${Date.now()}`),
+        author: acc?.handle || acc?.name || 'You',
         avatar: acc?.avatar || '',
         repliesLabel: '',
         liked: false,
         disliked: false,
-        author: acc?.handle || acc?.name || 'You',
         message: cleanText,
+        ...(runs ? { runs } : {}),
         date: '刚刚',
         likes: ''
       }
@@ -940,6 +962,7 @@ export class YouTubeEngine {
       commentText: cleanText
     });
     const acc = await this.getAccountSummary();
+    const runs = extractCommentRunsFromContent({ content: cleanText });
     return {
       ok: true,
       videoId,
@@ -952,6 +975,7 @@ export class YouTubeEngine {
         disliked: false,
         author: acc?.handle || acc?.name || 'You',
         message: cleanText,
+        ...(runs ? { runs } : {}),
         date: '刚刚',
         likes: ''
       }
@@ -2166,6 +2190,10 @@ export class YouTubeEngine {
 
     this.captionCueInFlight.set(cueKey, task);
     return await task;
+  }
+
+  async translateText({ text, targetLang, sourceLang = 'auto' }) {
+    return await translateTextViaGoogle({ text, sourceLang, targetLang });
   }
 
   async _getIosClient() {

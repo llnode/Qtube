@@ -233,5 +233,19 @@
   "满版": "Pieno",
   "极简": "Minimale",
   "微光": "Bagliore",
-  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Scegli l'icona dell'app che preferisci per aggiornare insieme schermata Home, barra delle applicazioni e app."
+  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Scegli l'icona dell'app che preferisci per aggiornare insieme schermata Home, barra delle applicazioni e app.",
+  "翻译": "Traduci",
+  "显示原文": "Mostra originale",
+  "翻译中…": "Traduzione…",
+  "翻译失败，请重试": "Traduzione non riuscita, riprova",
+  "倍速播放中": "Velocità",
+  "沉浸光感强度": "Intensità vetro immersivo",
+  "强": "Forte",
+  "均衡": "Bilanciato",
+  "弱": "Leggero",
+  "沉浸光感关闭": "Disattivato",
+  "调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。": "Regola la trasparenza di barre flottanti e controlli; ridurre o disattivare migliora la leggibilità su sfondi chiari.",
+  "沉浸光感设置本次有效，暂时无法保存": "Intensità applicata per questa sessione, ma non è stato possibile salvarla.",
+  "自动连播": "Riproduzione automatica",
+  "视频播放结束时自动播放下一条（含后台播放）。": "Riproduci automaticamente il video successivo al termine, anche in background."
 }

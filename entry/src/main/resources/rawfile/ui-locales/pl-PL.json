@@ -233,5 +233,19 @@
   "满版": "Pełny",
   "极简": "Minimal",
   "微光": "Poświata",
-  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Wybierz ulubioną ikonę aplikacji, aby jednocześnie zmienić ikonę na ekranie głównym, pasku zadań i w aplikacji."
+  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Wybierz ulubioną ikonę aplikacji, aby jednocześnie zmienić ikonę na ekranie głównym, pasku zadań i w aplikacji.",
+  "翻译": "Przetłumacz",
+  "显示原文": "Pokaż oryginał",
+  "翻译中…": "Tłumaczenie…",
+  "翻译失败，请重试": "Tłumaczenie nie powiodło się, spróbuj ponownie",
+  "倍速播放中": "Prędkość",
+  "沉浸光感强度": "Intensywność efektu szkła",
+  "强": "Mocny",
+  "均衡": "Zrównoważony",
+  "弱": "Delikatny",
+  "沉浸光感关闭": "Wyłączony",
+  "调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。": "Dostosuj przezroczystość pasków i nakładek odtwarzacza; zmniejszenie lub wyłączenie poprawia czytelność na jasnym tle.",
+  "沉浸光感设置本次有效，暂时无法保存": "Zastosowano w tej sesji, ale nie udało się teraz zapisać.",
+  "自动连播": "Autoodtwarzanie",
+  "视频播放结束时自动播放下一条（含后台播放）。": "Automatycznie odtwarzaj kolejny film po zakończeniu, także w tle."
 }

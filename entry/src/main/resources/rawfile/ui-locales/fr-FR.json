@@ -233,5 +233,19 @@
   "满版": "Plein cadre",
   "极简": "Minimal",
   "微光": "Halo",
-  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Choisissez votre icône d'application préférée pour mettre à jour ensemble l'écran d'accueil, la barre des tâches et l'app."
+  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Choisissez votre icône d'application préférée pour mettre à jour ensemble l'écran d'accueil, la barre des tâches et l'app.",
+  "翻译": "Traduire",
+  "显示原文": "Afficher l'original",
+  "翻译中…": "Traduction…",
+  "翻译失败，请重试": "Échec de la traduction, réessayez",
+  "倍速播放中": "Vitesse",
+  "沉浸光感强度": "Intensité du verre immersif",
+  "强": "Forte",
+  "均衡": "Équilibrée",
+  "弱": "Légère",
+  "沉浸光感关闭": "Désactivée",
+  "调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。": "Ajuste la transparence du verre dépoli des barres et contrôles ; réduire ou désactiver améliore la lisibilité sur fond clair.",
+  "沉浸光感设置本次有效，暂时无法保存": "Intensité appliquée pour cette session, mais impossible de l'enregistrer.",
+  "自动连播": "Lecture automatique",
+  "视频播放结束时自动播放下一条（含后台播放）。": "Lire automatiquement la vidéo suivante à la fin de la lecture, y compris en arrière-plan."
 }

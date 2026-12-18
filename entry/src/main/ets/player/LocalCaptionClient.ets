@@ -53,6 +53,11 @@ interface TimedTextResult {
   cues: BridgeCaptionCue[];
 }
 
+export interface LocalTextTranslateResult {
+  translatedText: string;
+  detectedSourceLang: string;
+}
+
 interface HttpTextResult {
   status: number;
   body: string;
@@ -811,6 +816,49 @@ export class LocalCaptionClient {
       tlang: cleanTlang,
       translatedBy: 'google-translate',
       cues: translated
+    };
+  }
+
+  static async translateText(
+    text: string,
+    targetLang: string,
+    sourceLang: string = 'auto'
+  ): Promise<LocalTextTranslateResult> {
+    const rawText = (text || '').slice(0, 4800);
+    const tl = normalizeGoogleLang(targetLang);
+    const sl = normalizeGoogleLang(sourceLang) || 'auto';
+    if (!rawText.trim() || !tl) {
+      return { translatedText: rawText, detectedSourceLang: '' };
+    }
+    const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
+      encodeURIComponent(sl) + '&tl=' + encodeURIComponent(tl) + '&dt=t';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'User-Agent': VISIONOS_UA
+    };
+    const resp = await LocalCaptionClient.httpText(
+      url,
+      http.RequestMethod.POST,
+      headers,
+      'q=' + encodeURIComponent(rawText),
+      12000
+    );
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error('Translation HTTP ' + resp.status.toString());
+    }
+    const parsed = JSON.parse(resp.body) as Object[];
+    const segs = Array.isArray(parsed) && Array.isArray(parsed[0]) ? (parsed[0] as Object[]) : [];
+    let full = '';
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (Array.isArray(seg) && typeof seg[0] === 'string') {
+        full += seg[0] as string;
+      }
+    }
+    const detected = Array.isArray(parsed) && typeof parsed[2] === 'string' ? (parsed[2] as string) : '';
+    return {
+      translatedText: full || rawText,
+      detectedSourceLang: detected
     };
   }
 }

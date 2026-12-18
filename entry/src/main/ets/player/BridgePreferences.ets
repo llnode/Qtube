@@ -97,6 +97,12 @@ export function isAllowedYouTubeMediaUrl(rawUrl: string): boolean {
   const slashIdx = rest.indexOf('/');
   const hostPort = (slashIdx >= 0 ? rest.slice(0, slashIdx) : rest).toLowerCase();
   const host = hostPort.split(':')[0];
+  if (host === 'www.gstatic.com' || host === 'fonts.gstatic.com') {
+    return true;
+  }
+  if (host === 'www.youtube.com' && slashIdx >= 0 && rest.slice(slashIdx).startsWith('/s/gaming/emoji/')) {
+    return true;
+  }
   for (let i = 0; i < ALLOWED_MEDIA_SUFFIXES.length; i++) {
     const suffix = ALLOWED_MEDIA_SUFFIXES[i];
     if (host.endsWith(suffix) && host.length > suffix.length) {

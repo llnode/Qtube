@@ -36,7 +36,8 @@ const ZH_HANS_DISPLAY: Record<string, string> = {
   '订阅频道': '订阅',
   '下载视频': '下载',
   '频道卡片': '频道',
-  '播放列表卡片': '播放列表'
+  '播放列表卡片': '播放列表',
+  '沉浸光感关闭': '关闭'
 };
 
 export function tr(source: string, _locale: string = ''): string {

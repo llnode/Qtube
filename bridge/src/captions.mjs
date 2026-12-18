@@ -567,3 +567,70 @@ export async function fetchCaptionCuesFromTrack({
   const translatedCues = await translateCuesViaGoogle(orig.cues, track.langCode || 'auto', cleanTlang, fetchImpl);
   return { translatedBy: 'google-translate', cues: translatedCues };
 }
+
+const MAX_TEXT_TRANSLATE_CACHE = 500;
+const TEXT_TRANSLATE_TTL_MS = 30 * 60_000;
+const textTranslateCache = new Map();
+
+export async function translateTextViaGoogle({
+  text,
+  sourceLang = 'auto',
+  targetLang,
+  fetchImpl = fetch,
+}) {
+  const rawText = String(text || '').slice(0, 4800);
+  const tl = normalizeGoogleTranslateLang(targetLang);
+  const sl = normalizeGoogleTranslateLang(sourceLang) || 'auto';
+  if (!rawText.trim() || !tl) {
+    return { translatedText: rawText, detectedSourceLang: '', translatedBy: 'none' };
+  }
+  const cacheKey = `${sl}|${tl}|${rawText}`;
+  const cached = textTranslateCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < TEXT_TRANSLATE_TTL_MS) {
+    textTranslateCache.delete(cacheKey);
+    textTranslateCache.set(cacheKey, cached);
+    return {
+      translatedText: cached.translatedText,
+      detectedSourceLang: cached.detectedSourceLang,
+      translatedBy: 'google-translate',
+    };
+  }
+  const form = new URLSearchParams({ q: rawText });
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t`;
+  const resp = await fetchImpl(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'User-Agent': VISIONOS_UA,
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!resp.ok) {
+    throw new Error(`Translation upstream HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  const translatedText = Array.isArray(data?.[0])
+    ? data[0].map((seg) => (typeof seg?.[0] === 'string' ? seg[0] : '')).join('')
+    : '';
+  const detectedSourceLang = typeof data?.[2] === 'string' ? data[2] : '';
+  const finalText = translatedText || rawText;
+  if (textTranslateCache.has(cacheKey)) {
+    textTranslateCache.delete(cacheKey);
+  }
+  textTranslateCache.set(cacheKey, {
+    at: Date.now(),
+    translatedText: finalText,
+    detectedSourceLang,
+  });
+  while (textTranslateCache.size > MAX_TEXT_TRANSLATE_CACHE) {
+    const oldest = textTranslateCache.keys().next().value;
+    if (oldest === undefined) break;
+    textTranslateCache.delete(oldest);
+  }
+  return {
+    translatedText: finalText,
+    detectedSourceLang,
+    translatedBy: 'google-translate',
+  };
+}

@@ -2,6 +2,8 @@ import { http } from '@kit.NetworkKit';
 import { HomeCard, HomeSnapshot } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
 import { WatchDetails, WebComment } from './WatchDetails';
+import { MessageRun } from './MessageRuns';
+import { resolveCommentEmojiRuns } from './LocalApiHelpers';
 import {
   BridgeConfig,
   buildBridgeMediaProxyUrl,
@@ -302,6 +304,13 @@ export interface BridgeCaptionCuesResult {
   upgradeRequired?: boolean;
 }
 
+export interface BridgeTextTranslateResult {
+  ok: boolean;
+  translatedText: string;
+  detectedSourceLang: string;
+  translatedBy: string;
+}
+
 interface CachedCaptionCatalogEntry {
   at: number;
   data: BridgeCaptionCatalog;
@@ -433,7 +442,39 @@ function parseVaultSummary(raw: Object | null | undefined, cfg?: BridgeConfig): 
   };
 }
 
+function parseCommentRuns(rawRuns: Object | null | undefined, message: string, cfg: BridgeConfig): MessageRun[] | undefined {
+  const parsed: MessageRun[] = [];
+  if (Array.isArray(rawRuns)) {
+    for (let i = 0; i < rawRuns.length; i++) {
+      const r = rawRuns[i] as JsonObj;
+      if (!r || typeof r !== 'object') {
+        continue;
+      }
+      const text = asStr(r['text']);
+      const rawImg = asStr(r['image']);
+      const image = rawImg ? wrapMedia(rawImg, cfg) : '';
+      if (text || image) {
+        parsed.push({ text, image });
+      }
+    }
+  }
+  const resolved = resolveCommentEmojiRuns(message, parsed.length > 0 ? parsed : undefined);
+  if (resolved.length === 0) {
+    return undefined;
+  }
+  const out: MessageRun[] = [];
+  for (let i = 0; i < resolved.length; i++) {
+    const r = resolved[i];
+    out.push({
+      text: r.text,
+      image: r.image ? wrapMedia(r.image, cfg) : ''
+    });
+  }
+  return out;
+}
+
 function parseCommentItem(c: JsonObj, cfg: BridgeConfig): WebComment {
+  const message = asStr(c['message']);
   return {
     id: asStr(c['id']),
     avatar: wrapMedia(asStr(c['avatar']), cfg),
@@ -441,7 +482,8 @@ function parseCommentItem(c: JsonObj, cfg: BridgeConfig): WebComment {
     liked: asBool(c['liked']),
     disliked: asBool(c['disliked']),
     author: asStr(c['author']),
-    message: asStr(c['message']),
+    message,
+    runs: parseCommentRuns(c['runs'], message, cfg),
     date: asStr(c['date']),
     likes: asStr(c['likes'])
   };
@@ -1832,5 +1874,39 @@ export class RemoteBridgeClient {
       }
       throw err as Error;
     }
+  }
+
+  static async translateText(text: string, targetLang: string, sourceLang: string = 'auto'): Promise<BridgeTextTranslateResult> {
+    const cfg = readBridgeConfigFromStorage();
+    if (isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      try {
+        const data = await RemoteBridgeClient.requestJson(
+          cfg.serverUrl,
+          cfg.token,
+          '/api/v1/translate',
+          http.RequestMethod.POST,
+          JSON.stringify({ text, targetLang, sourceLang }),
+          15000
+        );
+        return {
+          ok: asBool(data['ok']),
+          translatedText: asStr(data['translatedText']) || text,
+          detectedSourceLang: asStr(data['detectedSourceLang']),
+          translatedBy: asStr(data['translatedBy']) || 'google-translate'
+        };
+      } catch (err) {
+        if (!RemoteBridgeClient.isNotFoundError(err as Error)) {
+          throw err as Error;
+        }
+        // Fallback to direct client translation when remote qCloud is still < v1.3.14
+      }
+    }
+    const localRes = await LocalCaptionClient.translateText(text, targetLang, sourceLang);
+    return {
+      ok: true,
+      translatedText: localRes.translatedText,
+      detectedSourceLang: localRes.detectedSourceLang,
+      translatedBy: 'google-translate'
+    };
   }
 }

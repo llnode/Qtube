@@ -1,10 +1,18 @@
 import { HomeCardDataSource, TV_HOME_FIRST_CARD, VideoCardView } from '../components/VideoCard';
-import { HAS_SYSTEM_GLASS } from '../components/SystemGlass';
+import {
+  createTabGlassMaterial,
+  DEFAULT_GLASS_INTENSITY,
+  GLASS_INTENSITY_CHOICES,
+  GLASS_INTENSITY_KEY,
+  GlassIntensity,
+  HAS_SYSTEM_GLASS,
+  normalizeGlassIntensity
+} from '../components/SystemGlass';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayoutPolicy';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { webview } from '@kit.ArkWeb';
-import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
+import { SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { AbilityConstant, bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
@@ -24,7 +32,7 @@ import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_
 import { WatchPage, WatchNavigation } from './Watch';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
 import { PlaybackProgress } from '../player/PlaybackProgress';
-import { SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
+import { AUTOPLAY_NEXT_KEY, SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import {
   BRIDGE_API_UPDATE_AVAILABLE_KEY,
@@ -338,7 +346,9 @@ struct Index {
   @StorageLink('qtubeContentRegion') contentRegion: string = '';
   @StorageLink('qtubePlaybackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
+  @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
   @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
+  @StorageLink(GLASS_INTENSITY_KEY) @Watch('syncTabGlass') glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
   @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
   @StorageLink(AUDIO_DELAY_MS_KEY) audioDelayMs: number = 0;
   @StorageProp(AUDIO_OUTPUT_ROUTE_KEY) audioOutputRoute: string = 'speaker';
@@ -518,7 +528,7 @@ struct Index {
   @State qidCloudConnectBusy: boolean = false;
   @StorageProp(ONBOARDING_COMPLETED_KEY) onboardingCompleted: boolean = false;
   @StorageProp(LEGAL_ACCEPTED_KEY) legalAccepted: boolean = false;
-  @StorageProp('qtubeResolvedDark') resolvedDark: boolean = false;
+  @StorageProp('qtubeResolvedDark') @Watch('syncTabGlass') resolvedDark: boolean = false;
   @State bugReporterOpen: boolean = false;
   @State onboardingLegalAgreed: boolean = false;
   private qidPollTimer: number = -1;
@@ -543,23 +553,31 @@ struct Index {
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
-  // Disable continuous touch/sensor lightEffect and per-frame backdrop colorInvert readbacks (Qmart pattern).
-  private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
-    materialColor: Color.Transparent,
-    colorInvert: false,
-    applyShadow: false,
-    interactive: false
-  }) : undefined;
-  private floatingTab: FloatingTabBarStyle = {
-    barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
-    barSideMargin: 10,
-    barBottomMargin: TAB_BOTTOM_MARGIN,
-    maskColor: Color.Transparent,
-    maskHeight: 0,
-    systemMaterial: this.tabMaterial
-  };
-  private readonly tabBarModifier: TabsBarModifier = new TabsBarModifier(this.floatingTab);
+  private static buildTabBarModifier(intensity: GlassIntensity, dark: boolean): TabsBarModifier {
+    const floatingTab: FloatingTabBarStyle = {
+      barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
+      barSideMargin: 10,
+      barBottomMargin: TAB_BOTTOM_MARGIN,
+      maskColor: Color.Transparent,
+      maskHeight: 0,
+      systemMaterial: createTabGlassMaterial(intensity, dark)
+    };
+    return new TabsBarModifier(floatingTab);
+  }
+
+  @State private tabBarModifier: TabsBarModifier = Index.buildTabBarModifier(
+    normalizeGlassIntensity(AppStorage.get<string>(GLASS_INTENSITY_KEY)),
+    AppStorage.get<boolean>('qtubeResolvedDark') === true
+  );
+
+  private syncTabGlass(): void {
+    const normalized = normalizeGlassIntensity(this.glassIntensity);
+    if (normalized !== this.glassIntensity) {
+      this.glassIntensity = normalized;
+      return;
+    }
+    this.tabBarModifier = Index.buildTabBarModifier(normalized, this.resolvedDark);
+  }
 
   aboutToAppear(): void {
     this.loadAppearance().finally(() => {
@@ -960,6 +978,8 @@ struct Index {
       const region = await store.get('contentRegion', '');
       const quality = await store.get('quality', DEFAULT_QUALITY);
       const resume = await store.get('resumeEnabled', true);
+      const autoplayNext = await store.get('autoplayNext', true);
+      const storedGlassIntensity = await store.get('glassIntensity', DEFAULT_GLASS_INTENSITY);
       const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
       const hardwareDecode = await store.get('hardwareDecodeV2', false);
       const bluetoothAutoSync = await store.get('bluetoothAutoSync', true);
@@ -974,6 +994,9 @@ struct Index {
         this.quality = quality;
       }
       this.resumeEnabled = resume !== false;
+      this.autoplayNext = autoplayNext !== false;
+      this.glassIntensity = normalizeGlassIntensity(storedGlassIntensity);
+      this.syncTabGlass();
       this.hardwareDecode = hardwareDecodeAllowed && hardwareDecode === true;
       this.bluetoothAutoSync = bluetoothAutoSync !== false;
       this.audioDelayMs = typeof storedAudioDelayMs === 'number' ? clampManualAudioDelayMs(storedAudioDelayMs) : 0;
@@ -1195,6 +1218,23 @@ struct Index {
       await store.flush();
     } catch (_) {
       this.appearanceMessage = tr('底栏高度本次有效，暂时无法保存', this.uiLocale);
+    }
+  }
+
+  private async chooseGlassIntensity(intensity: GlassIntensity): Promise<void> {
+    const normalized = normalizeGlassIntensity(intensity);
+    if (this.glassIntensity === normalized) {
+      return;
+    }
+    this.glassIntensity = normalized;
+    this.syncTabGlass();
+    this.appearanceMessage = '';
+    try {
+      const store = await this.ensureAppearance();
+      await store.put('glassIntensity', normalized);
+      await store.flush();
+    } catch (_) {
+      this.appearanceMessage = tr('沉浸光感设置本次有效，暂时无法保存', this.uiLocale);
     }
   }
 
@@ -3527,6 +3567,19 @@ struct Index {
                       this.storeSetting('resumeEnabled', enabled);
                     })
                 }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.forward_end_fill'))
+                  Column({ space: 4 }) {
+                    Text(tr('自动连播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(tr('视频播放结束时自动播放下一条（含后台播放）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.autoplayNext }).selectedColor(this.accent)
+                    .accessibilityText(tr('自动连播', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.autoplayNext = enabled;
+                      this.storeSetting('autoplayNext', enabled);
+                    })
+                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
                 if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
                   Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
                   Row({ space: 12 }) {
@@ -3645,6 +3698,17 @@ struct Index {
                   this.accentButton(ACCENTS[offset + 1])
                 }.width('100%')
               }, (offset: number) => offset.toString())
+
+              Text(tr('沉浸光感强度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
+              ForEach(GLASS_INTENSITY_CHOICES, (option: SettingChoice) => {
+                SettingChoiceButton({
+                  label: option.label,
+                  selected: this.glassIntensity === option.value,
+                  onSelect: () => this.chooseGlassIntensity(option.value as GlassIntensity)
+                })
+              }, (option: SettingChoice) => option.value)
+              Text(tr('调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。', this.uiLocale))
+                .fontSize(13).fontColor(MUTED)
 
               Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
               Row({ space: 9 }) {

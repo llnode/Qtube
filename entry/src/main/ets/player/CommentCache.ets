@@ -5,6 +5,12 @@ import { WatchCommentsPage } from './WatchDetails';
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_CACHED_PAGES = 200;
+const MAX_CACHED_TRANSLATIONS = 600;
+
+export interface CachedCommentTranslation {
+  translatedText: string;
+  runsJson: string;
+}
 
 export class CommentCache {
   private static sharedDb?: Promise<relationalStore.RdbStore>;
@@ -34,6 +40,10 @@ export class CommentCache {
       'video_id TEXT NOT NULL, thread_id TEXT NOT NULL, saved_at INTEGER NOT NULL, ' +
       'page TEXT NOT NULL, PRIMARY KEY (video_id, thread_id))');
     await db.executeSql('CREATE INDEX IF NOT EXISTS idx_comment_pages_saved ON comment_pages(saved_at)');
+    await db.executeSql('CREATE TABLE IF NOT EXISTS comment_translations (' +
+      'cache_key TEXT PRIMARY KEY, translated_text TEXT NOT NULL, runs_json TEXT NOT NULL, ' +
+      'saved_at INTEGER NOT NULL)');
+    await db.executeSql('CREATE INDEX IF NOT EXISTS idx_comment_translations_saved ON comment_translations(saved_at)');
     await this.maybePrune(db);
     return db;
   }
@@ -46,6 +56,9 @@ export class CommentCache {
     await db.executeSql('DELETE FROM comment_pages WHERE saved_at < ?', [now - RETENTION_MS]);
     await db.executeSql('DELETE FROM comment_pages WHERE rowid NOT IN (' +
       'SELECT rowid FROM comment_pages ORDER BY saved_at DESC LIMIT ?)', [MAX_CACHED_PAGES]);
+    await db.executeSql('DELETE FROM comment_translations WHERE saved_at < ?', [now - RETENTION_MS]);
+    await db.executeSql('DELETE FROM comment_translations WHERE rowid NOT IN (' +
+      'SELECT rowid FROM comment_translations ORDER BY saved_at DESC LIMIT ?)', [MAX_CACHED_TRANSLATIONS]);
     CommentCache.lastCleanupAt = now;
   }
 
@@ -71,6 +84,40 @@ export class CommentCache {
     const db = await this.getDb();
     await db.executeSql('INSERT OR REPLACE INTO comment_pages (video_id, thread_id, saved_at, page) VALUES (?, ?, ?, ?)',
       [videoId, threadId, Date.now(), JSON.stringify(page)]);
+    await this.maybePrune(db).catch(() => {});
+  }
+
+  async readTranslation(cacheKey: string): Promise<CachedCommentTranslation | undefined> {
+    if (!cacheKey) {
+      return undefined;
+    }
+    const db = await this.getDb();
+    const rows = await db.querySql(
+      'SELECT translated_text, runs_json FROM comment_translations WHERE cache_key = ? AND saved_at >= ?',
+      [cacheKey, Date.now() - RETENTION_MS]
+    );
+    try {
+      if (!rows.goToFirstRow()) {
+        return undefined;
+      }
+      return {
+        translatedText: rows.getString(0),
+        runsJson: rows.getString(1)
+      };
+    } finally {
+      rows.close();
+    }
+  }
+
+  async writeTranslation(cacheKey: string, translatedText: string, runsJson: string): Promise<void> {
+    if (!cacheKey || !translatedText) {
+      return;
+    }
+    const db = await this.getDb();
+    await db.executeSql(
+      'INSERT OR REPLACE INTO comment_translations (cache_key, translated_text, runs_json, saved_at) VALUES (?, ?, ?, ?)',
+      [cacheKey, translatedText, runsJson || '[]', Date.now()]
+    );
     await this.maybePrune(db).catch(() => {});
   }
 }

@@ -9,6 +9,7 @@ import {
   parseVttCues,
   parseXmlCues,
   translateCuesViaGoogle,
+  translateTextViaGoogle,
 } from '../src/captions.mjs';
 
 test('normalizeGoogleTranslateLang and isSameLanguageCode distinguish Simplified vs Traditional Chinese', () => {
@@ -176,4 +177,35 @@ test('translateCuesViaGoogle bisects batch when translator returns mismatched li
     { startMs: 0, endMs: 1000, text: 'TR:First' },
     { startMs: 1000, endMs: 2000, text: 'TR:Second' },
   ]);
+});
+
+test('translateTextViaGoogle preserves newlines, reports detectedSourceLang, and caches repeated calls', async () => {
+  let fetchCalls = 0;
+  const mockFetch = async (_url, opts) => {
+    fetchCalls++;
+    const q = new URLSearchParams(opts.body).get('q') || '';
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [[['第一行\n', 'Line 1\n'], ['第二行', 'Line 2']], null, 'en'],
+    };
+  };
+
+  const r1 = await translateTextViaGoogle({
+    text: 'Line 1\nLine 2',
+    targetLang: 'zh-Hans',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(r1.translatedText, '第一行\n第二行');
+  assert.equal(r1.detectedSourceLang, 'en');
+  assert.equal(r1.translatedBy, 'google-translate');
+  assert.equal(fetchCalls, 1);
+
+  const r2 = await translateTextViaGoogle({
+    text: 'Line 1\nLine 2',
+    targetLang: 'zh-Hans',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(r2.translatedText, '第一行\n第二行');
+  assert.equal(fetchCalls, 1);
 });

@@ -1,7 +1,14 @@
 import { tr } from '../i18n/UiLanguage';
 import { isNativeBrowsePath } from '../feed/NativeBrowseData';
 import { qtubeVideoCard } from '../components/VideoCard';
-import { HAS_SYSTEM_GLASS, SystemGlassModifier } from '../components/SystemGlass';
+import {
+  createPlayerGlassMaterial,
+  DEFAULT_GLASS_INTENSITY,
+  GLASS_INTENSITY_KEY,
+  normalizeGlassIntensity,
+  playerGlassFallbackColor,
+  SystemGlassModifier
+} from '../components/SystemGlass';
 import { CommentCache } from '../player/CommentCache';
 import { decodeLiveChat, LiveChatMessage, readLiveChat } from '../player/LiveChat';
 import { MessageRun } from '../player/MessageRuns';
@@ -9,7 +16,7 @@ import { webview } from '@kit.ArkWeb';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { common, Want } from '@kit.AbilityKit';
-import { PiPWindow, uiMaterial, window } from '@kit.ArkUI';
+import { PiPWindow, window } from '@kit.ArkUI';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { systemShare } from '@kit.ShareKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -21,7 +28,7 @@ import { util } from '@kit.ArkTS';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
 import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, bestSabrHeight, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
 import { SabrProtocolException } from '../player/sabr/upstream/extractor/sabr/SabrProtocolException';
@@ -41,6 +48,13 @@ import {
   parseBridgeLocale,
   RemoteBridgeClient
 } from '../player/RemoteBridgeClient';
+import {
+  buildEmojiPreservingTranslatePayload,
+  hasTranslatableCommentText,
+  normalizeCommentTranslateTarget,
+  resolveCommentEmojiRuns,
+  restoreTranslatedRuns
+} from '../player/LocalApiHelpers';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
@@ -55,7 +69,8 @@ import { decodePlayer, playerPage, PlayerState, READ_PLAYER } from '../player/Of
 
 const TAG = 'VideoLink';
 const BACKGROUND = '#000000';
-const VIDEO_CONTROL_FALLBACK = '#99212121';
+const VIDEO_CONTROL_FALLBACK = '#A6141416';
+const VIDEO_CONTROL_BORDER = '#29FFFFFF';
 const TELEVISION = deviceInfo.deviceType === 'tv';
 const IS_PC_DEVICE: boolean = ((deviceInfo.deviceType || '').toLowerCase() === '2in1' ||
   (deviceInfo.deviceType || '').toLowerCase() === 'pc');
@@ -106,6 +121,17 @@ interface PendingOpenLink {
   autoplay: boolean;
   keepAudio: boolean;
 }
+
+interface CommentTranslationState {
+  busy: boolean;
+  showingTranslated: boolean;
+  translatedText: string;
+  translatedRuns?: MessageRun[];
+  error: string;
+  targetLang: string;
+}
+
+const MAX_COMMENT_TRANSLATION_CACHE = 300;
 
 function nominalQualityHeight(height: number, aspect: number): number {
   if (height <= 0 || !Number.isFinite(height)) {
@@ -294,6 +320,7 @@ export struct WatchPage {
   onOpenChannel: (path: string, title: string) => void = () => {};
   @State title: string = 'YouTube';
   @StorageProp('qtubeInBackground') @Watch('backgroundChanged') inBackground: boolean = false;
+  @StorageProp(GLASS_INTENSITY_KEY) @Watch('syncGlassMaterials') glassIntensity: string = DEFAULT_GLASS_INTENSITY;
   @StorageProp('videoLinkAccent') accent: string = '#16634F';
   @State playerError: string = '';
   @State embeddingBlocked: boolean = false;
@@ -414,18 +441,42 @@ export struct WatchPage {
   @State commentsRetry: boolean = false;
   @State commentCount: string = '';
   @State commentNotice: string = '';
+  @State private failedEmojiImages: Record<string, boolean> = {};
+  @State private commentTranslations: Record<string, CommentTranslationState> = {};
+  private static commentTranslationMemory: Map<string, CommentTranslationState> = new Map();
+  @State private longPressSpeedActive: boolean = false;
+  @State private longPressBadgeRate: number = 2;
+  private longPressSavedRate: number = 1;
+  private longPressEndedAt: number = 0;
+  @State private horizontalSeekActive: boolean = false;
+  @State private horizontalSeekStart: number = 0;
+  @State private horizontalSeekLimit: number = 0;
+  private horizontalSeekEndedAt: number = 0;
+  private playbackSurfaceWidth: number = 0;
+  private playbackSurfaceHeight: number = 0;
+  private controlSurfaceTouch: boolean = false;
 
-  // Disable per-frame backdrop luminance colorInvert readbacks (Qmart pattern); omit lightEffect to stay type-safe.
-  private transportGlass: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
-    colorInvert: false, applyShadow: false, interactive: false
-  }) : undefined;
-  private playGlass: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.ULTRA_THIN, materialColor: Color.Transparent,
-    colorInvert: false, applyShadow: false, interactive: false
-  }) : undefined;
-  private readonly transportGlassModifier: SystemGlassModifier = new SystemGlassModifier(this.transportGlass, VIDEO_CONTROL_FALLBACK);
-  private readonly playGlassModifier: SystemGlassModifier = new SystemGlassModifier(this.playGlass, VIDEO_CONTROL_FALLBACK);
+  private static buildPlayerGlassModifier(rawIntensity: string): SystemGlassModifier {
+    const intensity = normalizeGlassIntensity(rawIntensity);
+    return new SystemGlassModifier(
+      createPlayerGlassMaterial(intensity),
+      playerGlassFallbackColor(intensity),
+      VIDEO_CONTROL_BORDER
+    );
+  }
+
+  @State private transportGlassModifier: SystemGlassModifier = WatchPage.buildPlayerGlassModifier(
+    AppStorage.get<string>(GLASS_INTENSITY_KEY) ?? DEFAULT_GLASS_INTENSITY
+  );
+  @State private playGlassModifier: SystemGlassModifier = WatchPage.buildPlayerGlassModifier(
+    AppStorage.get<string>(GLASS_INTENSITY_KEY) ?? DEFAULT_GLASS_INTENSITY
+  );
+
+  private syncGlassMaterials(): void {
+    const next = WatchPage.buildPlayerGlassModifier(this.glassIntensity);
+    this.transportGlassModifier = next;
+    this.playGlassModifier = WatchPage.buildPlayerGlassModifier(this.glassIntensity);
+  }
   private readonly watchOwnerId: string = 'watch-' + (++nextWatchOwnerSeq).toString();
   private readonly sourceWebOwner: string = this.watchOwnerId + ':source';
   private readonly detailsWebOwner: string = this.watchOwnerId + ':details';
@@ -823,6 +874,8 @@ export struct WatchPage {
   }
 
   private standbyChanged(): void {
+    this.endLongPressSpeed();
+    this.finishHorizontalSeek(false);
     this.hideShortControls();
     if (this.standby) {
       const native = this.nativeControl;
@@ -1118,6 +1171,7 @@ export struct WatchPage {
         this.showVideoControls();
       }
     } else {
+      this.endLongPressSpeed();
       clearTimeout(this.controlsTimer);
       this.controlsTimer = -1;
       if (this.nativeVisible) {
@@ -1127,6 +1181,8 @@ export struct WatchPage {
   }
 
   aboutToDisappear(): void {
+    this.endLongPressSpeed();
+    this.finishHorizontalSeek(false);
     WindowDisplayAdapter.setContinuePositionReader(this.watchOwnerId, undefined);
     if (this.keepScreenOnActive) {
       this.keepScreenOnActive = false;
@@ -1613,6 +1669,193 @@ export struct WatchPage {
       }
     } finally {
       this.commentActionBusy = false;
+    }
+  }
+
+  private markEmojiImageFailed(url: string): void {
+    if (!url || this.failedEmojiImages[url]) {
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    const keys = Object.keys(this.failedEmojiImages);
+    for (let i = 0; i < keys.length; i++) {
+      next[keys[i]] = this.failedEmojiImages[keys[i]];
+    }
+    next[url] = true;
+    this.failedEmojiImages = next;
+  }
+
+  private resolvedCommentRuns(comment: WebComment): MessageRun[] {
+    const resolved = resolveCommentEmojiRuns(comment.message, comment.runs);
+    if (resolved.length === 0) {
+      return [];
+    }
+    const out: MessageRun[] = [];
+    for (let i = 0; i < resolved.length; i++) {
+      const r = resolved[i];
+      out.push({
+        text: r.text,
+        image: r.image ? this.wrapBridgeImage(r.image) : ''
+      });
+    }
+    return out;
+  }
+
+  private commentTranslationKey(comment: WebComment): string {
+    const tl = normalizeCommentTranslateTarget(this.uiLocale);
+    let h = 2166136261;
+    const msg = comment.message || '';
+    for (let i = 0; i < msg.length; i++) {
+      h ^= msg.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return comment.id + '|' + tl + '|' + msg.length.toString() + '|' + h.toString(16);
+  }
+
+  private commentTranslationStateFor(comment: WebComment): CommentTranslationState | undefined {
+    const key = this.commentTranslationKey(comment);
+    return this.commentTranslations[key] ?? WatchPage.commentTranslationMemory.get(key);
+  }
+
+  private setCommentTranslationState(key: string, next: CommentTranslationState): void {
+    if (!next.busy && next.translatedText) {
+      if (WatchPage.commentTranslationMemory.has(key)) {
+        WatchPage.commentTranslationMemory.delete(key);
+      }
+      WatchPage.commentTranslationMemory.set(key, next);
+      while (WatchPage.commentTranslationMemory.size > MAX_COMMENT_TRANSLATION_CACHE) {
+        const oldestIter = WatchPage.commentTranslationMemory.keys().next();
+        if (oldestIter.done) break;
+        WatchPage.commentTranslationMemory.delete(oldestIter.value);
+      }
+    }
+    const copy: Record<string, CommentTranslationState> = {};
+    const keys = Object.keys(this.commentTranslations);
+    for (let i = 0; i < keys.length; i++) {
+      copy[keys[i]] = this.commentTranslations[keys[i]];
+    }
+    copy[key] = next;
+    this.commentTranslations = copy;
+  }
+
+  private commentDisplayTextFor(comment: WebComment): string {
+    const st = this.commentTranslationStateFor(comment);
+    if (st && st.showingTranslated && st.translatedText) {
+      return st.translatedText;
+    }
+    return comment.message;
+  }
+
+  private commentDisplayRunsFor(comment: WebComment): MessageRun[] | undefined {
+    const st = this.commentTranslationStateFor(comment);
+    if (st && st.showingTranslated && st.translatedText) {
+      return st.translatedRuns && st.translatedRuns.length > 0 ? st.translatedRuns : undefined;
+    }
+    const resolved = this.resolvedCommentRuns(comment);
+    return resolved.length > 0 ? resolved : undefined;
+  }
+
+  private commentCanTranslate(comment: WebComment): boolean {
+    if (this.params?.localPath) {
+      return false;
+    }
+    return hasTranslatableCommentText(comment.message, comment.runs);
+  }
+
+  private commentForEachKey(comment: WebComment, extra: string = ''): string {
+    const st = this.commentTranslationStateFor(comment);
+    const trTag = !st ? '0' : (st.busy ? 'b' : (st.showingTranslated ? 't' : (st.error ? 'e' : 'o')));
+    return comment.id + '|' + comment.repliesLabel + '|' + comment.likes + '|' +
+      comment.liked + '|' + comment.disliked + '|' + trTag + '|' +
+      Object.keys(this.failedEmojiImages).length.toString() + extra;
+  }
+
+  private async toggleCommentTranslation(comment: WebComment): Promise<void> {
+    const key = this.commentTranslationKey(comment);
+    const targetLang = normalizeCommentTranslateTarget(this.uiLocale);
+    const existing = this.commentTranslations[key] ?? WatchPage.commentTranslationMemory.get(key);
+    if (existing?.busy) {
+      return;
+    }
+    if (existing && existing.translatedText) {
+      this.setCommentTranslationState(key, {
+        busy: false,
+        showingTranslated: !existing.showingTranslated,
+        translatedText: existing.translatedText,
+        translatedRuns: existing.translatedRuns,
+        error: '',
+        targetLang: existing.targetLang || targetLang
+      });
+      return;
+    }
+    this.setCommentTranslationState(key, {
+      busy: true,
+      showingTranslated: false,
+      translatedText: '',
+      error: '',
+      targetLang
+    });
+    const generation = this.commentGeneration;
+    try {
+      const dbCached = await this.commentCache?.readTranslation(key);
+      if (dbCached && dbCached.translatedText) {
+        let parsedRuns: MessageRun[] | undefined = undefined;
+        try {
+          const arr = JSON.parse(dbCached.runsJson) as MessageRun[];
+          if (Array.isArray(arr) && arr.length > 0) {
+            parsedRuns = arr.map((r: MessageRun): MessageRun => ({
+              text: r.text || '',
+              image: r.image ? this.wrapBridgeImage(r.image) : ''
+            }));
+          }
+        } catch (_) {}
+        if (generation === this.commentGeneration) {
+          this.setCommentTranslationState(key, {
+            busy: false,
+            showingTranslated: true,
+            translatedText: dbCached.translatedText,
+            translatedRuns: parsedRuns,
+            error: '',
+            targetLang
+          });
+        }
+        return;
+      }
+
+      const baseRuns = this.resolvedCommentRuns(comment);
+      const payload = buildEmojiPreservingTranslatePayload(comment.message, baseRuns);
+      const res = await RemoteBridgeClient.translateText(payload.templateText || comment.message, targetLang);
+      if (generation !== this.commentGeneration) {
+        return;
+      }
+      let translatedRuns: MessageRun[] | undefined = undefined;
+      let displayText = res.translatedText || comment.message;
+      if (payload.imageRuns.length > 0) {
+        const restored = restoreTranslatedRuns(displayText, payload.imageRuns);
+        if (restored.length > 0) {
+          translatedRuns = restored;
+          displayText = restored.map((r: MessageRun): string => r.text).join('');
+        }
+      }
+      this.setCommentTranslationState(key, {
+        busy: false,
+        showingTranslated: true,
+        translatedText: displayText,
+        translatedRuns,
+        error: '',
+        targetLang
+      });
+      this.commentCache?.writeTranslation(key, displayText, JSON.stringify(translatedRuns ?? [])).catch(() => {});
+    } catch (_) {
+      if (generation === this.commentGeneration) {
+        this.setCommentTranslationState(key, {
+          busy: false,
+          showingTranslated: false,
+          translatedText: '',
+          error: tr('翻译失败，请重试', this.uiLocale),
+          targetLang
+        });
+      }
     }
   }
 
@@ -2181,7 +2424,9 @@ export struct WatchPage {
         this.onVideoAspect(manifest.aspect);
       }
       this.isLiveStream = manifest.isLive;
-      this.requestedStart = start;
+      this.endLongPressSpeed();
+    this.finishHorizontalSeek(false);
+    this.requestedStart = start;
       this.relayTimelineBase = 0;
       this.playerOpeningAt = Date.now();
 
@@ -2401,6 +2646,8 @@ export struct WatchPage {
     this.nativeCompleted = false;
     this.stopPlayerPolling();
     this.closeRelay(this.systemPip && this.nativePip !== undefined);
+    this.endLongPressSpeed();
+    this.finishHorizontalSeek(false);
     this.requestedStart = start;
     this.requestedAutoplay = autoplay;
     this.playerError = '';
@@ -2534,6 +2781,8 @@ export struct WatchPage {
     if (this.isLiveStream) {
       start = 0;
     }
+    this.endLongPressSpeed();
+    this.finishHorizontalSeek(false);
     this.requestedStart = start;
     this.playerOpeningAt = Date.now();
     this.requestedAutoplay = autoplay;
@@ -2723,47 +2972,60 @@ export struct WatchPage {
         native.setVideoOutput(true);
         return;
       }
-      // Fast Shorts foreground recovery: for Cloud Bridge or local cached Shorts, restore video
-      // directly on the live libmpv instance (~50-250ms) instead of spawning a 2nd Vulkan player
-      // and running the 1.5-5.5s speed-catchup loop.
-      if (this.initialVideo.shorts && (this.bridgeManifest !== undefined || this.params?.localPath)) {
+      // Fast foreground recovery: for Cloud Bridge / local stream proxy / local downloads (both Shorts and regular videos),
+      // restore video directly on the live libmpv instance (~50-250ms) instead of spawning a 2nd Vulkan player
+      // and freezing the previous frame for 1.5-7.5s during the speed-catchup loop.
+      if (!this.isLiveStream && (this.bridgeManifest !== undefined || this.params?.localPath)) {
+        const startGen = this.generation;
         this.cancelQualityStage();
         native.syncNow();
+        if (this.generation !== startGen || this.nativeControl !== native || !native.isActive() || native.isCompleted()) {
+          return;
+        }
         const pos = Math.max(0, native.currentTime());
-        const id = this.params?.id || '';
-        const localPreload = (!this.params?.localPath && id && !this.isLiveStream)
-          ? ShortsPreloader.getReadyLocalFiles(id, Boolean(this.activeBridgeAudioUrl))
-          : undefined;
-        if (localPreload && this.activeBridgeVideoUrl !== localPreload.videoPath) {
-          this.activeBridgeVideoUrl = localPreload.videoPath;
-          this.activeBridgeAudioUrl = localPreload.audioPath;
-          native.setVideoOutput(true);
-          if (native.replaceMedia(localPreload.videoPath, localPreload.audioPath, pos, native.shouldPlay())) {
-            this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
-            this.applyVideoFraming();
-            this.nativeProgressAt = Date.now();
-            this.lastNativeProgress = pos;
-            hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore from local cache at %{public}d ms (off=%{public}d ms)',
-              Math.round(pos * 1000), offMs);
-            return;
+        const seekTarget = this.duration > 0 ? Math.max(0, Math.min(pos, Math.max(0, this.duration - 0.25))) : pos;
+        if (this.initialVideo.shorts) {
+          const id = this.params?.id || '';
+          const localPreload = (!this.params?.localPath && id)
+            ? ShortsPreloader.getReadyLocalFiles(id, Boolean(this.activeBridgeAudioUrl))
+            : undefined;
+          if (localPreload && this.activeBridgeVideoUrl !== localPreload.videoPath) {
+            this.activeBridgeVideoUrl = localPreload.videoPath;
+            this.activeBridgeAudioUrl = localPreload.audioPath;
+            native.setVideoOutput(true);
+            if (native.replaceMedia(localPreload.videoPath, localPreload.audioPath, seekTarget, native.shouldPlay())) {
+              this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
+              this.applyVideoFraming();
+              this.playbackTime = seekTarget;
+              this.nativeProgressAt = Date.now();
+              this.lastNativeProgress = seekTarget;
+              hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore from local cache at %{public}d ms (off=%{public}d ms)',
+                Math.round(seekTarget * 1000), offMs);
+              return;
+            }
           }
         }
         native.setVideoOutput(true);
-        if (!native.seek(pos) && this.activeBridgeVideoUrl) {
-          if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, pos, native.shouldPlay())) {
-            this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
+        let restoredInPlace = native.seek(seekTarget);
+        if (!restoredInPlace && this.activeBridgeVideoUrl) {
+          const kind = this.initialVideo.shorts ? 'short' : 'video';
+          if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, native.shouldPlay())) {
+            this.attachNativeMpvHandlers(this.generation, native, kind, false, false);
+            restoredInPlace = true;
           }
         }
-        this.applyVideoFraming();
-        this.nativeProgressAt = Date.now();
-        this.lastNativeProgress = pos;
-        hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore in-place at %{public}d ms (off=%{public}d ms)',
-          Math.round(pos * 1000), offMs);
-        return;
+        if (restoredInPlace) {
+          this.applyVideoFraming();
+          this.playbackTime = seekTarget;
+          this.nativeProgressAt = Date.now();
+          this.lastNativeProgress = seekTarget;
+          hilog.info(0, 'QtubeStartup', 'Fast foreground restore in-place at %{public}d ms (shorts=%{public}s off=%{public}d ms)',
+            Math.round(seekTarget * 1000), this.initialVideo.shorts ? '1' : '0', offMs);
+          return;
+        }
       }
-      // Never toggle vid=auto on a running vid=no HLS/DASH libmpv instance: mpv pauses audio
-      // while waiting for discarded video packets. Stage a fresh video player on the alternate
-      // surface instead so audio continues uninterrupted until the decoded video frame swaps in.
+      // For HLS/DASH fallback streams without a direct seekable MP4 source, stage a fresh video player on
+      // the alternate surface so audio continues uninterrupted until the decoded video frame swaps in.
       if (this.foregroundRestoreTarget === native) {
         return;
       }
@@ -2796,6 +3058,8 @@ export struct WatchPage {
     }
     this.foregroundHandoffAt = 0;
     if (this.inBackground) {
+      this.endLongPressSpeed();
+      this.finishHorizontalSeek(false);
       this.cancelQualityStage();
       this.stopCaptionSyncTimer();
     } else if (this.captionCues.length > 0 && !this.standby && !this.minimized) {
@@ -2863,8 +3127,10 @@ export struct WatchPage {
       this.syncDetailsWebPower();
       this.syncSourceWebPower();
       if (this.initialVideo.shorts && !this.standby && this.nativeCompleted && !this.nextStarted) {
-        if (!this.playNextRecommendation()) {
-          this.replayNativePlayback();
+        if (this.isAutoplayNextEnabled()) {
+          if (!this.playNextRecommendation()) {
+            this.replayNativePlayback();
+          }
         }
         return;
       }
@@ -3213,6 +3479,8 @@ export struct WatchPage {
     }
     this.playbackStarted = true;
     this.nativeCompleted = true;
+    this.endLongPressSpeed();
+    this.finishHorizontalSeek(false);
     if (this.params?.localPath && this.params.id) {
       this.progressStore?.save(this.params.id, this.duration, this.duration).catch(() => {});
       this.playbackTime = this.duration;
@@ -3223,15 +3491,13 @@ export struct WatchPage {
     this.saveCheckpoint(true);
     if (this.initialVideo.shorts) {
       this.reportShortProgress(this.params?.id ?? this.initialVideo.id, 0, true, true);
-      if (this.inBackground || this.systemPip) {
+      const willAdvance = this.isAutoplayNextEnabled();
+      if (willAdvance && (this.inBackground || this.systemPip)) {
         // Keep the audioPlayback continuous task and AVSession active across background/PiP Short transitions.
         this.backgroundPlayback?.update(true, this.title || 'YouTube', true);
       }
-      if (!this.playNextRecommendation()) {
-        native.setPlayingFromSession(false);
-        this.isPlaying = false;
-        this.isPaused = true;
-        this.syncKeepScreenOn();
+      if (!willAdvance || !this.playNextRecommendation()) {
+        this.setNativePlaying(false);
         this.showVideoControls(true);
       }
     } else if (!this.playNextRecommendation()) {
@@ -3673,8 +3939,12 @@ export struct WatchPage {
     return this.initialVideo.shorts || this.hasQueuedVideo || this.related.some(video => video.id !== this.params?.id);
   }
 
+  private isAutoplayNextEnabled(): boolean {
+    return AppStorage.get<boolean>(AUTOPLAY_NEXT_KEY) !== false;
+  }
+
   private playNextRecommendation(): boolean {
-    if (this.nextStarted || !this.playbackStarted || this.isLiveStream || this.params?.localPath) {
+    if (!this.isAutoplayNextEnabled() || this.nextStarted || !this.playbackStarted || this.isLiveStream || this.params?.localPath) {
       return false;
     }
     if (this.initialVideo.shorts) {
@@ -4134,7 +4404,9 @@ export struct WatchPage {
         if (!sample.adShowing && sample.duration > 0) {
           this.duration = sample.duration;
         }
-        this.rate = sample.rate;
+        if (!this.longPressSpeedActive) {
+          this.rate = sample.rate;
+        }
         this.captionSize = sample.captionSize;
         if (this.rates.join(',') !== sample.rates.join(',')) {
           this.rates = sample.rates;
@@ -4464,7 +4736,7 @@ export struct WatchPage {
         hardware = this.sabrHardware;
         isSabr = true;
         base = 0;
-        lead = 0.8;
+        lead = 1.2;
       } else if (this.relay) {
         lead = 0.55;
         let targetStart = current.isPlaying() ? pos + lead : pos;
@@ -4484,7 +4756,8 @@ export struct WatchPage {
         const restoreLead = this.initialVideo.shorts ? Math.min(lead, 0.35) : lead;
         const restoreTimeout = this.initialVideo.shorts ? 2500 : 7500;
         const restoreTolerance = this.initialVideo.shorts ? 0.2 : 0.1;
-        const allowResyncSeek = !this.isLiveStream && (this.bridgeManifest !== undefined || Boolean(this.params?.localPath));
+        const allowResyncSeek = !this.isLiveStream &&
+          (this.bridgeManifest !== undefined || Boolean(this.params?.localPath) || isSabr);
         const candidate = await this.stageQuality(generation, attempt, current, source, base, hardware, restoreLead,
           restoreTimeout, restoreTolerance, explicitStart, frameRateLimit, allowHardwareOverride, audioUrl, allowResyncSeek);
         if (candidate && this.qualityStageValid(generation, attempt, current) &&
@@ -5248,9 +5521,174 @@ export struct WatchPage {
   private hideShortControls(): void {
     if (this.initialVideo.shorts) {
       clearTimeout(this.controlsTimer);
+      this.controlsTimer = -1;
       this.videoControlsVisible = false;
       this.menu = '';
     }
+  }
+
+  private hideVideoControls(): void {
+    clearTimeout(this.controlsTimer);
+    this.controlsTimer = -1;
+    if (this.menu) {
+      this.menu = '';
+      this.captionMenuView = 'tracks';
+    }
+    if (this.videoControlsVisible) {
+      this.getUIContext().animateTo({ duration: 150 }, () => { this.videoControlsVisible = false; });
+    }
+  }
+
+  private toggleVideoControls(): void {
+    if (this.longPressSpeedActive || Date.now() - this.longPressEndedAt < 300 ||
+      this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt < 250) {
+      return;
+    }
+    if (this.menu) {
+      this.closePlayerMenu();
+      return;
+    }
+    if (this.videoControlsVisible) {
+      this.hideVideoControls();
+    } else {
+      this.showVideoControls();
+    }
+  }
+
+  private applyPlaybackSpeed(rate: number, updateUiRate: boolean = true): void {
+    if (updateUiRate) {
+      this.rate = rate;
+    }
+    if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive()) {
+      this.nativeControl.setSpeed(rate);
+      this.backgroundPlayback?.reportTimeline(
+        this.playbackTime,
+        this.isLiveStream ? this.liveEdge : this.duration,
+        rate,
+        this.isLiveStream
+      );
+    } else if (this.nativeControl instanceof NativeControlPlayer && this.nativeControl.isActive()) {
+      this.nativeControl.setPlaybackRate(rate);
+    } else {
+      this.controlPlayer('window.videoLinkPlayer?.setRate(' + rate.toString() + ')');
+    }
+  }
+
+  private canUseLongPressSpeed(): boolean {
+    return !this.minimized && !this.standby && !this.inBackground && !this.officialControls &&
+      !this.usingDirectPlayer && !this.menu && !this.commentsOpen && !this.isLiveStream &&
+      !this.dragging && !this.horizontalSeekActive && !this.followingShortDrag &&
+      !this.followingMiniDrag && !this.controlSurfaceTouch &&
+      this.pinchStartZoom === undefined && this.playerReady && !this.isPaused && !this.nativeCompleted;
+  }
+
+  private startLongPressSpeed(): void {
+    if (this.longPressSpeedActive || !this.canUseLongPressSpeed()) {
+      return;
+    }
+    this.longPressSavedRate = this.rate > 0 ? this.rate : 1;
+    const boostRate = this.longPressSavedRate > 2 ? this.longPressSavedRate : 2;
+    this.longPressBadgeRate = boostRate;
+    this.longPressSpeedActive = true;
+    this.applyPlaybackSpeed(boostRate, false);
+  }
+
+  private endLongPressSpeed(): void {
+    if (!this.longPressSpeedActive) {
+      return;
+    }
+    this.longPressSpeedActive = false;
+    this.longPressEndedAt = Date.now();
+    const restore = this.longPressSavedRate > 0 ? this.longPressSavedRate : 1;
+    this.applyPlaybackSpeed(restore, false);
+  }
+
+  private longPressDisplayLabel(): string {
+    return this.longPressBadgeRate.toString() + '× ' + tr('倍速播放中', this.uiLocale);
+  }
+
+  private activeSeekLimit(): number {
+    if (this.isLiveStream) {
+      return this.liveDvrAvailable && this.liveEdge > 0 ? this.liveEdge : 0;
+    }
+    return this.duration > 0 ? this.duration : 0;
+  }
+
+  private isEdgeOrControlTouch(event: GestureEvent): boolean {
+    if (this.controlSurfaceTouch || this.dragging) {
+      return true;
+    }
+    const finger = event.fingerList && event.fingerList.length > 0 ? event.fingerList[0] : undefined;
+    if (!finger) {
+      return false;
+    }
+    const w = this.playbackSurfaceWidth > 0 ? this.playbackSurfaceWidth : this.availableWidth;
+    const h = this.playbackSurfaceHeight;
+    if (w > 64 && (finger.localX < 28 || finger.localX > w - 28)) {
+      return true;
+    }
+    if (this.videoControlsVisible && h > 110 &&
+      (finger.localY < 52 || finger.localY > h - (this.fullscreen ? 72 : 52))) {
+      return true;
+    }
+    return false;
+  }
+
+  private startHorizontalSeek(event: GestureEvent): void {
+    const limit = this.activeSeekLimit();
+    if (!this.playerReady || limit <= 0 || this.minimized || this.standby || this.inBackground ||
+      this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen ||
+      this.followingShortDrag || this.followingMiniDrag || this.longPressSpeedActive ||
+      this.pinchStartZoom !== undefined || Date.now() - this.pinchEndedAt <= 250 ||
+      this.isEdgeOrControlTouch(event)) {
+      return;
+    }
+    if (Math.abs(event.offsetY) > Math.abs(event.offsetX)) {
+      return;
+    }
+    this.horizontalSeekActive = true;
+    this.horizontalSeekLimit = limit;
+    this.horizontalSeekStart = Math.max(0, Math.min(limit, this.playbackTime));
+    this.dragging = true;
+    this.updateHorizontalSeek(event.offsetX);
+  }
+
+  private updateHorizontalSeek(offsetX: number): void {
+    if (!this.horizontalSeekActive || this.horizontalSeekLimit <= 0) {
+      return;
+    }
+    const width = Math.max(240, this.playbackSurfaceWidth || this.availableWidth || 360);
+    const span = Math.min(this.horizontalSeekLimit, Math.max(30, Math.min(240, this.horizontalSeekLimit * 0.35)));
+    const delta = (offsetX / width) * span;
+    this.seekPreview = Math.max(0, Math.min(this.horizontalSeekLimit, this.horizontalSeekStart + delta));
+  }
+
+  private finishHorizontalSeek(commit: boolean): void {
+    if (!this.horizontalSeekActive) {
+      return;
+    }
+    const target = this.seekPreview;
+    this.horizontalSeekActive = false;
+    this.horizontalSeekEndedAt = Date.now();
+    this.dragging = false;
+    if (commit) {
+      this.seekPlayback(target);
+      if (this.videoControlsVisible) {
+        this.showVideoControls();
+      }
+    }
+  }
+
+  private horizontalSeekDeltaLabel(): string {
+    const diff = Math.round(this.seekPreview - this.horizontalSeekStart);
+    return (diff >= 0 ? '+' : '-') + Math.abs(diff).toString() + 's';
+  }
+
+  private horizontalSeekFraction(): number {
+    if (this.horizontalSeekLimit <= 0) {
+      return 0;
+    }
+    return Math.max(0, Math.min(1, this.seekPreview / this.horizontalSeekLimit));
   }
 
   private showVideoControls(openShortOverlay: boolean = false): void {
@@ -5601,6 +6039,7 @@ export struct WatchPage {
     this.liveChat = false;
     this.liveMessages = [];
     this.comments = [];
+    this.commentTranslations = {};
     this.commentCount = '';
     this.commentNotice = '';
     this.detailsReady = false;
@@ -5723,6 +6162,10 @@ export struct WatchPage {
   }
 
   private tapVideo(): void {
+    if (this.longPressSpeedActive || Date.now() - this.longPressEndedAt < 300 ||
+      this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt < 250) {
+      return;
+    }
     if (this.initialVideo.shorts && !this.minimized) {
       if (this.standby || this.followingShortDrag) {
         return;
@@ -5735,7 +6178,7 @@ export struct WatchPage {
       return;
     }
     if (this.showsPauseCover() || this.resuming) {
-      this.showVideoControls();
+      this.toggleVideoControls();
       return;
     }
     const wasPlaying = this.isPlaying;
@@ -5745,8 +6188,9 @@ export struct WatchPage {
         return;
       }
       this.minimized = false;
-    } else {
       this.showVideoControls();
+    } else {
+      this.toggleVideoControls();
     }
     if (this.usingDirectPlayer || this.officialControls || !this.playerReady) {
       return;
@@ -5940,6 +6384,10 @@ export struct WatchPage {
       this.closeComments();
       return true;
     }
+    if (!TELEVISION && !this.initialVideo.shorts && !this.playerError && !this.embeddingBlocked) {
+      this.minimizePlayer();
+      return true;
+    }
     this.onClose();
     return true;
   }
@@ -6125,8 +6573,12 @@ export struct WatchPage {
       .visibility(this.usesNativePlayback() ? Visibility.Visible : Visibility.None)
       .zIndex(this.usesNativePlayback() ? (alternate === this.alternateSurfaceActive ? 1 : 0) : -1)
       .hitTestBehavior(alternate === this.alternateSurfaceActive ? HitTestMode.Default : HitTestMode.None)
-      .gesture(TapGesture({ distanceThreshold: (this.initialVideo.shorts || this.minimized) ? 6 : undefined }).onAction(() => {
+      .gesture(TapGesture({ distanceThreshold: 8 }).onAction(() => {
         if (alternate !== this.alternateSurfaceActive) {
+          return;
+        }
+        if (this.longPressSpeedActive || Date.now() - this.longPressEndedAt < 300 ||
+          this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt < 250) {
           return;
         }
         if (this.minimized) {
@@ -6138,7 +6590,7 @@ export struct WatchPage {
         } else if (this.initialVideo.shorts) {
           this.tapVideo();
         } else {
-          this.showVideoControls();
+          this.toggleVideoControls();
         }
       }))
   }
@@ -6358,7 +6810,7 @@ export struct WatchPage {
           .accessibilityLevel(this.usesNativePlayback() ? 'no-hide-descendants' : 'auto')
           .focusable(!TELEVISION && !this.usesNativePlayback())
           .hitTestBehavior(this.usesNativePlayback() ? HitTestMode.None : HitTestMode.Default)
-          .parallelGesture(TapGesture({ distanceThreshold: (this.initialVideo.shorts || this.minimized) ? 6 : undefined })
+          .parallelGesture(TapGesture({ distanceThreshold: 8 })
             .onAction(() => this.tapVideo()))
         }, (rev: number) => rev.toString())
         }
@@ -6389,7 +6841,36 @@ export struct WatchPage {
           Image(this.wrapBridgeImage('https://i.ytimg.com/vi/' + (this.params?.id || '') + '/mqdefault.jpg'))
             .width('100%').height('100%').objectFit(ImageFit.Contain).accessibilityLevel('no').zIndex(2)
             .draggable(false).sourceSize({ width: 320, height: 180 })
-            .onClick(() => this.showVideoControls())
+            .onClick(() => this.toggleVideoControls())
+        }
+        if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
+          (this.videoControlsVisible || this.playerError)) {
+          Column() {
+            Row()
+              .width('100%')
+              .height(76)
+              .linearGradient({
+                direction: GradientDirection.Bottom,
+                colors: [['#80000000', 0.0], ['#38000000', 0.55], ['#00000000', 1.0]]
+              })
+            if (this.videoControlsVisible) {
+              Row()
+                .width('100%')
+                .height(this.initialVideo.shorts ? 140 : 84)
+                .linearGradient({
+                  direction: GradientDirection.Top,
+                  colors: [['#94000000', 0.0], ['#48000000', 0.55], ['#00000000', 1.0]]
+                })
+            } else {
+              Blank()
+            }
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.SpaceBetween)
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
+          .zIndex(2)
         }
         if (!this.minimized && !this.officialControls && !this.usingDirectPlayer && !this.embeddingBlocked &&
           (this.videoControlsVisible || (!this.initialVideo.shorts &&
@@ -6401,9 +6882,46 @@ export struct WatchPage {
             .hideBackButton(true)
             .hideToolBar(true)
             .title({ builder: this.centerPlaybackButton, height: 76 }, { backgroundColor: Color.Transparent })
-            .width(304).height(76).backgroundColor(Color.Transparent).zIndex(2)
+            .width(304).height(76).backgroundColor(Color.Transparent).zIndex(3)
+            .onTouch((event: TouchEvent) => {
+              this.controlSurfaceTouch = event.type === TouchType.Down || event.type === TouchType.Move;
+            })
         }
       }.width('100%').height('100%')
+      if (this.longPressSpeedActive && !this.minimized && !this.standby) {
+        Row() {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.fast_fill')).fontSize(14).fontColor([SURFACE])
+            Text(this.longPressDisplayLabel())
+              .fontSize(13).fontWeight(FontWeight.Medium).fontColor(SURFACE)
+          }.height(32).padding({ left: 14, right: 14 }).borderRadius(16)
+            .backgroundColor('#C8181818').border({ width: 0.75, color: '#33FFFFFF' })
+        }.width('100%').justifyContent(FlexAlign.Center)
+          .position({ x: 0, y: IS_PC_DEVICE ? 12 : (this.fullscreen ? 20 : 12) })
+          .hitTestBehavior(HitTestMode.None).accessibilityLevel('no').zIndex(4)
+      }
+      if (this.horizontalSeekActive && !this.minimized && !this.standby) {
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            Text(this.clockLabel(this.seekPreview))
+              .fontSize(15).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+            Text('/ ' + this.clockLabel(this.horizontalSeekLimit))
+              .fontSize(13).fontColor('#CCFFFFFF')
+            Text(this.horizontalSeekDeltaLabel())
+              .fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.accent)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(8)
+              .backgroundColor('#28FFFFFF')
+          }
+          Stack({ alignContent: Alignment.Start }) {
+            Row().width(156).height(3).borderRadius(1.5).backgroundColor('#4DFFFFFF')
+            Row().width(Math.round(156 * this.horizontalSeekFraction())).height(3).borderRadius(1.5)
+              .backgroundColor(SURFACE)
+          }
+        }.padding({ left: 16, right: 16, top: 10, bottom: 10 }).borderRadius(14)
+          .backgroundColor('#CC181818').border({ width: 0.75, color: '#33FFFFFF' })
+          .position({ x: '50%', y: '50%' }).translate({ x: '-50%', y: '-50%' })
+          .hitTestBehavior(HitTestMode.None).accessibilityLevel('no').zIndex(4)
+      }
       if (!this.minimized && !this.standby && !this.inBackground && !this.officialControls && !this.usingDirectPlayer &&
         (this.activeCaptionText.length > 0 || (this.captionCuesLoading && this.activeCaptionVssId.length > 0))) {
         Column() {
@@ -6427,7 +6945,7 @@ export struct WatchPage {
         .width('100%')
         .alignItems(HorizontalAlign.Center)
         .margin({ bottom: this.nativeCaptionBottomMargin() })
-        .zIndex(2)
+        .zIndex(3)
         .hitTestBehavior(HitTestMode.None)
         .accessibilityLevel('no')
       }
@@ -6435,7 +6953,7 @@ export struct WatchPage {
         Column() {
           this.shortOverlay()
         }.width('100%').margin({ bottom: this.videoControlsVisible ? 58 : 24 })
-          .zIndex(2).hitTestBehavior(HitTestMode.Transparent)
+          .zIndex(3).hitTestBehavior(HitTestMode.Transparent)
       }
       if (this.minimized && !this.systemPip && !this.standby) {
         Navigation()
@@ -6455,9 +6973,12 @@ export struct WatchPage {
           .hideToolBar(true)
           .title({ builder: this.videoHeader, height: IS_PC_DEVICE ? 40 : 42 }, { backgroundColor: Color.Transparent })
           .height(IS_PC_DEVICE ? 40 : 42).width('100%')
-          .position({ x: 0, y: IS_PC_DEVICE ? 8 : (this.fullscreen ? 16 : 8) }).backgroundColor(Color.Transparent)
+          .position({ x: 0, y: IS_PC_DEVICE ? 8 : (this.fullscreen ? 16 : 8) }).backgroundColor(Color.Transparent).zIndex(3)
           .transition(TransitionEffect.OPACITY)
-          .onTouch(() => this.showVideoControls())
+          .onTouch((event: TouchEvent) => {
+            this.controlSurfaceTouch = event.type === TouchType.Down || event.type === TouchType.Move;
+            this.showVideoControls();
+          })
       }
       if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
         this.videoControlsVisible) {
@@ -6466,9 +6987,22 @@ export struct WatchPage {
         }.height(36).width('94%').constraintSize({ maxWidth: 540 })
           .margin({ bottom: this.fullscreen ? 20 : Math.max(1, this.navigationInset) })
           .transition(TransitionEffect.OPACITY).zIndex(3)
-          .onTouch(() => this.showVideoControls())
+          .onTouch((event: TouchEvent) => {
+            this.controlSurfaceTouch = event.type === TouchType.Down || event.type === TouchType.Move;
+            this.showVideoControls();
+          })
       }
     }.width('100%').height(this.wideWatchVideoHeight())
+      .onAreaChange((_oldArea: Area, area: Area) => {
+        this.playbackSurfaceWidth = Number(area.width) || 0;
+        this.playbackSurfaceHeight = Number(area.height) || 0;
+      })
+      .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.controlSurfaceTouch = false;
+          this.endLongPressSpeed();
+        }
+      })
       .layoutWeight(this.fullscreen || this.minimized || this.initialVideo.shorts ? 1 : 0)
       .aspectRatio(this.fullscreen || this.minimized || this.initialVideo.shorts || this.hasWideWatchLayout() ?
         undefined : this.videoAspect)
@@ -6517,10 +7051,37 @@ export struct WatchPage {
               this.onMiniDragEnd();
             }
           }),
+        LongPressGesture({ repeat: false, duration: 350 })
+          .onAction(() => this.startLongPressSpeed())
+          .onActionEnd(() => this.endLongPressSpeed())
+          .onActionCancel(() => this.endLongPressSpeed()),
+        PanGesture({
+          direction: (this.minimized || this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen)
+            ? PanDirection.None
+            : PanDirection.Horizontal,
+          distance: 12
+        })
+          .onActionStart((event: GestureEvent) => {
+            if (event) {
+              this.startHorizontalSeek(event);
+            }
+          })
+          .onActionUpdate((event: GestureEvent) => {
+            if (event && this.horizontalSeekActive) {
+              this.updateHorizontalSeek(event.offsetX);
+            }
+          })
+          .onActionEnd(() => {
+            this.finishHorizontalSeek(true);
+          })
+          .onActionCancel(() => {
+            this.finishHorizontalSeek(false);
+          }),
         PanGesture({ direction: PanDirection.Vertical, distance: this.initialVideo.shorts ? 6 : 18 })
         .onActionStart(event => {
           if (event && this.pinchStartZoom === undefined && this.initialVideo.shorts && !this.standby && !this.minimized &&
-            !this.commentsOpen && !this.menu && !this.dragging) {
+            !this.commentsOpen && !this.menu && !this.dragging && !this.horizontalSeekActive &&
+            !this.longPressSpeedActive) {
             this.followingShortDrag = this.onShortDragStart();
             if (this.followingShortDrag) {
               this.hideShortControls();
@@ -6542,7 +7103,9 @@ export struct WatchPage {
               this.onShortDragCancel();
             }
           } else if (event && this.pinchStartZoom === undefined && Date.now() - this.pinchEndedAt > 250 &&
-            !this.dragging && !this.minimized && !this.initialVideo.shorts) {
+            !this.dragging && !this.horizontalSeekActive && Date.now() - this.horizontalSeekEndedAt > 250 &&
+            !this.longPressSpeedActive && Date.now() - this.longPressEndedAt > 250 &&
+            !this.minimized && !this.initialVideo.shorts) {
             this.handleVideoSwipe(event.offsetY);
           }
         })
@@ -6564,15 +7127,8 @@ export struct WatchPage {
             Button(rate.toString() + '×' + (this.rate === rate ? '  ✓' : ''), { buttonStyle: ButtonStyleMode.TEXTUAL })
               .width('100%').height(34).fontSize(14).fontColor(this.rate === rate ? this.accent : INK)
               .onClick(() => {
-                this.rate = rate;
-                if (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isActive()) {
-                  this.nativeControl.setSpeed(rate);
-                  this.backgroundPlayback?.reportTimeline(this.playbackTime, this.isLiveStream ? this.liveEdge : this.duration, rate, this.isLiveStream);
-                } else if (this.nativeControl instanceof NativeControlPlayer && this.nativeControl.isActive()) {
-                  this.nativeControl.setPlaybackRate(rate);
-                } else {
-                  this.controlPlayer('window.videoLinkPlayer?.setRate(' + rate.toString() + ')');
-                }
+                this.endLongPressSpeed();
+                this.applyPlaybackSpeed(rate, true);
                 this.closePlayerMenu();
               })
           }, (rate: number) => rate.toString())
@@ -7291,8 +7847,8 @@ export struct WatchPage {
           this.captionsMenu()
         }
       }
-      .backgroundColor($r('app.color.popup_material'))
-      .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THICK)
+      .backgroundColor(normalizeGlassIntensity(this.glassIntensity) === 'off' ? $r('app.color.settings_group_surface') : $r('app.color.popup_material'))
+      .backgroundBlurStyle(normalizeGlassIntensity(this.glassIntensity) === 'off' ? BlurStyle.NONE : BlurStyle.COMPONENT_ULTRA_THICK)
       .borderRadius(18)
       .border({ width: 0.75, color: DETAIL_GLASS_BORDER })
       .shadow({ radius: 24, color: '#40000000', offsetY: 8 })
@@ -7375,9 +7931,11 @@ export struct WatchPage {
         Button(tr('从头看', this.uiLocale)).fontSize(12).fontColor(SURFACE).height(30).borderRadius(15)
           .backgroundColor(VIDEO_CONTROL_FALLBACK).onClick(() => this.seekLive(0))
         Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE)
+          .textShadow({ radius: 4, color: '#CC000000', offsetY: 1 })
         Slider({ value: this.dragging ? this.seekPreview : this.playbackTime, min: 0,
           max: Math.max(1, this.liveEdge), step: 1, style: SliderStyle.OutSet })
-          .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#99505A67')
+          .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#59FFFFFF')
+          .blockColor(SURFACE).blockBorderColor('#4D000000').blockBorderWidth(1)
           .sliderInteractionMode(SliderInteraction.SLIDE_AND_CLICK_UP)
           .accessibilityText(tr('播放进度', this.uiLocale)).onChange((value, mode) => this.seek(value, mode))
         Button(this.liveAtEdge ? '● ' + tr('直播', this.uiLocale) : tr('回到直播', this.uiLocale))
@@ -7389,16 +7947,19 @@ export struct WatchPage {
           })
       } else if (this.isLiveStream) {
         Text('●  ' + tr('直播', this.uiLocale)).fontSize(12).fontColor(SURFACE)
+          .textShadow({ radius: 4, color: '#CC000000', offsetY: 1 })
       } else {
-        Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
+        Text(this.clockLabel(this.dragging ? this.seekPreview : this.playbackTime)).fontSize(11).fontColor(SURFACE)
+          .textShadow({ radius: 4, color: '#CC000000', offsetY: 1 }).padding({ left: 3, right: 3 })
         Slider({ value: this.dragging ? this.seekPreview : this.playbackTime, min: 0, max: Math.max(1, this.duration),
           step: 1, style: SliderStyle.OutSet })
-          .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#99505A67')
+          .layoutWeight(1).height(36).selectedColor(SURFACE).trackColor('#59FFFFFF')
+          .blockColor(SURFACE).blockBorderColor('#4D000000').blockBorderWidth(1)
           .enabled(this.playerReady && this.duration > 0)
           .sliderInteractionMode(SliderInteraction.SLIDE_AND_CLICK_UP)
           .accessibilityText(tr('播放进度', this.uiLocale)).onChange((value, mode) => this.seek(value, mode))
         Text(this.duration > 0 ? this.clockLabel(this.duration) : '—')
-          .fontSize(11).fontColor(SURFACE).textShadow({ radius: 3, color: '#80000000', offsetY: 1 }).padding({ left: 3, right: 3 })
+          .fontSize(11).fontColor(SURFACE).textShadow({ radius: 4, color: '#CC000000', offsetY: 1 }).padding({ left: 3, right: 3 })
       }
     }.width('100%').height(36).padding({ left: 14, right: 14 })
   }
@@ -7685,7 +8246,11 @@ export struct WatchPage {
             Text(comment.date).fontSize(11).fontColor(SECONDARY).maxLines(1)
           }
         }.width('100%')
-        this.messageText(comment.message, comment.runs)
+        this.messageText(this.commentDisplayTextFor(comment), this.commentDisplayRunsFor(comment))
+        if (this.commentTranslationStateFor(comment)?.error) {
+          Text(this.commentTranslationStateFor(comment)?.error || '')
+            .fontSize(11).fontColor('#D97706')
+        }
         this.commentActions(comment)
         if (!nested && !this.replyParent && comment.repliesLabel) {
           Button(comment.repliesLabel, { buttonStyle: ButtonStyleMode.TEXTUAL })
@@ -7698,28 +8263,56 @@ export struct WatchPage {
 
   @Builder
   commentActions(comment: WebComment) {
-    Row({ space: 2 }) {
-      Button({ type: ButtonType.Capsule }) {
-        Row({ space: 4 }) {
-          SymbolGlyph(comment.liked ? $r('sys.symbol.hand_thumbsup_fill') : $r('sys.symbol.hand_thumbsup'))
-            .fontSize(14).fontColor([comment.liked ? this.accent : INK])
-          if (comment.likes) {
-            Text(comment.likes).fontSize(11).fontColor(INK)
-          }
-        }.padding({ left: 7, right: 7 })
-      }.height(30).backgroundColor(Color.Transparent).accessibilityText(comment.liked ? tr('取消点赞', this.uiLocale) : tr('点赞', this.uiLocale))
-        .enabled(!this.commentActionBusy).onClick(() => this.reactToComment(comment, 'like'))
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph(comment.disliked ? $r('sys.symbol.hand_thumbsdown_fill') : $r('sys.symbol.hand_thumbsdown'))
-          .fontSize(14).fontColor([comment.disliked ? this.accent : INK])
-      }.width(32).height(30).backgroundColor(Color.Transparent).accessibilityText(comment.disliked ? tr('取消点踩', this.uiLocale) : tr('点踩', this.uiLocale))
-        .enabled(!this.commentActionBusy).onClick(() => this.reactToComment(comment, 'dislike'))
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.message')).fontSize(14).fontColor([INK])
-      }.width(32).height(30).backgroundColor(Color.Transparent).accessibilityText(tr('回复这条评论', this.uiLocale))
-        .onClick(() => this.beginReply(comment))
-    }.height(32).padding({ left: 2, right: 2 }).borderRadius(16).backgroundColor(PALE)
-      .border({ width: 0.5, color: DETAIL_GLASS_BORDER })
+    Row({ space: 8 }) {
+      Row({ space: 2 }) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: 4 }) {
+            SymbolGlyph(comment.liked ? $r('sys.symbol.hand_thumbsup_fill') : $r('sys.symbol.hand_thumbsup'))
+              .fontSize(14).fontColor([comment.liked ? this.accent : INK])
+            if (comment.likes) {
+              Text(comment.likes).fontSize(11).fontColor(INK)
+            }
+          }.padding({ left: 7, right: 7 })
+        }.height(30).backgroundColor(Color.Transparent).accessibilityText(comment.liked ? tr('取消点赞', this.uiLocale) : tr('点赞', this.uiLocale))
+          .enabled(!this.commentActionBusy).onClick(() => this.reactToComment(comment, 'like'))
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(comment.disliked ? $r('sys.symbol.hand_thumbsdown_fill') : $r('sys.symbol.hand_thumbsdown'))
+            .fontSize(14).fontColor([comment.disliked ? this.accent : INK])
+        }.width(32).height(30).backgroundColor(Color.Transparent).accessibilityText(comment.disliked ? tr('取消点踩', this.uiLocale) : tr('点踩', this.uiLocale))
+          .enabled(!this.commentActionBusy).onClick(() => this.reactToComment(comment, 'dislike'))
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.message')).fontSize(14).fontColor([INK])
+        }.width(32).height(30).backgroundColor(Color.Transparent).accessibilityText(tr('回复这条评论', this.uiLocale))
+          .onClick(() => this.beginReply(comment))
+      }.height(32).padding({ left: 2, right: 2 }).borderRadius(16).backgroundColor(PALE)
+        .border({ width: 0.5, color: DETAIL_GLASS_BORDER })
+
+      if (this.commentCanTranslate(comment)) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: 4 }) {
+            if (this.commentTranslationStateFor(comment)?.busy) {
+              LoadingProgress().width(13).height(13).color(this.accent)
+            } else {
+              SymbolGlyph($r('sys.symbol.translate')).fontSize(13)
+                .fontColor([this.commentTranslationStateFor(comment)?.showingTranslated ? this.accent : INK])
+            }
+            Text(this.commentTranslationStateFor(comment)?.busy
+              ? tr('翻译中…', this.uiLocale)
+              : (this.commentTranslationStateFor(comment)?.showingTranslated
+                ? tr('显示原文', this.uiLocale)
+                : tr('翻译', this.uiLocale)))
+              .fontSize(11.5)
+              .fontColor(this.commentTranslationStateFor(comment)?.showingTranslated ? this.accent : INK)
+          }.padding({ left: 9, right: 9 })
+        }.height(32).backgroundColor(PALE)
+          .border({ width: 0.5, color: DETAIL_GLASS_BORDER })
+          .enabled(!this.commentTranslationStateFor(comment)?.busy)
+          .accessibilityText(this.commentTranslationStateFor(comment)?.showingTranslated
+            ? tr('显示原文', this.uiLocale)
+            : tr('翻译', this.uiLocale))
+          .onClick(() => { this.toggleCommentTranslation(comment); })
+      }
+    }.width('100%')
   }
 
   @Builder
@@ -7818,7 +8411,7 @@ export struct WatchPage {
             }
             ForEach(this.comments, (comment: WebComment) => {
               this.commentRow(comment, false)
-            }, (comment: WebComment) => comment.id + comment.repliesLabel + comment.likes + comment.liked + comment.disliked)
+            }, (comment: WebComment) => this.commentForEachKey(comment))
             if (!this.replyParent) {
               this.commentsFooter(false)
             }
@@ -7837,12 +8430,12 @@ export struct WatchPage {
             Column({ space: 16 }) {
               ForEach([this.replyParent], (parent: WebComment) => {
                 this.commentRow(parent, false)
-              }, (parent: WebComment) => parent.id + parent.likes + parent.liked + parent.disliked)
+              }, (parent: WebComment) => this.commentForEachKey(parent))
               Column() {
                 ForEach(this.replies, (reply: WebComment, index: number) => {
                   this.replyBranch(reply, index === this.replies.length - 1 && !this.repliesHasMore)
-                }, (reply: WebComment, index: number) => reply.id + reply.likes + reply.liked + reply.disliked +
-                  (index === this.replies.length - 1 && !this.repliesHasMore))
+                }, (reply: WebComment, index: number) => this.commentForEachKey(reply,
+                  ':' + (index === this.replies.length - 1 && !this.repliesHasMore).toString()))
                 this.commentsFooter(true)
               }.width('100%').padding({ left: 15 }).alignItems(HorizontalAlign.Start)
             }.width('100%').padding({ left: 17, right: 17, top: 17, bottom: 17 + this.navigationInset }).alignItems(HorizontalAlign.Start)
@@ -7871,12 +8464,18 @@ export struct WatchPage {
     Text() {
       if (runs && runs.length) {
         ForEach(runs, (run: MessageRun) => {
-          if (run.image) {
-            ImageSpan(run.image).width(20).height(20).objectFit(ImageFit.Contain).verticalAlign(ImageSpanAlignment.CENTER)
+          if (run.image && !this.failedEmojiImages[run.image]) {
+            ImageSpan(run.image)
+              .width(20)
+              .height(20)
+              .objectFit(ImageFit.Contain)
+              .verticalAlign(ImageSpanAlignment.CENTER)
+              .onError(() => this.markEmojiImageFailed(run.image))
           } else {
             Span(run.text)
           }
-        }, (run: MessageRun, index: number) => index + ':' + (run.image || run.text))
+        }, (run: MessageRun, index: number) =>
+          index + ':' + (run.image || run.text) + ':' + (run.image && this.failedEmojiImages[run.image] ? 'err' : 'ok'))
       } else {
         Span(plain)
       }

@@ -294,6 +294,22 @@ test('server.mjs /health, /status, and /version honor X-Forwarded-Prefix when PU
     assert.equal(status.ok, true);
     assert.equal(status.publicBaseUrl, 'https://cloud.example.com/qtube');
     assert.equal(status.httpsConfigured, true);
+    assert.ok(Array.isArray(status.capabilities) && status.capabilities.includes('translate'));
+
+    // /api/v1/translate requires auth and validates non-empty text/targetLang
+    const unauthTr = await fetch(`${srv.baseUrl}/api/v1/translate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'hello', targetLang: 'zh-CN' }),
+    });
+    assert.equal(unauthTr.status, 401);
+
+    const badTr = await fetch(`${srv.baseUrl}/api/v1/translate`, {
+      method: 'POST',
+      headers: { ...fwdHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '   ', targetLang: 'zh-CN' }),
+    });
+    assert.equal(badTr.status, 400);
 
     const ver = await (await fetch(`${srv.baseUrl}/api/v1/version`, { headers: fwdHeaders })).json();
     assert.equal(ver.ok, true);
@@ -404,7 +420,7 @@ test('server.mjs POST /tokens returns X-Forwarded-Prefix subpath when PUBLIC_BAS
   }
 });
 
-test('packed rawfile qtube-bridge.tar.gz passes legacy OTA stageAndApplyOtaBundle with bundled obfuscated v1.3.13', () => {
+test('packed rawfile qtube-bridge.tar.gz passes legacy OTA stageAndApplyOtaBundle with bundled obfuscated v1.3.14', () => {
   const tarPath = resolve(BRIDGE_DIR, '..', 'entry/src/main/resources/rawfile/qtube-bridge.tar.gz');
   const bundleBuffer = readFileSync(tarPath);
   const tmpData = mkdtempSync(join(tmpdir(), 'qtube-ota-test-'));
@@ -418,7 +434,7 @@ test('packed rawfile qtube-bridge.tar.gz passes legacy OTA stageAndApplyOtaBundl
     mkdirSync(join(bakedDir, 'node_modules'), { recursive: true });
     const res = stageAndApplyOtaBundle({ bundleBuffer, dataDir: tmpData, bakedDir });
     assert.equal(res.ok, true, res.error || 'OTA staging failed');
-    assert.equal(res.toVersion, '1.3.13');
+    assert.equal(res.toVersion, '1.3.14');
     assert.equal(existsSync(join(res.liveDir, 'src', 'server.mjs')), true);
     assert.equal(existsSync(join(res.liveDir, 'src', 'bootstrap.mjs')), true);
     // Bundled & obfuscated single-file build must NOT leak individual plaintext modules

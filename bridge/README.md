@@ -1,4 +1,4 @@
-# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.13)
+# Qtube Personal Cloud Relay Bridge (`qtube-bridge` v1.3.14)
 
 Self-hosted personal YouTube relay bridge for **Qtube (HarmonyOS)**.
 Runs a lightweight `node:22-alpine` + `youtubei.js` (InnerTube) + in-process multi-client fast stream solver + `yt-dlp` fallback + streaming HTTP Range/HLS media proxy + Zero-SSH OTA supervisor on your own Linux VPS, enabling Qtube's **Dual-Engine Mode** with **0 background WebViews** on your HarmonyOS device.

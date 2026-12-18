@@ -6,6 +6,7 @@ export interface SettingChoice {
 }
 
 export const DEFAULT_QUALITY = 'hd1080';
+export const AUTOPLAY_NEXT_KEY = 'qtubeAutoplayNext';
 export const QUALITY_CHOICES: SettingChoice[] = [
   { value: 'highres', label: '8K · 4320p' },
   { value: 'hd2160', label: '4K · 2160p' },

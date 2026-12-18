@@ -18,7 +18,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.13';
+export const BRIDGE_VERSION = '1.3.14';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -590,7 +590,7 @@ const server = http.createServer(async (req, res) => {
         activeTokenLabel: auth.record?.label || '',
         clientTokenCount: tokenStore.count(vault.data.ownerQidSub),
         qidReverifyRequired: REQUIRE_CLIENT_QID_REVERIFY,
-        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'app_managed_deploy', 'bounded_caches', 'client_tokens', 'qid_bound_tokens', 'qid_continuous_reverify', 'strict_cors'],
+        capabilities: ['home', 'shorts', 'search', 'browse', 'watch', 'captions', 'translate', 'stream', 'stream_preload', 'fast_tv_solver', 'comments', 'replies', 'interact', 'qid_vault', 'qid_accounts', 'https_domain', 'auto_upgrade', 'ota_upgrade', 'app_managed_deploy', 'bounded_caches', 'client_tokens', 'qid_bound_tokens', 'qid_continuous_reverify', 'strict_cors'],
         vault: vault.getPublicSummary(st.signedIn),
         defaultAccountId: acctList.defaultAccountId,
         accountCount: acctList.accounts.length,
@@ -949,6 +949,22 @@ const server = http.createServer(async (req, res) => {
       const gl = parsedUrl.searchParams.get('gl') || 'US';
       const data = await engine.getRepliesPage({ videoId: repliesMatch[1], commentId, continuation, hl, gl });
       return sendJson(res, 200, { ok: true, ...data });
+    }
+
+    // Comment / text translation (Google Translate relay for qCloud users)
+    if (req.method === 'POST' && pathname === '/api/v1/translate') {
+      const body = await readJsonBody(req);
+      const text = String(body.text || '');
+      const targetLang = String(body.targetLang || body.tl || '').trim();
+      const sourceLang = String(body.sourceLang || body.sl || 'auto').trim() || 'auto';
+      if (!text.trim() || !targetLang) {
+        return sendJson(res, 400, { ok: false, error: 'Missing text or targetLang' });
+      }
+      if (text.length > 5000) {
+        return sendJson(res, 400, { ok: false, error: 'Text exceeds maximum length (5000)' });
+      }
+      const data = await engine.translateText({ text, targetLang, sourceLang });
+      return sendJson(res, 200, { ok: true, targetLang, ...data });
     }
 
     // Bidirectional YouTube interactions (like/dislike/subscribe/comment/reply/comment-vote)

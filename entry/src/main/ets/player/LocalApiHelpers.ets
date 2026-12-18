@@ -97,6 +97,23 @@ export interface CommentSurfaceActions {
   replyParams: string;
 }
 
+export interface CommentMessageRun {
+  text: string;
+  image: string;
+}
+
+interface CommentAttachmentSpan {
+  startIndex: number;
+  endIndex: number;
+  url: string;
+  label: string;
+}
+
+export interface EmojiTranslatePayload {
+  templateText: string;
+  imageRuns: CommentMessageRun[];
+}
+
 type RawMap = Record<string, Object | null | undefined>;
 
 function asRawMap(v: Object | null | undefined): RawMap | undefined {
@@ -571,4 +588,420 @@ export function extractCommentToolbarActions(
     undislikeAction,
     replyParams
   };
+}
+
+const YT3_CUSTOM_EMOJI_IDS: Record<string, string> = {
+  ':face-turquoise-covering-eyes:': 'H2HNPRO8f4SjMmPNh5fl10okSETW7dLTZtuE4jh9D6pSmaUiLfoZJ2oiY-qWU3Owfm1IsXg',
+  ':octopus-red-waving:': 'L9Wo5tLT_lRQX36iZO_fJqLJR4U74J77tJ6Dg-QmPmSC_zhVQ-NodMRc9T0ozwvRXRaT43o',
+  ':volcano-green-lava-orange:': '_IWOdMxapt6IBY5Cb6LFVkA3J77dGQ7P2fuvYYv1-ahigpVfBvkubOuGLSCyFJ7jvis-X8I',
+  ':stopwatch-blue-hand-timer:': 'DCvefDAiskRfACgolTlvV1kMfiZVcG50UrmpnRrg3k0udFWG2Uo9zFMaJrJMSJYwcx6fMgk',
+  ':face-purple-sweating:': 'tRnrCQtEKlTM9YLPo0vaxq9mDvlT0mhDld2KI7e_nDRbhta3ULKSoPVHZ1-bNlzQRANmH90',
+  ':pillow-turquoise-hot-chocolate:': 'cAR4cehRxbn6dPbxKIb-7ShDdWnMxbaBqy2CXzBW4aRL3IqXs3rxG0UdS7IU71OEU7LSd20q',
+  ':trophy-yellow-smiling:': '7tf3A_D48gBg9g2N0Rm6HWs2aqzshHU4CuVubTXVxh1BP7YDBRC6pLBoC-ibvr-zCl_Lgg',
+  ':socialdist:': 'igBNi55-TACUi1xQkqMAor-IEXmt8He56K7pDTG5XoTsbM-rVswNzUfC5iwnfrpunWihrg',
+  ':face-orange-frowning:': 'Ar8jaEIxzfiyYmB7ejDOHba2kUMdR37MHn_R39mtxqO5CD4aYGvjDFL22DW_Cka6LKzhGDk',
+  ':face-purple-smiling-fangs:': 'k1vqi6xoHakGUfa0XuZYWHOv035807ARP-ZLwFmA-_NxENJMxsisb-kUgkSr96fj5baBOZE',
+  ':face-red-smiling-live:': '14Pb--7rVcqnHvM7UlrYnV9Rm4J-uojX1B1kiXYvv1my-eyu77pIoPR5sH28-eNIFyLaQHs',
+  ':person-purple-stage-event:': 'YeVVscOyRcDJAhKo2bMwMz_B6127_7lojqafTZECTR9NSEunYO5zEi7R7RqxBD7LYLxfNnXe',
+  ':buffering:': '5gfMEfdqO9CiLwhN9Mq7VI6--T2QFp8AXNNy5Fo7btfY6fRKkThWq35SCZ6SPMVCjg-sUA',
+  ':chillwdog:': 'Ir9mDxzUi0mbqyYdJ3N9Lq7bN5Xdt0Q7fEYFngN3GYAcJT_tccH1as1PKmInnpt2cbWOam4',
+  ':hydrate:': 'tpgZgmhX8snKniye36mnrDVfTnlc44EK92EPeZ0m9M2EPizn1vKEGJzNYdp7KQy6iNZlYDc1',
+  ':baseball-white-cap-out:': '8DaGaXfaBN0c-ZsZ-1WqPJ6H9TsJOlUUQQEoXvmdROphZE9vdRtN0867Gb2YZcm2x38E9Q',
+  ':face-blue-covering-eyes:': 'kj3IgbbR6u-mifDkBNWVcdOXC-ut-tiFbDpBMGVeW79c2c54n5vI-HNYCOC6XZ9Bzgupc10',
+  ':sanitizer:': 'EJ_8vc4Gl-WxCWBurHwwWROAHrPzxgePodoNfkRY1U_I8L1O2zlqf7-wfUtTeyzq2qHNnocZ',
+  ':face-orange-raised-eyebrow:': 'JbCfmOgYI-mO17LPw8e_ycqbBGESL8AVP6i7ZsBOVLd3PEpgrfEuJ9rEGpP_unDcqgWSCg',
+  ':card-red-penalty:': 'uRDUMIeAHnNsaIaShtRkQ6hO0vycbNH_BQT7i3PWetFJb09q88RTjxwzToBy9Cez20D7hA',
+  ':yougotthis:': 's3uOe4lUx3iPIt1h901SlMp_sKCTp3oOVj1JV8izBw_vDVLxFqk5dq-3NX-nK_gnUwVEXld3',
+  ':hand-pink-waving:': 'KOxdr_z3A5h1Gb7kqnxqOCnbZrBmxI2B_tRQ453BhTWUhYAlpg5ZP8IKEBkcvRoY8grY91Q',
+  ':hand-orange-covering-eyes:': 'y8ppa6GcJoRUdw7GwmjDmTAnSkeIkUptZMVQuFmFaTlF_CVIL7YP7hH7hd0TJbd8p9w67IM',
+  ':virtualhug:': 'U1TjOZlqtS58NGqQhE8VWDptPSrmJNkrbVRp_8jI4f84QqIGflq2Ibu7YmuOg5MmVYnpevc',
+  ':glasses-purple-yellow-diamond:': 'EnDBiuksboKsLkxp_CqMWlTcZtlL77QBkbjz_rLedMSDzrHmy_6k44YWFy2rk4I0LG6K2KI',
+  ':text-green-game-over:': 'cr36FHhSiMAJUSpO9XzjbOgxhtrdJNTVJUlMJeOOfLOFzKleAKT2SEkZwbqihBqfTXYCIg',
+  ':face-purple-smiling-tears:': 'MJV1k3J5s0hcUfuo78Y6MKi-apDY5NVDjO9Q7hL8fU4i0cIBgU-cU4rq4sHessJuvuGpDOjJ',
+  ':popcorn-yellow-striped-smile:': 'TW_GktV5uVYviPDtkCRCKRDrGlUc3sJ5OHO81uqdMaaHrIQ5-sXXwJfDI3FKPyv4xtGpOlg',
+  ':face-blue-spam-shape:': 'hpwvR5UgJtf0bGkUf8Rn-jTlD6DYZ8FPOFY7rhZZL-JHj_7OPDr7XUOesilRPxlf-aW42Zg',
+  ':body-blue-raised-arms:': '2Jds3I9UKOfgjid97b_nlDU4X2t5MgjTof8yseCp7M-6ZhOhRkPGSPfYwmE9HjCibsfA1Uzo',
+  ':face-purple-wide-eyes:': '5RDrtjmzRQKuVYE_FKPUHiGh7TNtX5eSNe6XzcSytMsHirXYKunxpyAsVacTFMg0jmUGhQ',
+  ':face-fuchsia-flower-shape:': 'o9kq4LQ0fE_x8yxj29ZeLFZiUFpHpL_k2OivHbjZbttzgQytU49Y8-VRhkOP18jgH1dQNSVz',
+  ':person-blue-eating-spaghetti:': 'AXZ8POmCHoxXuBaRxX6-xlT5M-nJZmO1AeUNo0t4o7xxT2Da2oGy347sHpMM8shtUs7Xxh0',
+  ':face-turquoise-music-note:': '-K6oRITFKVU8V4FedrqXGkV_vTqUufVCQpBpyLK6w3chF4AS1kzT0JVfJxhtlfIAw5jrNco',
+  ':whistle-red-blow:': 'DBu1ZfPJTnX9S1RyKKdBY-X_CEmj7eF6Uzl71j5jVBz5y4k9JcKnoiFtImAbeu4u8M2X8tU',
+  ':dothefive:': '-nM0DOd49969h3GNcl705Ti1fIf1ZG_E3JxcOUVV-qPfCW6jY8xZ98caNLHkVSGRTSEb7Y9y',
+  ':takeout:': 'FizHI5IYMoNql9XeP7TV3E0ffOaNKTUSXbjtJe90e1OUODJfZbWU37VqBbTh-vpyFHlFIS0',
+  ':text-yellow-goal:': 'tnHp8rHjXecGbGrWNcs7xss_aVReaYE6H-QWRCXYg_aaYszHXnbP_pVADnibUiimspLvgX0L',
+  ':person-turquoise-wizard-wand:': 'OiZeNvmELg2PQKbT5UCS0xbmsGbqRBSbaRVSsKnRS9gvJPw7AzPp-3ysVffHFbSMqlWKeQ',
+  ':videocall:': 'k5v_oxUzRWmTOXP0V6WJver6xdS1lyHMPcMTfxn23Md6rmixoR5RZUusFbZi1uZwjF__pv4',
+  ':face-green-smiling:': 'G061SAfXg2bmG1ZXbJsJzQJpN8qEf_W3f5cb5nwzBYIV58IpPf6H90lElDl85iti3HgoL3o',
+  ':chillwcat:': 'y03dFcPc1B7CO20zgQYzhcRPka5Bhs6iSg57MaxJdhaLidFvvXBLf_i4_SHG7zJ_2VpBMNs',
+  ':hourglass-purple-sand-orange:': 'MFDLjasPt5cuSM_tK5Fnjaz_k08lKHdX_Mf7JkI6awaHriC3rGL7J_wHxyG6PPhJ8CJ6vsQ',
+  ':face-purple-open-box:': '7lJM2sLrozPtNLagPTcN0xlcStWpAuZEmO2f4Ej5kYgSp3woGdq3tWFrTH30S3mD2PyjlQ',
+  ':medal-yellow-first-red:': 'EEHiiIalCBKuWDPtNOjjvmEZ-KRkf5dlgmhe5rbLn8aZQl-pNz_paq5UjxNhCrI019TWOQ',
+  ':finger-red-number-one:': 'Hbk0wxBzPTBCDvD_y4qdcHL5_uu7SeOnaT2B7gl9GLB4u8Ecm9OaXCGSMMUBFeNGl5Q3fHJ2',
+  ':eyes-pink-heart-shape:': '5vzlCQfQQdzsG7nlQzD8eNjtyLlnATwFwGvrMpC8dgLcosNhWLXu8NN9qIS3HZjJYd872dM',
+  ':goat-turquoise-white-horns:': 'jMnX4lu5GnjBRgiPtX5FwFmEyKTlWFrr5voz-Auko35oP0t3-zhPxR3PQMYa-7KhDeDtrv4',
+  ':rocket-red-countdown-liftoff:': 'lQZFYAeWe5-SJ_fz6dCAFYz1MjBnEek8DvioGxhlj395UFTSSHqYAmfhJN2i0rz3fDD5DQ',
+  ':person-blue-wheelchair-race:': 'ZepxPGk5TwzrKAP9LUkzmKmEkbaF5OttNyybwok6mJENw3p0lxDXkD1X2_rAwGcUM0L-D04',
+  ':stayhome:': '_1FGHypiub51kuTiNBX1a0H3NyFih3TnHX7bHU06j_ajTzT0OQfMLl9RI1SiQoxtgA2Grg',
+  ':face-purple-rain-drops:': 'woHW5Jl2RD0qxijnl_4vx4ZhP0Zp65D4Ve1DM_HrwJW-Kh6bQZoRjesGnEwjde8F4LynrQ',
+  ':yt:': 'IkpeJf1g9Lq0WNjvSa4XFq4LVNZ9IP5FKW8yywXb12djo1OGdJtziejNASITyq4L0itkMNw',
+  ':washhands:': 'qXUeUW0KpKBc9Z3AqUqr_0B7HbW1unAv4qmt7-LJGUK_gsFBIaHISWJNt4n3yvmAnQNZHE-u',
+  ':face-turquoise-speaker-shape:': 'WTFFqm70DuMxSC6ezQ5Zs45GaWD85Xwrd9Sullxt54vErPUKb_o0NJQ4kna5m7rvjbRMgr3A',
+  ':elbowbump:': '2ou58X5XuhTrxjtIM2wew1f-HKRhN_T5SILQgHE-WD9dySzzJdGwL4R1gpKiJXcbtq6sjQ',
+  ':body-turquoise-yoga-pose:': 'GW3otW7CmWpuayb7Ddo0ux5c-OvmPZ2K3vaytJi8bHFjcn-ulT8vcHMNcqVqMp1j2lit2Vw',
+  ':hand-green-crystal-ball:': 'qZfJrWDEmR03FIak7PMNRNpMjNsCnOzD9PqK8mOpAp4Kacn_uXRNJNb99tE_1uyEbvgJReF2',
+  ':person-turquoise-writing-headphones:': 'DC4KrwzNkVxLZa2_KbKyjZTUyB9oIvH5JuEWAshsMv9Ctz4lEUVK0yX5PaMsTK3gGS-r9w',
+  ':shelterin:': 'gjC5x98J4BoVSEPfFJaoLtc4tSBGSEdIlfL2FV4iJG9uGNykDP9oJC_QxAuBTJy6dakPxVeC',
+  ':eyes-purple-crying:': 'FrYgdeZPpvXs-6Mp305ZiimWJ0wV5bcVZctaUy80mnIdwe-P8HRGYAm0OyBtVx8EB9_Dxkc',
+  ':learning:': 'ZuBuz8GAQ6IEcQc7CoJL8IEBTYbXEvzhBeqy1AiytmhuAT0VHjpXEjd-A5GfR4zDin1L53Q',
+  ':clock-turquoise-looking-up:': 'tDnDkDZykkJTrsWEJPlRF30rmbek2wcDcAIymruOvSLTsUFIZHoAiYTRe9OtO-80lDfFGvo',
+  ':face-blue-three-eyes:': 'nSQHitVplLe5uZC404dyAwv1f58S3PN-U_799fvFzq-6b3bv-MwENO-Zs1qQI4oEXCbOJg',
+  ':planet-orange-purple-ring:': 'xkaLigm3P4_1g4X1JOtkymcC7snuJu_C5YwIFAyQlAXK093X0IUjaSTinMTLKeRZ6280jXg',
+  ':face-fuchsia-poop-shape:': '_xlyzvSimqMzhdhODyqUBLXIGA6F_d5en2bq-AIfc6fc3M7tw2jucuXRIo5igcW3g9VVe3A',
+  ':person-turqouise-waving:': 'uNSzQ2M106OC1L3VGzrOsGNjopboOv-m1bnZKFGuh0DxcceSpYHhYbuyggcgnYyaF3o-AQ',
+  ':penguin-blue-waving-tear:': 'p2u7dcfZau4_bMOMtN7Ma8mjHX_43jOjDwITf4U9adT44I-y-PT7ddwPKkfbW6Wx02BTpNoC',
+  ':oops:': 'PFoVIqIiFRS3aFf5-bt_tTC0WrDm_ylhF4BKKwgqAASNb7hVgx_adFP-XVhFiJLXdRK0EQ',
+  ':elbowcough:': 'DTR9bZd1HOqpRJyz9TKiLb0cqe5Hb84Yi_79A6LWlN1tY-5kXqLDXRmtYVKE9rcqzEghmw',
+  ':face-blue-question-mark:': 'Wx4PMqTwG3f4gtR7J9Go1s8uozzByGWLSXHzrh3166ixaYRinkH_F05lslfsRUsKRvHXrDk',
+  ':face-turquoise-drinking-coffee:': 'myqoI1MgFUXQr5fuWTC9mz0BCfgf3F8GSDp06o1G7w6pTz48lwARjdG8vj0vMxADvbwA1dA',
+  ':face-purple-crying:': 'g6_km98AfdHbN43gvEuNdZ2I07MmzVpArLwEvNBwwPqpZYzszqhRzU_DXALl11TchX5_xFE',
+  ':face-red-droopy-eyes:': 'oih9s26MOYPWC_uL6tgaeOlXSGBv8MMoDrWzBt-80nEiVSL9nClgnuzUAKqkU9_TWygF6CI',
+  ':face-blue-star-eyes:': 'm_ANavMhp6cQ1HzX0HCTgp_er_yO2UA28JPbi-0HElQgnQ4_q5RUhgwueTpH-st8L3MyTA',
+  ':face-blue-wide-eyes:': '2Ht4KImoWDlCddiDQVuzSJwpEb59nZJ576ckfaMh57oqz2pUkkgVTXV8osqUOgFHZdUISJM',
+  ':face-fuchsia-tongue-out:': 'EURfJZi_heNulV3mfHzXBk8PIs9XmZ9lOOYi5za6wFMCGrps4i2BJX9j-H2gK6LIhW6h7sY',
+  ':face-orange-tv-shape:': 'EVK0ik6dL5mngojX9I9Juw4iFh053emP0wcUjZH0whC_LabPq-DZxN4Jg-tpMcEVfJ0QpcJ4',
+  ':face-pink-drinking-tea:': 'WRLIgKpnClgYOZyAwnqP-Edrdxu6_N19qa8gsB9P_6snZJYIMu5YBJX8dlM81YG6H307KA',
+  ':person-turquoise-waving-speech:': 'gafhCE49PH_9q-PuigZaDdU6zOKD6grfwEh1MM7fYVs7smAS_yhYCBipq8gEiW73E0apKTzi',
+  ':fish-orange-wide-eyes:': 'iQLKgKs7qL3091VHgVgpaezc62uPewy50G_DoI0dMtVGmQEX5pflZrUxWfYGmRfzfUOOgJs',
+  ':hands-yellow-heart-red:': 'qWSu2zrgOKLKgt_E-XUP9e30aydT5aF3TnNjvfBL55cTu1clP8Eoh5exN3NDPEVPYmasmoA',
+  ':body-green-covering-eyes:': 'UR8ydcU3gz360bzDsprB6d1klFSQyVzgn-Fkgu13dIKPj3iS8OtG1bhBUXPdj9pMwtM00ro',
+  ':face-blue-smiling:': 'cktIaPxFwnrPwn-alHvnvedHLUJwbHi8HCK3AgbHpphrMAW99qw0bDfxuZagSY5ieE9BBrA',
+  ':location-yellow-teal-bars:': 'YgeWJsRspSlAp3BIS5HMmwtpWtMi8DqLg9fH7DwUZaf5kG4yABfE1mObAvjCh0xKX_HoIR23',
+  ':person-blue-speaking-microphone:': 'FMaw3drKKGyc6dk3DvtHbkJ1Ki2uD0FLqSIiFDyuChc1lWcA9leahX3mCFMBIWviN2o8eyc',
+  ':person-yellow-podium-blue:': 'N28nFDm82F8kLPAa-jY_OySFsn3Ezs_2Bl5kdxC8Yxau5abkj_XZHYsS3uYKojs8qy8N-9w',
+  ':cat-orange-whistling:': '0ocqEmuhrKCK87_J21lBkvjW70wRGC32-Buwk6TP4352CgcNjL6ug8zcsel6JiPbE58xhq5g',
+  ':goodvibes:': '2CvFOwgKpL29mW_C51XvaWa7Eixtv-3tD1XvZa1_WemaDDL2AqevKbTZ1rdV0OWcnOZRag',
+  ':face-blue-heart-eyes:': 'M9tzKd64_r3hvgpTSgca7K3eBlGuyiqdzzhYPp7ullFAHMgeFoNLA0uQ1dGxj3fXgfcHW4w',
+  ':hand-purple-blue-peace:': '-sC8wj6pThd7FNdslEoJlG4nB9SIbrJG3CRGh7-bNV0RVfcrJuwiWHoUZ6UmcVs7sQjxTg4',
+  ':face-fuchsia-wide-eyes:': 'zdcOC1SMmyXJOAddl9DYeEFN9YYcn5mHemJCdRFQMtDuS0V-IyE-5YjNUL1tduX1zs17tQ',
+  ':face-red-heart-shape:': 'I0Mem9dU_IZ4a9cQPzR0pUJ8bH-882Eg0sDQjBmPcHA6Oq0uXOZcsjPvPbtormx91Ha2eRA',
+  ':face-pink-tears:': 'RL5QHCNcO_Mc98SxFEblXZt9FNoh3bIgsjm0Kj8kmeQJWMeTu7JX_NpICJ6KKwKT0oVHhAA',
+  ':thanksdoc:': 'bUnO_VwXW2hDf-Da8D64KKv6nBJDYUBuo13RrOg141g2da8pi9-KClJYlUDuqIwyPBfvOO8',
+  ':person-blue-holding-pencil:': 'TKgph5IHIHL-A3fgkrGzmiNXzxJkibB4QWRcf_kcjIofhwcUK_pWGUFC4xPXoimmne3h8eQ',
+  ':face-blue-droopy-eyes:': 'hGPqMUCiXGt6zuX4dHy0HRZtQ-vZmOY8FM7NOHrJTta3UEJksBKjOcoE6ZUAW9sz7gIF_nk',
+  ':person-turquoise-crowd-surf:': 'Q0wFvHZ5h54xGSTo-JeGst6InRU3yR6NdBRoyowaqGY66LPzdcrV2t-wBN21kBIdb2TeNA',
+  ':person-pink-swaying-hair:': 'L8cwo8hEoVhB1k1TopQaeR7oPTn7Ypn5IOae5NACgQT0E9PNYkmuENzVqS7dk2bYRthNAkQ',
+  ':face-orange-biting-nails:': 'HmsXEgqUogkQOnL5LP_FdPit9Z909RJxby-uYcPxBLNhaPyqPTcGwvGaGPk2hzB_cC0hs_pV'
+};
+
+export function resolveBuiltinYouTubeEmojiUrl(shortcut: string): string {
+  const key = (shortcut || '').trim();
+  const id = YT3_CUSTOM_EMOJI_IDS[key];
+  return id ? ('https://yt3.ggpht.com/' + id + '=w48-h48-c-k-nd') : '';
+}
+
+function normalizeEmojiHttpsUrl(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return 'https:' + s;
+  return s.startsWith('https://') ? s : '';
+}
+
+function pickBestAttachmentSourceUrl(attachmentRun: Object | null | undefined): string {
+  const rawSources = digRaw(attachmentRun, ['element', 'type', 'imageType', 'image', 'sources']);
+  if (!Array.isArray(rawSources) || rawSources.length === 0) {
+    return '';
+  }
+  const sources = rawSources as Object[];
+  let bestUrl = '';
+  let bestWidth = -1;
+  for (let i = 0; i < sources.length; i++) {
+    const s = asRawMap(sources[i]);
+    if (!s) continue;
+    const url = normalizeEmojiHttpsUrl(asRawStr(s['url']));
+    if (!url) continue;
+    const rawW = s['width'];
+    const w = typeof rawW === 'number' && Number.isFinite(rawW) ? rawW : 0;
+    if (w >= bestWidth) {
+      bestWidth = w;
+      bestUrl = url;
+    }
+  }
+  return bestUrl;
+}
+
+function appendPlainRun(runs: CommentMessageRun[], text: string): void {
+  if (!text) return;
+  const prev = runs.length > 0 ? runs[runs.length - 1] : undefined;
+  if (prev && !prev.image) {
+    prev.text += text;
+  } else {
+    runs.push({ text, image: '' });
+  }
+}
+
+function splitPlainWithShortcodes(
+  runs: CommentMessageRun[],
+  text: string,
+  extraEmojiMap?: Map<string, string>
+): void {
+  if (!text) return;
+  const re = /(:[a-zA-Z0-9_+-]+:)/g;
+  let last = 0;
+  let m: RegExpExecArray | null = re.exec(text);
+  while (m !== null) {
+    const start = m.index;
+    const tok = m[1];
+    const url = (extraEmojiMap ? extraEmojiMap.get(tok) : undefined) || resolveBuiltinYouTubeEmojiUrl(tok);
+    if (url) {
+      if (start > last) {
+        appendPlainRun(runs, text.slice(last, start));
+      }
+      runs.push({ text: tok, image: url });
+      last = start + tok.length;
+    }
+    m = re.exec(text);
+  }
+  if (last < text.length) {
+    appendPlainRun(runs, text.slice(last));
+  }
+}
+
+export function collectCustomEmojisFromHeaderObj(
+  headerRenderer: Object | null | undefined,
+  outMap?: Map<string, string>
+): Map<string, string> {
+  const map = outMap ?? new Map<string, string>();
+  const scanList = (rawArr: Object | null | undefined): void => {
+    if (!Array.isArray(rawArr)) return;
+    const arr = rawArr as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const item = asRawMap(arr[i]);
+      if (!item) continue;
+      const thumbsRaw = digRaw(item, ['image', 'thumbnails']);
+      let url = '';
+      if (Array.isArray(thumbsRaw) && thumbsRaw.length > 0) {
+        const lastThumb = asRawMap((thumbsRaw as Object[])[thumbsRaw.length - 1]);
+        url = normalizeEmojiHttpsUrl(asRawStr(lastThumb?.['url']));
+      }
+      const shortcutsRaw = item['shortcuts'];
+      if (url && Array.isArray(shortcutsRaw)) {
+        const shortcuts = shortcutsRaw as Object[];
+        for (let j = 0; j < shortcuts.length; j++) {
+          const sc = asRawStr(shortcuts[j]);
+          if (sc.startsWith(':')) {
+            map.set(sc, url);
+          }
+        }
+      }
+      const nested = item['emojis'];
+      if (Array.isArray(nested)) {
+        scanList(nested);
+      }
+    }
+  };
+  const hdr = asRawMap(headerRenderer);
+  if (!hdr) return map;
+  scanList(hdr['customEmojis']);
+  const catsRaw = digRaw(hdr, ['createRenderer', 'commentSimpleboxRenderer', 'emojiButton', 'buttonRenderer', 'command', 'emojiPickerRenderer', 'categories']);
+  if (Array.isArray(catsRaw)) {
+    const cats = catsRaw as Object[];
+    for (let i = 0; i < cats.length; i++) {
+      const cat = asRawMap(digRaw(cats[i], ['emojiPickerCategoryRenderer']));
+      if (!cat) continue;
+      scanList(cat['emojiIds']);
+      scanList(cat['emojis']);
+    }
+  }
+  scanList(digRaw(hdr, ['createRenderer', 'commentSimpleboxRenderer', 'emojiPicker', 'emojiPickerRenderer', 'customEmojis']));
+  return map;
+}
+
+export function extractCommentRunsFromContent(
+  contentObj: Object | null | undefined,
+  extraEmojiMap?: Map<string, string>
+): CommentMessageRun[] {
+  const cMap = asRawMap(contentObj);
+  const text = asRawStr(cMap?.['content']);
+  if (!text) return [];
+  const rawAtts = cMap?.['attachmentRuns'];
+  const validAtts: CommentAttachmentSpan[] = [];
+  if (Array.isArray(rawAtts)) {
+    const arr = rawAtts as Object[];
+    for (let i = 0; i < arr.length; i++) {
+      const ar = asRawMap(arr[i]);
+      if (!ar) continue;
+      const startIndex = typeof ar['startIndex'] === 'number' ? (ar['startIndex'] as number) : -1;
+      const length = typeof ar['length'] === 'number' ? (ar['length'] as number) : -1;
+      if (!Number.isFinite(startIndex) || !Number.isFinite(length) || startIndex < 0 || length <= 0 || startIndex >= text.length) {
+        continue;
+      }
+      const url = pickBestAttachmentSourceUrl(ar);
+      if (!url) continue;
+      validAtts.push({
+        startIndex,
+        endIndex: Math.min(text.length, startIndex + length),
+        url,
+        label: asRawStr(digRaw(ar, ['element', 'properties', 'accessibilityProperties', 'label'])).trim()
+      });
+    }
+  }
+  validAtts.sort((a: CommentAttachmentSpan, b: CommentAttachmentSpan): number => a.startIndex - b.startIndex);
+
+  const runs: CommentMessageRun[] = [];
+  let cursor = 0;
+  for (let i = 0; i < validAtts.length; i++) {
+    const att = validAtts[i];
+    if (att.startIndex < cursor) continue;
+    if (att.startIndex > cursor) {
+      splitPlainWithShortcodes(runs, text.slice(cursor, att.startIndex), extraEmojiMap);
+    }
+    const slice = text.slice(att.startIndex, att.endIndex);
+    const isShortcode = slice.startsWith(':') && slice.endsWith(':') && slice.length > 2;
+    const isUnicodeGamingAsset = att.url.includes('youtube.com/s/gaming/emoji/') && !isShortcode;
+    if (isUnicodeGamingAsset) {
+      appendPlainRun(runs, slice);
+    } else {
+      const cleanLabel = att.label.replace(/^:+|:+$/g, '');
+      const fallback = slice || (cleanLabel ? (':' + cleanLabel + ':') : '');
+      runs.push({ text: fallback, image: att.url });
+    }
+    cursor = att.endIndex;
+  }
+  if (cursor < text.length) {
+    splitPlainWithShortcodes(runs, text.slice(cursor), extraEmojiMap);
+  }
+  for (let i = 0; i < runs.length; i++) {
+    if (runs[i].image) {
+      return runs;
+    }
+  }
+  return [];
+}
+
+export function resolveCommentEmojiRuns(
+  plainText: string,
+  existingRuns?: CommentMessageRun[],
+  extraEmojiMap?: Map<string, string>
+): CommentMessageRun[] {
+  if (existingRuns && existingRuns.length > 0) {
+    const out: CommentMessageRun[] = [];
+    for (let i = 0; i < existingRuns.length; i++) {
+      const r = existingRuns[i];
+      if (r.image) {
+        out.push({ text: r.text, image: r.image });
+      } else if (r.text) {
+        splitPlainWithShortcodes(out, r.text, extraEmojiMap);
+      }
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].image) return out;
+    }
+    return [];
+  }
+  if (!plainText) return [];
+  const out: CommentMessageRun[] = [];
+  splitPlainWithShortcodes(out, plainText, extraEmojiMap);
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].image) return out;
+  }
+  return [];
+}
+
+export function normalizeCommentTranslateTarget(uiLocale: string): string {
+  const clean = (uiLocale || '').trim();
+  const lower = clean.toLowerCase();
+  if (!lower) return 'zh-CN';
+  if (lower.startsWith('zh-hant') || lower === 'zh-tw' || lower === 'zh-hk' || lower === 'zh-mo') {
+    return 'zh-TW';
+  }
+  if (lower.startsWith('zh')) {
+    return 'zh-CN';
+  }
+  if (lower.startsWith('en')) {
+    return 'en';
+  }
+  const dash = lower.indexOf('-');
+  return dash > 0 ? lower.slice(0, dash) : lower;
+}
+
+export function hasTranslatableCommentText(plainText: string, runs?: CommentMessageRun[]): boolean {
+  let textOnly = '';
+  if (runs && runs.length > 0) {
+    for (let i = 0; i < runs.length; i++) {
+      if (!runs[i].image) {
+        textOnly += runs[i].text;
+      }
+    }
+  } else {
+    textOnly = (plainText || '').replace(/:[a-zA-Z0-9_+-]+:/g, (tok: string): string => {
+      return resolveBuiltinYouTubeEmojiUrl(tok) ? '' : tok;
+    });
+  }
+  return /[A-Za-z0-9\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/.test(textOnly);
+}
+
+export function buildEmojiPreservingTranslatePayload(
+  plainText: string,
+  runs?: CommentMessageRun[]
+): EmojiTranslatePayload {
+  const resolved = resolveCommentEmojiRuns(plainText, runs);
+  if (resolved.length === 0) {
+    return { templateText: plainText, imageRuns: [] };
+  }
+  const imageRuns: CommentMessageRun[] = [];
+  let templateText = '';
+  for (let i = 0; i < resolved.length; i++) {
+    const r = resolved[i];
+    if (r.image) {
+      const idx = imageRuns.length;
+      imageRuns.push({ text: r.text, image: r.image });
+      const prevNeedsSpace = templateText.length > 0 && !/\s$/.test(templateText);
+      templateText += (prevNeedsSpace ? ' ' : '') + '\u27E6' + idx.toString() + '\u27E7';
+    } else {
+      const nextNeedsSpace = templateText.endsWith('\u27E7') && r.text.length > 0 && !/^\s/.test(r.text);
+      templateText += (nextNeedsSpace ? ' ' : '') + r.text;
+    }
+  }
+  return { templateText: templateText.trim(), imageRuns };
+}
+
+export function restoreTranslatedRuns(
+  translatedTemplate: string,
+  imageRuns: CommentMessageRun[]
+): CommentMessageRun[] {
+  const text = translatedTemplate || '';
+  if (!imageRuns || imageRuns.length === 0) {
+    return text ? [{ text, image: '' }] : [];
+  }
+  const out: CommentMessageRun[] = [];
+  const used = new Set<number>();
+  const markerRe = /\u27E6\s*(\d+)\s*\u27E7/g;
+  let last = 0;
+  let m: RegExpExecArray | null = markerRe.exec(text);
+  while (m !== null) {
+    const idx = Number.parseInt(m[1], 10);
+    if (Number.isFinite(idx) && idx >= 0 && idx < imageRuns.length) {
+      if (m.index > last) {
+        let seg = text.slice(last, m.index);
+        if (last > 0) seg = seg.replace(/^ +/, '');
+        seg = seg.replace(/ +$/, '');
+        if (seg) appendPlainRun(out, seg);
+      }
+      out.push({ text: imageRuns[idx].text, image: imageRuns[idx].image });
+      used.add(idx);
+      last = m.index + m[0].length;
+    }
+    m = markerRe.exec(text);
+  }
+  if (last < text.length) {
+    let tail = text.slice(last);
+    if (last > 0) tail = tail.replace(/^ +/, '');
+    if (tail) appendPlainRun(out, tail);
+  }
+  for (let i = 0; i < imageRuns.length; i++) {
+    if (!used.has(i)) {
+      out.push({ text: imageRuns[i].text, image: imageRuns[i].image });
+    }
+  }
+  return out;
 }

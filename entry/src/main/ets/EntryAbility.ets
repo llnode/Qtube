@@ -5,6 +5,8 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { QmartBugSdk } from '@qmart/bug-sdk';
+import { DEFAULT_GLASS_INTENSITY, GLASS_INTENSITY_KEY } from './components/SystemGlass';
+import { AUTOPLAY_NEXT_KEY } from './player/PlaybackPreferences';
 import { initializeUiLanguage, updateSystemUiLanguage } from './i18n/UiLanguage';
 import { OnboardingPreferences } from './legal/OnboardingPreferences';
 import {
@@ -49,6 +51,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('qtubeWatchFullscreen', false);
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
+    AppStorage.setOrCreate(AUTOPLAY_NEXT_KEY, true);
+    AppStorage.setOrCreate(GLASS_INTENSITY_KEY, DEFAULT_GLASS_INTENSITY);
     this.syncResolvedDark();
     AudioSyncManager.init();
     BridgePreferences.load(this.context).catch(() => {});
@@ -75,7 +79,9 @@ export default class EntryAbility extends UIAbility {
         'effectiveAudioDelayMs': AppStorage.get<number>(AUDIO_EFFECTIVE_DELAY_MS_KEY) ?? 0,
         'playbackQuality': AppStorage.get<string>('qtubePlaybackQuality') ?? '',
         'qidSignedIn': AppStorage.get<boolean>(QID_SIGNED_IN_KEY) === true,
-        'bigScreenLandscape': AppStorage.get<boolean>('qtubeBigScreenLandscape') === true
+        'bigScreenLandscape': AppStorage.get<boolean>('qtubeBigScreenLandscape') === true,
+        'autoplayNext': AppStorage.get<boolean>(AUTOPLAY_NEXT_KEY) !== false,
+        'glassIntensity': AppStorage.get<string>(GLASS_INTENSITY_KEY) ?? DEFAULT_GLASS_INTENSITY
       })
     });
     QmartBugSdk.addBreadcrumb('app', 'EntryAbility created');

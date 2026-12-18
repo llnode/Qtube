@@ -233,5 +233,19 @@
   "满版": "Full-bleed",
   "极简": "Minimal",
   "微光": "Glow",
-  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Choose your favorite app icon to update your home screen, taskbar, and in-app icons together."
+  "选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。": "Choose your favorite app icon to update your home screen, taskbar, and in-app icons together.",
+  "翻译": "Translate",
+  "显示原文": "Show original",
+  "翻译中…": "Translating…",
+  "翻译失败，请重试": "Translation failed, try again",
+  "倍速播放中": "Speed",
+  "沉浸光感强度": "Immersive glass intensity",
+  "强": "Strong",
+  "均衡": "Balanced",
+  "弱": "Subtle",
+  "沉浸光感关闭": "Off",
+  "调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。": "Adjust frosted translucency for floating bars and player overlays; lowering or turning off improves contrast on bright backgrounds.",
+  "沉浸光感设置本次有效，暂时无法保存": "Glass intensity applied for this session, but could not be saved right now.",
+  "自动连播": "Autoplay next video",
+  "视频播放结束时自动播放下一条（含后台播放）。": "Automatically play the next recommended video when playback ends, including in the background."
 }

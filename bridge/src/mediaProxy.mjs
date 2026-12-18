@@ -20,6 +20,7 @@ const ALLOWED_EXACT_HOSTS = new Set([
   'yt3.googleusercontent.com',
   'lh3.googleusercontent.com',
   'www.gstatic.com',
+  'fonts.gstatic.com',
   'manifest.googlevideo.com'
 ]);
 
@@ -63,6 +64,9 @@ export function isAllowedMediaUrl(rawUrl) {
     return false;
   }
   const host = parsed.hostname.toLowerCase();
+  if (host === 'www.youtube.com' && parsed.pathname.startsWith('/s/gaming/emoji/')) {
+    return true;
+  }
   if (ALLOWED_EXACT_HOSTS.has(host)) {
     return true;
   }

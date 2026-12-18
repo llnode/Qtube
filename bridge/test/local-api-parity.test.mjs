@@ -17,8 +17,9 @@ import {
   IOS_UA,
   IOS_CLIENT_VERSION
 } from '../src/fastTvSolver.mjs';
-import { selectChunkSize, buildUpstreamHeaders } from '../src/mediaProxy.mjs';
+import { selectChunkSize, buildUpstreamHeaders, isAllowedMediaUrl } from '../src/mediaProxy.mjs';
 import { parseVttCues } from '../src/captions.mjs';
+import { extractCommentRunsFromContent } from '../src/commentEmojis.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -277,4 +278,118 @@ test('Local engine structural parity: zero circular imports, unified dispatch, i
   assert.ok(streamSrc.includes('isPlaybackBusy'));
   assert.ok(streamSrc.includes('EJS solve produced no solution'));
   assert.ok(streamSrc.includes('_v4.json'));
+});
+
+test('Comment custom emoji runs & translation helpers match between Cloud and LocalApiHelpers', async () => {
+  const local = await loadLocalApiHelpers();
+
+  const contentText = '大大的流量進去小號那段沒放出來:face-blue-smiling::face-blue-smiling::face-blue-smiling:👍';
+  const i0 = contentText.indexOf(':face-blue-smiling:');
+  const i1 = contentText.indexOf(':face-blue-smiling:', i0 + 19);
+  const i2 = contentText.indexOf(':face-blue-smiling:', i1 + 19);
+  const i3 = contentText.indexOf('👍');
+  const contentPayload = {
+    content: contentText,
+    attachmentRuns: [
+      {
+        startIndex: i0,
+        length: 19,
+        element: {
+          type: {
+            imageType: {
+              image: {
+                sources: [{ url: 'https://lh3.googleusercontent.com/cktIaPxFwnrPwn-alHvnvedHLUJwbHi8HCK3AgbHpphrMAW99qw0bDfxuZagSY5ieE9BBrA=s16-w24-h24-c-k-nd', width: 16, height: 16 }],
+              },
+            },
+          },
+          properties: { accessibilityProperties: { label: 'face-blue-smiling' } },
+        },
+      },
+      {
+        startIndex: i1,
+        length: 19,
+        element: {
+          type: {
+            imageType: {
+              image: {
+                sources: [{ url: 'https://lh3.googleusercontent.com/cktIaPxFwnrPwn-alHvnvedHLUJwbHi8HCK3AgbHpphrMAW99qw0bDfxuZagSY5ieE9BBrA=s16-w24-h24-c-k-nd', width: 16, height: 16 }],
+              },
+            },
+          },
+          properties: { accessibilityProperties: { label: 'face-blue-smiling' } },
+        },
+      },
+      {
+        startIndex: i2,
+        length: 19,
+        element: {
+          type: {
+            imageType: {
+              image: {
+                sources: [{ url: 'https://lh3.googleusercontent.com/cktIaPxFwnrPwn-alHvnvedHLUJwbHi8HCK3AgbHpphrMAW99qw0bDfxuZagSY5ieE9BBrA=s16-w24-h24-c-k-nd', width: 16, height: 16 }],
+              },
+            },
+          },
+          properties: { accessibilityProperties: { label: 'face-blue-smiling' } },
+        },
+      },
+      {
+        startIndex: i3,
+        length: 2,
+        element: {
+          type: {
+            imageType: {
+              image: {
+                sources: [{ url: 'https://www.youtube.com/s/gaming/emoji/7ff574f2/emoji_u1f44d.png', width: 16, height: 16 }],
+              },
+            },
+          },
+          properties: { accessibilityProperties: { label: '👍' } },
+        },
+      },
+    ],
+  };
+
+  const cloudRuns = extractCommentRunsFromContent(contentPayload);
+  const localRuns = local.extractCommentRunsFromContent(contentPayload);
+  assert.deepEqual(localRuns, cloudRuns);
+  assert.equal(localRuns.length, 5);
+  assert.equal(localRuns[0].text, '大大的流量進去小號那段沒放出來');
+  assert.equal(localRuns[0].image, '');
+  assert.equal(localRuns[1].text, ':face-blue-smiling:');
+  assert.ok(localRuns[1].image.startsWith('https://lh3.googleusercontent.com/'));
+  assert.equal(localRuns[4].text, '👍');
+  assert.equal(localRuns[4].image, '');
+
+  // Fallback shortcode resolution when legacy qCloud omits runs
+  const fallbackRuns = local.resolveCommentEmojiRuns('太棒了:face-blue-smiling::oops:');
+  assert.equal(fallbackRuns.length, 3);
+  assert.equal(fallbackRuns[1].text, ':face-blue-smiling:');
+  assert.ok(fallbackRuns[1].image.startsWith('https://yt3.ggpht.com/'));
+  assert.equal(fallbackRuns[2].text, ':oops:');
+  assert.ok(fallbackRuns[2].image.startsWith('https://yt3.ggpht.com/'));
+
+  // Emoji-preserving translation payload & restoration
+  const trPayload = local.buildEmojiPreservingTranslatePayload(contentPayload.content, localRuns);
+  assert.equal(trPayload.imageRuns.length, 3);
+  assert.ok(trPayload.templateText.includes('\u27E60\u27E7'));
+  const restored = local.restoreTranslatedRuns('大大的流量进去小号那段没放出来 ⟦0⟧ ⟦1⟧ ⟦2⟧ 👍', trPayload.imageRuns);
+  assert.equal(restored[0].text, '大大的流量进去小号那段没放出来');
+  assert.equal(restored[1].image, trPayload.imageRuns[0].image);
+  assert.equal(restored[2].image, trPayload.imageRuns[1].image);
+  assert.equal(restored[3].image, trPayload.imageRuns[2].image);
+  assert.equal(restored[4].text, '👍');
+
+  // Translatable text detection & target language normalization
+  assert.equal(local.hasTranslatableCommentText(':face-blue-smiling::oops: 👍'), false);
+  assert.equal(local.hasTranslatableCommentText('Nice video :face-blue-smiling:'), true);
+  assert.equal(local.normalizeCommentTranslateTarget('zh-Hans'), 'zh-CN');
+  assert.equal(local.normalizeCommentTranslateTarget('zh-Hant'), 'zh-TW');
+  assert.equal(local.normalizeCommentTranslateTarget('en-GB'), 'en');
+  assert.equal(local.normalizeCommentTranslateTarget('ja-JP'), 'ja');
+
+  // MediaProxy allowlist supports gstatic emoji assets while keeping non-emoji youtube.com blocked
+  assert.equal(isAllowedMediaUrl('https://fonts.gstatic.com/s/e/notoemoji/15.1/1f600/32.png'), true);
+  assert.equal(isAllowedMediaUrl('https://www.youtube.com/s/gaming/emoji/7ff574f2/emoji_u1f44d.png'), true);
+  assert.equal(isAllowedMediaUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), false);
 });

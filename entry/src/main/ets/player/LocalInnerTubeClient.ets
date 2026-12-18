@@ -6,8 +6,11 @@ import { RelatedVideo, WatchDetails, WebComment } from './WatchDetails';
 import { QtubeQidService } from '../qid/QtubeQidService';
 import {
   cleanHomeLabels,
+  collectCustomEmojisFromHeaderObj,
+  extractCommentRunsFromContent,
   extractCommentToolbarActions,
   isAllChipLabel,
+  resolveCommentEmojiRuns,
   WEB_CLIENT_VERSION,
   WEB_UA,
   YT_ORIGIN
@@ -2075,6 +2078,21 @@ export class LocalInnerTubeClient {
     let commentCount = '';
     let nextContinuation = '';
     let canComment = false;
+    const extraCustomEmojiMap = new Map<string, string>();
+
+    const endpoints = asArr(data['onResponseReceivedEndpoints']);
+    for (let e = 0; e < endpoints.length; e++) {
+      const ep = asObj(endpoints[e]);
+      const reload = asObj(ep?.['reloadContinuationItemsCommand']);
+      const append = asObj(ep?.['appendContinuationItemsAction']);
+      const items = asArr(reload?.['continuationItems']).concat(asArr(append?.['continuationItems']));
+      for (let i = 0; i < items.length; i++) {
+        const hdr = asObj(asObj(items[i])?.['commentsHeaderRenderer']);
+        if (hdr) {
+          collectCustomEmojisFromHeaderObj(hdr, extraCustomEmojiMap);
+        }
+      }
+    }
 
     const extractCommentView = (vm: JsonObj | undefined, repliesContinuation: string, repliesBtnLabel: string): void => {
       if (!vm) return;
@@ -2114,11 +2132,15 @@ export class LocalInnerTubeClient {
         repliesContinuation
       );
 
+      const contentObj = asObj(props?.['content']);
+      const message = asStr(contentObj?.['content']);
+      const runs = extractCommentRunsFromContent(contentObj, extraCustomEmojiMap);
       comments.push({
         id: cid,
         author: asStr(auth?.['displayName']) || asStr(auth?.['handle']),
         avatar: normalizeUrl(asStr(auth?.['avatarThumbnailUrl'])),
-        message: asStr(asObj(props?.['content'])?.['content']),
+        message,
+        runs: runs.length > 0 ? runs : undefined,
         date: asStr(props?.['publishedTime']),
         likes: rawLikeCount === '0' ? '' : rawLikeCount,
         liked,
@@ -2127,7 +2149,6 @@ export class LocalInnerTubeClient {
       });
     };
 
-    const endpoints = asArr(data['onResponseReceivedEndpoints']);
     for (let e = 0; e < endpoints.length; e++) {
       const ep = asObj(endpoints[e]);
       const reload = asObj(ep?.['reloadContinuationItemsCommand']);
@@ -2528,6 +2549,7 @@ export class LocalInnerTubeClient {
     const realCommentId = actions.length > 0
       ? asStr(dig(actions[0], ['createCommentAction', 'contents', 'commentThreadRenderer', 'commentViewModel', 'commentViewModel', 'commentId']))
       : '';
+    const runs = resolveCommentEmojiRuns(cleanText);
     return {
       ok: true,
       comment: {
@@ -2535,6 +2557,7 @@ export class LocalInnerTubeClient {
         author: acc?.handle || acc?.name || 'You',
         avatar: acc?.avatar || '',
         message: cleanText,
+        runs: runs.length > 0 ? runs : undefined,
         date: '刚刚',
         likes: '',
         liked: false,
@@ -2569,6 +2592,7 @@ export class LocalInnerTubeClient {
     body['commentText'] = cleanText;
     await LocalInnerTubeClient.postInnerTube('comment/create_comment_reply', body, 'en', 'US', 12000);
     const acc = await LocalInnerTubeClient.getAccountSummary('zh-CN', 'US');
+    const runs = resolveCommentEmojiRuns(cleanText);
     return {
       ok: true,
       comment: {
@@ -2576,6 +2600,7 @@ export class LocalInnerTubeClient {
         author: acc?.handle || acc?.name || 'You',
         avatar: acc?.avatar || '',
         message: cleanText,
+        runs: runs.length > 0 ? runs : undefined,
         date: '刚刚',
         likes: '',
         liked: false,
