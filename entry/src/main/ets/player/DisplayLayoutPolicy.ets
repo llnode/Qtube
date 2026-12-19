@@ -178,6 +178,32 @@ export function shouldUseSideRail(viewportWidthVp: number, viewportHeightVp: num
     viewportWidthVp > viewportHeightVp;
 }
 
+/**
+ * Matches Qwitter's icon-only tablet left rail width (64vp < 840vp, 68vp >= 840vp).
+ */
+export function computeCompactSideRailWidth(viewportWidthVp: number): number {
+  return Number.isFinite(viewportWidthVp) && viewportWidthVp >= 840 ? 68 : 64;
+}
+
+/**
+ * Computes the right-hand Shorts comments sidebar width for tablet/PC wide layouts,
+ * always reserving at least 300vp for the Shorts video playback stage.
+ */
+export function computeShortsCommentsSidebarWidth(stageWidthVp: number): number {
+  if (!Number.isFinite(stageWidthVp) || stageWidthVp < 560) {
+    return 0;
+  }
+  let preferred = 290;
+  if (stageWidthVp >= 1160) {
+    preferred = 380;
+  } else if (stageWidthVp >= 960) {
+    preferred = 350;
+  } else if (stageWidthVp >= 800) {
+    preferred = 320;
+  }
+  return Math.max(260, Math.min(preferred, Math.floor(stageWidthVp - 300)));
+}
+
 export function parseContinuePayload(params?: Record<string, Object>): ContinueWatchPayload | undefined {
   if (!params) {
     return undefined;

@@ -476,3 +476,43 @@ test('PlayerGesturePolicy restricts brightness/volume to outer 25% bands and res
   assert.ok(watchSrc.includes('this.playbackTouchDownSig'));
   assert.ok(watchSrc.includes('clearVolumeInitTimer()'));
 });
+
+test('Tablet/PC Shorts layout: Qwitter-width icon-only left rail + docked right comments sidebar', async () => {
+  const srcPath = path.join(ETS_PLAYER_DIR, 'DisplayLayoutPolicy.ets');
+  const rawTs = fs.readFileSync(srcPath, 'utf8');
+  const jsCode = stripTypeScriptTypes(rawTs, { mode: 'strip' });
+  const tmpFile = path.join(os.tmpdir(), `qtube-display-policy-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpFile, jsCode, 'utf8');
+  let policy;
+  try {
+    policy = await import(pathToFileURL(tmpFile).href);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch (_) {}
+  }
+
+  // Left compact icon-only rail matches Qwitter tablet width (64 < 840, 68 >= 840)
+  assert.equal(policy.computeCompactSideRailWidth(720), 64);
+  assert.equal(policy.computeCompactSideRailWidth(839), 64);
+  assert.equal(policy.computeCompactSideRailWidth(840), 68);
+  assert.equal(policy.computeCompactSideRailWidth(1280), 68);
+
+  // Right Shorts comments sidebar hides on narrow stages and scales cleanly while keeping >=300vp for video
+  assert.equal(policy.computeShortsCommentsSidebarWidth(559), 0);
+  assert.equal(policy.computeShortsCommentsSidebarWidth(656), 290); // 720 - 64
+  assert.equal(policy.computeShortsCommentsSidebarWidth(800), 320);
+  assert.equal(policy.computeShortsCommentsSidebarWidth(960), 350);
+  assert.equal(policy.computeShortsCommentsSidebarWidth(1212), 380); // 1280 - 68
+  assert.ok(560 - policy.computeShortsCommentsSidebarWidth(560) >= 300);
+
+  // Structural checks in Index.ets and Watch.ets
+  const indexSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/Index.ets'), 'utf8');
+  const watchSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/Watch.ets'), 'utf8');
+  assert.ok(indexSrc.includes('computeCompactSideRailWidth'));
+  assert.ok(indexSrc.includes('isShortsSideRailMode()'));
+  assert.ok(indexSrc.includes('this.sideRail(true)'));
+  assert.ok(indexSrc.includes('shortsDesktopLayout: this.isShortsSideRailMode()'));
+  assert.ok(watchSrc.includes('computeShortsCommentsSidebarWidth'));
+  assert.ok(watchSrc.includes('hasDockedShortsComments()'));
+  assert.ok(watchSrc.includes('this.commentsPanel(true)'));
+  assert.ok(watchSrc.includes('ensureDockedShortsCommentsLoaded('));
+});

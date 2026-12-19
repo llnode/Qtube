@@ -58,6 +58,7 @@ import {
 } from '../player/LocalApiHelpers';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
+import { computeShortsCommentsSidebarWidth } from '../player/DisplayLayoutPolicy';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
 import {
@@ -295,6 +296,7 @@ export struct WatchPage {
   @State private bridgeFallbackWeb: boolean = false;
   @Prop initialVideo: WatchParams;
   @Prop shortsCounts: ShortsCounts | undefined = undefined;
+  @Prop @Watch('shortsDesktopLayoutChanged') shortsDesktopLayout: boolean = false;
   @Prop @Watch('standbyChanged') standby: boolean = false;
   @Prop shortResume: number = 0;
   @Prop navigationInset: number = 0;
@@ -721,6 +723,7 @@ export struct WatchPage {
     if (this.initialVideo.shorts) {
       this.shortsWindowActive = true;
       this.syncShortsWindow();
+      this.ensureDockedShortsCommentsLoaded();
     } else if (this.navigation.fullscreen) {
       this.nativeFullscreen = true;
       this.setFullscreen(true);
@@ -993,7 +996,7 @@ export struct WatchPage {
       this.ensureCaptionSyncTimer();
     }
     if (this.detailsMounted && !this.detailsReady && !this.params?.localPath && !this.inBackground &&
-      (!this.initialVideo.shorts || this.commentsOpen || this.liveChatOpen)) {
+      (!this.initialVideo.shorts || this.isCommentsVisible() || this.liveChatOpen)) {
       this.detailsFetching = true;
       this.wakeDetailsWeb();
     }
@@ -1551,10 +1554,74 @@ export struct WatchPage {
     }
   }
 
+  private shortsDockedCommentsWidth(): number {
+    if (!this.initialVideo.shorts || !this.shortsDesktopLayout || this.minimized || this.systemPip || this.fullscreen) {
+      return 0;
+    }
+    return computeShortsCommentsSidebarWidth(this.availableWidth);
+  }
+
+  private hasDockedShortsComments(): boolean {
+    return this.shortsDockedCommentsWidth() > 0;
+  }
+
+  private isCommentsVisible(): boolean {
+    return this.commentsOpen || this.hasDockedShortsComments();
+  }
+
+  private shortsDesktopLayoutChanged(): void {
+    if (this.hasDockedShortsComments() && this.commentsOpen) {
+      this.commentsOpen = false;
+    }
+    this.syncShortsWindow();
+    this.ensureDockedShortsCommentsLoaded();
+  }
+
+  private ensureDockedShortsCommentsLoaded(forceRetry: boolean = false): void {
+    if (!this.hasDockedShortsComments() || this.standby || this.inBackground ||
+      !this.params?.id || this.params.localPath) {
+      return;
+    }
+    if (this.commentsBusy) {
+      return;
+    }
+    const vid = this.params.id;
+    if (!forceRetry && (this.comments.length > 0 || (this.detailsReady && this.detailsLoadedId === vid))) {
+      return;
+    }
+    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+      const gen = this.generation;
+      this.commentsBusy = true;
+      this.commentsRetry = false;
+      this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
+        if (gen !== this.generation || this.params?.id !== vid || !this.isCommentsVisible()) {
+          return;
+        }
+        if (ok) {
+          this.commentsBusy = false;
+          return;
+        }
+        this.mountDetails();
+        this.restoreComments();
+      });
+      return;
+    }
+    this.mountDetails();
+    this.restoreComments();
+  }
+
   private openComments(): void {
     if (this.liveChat || this.isLiveStream) {
       this.mountDetails();
       this.openLiveChat();
+      return;
+    }
+    if (this.hasDockedShortsComments()) {
+      this.replyParent = undefined;
+      try {
+        this.commentsScroller.scrollEdge(Edge.Top);
+      } catch (_) {}
+      this.ensureDockedShortsCommentsLoaded(this.comments.length === 0 || this.commentsRetry);
       return;
     }
     this.commentsOpen = true;
@@ -1570,7 +1637,7 @@ export struct WatchPage {
       this.commentsBusy = true;
       this.commentsRetry = false;
       this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
-        if (gen !== this.generation || this.params?.id !== vid || !this.commentsOpen) {
+        if (gen !== this.generation || this.params?.id !== vid || !this.isCommentsVisible()) {
           return;
         }
         if (ok) {
@@ -1941,7 +2008,7 @@ export struct WatchPage {
   }
 
   private loadCommentPage(target: number): void {
-    if (!this.commentsOpen || this.commentsBusy || !this.params?.id || this.inBackground) {
+    if (!this.isCommentsVisible() || this.commentsBusy || !this.params?.id || this.inBackground) {
       return;
     }
     if (isNativeApiMode() && !this.bridgeFallbackWeb) {
@@ -1973,7 +2040,7 @@ export struct WatchPage {
 
   private async pollComments(id: string, target: number, generation: number, attempt: number,
     parent?: WebComment): Promise<void> {
-    if (!this.commentsOpen || this.commentGeneration !== generation || this.inBackground) {
+    if (!this.isCommentsVisible() || this.commentGeneration !== generation || this.inBackground) {
       if (this.commentGeneration === generation) {
         this.commentsBusy = false;
         this.syncDetailsWebPower();
@@ -6306,7 +6373,7 @@ export struct WatchPage {
     if (this.inBackground || !this.shortsWindowActive || this.standby || this.navigation.owner !== this.watchOwnerId || this.fullscreen) {
       return;
     }
-    const immersive = !this.systemPip && this.shortsFitsWindow();
+    const immersive = !this.systemPip && !this.hasDockedShortsComments() && this.shortsFitsWindow();
     if (this.shortsImmersive === immersive) {
       return;
     }
@@ -6350,7 +6417,8 @@ export struct WatchPage {
     if (!context) {
       return;
     }
-    const immerseShort = !entered && this.shortsWindowActive && !this.systemPip && this.shortsFitsWindow();
+    const immerseShort = !entered && this.shortsWindowActive && !this.systemPip &&
+      !this.hasDockedShortsComments() && this.shortsFitsWindow();
     this.shortsImmersive = immerseShort;
     const landscapeFullscreen = WindowDisplayAdapter.isExternalProjectedDisplay()
       ? window.Orientation.LANDSCAPE
@@ -6437,6 +6505,10 @@ export struct WatchPage {
     }
     if (this.liveChatOpen && !this.fullscreen) {
       this.closeLiveChat();
+      return true;
+    }
+    if (this.initialVideo.shorts && this.hasDockedShortsComments() && this.replyParent) {
+      this.backToComments();
       return true;
     }
     if (this.initialVideo.shorts && this.commentsOpen) {
@@ -6845,7 +6917,10 @@ export struct WatchPage {
       } else if (!this.usingDirectPlayer && this.videoControlsVisible) {
         this.playerButtonGroup()
       }
-    }.width('100%').height('100%').padding({ left: 20, right: IS_PC_DEVICE ? (20 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 20 })
+    }.width('100%').height('100%').padding({
+      left: 20,
+      right: (IS_PC_DEVICE && !this.hasDockedShortsComments()) ? (20 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 20
+    })
   }
 
   @Builder
@@ -8337,7 +8412,9 @@ export struct WatchPage {
       .clip(true)
       .margin({
         top: IS_PC_DEVICE ? 54 : (this.fullscreen ? 64 : 56),
-        right: IS_PC_DEVICE ? (16 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 16
+        right: this.hasDockedShortsComments()
+          ? (16 + this.shortsDockedCommentsWidth())
+          : (IS_PC_DEVICE ? (16 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 16)
       })
     }
     .width('100%')
@@ -8883,7 +8960,7 @@ export struct WatchPage {
   }
 
   @Builder
-  commentsPanel() {
+  commentsPanel(docked: boolean = false) {
     Column() {
       Row({ space: 10 }) {
         if (this.replyParent) {
@@ -8896,14 +8973,17 @@ export struct WatchPage {
           Text(this.commentCount).fontSize(12).fontColor(SECONDARY)
         }
         Blank()
-        Button(tr('关闭', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13).fontColor(this.accent).height(40)
-          .accessibilityText(tr('关闭评论', this.uiLocale)).onClick(() => this.closeComments())
-      }.width('100%').height(52).padding({ left: 17, right: 12 })
+        if (!docked) {
+          Button(tr('关闭', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13).fontColor(this.accent).height(40)
+            .accessibilityText(tr('关闭评论', this.uiLocale)).onClick(() => this.closeComments())
+        }
+      }.width('100%').height(docked && IS_PC_DEVICE ? 56 : 52)
+        .padding({ left: 17, right: docked && IS_PC_DEVICE ? (12 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 12 })
       Divider().color(COMMENT_LINE)
       Stack({ alignContent: Alignment.TopStart }) {
         Scroll(this.commentsScroller) {
           Column({ space: 16 }) {
-            if (!this.commentsBusy && !this.commentsRetry && this.comments.length === 0) {
+            if (!this.commentsBusy && !this.commentsRetry && this.comments.length === 0 && !(docked && this.standby)) {
               Text(this.commentNotice || tr('暂无评论', this.uiLocale)).fontSize(14).fontColor(SECONDARY)
             }
             ForEach(this.comments, (comment: WebComment) => {
@@ -9117,7 +9197,7 @@ export struct WatchPage {
             this.stopComments();
             this.stopLiveChat();
             if (!this.inBackground && !this.standby && this.params?.id && !this.params.localPath &&
-              this.detailsRenderRetries < 2 && (!this.initialVideo.shorts || this.commentsOpen || this.liveChatOpen)) {
+              this.detailsRenderRetries < 2 && (!this.initialVideo.shorts || this.isCommentsVisible() || this.liveChatOpen)) {
               this.detailsRenderRetries++;
               clearTimeout(this.detailsMountTimer);
               this.detailsMountTimer = setTimeout(() => {
@@ -9153,7 +9233,7 @@ export struct WatchPage {
               if (this.liveChatOpen && !this.inBackground && !this.standby) {
                 this.pollLiveChat(++this.liveChatGeneration);
               }
-              if (this.commentsOpen && !this.commentsBusy && !this.inBackground && !this.standby &&
+              if (this.isCommentsVisible() && !this.commentsBusy && !this.inBackground && !this.standby &&
                 (this.replyParent ? this.replies.length === 0 : this.comments.length === 0)) {
                 this.loadCommentPage(COMMENT_PAGE_SIZE);
               }
@@ -9176,50 +9256,62 @@ export struct WatchPage {
           .accessibilityLevel('no-hide-descendants')
         }, (rev: number) => rev.toString())
       }
-      Scroll() {
-        Column() {
-          this.playback()
-          if (!this.fullscreen && !this.minimized && !this.initialVideo.shorts) {
-            if (this.params?.localPath) {
-              Column({ space: 8 }) {
-                Text(this.title).fontSize(17).fontColor(INK).fontWeight(FontWeight.Bold)
-                Text(this.channel).fontSize(13).fontColor(SECONDARY)
-              }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
-            } else if (this.liveChatOpen) {
-              this.liveChatPanel()
-            } else if (this.commentsOpen) {
-              this.commentsPanel()
-            } else {
-              this.videoInfo()
+      Row() {
+        Scroll() {
+          Column() {
+            this.playback()
+            if (!this.fullscreen && !this.minimized && !this.initialVideo.shorts) {
+              if (this.params?.localPath) {
+                Column({ space: 8 }) {
+                  Text(this.title).fontSize(17).fontColor(INK).fontWeight(FontWeight.Bold)
+                  Text(this.channel).fontSize(13).fontColor(SECONDARY)
+                }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+              } else if (this.liveChatOpen) {
+                this.liveChatPanel()
+              } else if (this.commentsOpen) {
+                this.commentsPanel()
+              } else {
+                this.videoInfo()
+              }
             }
-          }
-        }.width('100%').height(this.watchBodyHeight())
-      }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
-        .enableScrollInteraction(!this.fullscreen && !this.minimized && this.hasWideWatchLayout())
-        .onTouch((event: TouchEvent) => {
-          if (event.type === TouchType.Down) {
-            const sig = this.touchDownSignature(event);
-            const now = Date.now();
-            if (!this.playbackTouchActive || sig !== this.playbackTouchDownSig || now - this.playbackTouchDownAt > 50) {
+          }.width('100%').height(this.watchBodyHeight())
+        }.layoutWeight(1).height('100%').align(Alignment.Top).scrollBar(BarState.Off)
+          .enableScrollInteraction(!this.fullscreen && !this.minimized && this.hasWideWatchLayout())
+          .onTouch((event: TouchEvent) => {
+            if (event.type === TouchType.Down) {
+              const sig = this.touchDownSignature(event);
+              const now = Date.now();
+              if (!this.playbackTouchActive || sig !== this.playbackTouchDownSig || now - this.playbackTouchDownAt > 50) {
+                this.playbackTouchActive = false;
+              }
+            } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
               this.playbackTouchActive = false;
             }
-          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-            this.playbackTouchActive = false;
-          }
-        })
-        .onGestureRecognizerJudgeBegin((_event: BaseGestureEvent, current: GestureRecognizer) => {
-          if (current.isBuiltIn() && current.getType() === GestureControl.GestureType.PAN_GESTURE &&
-            this.playbackTouchActive && !this.fullscreen && !this.minimized && !this.initialVideo.shorts &&
-            !this.officialControls && !this.usingDirectPlayer && !this.menu && !this.commentsOpen) {
-            return GestureJudgeResult.REJECT;
-          }
-          return GestureJudgeResult.CONTINUE;
-        })
+          })
+          .onGestureRecognizerJudgeBegin((_event: BaseGestureEvent, current: GestureRecognizer) => {
+            if (current.isBuiltIn() && current.getType() === GestureControl.GestureType.PAN_GESTURE &&
+              this.playbackTouchActive && !this.fullscreen && !this.minimized && !this.initialVideo.shorts &&
+              !this.officialControls && !this.usingDirectPlayer && !this.menu && !this.commentsOpen) {
+              return GestureJudgeResult.REJECT;
+            }
+            return GestureJudgeResult.CONTINUE;
+          })
+          .backgroundColor(this.fullscreen || this.initialVideo.shorts ? BACKGROUND : $r('app.color.page_surface'))
+
+        if (this.hasDockedShortsComments()) {
+          Column() {
+            this.commentsPanel(true)
+          }.width(this.shortsDockedCommentsWidth()).height('100%')
+            .backgroundColor($r('app.color.page_surface'))
+            .border({ width: { left: 0.5 }, color: $r('app.color.page_rule') })
+        }
+      }.width('100%').height('100%')
         .backgroundColor(this.fullscreen || this.initialVideo.shorts ? BACKGROUND : $r('app.color.page_surface'))
         .onSizeChange((_previous, current) => {
           this.availableHeight = Number(current.height);
           this.availableWidth = Number(current.width);
           this.syncShortsWindow();
+          this.ensureDockedShortsCommentsLoaded();
         })
       if (this.fullscreen && this.liveChatOpen && !this.minimized && !this.systemPip && this.availableHeight > 142) {
         Column() {
@@ -9229,7 +9321,7 @@ export struct WatchPage {
           .backgroundColor('#C2151515').borderRadius(16).clip(true).zIndex(5)
           .transition(TransitionEffect.move(TransitionEdge.END).animation({ duration: 220, curve: Curve.FastOutSlowIn }))
       }
-      if (this.initialVideo.shorts && !this.minimized && !this.systemPip && this.commentsOpen) {
+      if (this.initialVideo.shorts && !this.hasDockedShortsComments() && !this.minimized && !this.systemPip && this.commentsOpen) {
         Column() {
           this.commentsPanel()
         }.width('100%').height('68%').borderRadius({ topLeft: 24, topRight: 24 })

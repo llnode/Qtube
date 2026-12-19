@@ -10,7 +10,7 @@ import {
   SUPPORTS_FLOATING_TABS
 } from '../components/SystemGlass';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
-import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayoutPolicy';
+import { computeCompactSideRailWidth, ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayoutPolicy';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { DEFAULT_BROWSER_URL, displayHostFromUrl, resolveSafeBrowserUrl } from '../player/PlayerGesturePolicy';
 import { webview } from '@kit.ArkWeb';
@@ -282,6 +282,7 @@ struct SideRailItem {
   @Prop index: number = 0;
   @Prop activeTab: number = 0;
   @Prop compact: boolean = false;
+  @Prop iconOnly: boolean = false;
   @Prop icon: Resource;
   @Prop selectedIcon: Resource;
   @Prop labelKey: string = '';
@@ -292,16 +293,25 @@ struct SideRailItem {
 
   build() {
     Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-      Column({ space: 5 }) {
+      if (this.iconOnly) {
         SymbolGlyph(this.selectedIcon)
-          .fontSize(22).fontWeight(FontWeight.Medium)
+          .fontSize(this.compact ? 20 : 22).fontWeight(FontWeight.Medium)
           .fontColor([this.activeTab === this.index ? this.accent : TAB_INACTIVE])
-        Text(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
-          .fontSize(11).fontWeight(this.activeTab === this.index ? FontWeight.Bold : FontWeight.Medium)
-          .fontColor(this.activeTab === this.index ? this.accent : TAB_INACTIVE).maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }.width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-    }.width(76).height(this.compact ? 50 : 60).padding(0).borderRadius(14)
+      } else {
+        Column({ space: 5 }) {
+          SymbolGlyph(this.selectedIcon)
+            .fontSize(22).fontWeight(FontWeight.Medium)
+            .fontColor([this.activeTab === this.index ? this.accent : TAB_INACTIVE])
+          Text(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
+            .fontSize(11).fontWeight(this.activeTab === this.index ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.activeTab === this.index ? this.accent : TAB_INACTIVE).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+      }
+    }.width(this.iconOnly ? (this.compact ? 40 : 44) : 76)
+      .height(this.iconOnly ? (this.compact ? 40 : 44) : (this.compact ? 50 : 60))
+      .padding(0)
+      .borderRadius(this.iconOnly ? (this.compact ? 20 : 22) : 14)
       .backgroundColor(this.activeTab === this.index ? LIGHT : Color.Transparent)
       .accessibilityText(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
       .accessibilitySelected(this.activeTab === this.index)
@@ -906,6 +916,21 @@ struct Index {
 
   private usesSideRail(): boolean {
     return shouldUseSideRail(this.viewportWidth, this.viewportHeight, TELEVISION);
+  }
+
+  private isShortsSideRailMode(): boolean {
+    return this.usesSideRail() && Boolean(this.watchParams?.shorts) && !this.watchMinimized && !this.watchSystemPip;
+  }
+
+  private activeSideRailWidth(): number {
+    return this.isShortsSideRailMode()
+      ? computeCompactSideRailWidth(this.viewportWidth)
+      : SIDE_RAIL_WIDTH;
+  }
+
+  private shortsWatchStageWidth(): number {
+    const leftInset = this.activeSideRailWidth() + this.feedCutoutLeft;
+    return Math.max(320, this.viewportWidth - leftInset);
   }
 
   private compactLandscape(): boolean {
@@ -3054,6 +3079,23 @@ struct Index {
     if (IS_PC_DEVICE && this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.clear(false);
       this.syncNavDepth();
+    }
+  }
+
+  private handleSideRailTabPress(index: number): void {
+    const inShortsWatch = Boolean(this.watchParams?.shorts) && !this.watchMinimized && !this.watchSystemPip;
+    if (inShortsWatch) {
+      this.closeWatch(index === 1);
+      if (this.appearanceRoutes.size() > 0) {
+        this.appearanceRoutes.clear(false);
+        this.syncNavDepth();
+      }
+    } else {
+      this.clearRoutesForSideRail();
+    }
+    this.homeTabTapped(index);
+    if (this.activeTab !== index) {
+      this.switchTab(index);
     }
   }
 
@@ -6891,7 +6933,7 @@ struct Index {
   }
 
   @Builder
-  sideRail() {
+  sideRail(iconOnly: boolean = false) {
     Column({ space: this.compactLandscape() ? 6 : 10 }) {
       Image(appIconResource(this.appIconId))
         .width(IS_PC_DEVICE ? 26 : (this.compactLandscape() ? 26 : 30))
@@ -6904,32 +6946,37 @@ struct Index {
         })
         .accessibilityLevel('no')
       SideRailItem({
-        index: 0, activeTab: this.activeTab, compact: this.compactLandscape(),
+        index: 0, activeTab: iconOnly ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: iconOnly,
         icon: $r('sys.symbol.house_fill'), selectedIcon: $r('sys.symbol.house_fill'),
         labelKey: '首页', localizeLabel: true,
-        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(0); if (this.activeTab !== 0) { this.switchTab(0); } }
+        onPress: () => this.handleSideRailTabPress(0)
       })
       SideRailItem({
-        index: 1, activeTab: this.activeTab, compact: this.compactLandscape(),
+        index: 1, activeTab: iconOnly ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: iconOnly,
         icon: $r('sys.symbol.play_circle_fill'), selectedIcon: $r('sys.symbol.play_circle_fill'),
         labelKey: 'Shorts', localizeLabel: false,
-        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(1); if (this.activeTab !== 1) { this.switchTab(1); } }
+        onPress: () => this.handleSideRailTabPress(1)
       })
       SideRailItem({
-        index: 2, activeTab: this.activeTab, compact: this.compactLandscape(),
+        index: 2, activeTab: iconOnly ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: iconOnly,
         icon: $r('sys.symbol.square_stack_3d_fill'), selectedIcon: $r('sys.symbol.square_stack_3d_fill'),
         labelKey: '订阅', localizeLabel: true,
-        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(2); if (this.activeTab !== 2) { this.switchTab(2); } }
+        onPress: () => this.handleSideRailTabPress(2)
       })
       SideRailItem({
-        index: 3, activeTab: this.activeTab, compact: this.compactLandscape(),
+        index: 3, activeTab: iconOnly ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: iconOnly,
         icon: $r('sys.symbol.person_fill'), selectedIcon: $r('sys.symbol.person_fill'),
         labelKey: '我的', localizeLabel: true,
-        onPress: () => { this.clearRoutesForSideRail(); this.homeTabTapped(3); if (this.activeTab !== 3) { this.switchTab(3); } }
+        onPress: () => this.handleSideRailTabPress(3)
       })
       Blank()
-    }.width(SIDE_RAIL_WIDTH + this.feedCutoutLeft).height('100%')
-      .padding({ top: 0, left: 8 + this.feedCutoutLeft, right: 8, bottom: (this.compactLandscape() ? 10 : 24) + this.feedTabInset() })
+    }.width((iconOnly ? computeCompactSideRailWidth(this.viewportWidth) : SIDE_RAIL_WIDTH) + this.feedCutoutLeft).height('100%')
+      .padding({
+        top: 0,
+        left: (iconOnly ? 6 : 8) + this.feedCutoutLeft,
+        right: iconOnly ? 6 : 8,
+        bottom: (this.compactLandscape() ? 10 : 24) + this.feedTabInset()
+      })
       .backgroundColor($r('app.color.page_surface'))
       .border({ width: { right: 0.5 }, color: $r('app.color.page_rule') })
       .alignItems(HorizontalAlign.Center)
@@ -7197,6 +7244,12 @@ struct Index {
       ForEach(this.playerItems(), (params: WatchParams) => {
         this.watchSlot(params, this.slotKeyFor(params))
       }, (params: WatchParams) => this.slotKeyFor(params))
+
+      if (this.isShortsSideRailMode()) {
+        Column() {
+          this.sideRail(true)
+        }.position({ x: 0, y: 0 }).height('100%').zIndex(4)
+      }
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
       .ignoreLayoutSafeArea(this.contentIgnoreSafeAreaEdges().length > 0 ? [LayoutSafeAreaType.SYSTEM] : [],
         this.contentIgnoreSafeAreaEdges())
@@ -7213,6 +7266,7 @@ struct Index {
     WatchPage({
       initialVideo: params,
       shortsCounts: this.shortsCounts,
+      shortsDesktopLayout: this.isShortsSideRailMode(),
       minimized: this.$watchMinimized,
       systemPip: this.$watchSystemPip,
       navigationInset: this.extendsLandscapeVideoBottom() ? this.feedBottomInset : 0,
@@ -7254,7 +7308,9 @@ struct Index {
       onOpenChannel: (path: string, title: string) => this.openBrowse(path, title),
       onOpenBrowser: (url: string, returnVideoId: string, retryOnReturn: boolean) =>
         this.openYouTubeBrowser(url, returnVideoId, retryOnReturn)
-    }).width(this.watchMinimized ? this.miniPlayerWidth() : '100%')
+    }).width(this.watchMinimized
+      ? this.miniPlayerWidth()
+      : (this.isShortsSideRailMode() ? this.shortsWatchStageWidth() : '100%'))
       .height(this.watchMinimized ? this.miniPlayerHeight() : '100%')
       .borderRadius(this.watchMinimized ? 12 : 0)
       .clip(this.watchMinimized)
