@@ -5,8 +5,7 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { QmartBugSdk } from '@qmart/bug-sdk';
-import { DEFAULT_GLASS_INTENSITY, GLASS_INTENSITY_KEY } from './components/SystemGlass';
-import { AUTOPLAY_NEXT_KEY } from './player/PlaybackPreferences';
+import { AUTOPLAY_NEXT_KEY, DEFAULT_GLASS_INTENSITY, GLASS_INTENSITY_KEY } from './player/PlaybackPreferences';
 import { initializeUiLanguage, updateSystemUiLanguage } from './i18n/UiLanguage';
 import { OnboardingPreferences } from './legal/OnboardingPreferences';
 import {

@@ -1,43 +1,59 @@
 import { uiMaterial } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { SettingChoice } from '../player/PlaybackPreferences';
+import {
+  DEFAULT_GLASS_INTENSITY,
+  GLASS_INTENSITY_CHOICES,
+  GLASS_INTENSITY_KEY,
+  GlassIntensity,
+  normalizeGlassIntensity
+} from '../player/PlaybackPreferences';
 
-function detectSystemGlass(): boolean {
+export {
+  DEFAULT_GLASS_INTENSITY,
+  GLASS_INTENSITY_CHOICES,
+  GLASS_INTENSITY_KEY,
+  GlassIntensity,
+  normalizeGlassIntensity
+};
+
+// Static SDK gate for API 26+ floating Tabs and ImmersiveMaterial (never depends on early AceContainer init).
+export const SUPPORTS_FLOATING_TABS: boolean = deviceInfo.sdkApiVersion >= 26;
+
+let cachedImmersiveGlass: boolean = false;
+
+export function hasSystemGlass(): boolean {
+  if (cachedImmersiveGlass) {
+    return true;
+  }
   if (deviceInfo.sdkApiVersion < 26) {
     return false;
   }
   try {
-    return uiMaterial.isImmersiveMaterialSupported();
+    if (uiMaterial.isImmersiveMaterialSupported()) {
+      cachedImmersiveGlass = true;
+      return true;
+    }
   } catch (_) {
-    return false;
+    // Ignore early-init errors before AceContainer is active; callers may retry during UI build.
   }
+  return false;
 }
 
-export const HAS_SYSTEM_GLASS = detectSystemGlass();
-
-export type GlassIntensity = 'strong' | 'balanced' | 'subtle' | 'off';
-
-export const GLASS_INTENSITY_KEY = 'qtubeGlassIntensity';
-export const DEFAULT_GLASS_INTENSITY: GlassIntensity = 'balanced';
-
-export const GLASS_INTENSITY_CHOICES: SettingChoice[] = [
-  { value: 'strong', label: '强' },
-  { value: 'balanced', label: '均衡' },
-  { value: 'subtle', label: '弱' },
-  { value: 'off', label: '沉浸光感关闭' }
-];
-
-export function normalizeGlassIntensity(raw?: Object | null): GlassIntensity {
-  if (raw === 'strong') {
-    return 'strong';
+export function createFloatingTabMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+  if (!SUPPORTS_FLOATING_TABS) {
+    return undefined;
   }
-  if (raw === 'subtle') {
-    return 'subtle';
+  try {
+    return new uiMaterial.ImmersiveMaterial({
+      style: uiMaterial.ImmersiveStyle.THIN,
+      materialColor: Color.Transparent,
+      interactive: true,
+      applyShadow: true,
+      lightEffect: { color: Color.White }
+    });
+  } catch (_) {
+    return undefined;
   }
-  if (raw === 'off') {
-    return 'off';
-  }
-  return DEFAULT_GLASS_INTENSITY;
 }
 
 export function playerGlassFallbackColor(intensity: GlassIntensity): ResourceColor {
@@ -54,7 +70,7 @@ export function playerGlassFallbackColor(intensity: GlassIntensity): ResourceCol
 }
 
 export function createPlayerGlassMaterial(intensity: GlassIntensity): SystemUiMaterial | undefined {
-  if (!HAS_SYSTEM_GLASS) {
+  if (!hasSystemGlass()) {
     return undefined;
   }
   if (intensity === 'off') {
@@ -87,10 +103,11 @@ export class SystemGlassModifier implements AttributeModifier<CommonAttribute> {
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
-    if (HAS_SYSTEM_GLASS && this.material && this.material !== uiMaterial.Material.empty) {
+    const supported = hasSystemGlass();
+    if (supported && this.material && this.material !== uiMaterial.Material.empty) {
       instance.systemMaterial(this.material);
     } else {
-      if (HAS_SYSTEM_GLASS && this.material === uiMaterial.Material.empty) {
+      if (supported && this.material === uiMaterial.Material.empty) {
         instance.systemMaterial(uiMaterial.Material.empty);
       }
       if (this.fallback !== undefined) {

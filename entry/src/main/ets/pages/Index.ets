@@ -1,11 +1,13 @@
 import { HomeCardDataSource, TV_HOME_FIRST_CARD, VideoCardView } from '../components/VideoCard';
 import {
+  createFloatingTabMaterial,
   DEFAULT_GLASS_INTENSITY,
   GLASS_INTENSITY_CHOICES,
   GLASS_INTENSITY_KEY,
   GlassIntensity,
-  HAS_SYSTEM_GLASS,
-  normalizeGlassIntensity
+  hasSystemGlass,
+  normalizeGlassIntensity,
+  SUPPORTS_FLOATING_TABS
 } from '../components/SystemGlass';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayoutPolicy';
@@ -554,16 +556,19 @@ struct Index {
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
-  // Match Qwitter (Qyx) HarmonyOS 6 floating liquid-glass capsule material (THIN + transparent + shadow + white rim light).
-  private readonly tabMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.THIN,
-    materialColor: Color.Transparent,
-    interactive: true,
-    applyShadow: true,
-    lightEffect: { color: Color.White }
-  }) : undefined;
+  // Lazily construct Qwitter (Qyx) HarmonyOS 6 floating liquid-glass capsule material once UI is mounted.
+  private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
+
+  private resolveTabMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+    if (!this.tabMaterial && SUPPORTS_FLOATING_TABS) {
+      this.tabMaterial = createFloatingTabMaterial();
+    }
+    return this.tabMaterial;
+  }
 
   aboutToAppear(): void {
+    hilog.info(0x0, 'VideoLink', 'FloatingTabs api=%{public}d floating=%{public}s immersive=%{public}s',
+      deviceInfo.sdkApiVersion, String(SUPPORTS_FLOATING_TABS), String(hasSystemGlass()));
     this.loadAppearance().finally(() => {
       if (!this.needsOnboarding() && !this.initialFeedBootstrapped) {
         this.initialFeedBootstrapped = true;
@@ -6967,7 +6972,7 @@ struct Index {
           this.shortsList()
         }
         if (!this.usesSideRail()) {
-          if (HAS_SYSTEM_GLASS) {
+          if (SUPPORTS_FLOATING_TABS) {
             Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
               TabContent() {}.hitTestBehavior(HitTestMode.None)
                 .tabBar(this.floatingTabItem(0, $r('sys.symbol.house'), $r('sys.symbol.house_fill'), '首页', true))
@@ -6996,7 +7001,7 @@ struct Index {
               barBottomMargin: TAB_BOTTOM_MARGIN + this.feedTabInset(),
               maskHeight: 0,
               maskColor: Color.Transparent,
-              systemMaterial: this.tabMaterial,
+              systemMaterial: this.resolveTabMaterial(),
               adaptToHandedness: false
             })
             .backgroundColor(Color.Transparent)

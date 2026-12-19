@@ -7,6 +7,28 @@ export interface SettingChoice {
 
 export const DEFAULT_QUALITY = 'hd1080';
 export const AUTOPLAY_NEXT_KEY = 'qtubeAutoplayNext';
+export type GlassIntensity = 'strong' | 'balanced' | 'subtle' | 'off';
+export const GLASS_INTENSITY_KEY = 'qtubeGlassIntensity';
+export const DEFAULT_GLASS_INTENSITY: GlassIntensity = 'balanced';
+export const GLASS_INTENSITY_CHOICES: SettingChoice[] = [
+  { value: 'strong', label: '强' },
+  { value: 'balanced', label: '均衡' },
+  { value: 'subtle', label: '弱' },
+  { value: 'off', label: '沉浸光感关闭' }
+];
+
+export function normalizeGlassIntensity(raw?: Object | null): GlassIntensity {
+  if (raw === 'strong') {
+    return 'strong';
+  }
+  if (raw === 'subtle') {
+    return 'subtle';
+  }
+  if (raw === 'off') {
+    return 'off';
+  }
+  return DEFAULT_GLASS_INTENSITY;
+}
 export const QUALITY_CHOICES: SettingChoice[] = [
   { value: 'highres', label: '8K · 4320p' },
   { value: 'hd2160', label: '4K · 2160p' },
