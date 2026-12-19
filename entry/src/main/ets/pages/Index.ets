@@ -11,6 +11,7 @@ import {
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayoutPolicy';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
+import { DEFAULT_BROWSER_URL, displayHostFromUrl, resolveSafeBrowserUrl } from '../player/PlayerGesturePolicy';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, window } from '@kit.ArkUI';
 import { AbilityConstant, bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
@@ -167,6 +168,7 @@ const BRIDGE_OTA_ROUTE = 'bridge-ota';
 const BRIDGE_MAX_HEIGHTS: number[] = [720, 1080, 1440, 2160];
 const BROWSE_PREFIX = 'browse:';
 const LOGIN_ROUTE = 'youtube-login';
+const BROWSER_ROUTE = 'youtube-browser';
 const HOME_GRID_INSET = 14;
 const HOME_GRID_GAP = 10;
 const TELEVISION = deviceInfo.deviceType === 'tv';
@@ -394,6 +396,13 @@ struct Index {
   @State shortsWebRevision: number = 0;
   @State shortsRefreshWebRevision: number = 0;
   @State loginWebRevision: number = 0;
+  @State browserWebRevision: number = 0;
+  @State browserUrl: string = DEFAULT_BROWSER_URL;
+  @State browserDisplayHost: string = 'www.youtube.com';
+  @State browserTitle: string = '';
+  @State browserLoading: boolean = false;
+  @State browserCanGoBack: boolean = false;
+  @State browserCanGoForward: boolean = false;
   @State watchHistory: WatchParams[] = [];
   @State watchHistoryIndex: number = -1;
   @State watchMinimized: boolean = false;
@@ -417,6 +426,12 @@ struct Index {
   private loginVisible: boolean = false;
   private loginAttached: boolean = false;
   private signingInFinish: boolean = false;
+  private browserWeb: webview.WebviewController = new webview.WebviewController();
+  private browserVisible: boolean = false;
+  private browserAttached: boolean = false;
+  private browserReturnVideoId: string = '';
+  private browserRetryOnReturn: boolean = false;
+  private browserSyncFinished: boolean = false;
   private preconnectedWeb: boolean = false;
   private pendingNextShort: boolean = false;
   private pendingShortsListRefresh: boolean = false;
@@ -643,6 +658,11 @@ struct Index {
     } else {
       WebPowerCoordinator.release('login-web');
     }
+    if (this.browserAttached) {
+      WebPowerCoordinator.disposeController(this.browserWeb, 'browser-web');
+    } else {
+      WebPowerCoordinator.release('browser-web');
+    }
   }
 
   private clearShortsSlideTimer(): void {
@@ -762,6 +782,11 @@ struct Index {
       } else {
         WebPowerCoordinator.release('login-web', true);
       }
+      if (this.browserAttached) {
+        WebPowerCoordinator.sleepController(this.browserWeb, 'browser-web', false, true);
+      } else {
+        WebPowerCoordinator.release('browser-web', true);
+      }
     } else {
       if (this.qidPollHandle !== undefined && !this.qidSignedIn) {
         this.pollQidLoginOnce(0);
@@ -780,6 +805,14 @@ struct Index {
         } else {
           this.loginWeb = new webview.WebviewController();
           this.loginWebRevision++;
+        }
+      }
+      if (this.browserVisible) {
+        if (this.browserAttached) {
+          WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
+        } else {
+          this.browserWeb = new webview.WebviewController();
+          this.browserWebRevision++;
         }
       }
       if ((!this.homeCards.length || (!this.homeSourceKey && AppStorage.get<boolean>('videoLinkCacheOnly') !== true)) &&
@@ -3182,6 +3215,204 @@ struct Index {
     this.pushRoute(LOGIN_ROUTE);
   }
 
+  private openYouTubeBrowser(rawUrl: string = DEFAULT_BROWSER_URL, returnVideoId: string = '',
+    retryOnReturn: boolean = false): void {
+    const targetUrl = resolveSafeBrowserUrl(rawUrl);
+    if (this.watchParams && !this.watchMinimized && !this.watchSystemPip) {
+      if (this.watchParams.shorts) {
+        this.closeWatch();
+      } else {
+        if (this.watchNavigation.fullscreen) {
+          this.restoreBrowseWindow();
+          this.watchNavigation.fullscreen = false;
+          AppStorage.setOrCreate('qtubeWatchFullscreen', false);
+        }
+        this.watchMinimized = true;
+      }
+    }
+    this.browserUrl = targetUrl;
+    this.browserDisplayHost = displayHostFromUrl(targetUrl);
+    this.browserTitle = '';
+    this.browserLoading = true;
+    this.browserCanGoBack = false;
+    this.browserCanGoForward = false;
+    this.browserReturnVideoId = returnVideoId;
+    this.browserRetryOnReturn = retryOnReturn && returnVideoId.length > 0;
+    this.browserSyncFinished = false;
+    const paths = this.appearanceRoutes.getAllPathName();
+    if (paths[paths.length - 1] === BROWSER_ROUTE) {
+      if (this.browserAttached) {
+        try {
+          this.browserWeb.loadUrl(targetUrl);
+          return;
+        } catch (_) {}
+      }
+      this.browserWeb = new webview.WebviewController();
+      this.browserWebRevision++;
+      return;
+    }
+    if (this.browserAttached) {
+      WebPowerCoordinator.disposeController(this.browserWeb, 'browser-web');
+      this.browserAttached = false;
+    } else {
+      WebPowerCoordinator.release('browser-web');
+    }
+    this.browserWeb = new webview.WebviewController();
+    this.pushRoute(BROWSER_ROUTE);
+  }
+
+  private updateBrowserNavState(urlHint?: string, titleHint?: string): void {
+    try {
+      if (this.browserAttached) {
+        this.browserCanGoBack = this.browserWeb.accessBackward();
+        this.browserCanGoForward = this.browserWeb.accessForward();
+        const currentUrl = urlHint || this.browserWeb.getUrl();
+        if (currentUrl) {
+          this.browserUrl = resolveSafeBrowserUrl(currentUrl);
+          this.browserDisplayHost = displayHostFromUrl(this.browserUrl);
+        }
+        const currentTitle = titleHint !== undefined ? titleHint : this.browserWeb.getTitle();
+        if (currentTitle) {
+          this.browserTitle = currentTitle;
+        }
+        return;
+      }
+    } catch (_) {}
+    if (urlHint) {
+      this.browserUrl = resolveSafeBrowserUrl(urlHint);
+      this.browserDisplayHost = displayHostFromUrl(this.browserUrl);
+    }
+    if (titleHint) {
+      this.browserTitle = titleHint;
+    }
+  }
+
+  private openUrlInSystemBrowser(rawUrl: string): void {
+    const clean = resolveSafeBrowserUrl(rawUrl);
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) {
+      return;
+    }
+    const want: Want = { action: 'ohos.want.action.viewData', uri: clean };
+    ctx.startAbility(want).catch(() => {
+      this.getUIContext().getPromptAction().showToast({ message: tr('无法打开系统浏览器。', this.uiLocale) });
+    });
+  }
+
+  private async finishBrowserSession(triggerSyncRefresh: boolean): Promise<void> {
+    if (this.browserSyncFinished) {
+      return;
+    }
+    this.browserSyncFinished = true;
+    await webview.WebCookieManager.saveCookieAsync().catch(() => {});
+    RemoteBridgeClient.clearStreamManifestCache();
+    ShortsPreloader.clearAll();
+    const returnId = this.browserReturnVideoId;
+    const shouldRetry = this.browserRetryOnReturn && triggerSyncRefresh;
+    this.browserReturnVideoId = '';
+    this.browserRetryOnReturn = false;
+    if (triggerSyncRefresh) {
+      this.homeFallback = false;
+      this.publicFallback = false;
+      this.refreshNativeHome();
+      if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16 &&
+        QtubeQidService.readLocalYouTubeCookies()) {
+        this.uploadLocalCredentialsToBridge(true).catch(() => {});
+      }
+      const paths = this.appearanceRoutes.getAllPathName();
+      if (paths[paths.length - 1] === BROWSER_ROUTE) {
+        this.appearanceRoutes.pop(!IS_PC_DEVICE);
+        this.syncNavDepth();
+      }
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: tr('已同步网页会话', this.uiLocale) });
+      } catch (_) {}
+    }
+    if (returnId && this.watchParams && this.watchParams.id === returnId && !this.watchParams.shorts) {
+      this.watchMinimized = false;
+      if (shouldRetry) {
+        AppStorage.setOrCreate('qtubeBrowserSyncSeq', (AppStorage.get<number>('qtubeBrowserSyncSeq') ?? 0) + 1);
+      }
+    }
+  }
+
+  private handleBrowserBack(): boolean {
+    if (this.browserAttached) {
+      try {
+        if (this.browserWeb.accessBackward()) {
+          this.browserWeb.backward();
+          this.updateBrowserNavState();
+          return true;
+        }
+      } catch (_) {}
+    }
+    this.finishBrowserSession(true);
+    return true;
+  }
+
+  @Builder
+  browserToolbar() {
+    Column({ space: 0 }) {
+      Row({ space: 4 }) {
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(19).fontColor([INK])
+        }.width(36).height(36).backgroundColor(Color.Transparent)
+          .accessibilityText(tr('返回', this.uiLocale))
+          .onClick(() => { this.handleBrowserBack(); })
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(18)
+            .fontColor([this.browserCanGoForward ? INK : MUTED])
+        }.width(32).height(36).backgroundColor(Color.Transparent)
+          .enabled(this.browserCanGoForward)
+          .accessibilityText(tr('前进', this.uiLocale))
+          .onClick(() => {
+            if (this.browserAttached) {
+              try {
+                if (this.browserWeb.accessForward()) {
+                  this.browserWeb.forward();
+                  this.updateBrowserNavState();
+                }
+              } catch (_) {}
+            }
+          })
+        Column({ space: 1 }) {
+          Text(this.browserTitle || this.browserDisplayHost)
+            .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.browserDisplayHost)
+            .fontSize(10.5).fontColor(MUTED)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start).padding({ left: 4, right: 4 })
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(17).fontColor([INK])
+        }.width(34).height(36).backgroundColor(Color.Transparent)
+          .accessibilityText(tr('刷新', this.uiLocale))
+          .onClick(() => {
+            if (this.browserAttached) {
+              try { this.browserWeb.refresh(); } catch (_) {}
+            }
+          })
+        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+          SymbolGlyph($r('sys.symbol.arrowshape_turn_up_right')).fontSize(17).fontColor([INK])
+        }.width(34).height(36).backgroundColor(Color.Transparent)
+          .accessibilityText(tr('在系统浏览器打开', this.uiLocale))
+          .onClick(() => this.openUrlInSystemBrowser(this.browserUrl))
+        Button(tr('完成', this.uiLocale), { type: ButtonType.Capsule })
+          .height(32).padding({ left: 12, right: 12 }).fontSize(12.5).fontWeight(FontWeight.Medium)
+          .backgroundColor(this.accent).fontColor(SURFACE)
+          .onClick(() => { this.finishBrowserSession(true); })
+      }.width('100%').height(50)
+        .padding({ left: 8, right: 10 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0) })
+        .alignItems(VerticalAlign.Center)
+        .backgroundColor($r('app.color.page_surface'))
+      if (this.browserLoading) {
+        Row().width('100%').height(2).backgroundColor(this.accent).opacity(0.85)
+      } else {
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule'))
+      }
+    }.width('100%')
+  }
+
   private async readDownloads(): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!context) {
@@ -3465,6 +3696,98 @@ struct Index {
           WebPowerCoordinator.releaseOnly('login-web');
         })
         .onBackPressed(() => this.closeWatchOnBack())
+    } else if (name === BROWSER_ROUTE) {
+      NavDestination() {
+        Column() {
+          this.browserToolbar()
+          Stack() {
+            ForEach([this.browserWebRevision], (rev: number) => {
+              Web({ src: this.browserUrl, controller: this.browserWeb })
+                .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+                .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+                .enableWebAVSession(false)
+                .onControllerAttached(() => {
+                  if (rev !== this.browserWebRevision) {
+                    return;
+                  }
+                  this.browserAttached = true;
+                  WebPowerCoordinator.markWebReady();
+                  this.preconnectWebOnce();
+                  if (this.browserVisible && !this.inBackground) {
+                    WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
+                  }
+                })
+                .onPageBegin(event => {
+                  if (rev !== this.browserWebRevision) {
+                    return;
+                  }
+                  this.browserLoading = true;
+                  this.updateBrowserNavState(event?.url);
+                })
+                .onPageEnd(event => {
+                  if (rev !== this.browserWebRevision) {
+                    return;
+                  }
+                  this.browserLoading = false;
+                  this.updateBrowserNavState(event?.url);
+                })
+                .onTitleReceive(event => {
+                  if (rev === this.browserWebRevision && event?.title) {
+                    this.browserTitle = event.title;
+                  }
+                })
+                .onRenderExited(event => {
+                  if (rev !== this.browserWebRevision) {
+                    return;
+                  }
+                  this.browserAttached = false;
+                  WebPowerCoordinator.noteRendererExited('browser-web', event?.renderExitReason);
+                  WebPowerCoordinator.releaseOnly('browser-web');
+                  if (this.browserVisible && !this.inBackground) {
+                    this.browserWeb = new webview.WebviewController();
+                    this.browserWebRevision++;
+                  }
+                })
+                .onRenderProcessNotResponding(data => {
+                  if (rev === this.browserWebRevision) {
+                    WebPowerCoordinator.noteRendererNotResponding(this.browserWeb, 'browser-web', data);
+                  }
+                })
+                .width('100%').height('100%')
+            }, (rev: number) => rev.toString())
+          }.width('100%').layoutWeight(1)
+        }.width('100%').height('100%')
+      }.hideTitleBar(true)
+        .backgroundColor($r('app.color.page_surface'))
+        .onShown(() => {
+          this.syncNavDepth();
+          this.browserVisible = true;
+          if (!this.inBackground) {
+            if (this.browserAttached) {
+              WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
+            } else {
+              WebPowerCoordinator.acquire('browser-web');
+            }
+          }
+        })
+        .onHidden(() => {
+          this.browserVisible = false;
+          if (this.browserAttached) {
+            WebPowerCoordinator.sleepController(this.browserWeb, 'browser-web', false);
+          } else {
+            WebPowerCoordinator.release('browser-web');
+          }
+        })
+        .onDisAppear(() => {
+          this.syncNavDepth();
+          this.browserVisible = false;
+          this.browserAttached = false;
+          WebPowerCoordinator.releaseOnly('browser-web');
+          if (!this.browserSyncFinished) {
+            this.finishBrowserSession(false);
+          }
+        })
+        .onBackPressed(() => this.handleBrowserBack())
     } else if (name === PROFILE_ROUTE) {
       NavDestination() {
         Column() {
@@ -3488,6 +3811,10 @@ struct Index {
             if (!this.profileDetails?.signedIn) {
               Button(tr('登录 YouTube', this.uiLocale)).onClick(() => this.openNativeSignIn())
             }
+            Button(tr('网页版 / 浏览器验证', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(38).fontSize(13.5).fontColor(this.accent).backgroundColor(LIGHT)
+              .padding({ left: 16, right: 16 })
+              .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
           }.width('100%').layoutWeight(1).padding(20).alignItems(HorizontalAlign.Start)
         }.width('100%').height('100%')
       }.title(IS_PC_DEVICE ? '' : tr('个人详情', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
@@ -6066,6 +6393,15 @@ struct Index {
 
           Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
+          SettingsNavRow({
+            symbol: $r('sys.symbol.website'),
+            title: tr('网页版 / 浏览器验证', this.uiLocale),
+            subtitle: tr('在内置浏览器中打开 YouTube，手动登录或完成人机验证', this.uiLocale),
+            onPress: () => this.openYouTubeBrowser(DEFAULT_BROWSER_URL)
+          })
+
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+
           Row({ space: 12 }) {
             this.qmartRowIconBadge($r('sys.symbol.trash'))
             Column({ space: 2 }) {
@@ -6303,6 +6639,11 @@ struct Index {
         if (this.homeNotice && this.homeCards.length > 0) {
           Row({ space: 8 }) {
             Text(this.homeNotice).fontSize(12).fontColor(MUTED).layoutWeight(1)
+            Button(tr('网页验证', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(34).fontSize(12).fontColor(this.accent)
+              .backgroundColor(LIGHT).border({ width: 0.7, color: $r('app.color.glass_outline') })
+              .padding({ left: 10, right: 10 })
+              .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
             this.homeRetryButton()
           }.width('100%').padding({ left: 14, right: 14, bottom: 5 })
         }
@@ -6362,7 +6703,13 @@ struct Index {
               Text(tr('正在加载首页', this.uiLocale)).fontSize(14).fontColor(MUTED)
             } else {
               Text(this.homeNotice || tr('暂无视频', this.uiLocale)).fontSize(15).fontColor(INK)
-              this.homeRetryButton()
+              Row({ space: 10 }) {
+                this.homeRetryButton()
+                Button(tr('网页验证', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .height(40).fontColor(this.accent).padding({ left: 14, right: 14 })
+                  .backgroundColor(LIGHT).border({ width: 0.7, color: $r('app.color.glass_outline') })
+                  .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
+              }
             }
           }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
         }
@@ -6720,7 +7067,9 @@ struct Index {
       onMiniDragMove: (globalX: number, globalY: number, offsetX: number, offsetY: number) =>
         this.moveMiniDrag(globalX, globalY, offsetX, offsetY),
       onMiniDragEnd: () => this.endMiniDrag(),
-      onOpenChannel: (path: string, title: string) => this.openBrowse(path, title)
+      onOpenChannel: (path: string, title: string) => this.openBrowse(path, title),
+      onOpenBrowser: (url: string, returnVideoId: string, retryOnReturn: boolean) =>
+        this.openYouTubeBrowser(url, returnVideoId, retryOnReturn)
     }).width(this.watchMinimized ? this.miniPlayerWidth() : '100%')
       .height(this.watchMinimized ? this.miniPlayerHeight() : '100%')
       .translate({ x: this.watchTranslateXForSlot(slotKey), y: this.watchTranslateYForSlot(slotKey, params) })

@@ -247,5 +247,17 @@
   "调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。": "Adjust frosted translucency for floating bars and player overlays; lowering or turning off improves contrast on bright backgrounds.",
   "沉浸光感设置本次有效，暂时无法保存": "Glass intensity applied for this session, but could not be saved right now.",
   "自动连播": "Autoplay next video",
-  "视频播放结束时自动播放下一条（含后台播放）。": "Automatically play the next recommended video when playback ends, including in the background."
+  "视频播放结束时自动播放下一条（含后台播放）。": "Automatically play the next recommended video when playback ends, including in the background.",
+  "亮度": "Brightness",
+  "音量": "Volume",
+  "最小化为小窗": "Minimize to mini-player",
+  "网页版 / 浏览器验证": "Web / Browser Verification",
+  "网页验证": "Verify in browser",
+  "在内置浏览器中打开 YouTube，手动登录或完成人机验证": "Open YouTube in the built-in browser to sign in or complete verification manually",
+  "完成": "Done",
+  "前进": "Forward",
+  "刷新": "Refresh",
+  "在系统浏览器打开": "Open in system browser",
+  "已同步网页会话": "Browser session synced",
+  "无法打开系统浏览器。": "Unable to open the system browser."
 }
