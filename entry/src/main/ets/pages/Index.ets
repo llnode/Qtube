@@ -1,6 +1,5 @@
 import { HomeCardDataSource, TV_HOME_FIRST_CARD, VideoCardView } from '../components/VideoCard';
 import {
-  createTabGlassMaterial,
   DEFAULT_GLASS_INTENSITY,
   GLASS_INTENSITY_CHOICES,
   GLASS_INTENSITY_KEY,
@@ -350,7 +349,7 @@ struct Index {
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
   @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
   @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
-  @StorageLink(GLASS_INTENSITY_KEY) @Watch('syncTabGlass') glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
+  @StorageLink(GLASS_INTENSITY_KEY) glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
   @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
   @StorageLink(AUDIO_DELAY_MS_KEY) audioDelayMs: number = 0;
   @StorageProp(AUDIO_OUTPUT_ROUTE_KEY) audioOutputRoute: string = 'speaker';
@@ -545,7 +544,7 @@ struct Index {
   @State qidCloudConnectBusy: boolean = false;
   @StorageProp(ONBOARDING_COMPLETED_KEY) onboardingCompleted: boolean = false;
   @StorageProp(LEGAL_ACCEPTED_KEY) legalAccepted: boolean = false;
-  @StorageProp('qtubeResolvedDark') @Watch('syncTabGlass') resolvedDark: boolean = false;
+  @StorageProp('qtubeResolvedDark') resolvedDark: boolean = false;
   @State bugReporterOpen: boolean = false;
   @State onboardingLegalAgreed: boolean = false;
   private qidPollTimer: number = -1;
@@ -570,31 +569,15 @@ struct Index {
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
-  private static buildTabBarModifier(intensity: GlassIntensity, dark: boolean): TabsBarModifier {
-    const floatingTab: FloatingTabBarStyle = {
-      barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
-      barSideMargin: 10,
-      barBottomMargin: TAB_BOTTOM_MARGIN,
-      maskColor: Color.Transparent,
-      maskHeight: 0,
-      systemMaterial: createTabGlassMaterial(intensity, dark)
-    };
-    return new TabsBarModifier(floatingTab);
-  }
-
-  @State private tabBarModifier: TabsBarModifier = Index.buildTabBarModifier(
-    normalizeGlassIntensity(AppStorage.get<string>(GLASS_INTENSITY_KEY)),
-    AppStorage.get<boolean>('qtubeResolvedDark') === true
-  );
-
-  private syncTabGlass(): void {
-    const normalized = normalizeGlassIntensity(this.glassIntensity);
-    if (normalized !== this.glassIntensity) {
-      this.glassIntensity = normalized;
-      return;
-    }
-    this.tabBarModifier = Index.buildTabBarModifier(normalized, this.resolvedDark);
-  }
+  // Use HarmonyOS native floating tab bar material without custom tint overrides.
+  private readonly floatingTab: FloatingTabBarStyle = {
+    barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
+    barSideMargin: 10,
+    barBottomMargin: TAB_BOTTOM_MARGIN,
+    maskColor: Color.Transparent,
+    maskHeight: 0
+  };
+  private readonly tabBarModifier: TabsBarModifier = new TabsBarModifier(this.floatingTab);
 
   aboutToAppear(): void {
     this.loadAppearance().finally(() => {
@@ -1031,7 +1014,6 @@ struct Index {
       this.resumeEnabled = resume !== false;
       this.autoplayNext = autoplayNext !== false;
       this.glassIntensity = normalizeGlassIntensity(storedGlassIntensity);
-      this.syncTabGlass();
       this.hardwareDecode = hardwareDecodeAllowed && hardwareDecode === true;
       this.bluetoothAutoSync = bluetoothAutoSync !== false;
       this.audioDelayMs = typeof storedAudioDelayMs === 'number' ? clampManualAudioDelayMs(storedAudioDelayMs) : 0;
@@ -1262,7 +1244,6 @@ struct Index {
       return;
     }
     this.glassIntensity = normalized;
-    this.syncTabGlass();
     this.appearanceMessage = '';
     try {
       const store = await this.ensureAppearance();

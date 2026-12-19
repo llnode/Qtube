@@ -75,34 +75,6 @@ export function createPlayerGlassMaterial(intensity: GlassIntensity): SystemUiMa
   });
 }
 
-export function createTabGlassMaterial(intensity: GlassIntensity, resolvedDark: boolean): uiMaterial.ImmersiveMaterial | undefined {
-  if (!HAS_SYSTEM_GLASS) {
-    return undefined;
-  }
-  const style = intensity === 'strong'
-    ? uiMaterial.ImmersiveStyle.THIN
-    : (intensity === 'subtle'
-      ? uiMaterial.ImmersiveStyle.THICK
-      : (intensity === 'off' ? uiMaterial.ImmersiveStyle.ULTRA_THICK : uiMaterial.ImmersiveStyle.REGULAR));
-  let materialColor: ResourceColor;
-  if (resolvedDark) {
-    materialColor = intensity === 'strong'
-      ? '#4D18181B'
-      : (intensity === 'subtle' ? '#A818181B' : (intensity === 'off' ? '#FA1C1C1E' : '#7A18181B'));
-  } else {
-    materialColor = intensity === 'strong'
-      ? '#66FFFFFF'
-      : (intensity === 'subtle' ? '#BDFFFFFF' : (intensity === 'off' ? '#FAFFFFFF' : '#8CFFFFFF'));
-  }
-  return new uiMaterial.ImmersiveMaterial({
-    style,
-    materialColor,
-    colorInvert: false,
-    applyShadow: false,
-    interactive: false
-  });
-}
-
 export class SystemGlassModifier implements AttributeModifier<CommonAttribute> {
   private material?: SystemUiMaterial;
   private fallback?: ResourceColor;
