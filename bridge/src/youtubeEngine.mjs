@@ -14,6 +14,11 @@ import {
   collectCustomEmojisFromHeader,
   extractCommentRunsFromContent,
 } from './commentEmojis.mjs';
+import {
+  parseRelativeAgeMinutes,
+  sortCardsChronologically,
+} from './feedSort.mjs';
+export { parseRelativeAgeMinutes, sortCardsChronologically };
 
 Log.setLevel(Log.Level.NONE);
 
@@ -1780,7 +1785,12 @@ export class YouTubeEngine {
         const sub = await yt.getSubscriptionsFeed();
         this._putBounded(this.browseContinuations, cacheKey, { value: sub, mode: 'videos', at: Date.now() }, MAX_BROWSE_CONTINUATIONS);
         const subNodes = this._extractFeedNodes(sub);
-        collectCardsFromArray(subNodes.length ? subNodes : (sub.videos || []), seen, cards, false, 48);
+        const collected = [];
+        collectCardsFromArray(subNodes.length ? subNodes : (sub.videos || []), seen, collected, false, 60);
+        if (collected.length < 12 && Array.isArray(sub.videos) && sub.videos.length > 0) {
+          collectCardsFromArray(sub.videos, seen, collected, false, 60);
+        }
+        cards.push(...sortCardsChronologically(collected));
         hasMore = Boolean(sub?.has_continuation);
       }
     } else if (cleanPath === '/feed/channels') {
@@ -2308,8 +2318,12 @@ export class YouTubeEngine {
     });
 
     const chosen = qualityList.find(q => q.height <= cappedHeight) || qualityList[qualityList.length - 1] || null;
-    const isLive = Boolean(vdInfo.isLive || vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0);
+    const isLiveNow = data?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow === true;
+    const isLive = Boolean(vdInfo.isLive || isLiveNow || (vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0));
     const hlsUrl = isLive ? String(sd.hlsManifestUrl || '') : '';
+    if (isLive && !hlsUrl) {
+      return null;
+    }
     if (!hlsUrl && !chosen?.videoUrl && !bestMuxed?.url) {
       return null;
     }
@@ -2436,11 +2450,12 @@ export class YouTubeEngine {
     }
 
     const resolveTask = (async () => {
+      const isUsableStream = (r) => Boolean(r && (r.isLive ? r.hlsUrl : (r.hlsUrl || (r.videoUrl && r.audioUrl) || r.muxedUrl)));
       // 1. Primary ultra-fast path (~60-180ms): in-process multi-client cascade
       //    (authenticated WEB_CREATOR + EJS -> cookieless IOS -> TVHTML5 + EJS)
       try {
         const fastRes = await this.fastTvSolver.resolve(id, cappedHeight, this.cookieHeader);
-        if (fastRes && (fastRes.hlsUrl || (fastRes.videoUrl && fastRes.audioUrl) || fastRes.muxedUrl)) {
+        if (isUsableStream(fastRes)) {
           this.streamCache.set(cacheKey, { at: Date.now(), data: fastRes });
           this._trimCache(this.streamCache);
           return fastRes;
@@ -2453,7 +2468,7 @@ export class YouTubeEngine {
       if (Date.now() >= this.visionOsBlockedUntil) {
         try {
           const fastData = await this._resolveViaVisionOs(id, cappedHeight);
-          if (fastData && (fastData.hlsUrl || (fastData.videoUrl && fastData.audioUrl) || fastData.muxedUrl)) {
+          if (isUsableStream(fastData)) {
             this.streamCache.set(cacheKey, { at: Date.now(), data: fastData });
             this._trimCache(this.streamCache);
             return fastData;

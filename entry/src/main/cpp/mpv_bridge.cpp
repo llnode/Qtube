@@ -281,18 +281,46 @@ bool IsDirectGoogleVideoUrl(const std::string& url)
     return host.size() > suffixLen && host.compare(host.size() - suffixLen, suffixLen, suffix) == 0;
 }
 
+bool HasYouTubeClientTag(const std::string& url, const char* clientName)
+{
+    const std::string name(clientName);
+    const std::string qRaw = "c=" + name;
+    const std::string qEnc = "c%3D" + name;
+    const std::string pRaw = "/c/" + name + "/";
+    const std::string pEnc = "%2Fc%2F" + name + "%2F";
+    const std::string pEncLower = "%2fc%2f" + name + "%2f";
+    auto containsDelimited = [&](const std::string& needle) -> bool {
+        size_t pos = url.find(needle);
+        while (pos != std::string::npos) {
+            if (needle[0] != 'c') {
+                return true;
+            }
+            const bool leftOk = pos == 0 || url[pos - 1] == '?' || url[pos - 1] == '&' || url[pos - 1] == '/';
+            const size_t end = pos + needle.size();
+            const bool rightOk = end == url.size() || url[end] == '&' || url[end] == '/' || url[end] == '#' || url[end] == '%';
+            if (leftOk && rightOk) {
+                return true;
+            }
+            pos = url.find(needle, pos + 1);
+        }
+        return false;
+    };
+    return containsDelimited(qRaw) || containsDelimited(qEnc) ||
+        containsDelimited(pRaw) || containsDelimited(pEnc) || containsDelimited(pEncLower);
+}
+
 const char* DirectGoogleVideoUserAgent(const std::string& url)
 {
-    if (url.find("c=VISIONOS") != std::string::npos || url.find("c%3DVISIONOS") != std::string::npos) {
+    if (HasYouTubeClientTag(url, "VISIONOS")) {
         return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
     }
-    if (url.find("c=IOS") != std::string::npos || url.find("c%3DIOS") != std::string::npos) {
+    if (HasYouTubeClientTag(url, "IOS")) {
         return "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
     }
-    if (url.find("c=ANDROID_VR") != std::string::npos || url.find("c%3DANDROID_VR") != std::string::npos) {
+    if (HasYouTubeClientTag(url, "ANDROID_VR")) {
         return "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     }
-    if (url.find("c=TVHTML5") != std::string::npos || url.find("c%3DTVHTML5") != std::string::npos) {
+    if (HasYouTubeClientTag(url, "TVHTML5")) {
         return "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
     }
     return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
@@ -443,6 +471,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         const bool isProxyLiveHls = url.find("&hls=1") != std::string::npos ||
             url.find("hls_variant") != std::string::npos ||
             url.find("hls_playlist") != std::string::npos ||
+            url.find("yt_live_broadcast") != std::string::npos ||
             url.find(".m3u8") != std::string::npos;
         mpv.option(handle, "cache", "yes");
         mpv.option(handle, "cache-secs", "15");
@@ -451,11 +480,16 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "demuxer-max-back-bytes", "12MiB");
         mpv.option(handle, "demuxer-lavf-probesize", isProxyLiveHls ? "524288" : "262144");
         mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyLiveHls ? "1.0" : "0.5");
-        mpv.option(handle, "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=2");
         if (isProxyLiveHls) {
+            // Proxy HLS rewrites variant/segment URLs to extensionless paths (/api/v1/media/proxy?url=..., /yt?k=...).
+            // FFmpeg 7.1+/8.0 hls.c rejects them unless allowed_extensions/allowed_segment_extensions/extension_picky are relaxed.
+            mpv.option(handle, "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
             mpv.option(handle, "demuxer-lavf-o",
-                "live_start_index=-3,reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
+                "live_start_index=-3,allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
+        } else {
+            mpv.option(handle, "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=2");
         }
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
         mpv.option(handle, "network-timeout", "20");

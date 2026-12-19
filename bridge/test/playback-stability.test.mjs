@@ -38,6 +38,68 @@ test('buildUpstreamHeaders emits VISIONOS 1.02 Safari UA and strips web cookies 
   const web = buildUpstreamHeaders('https://rr1---sn.googlevideo.com/videoplayback?c=WEB_CREATOR&itag=140', 'SID=secret');
   assert.equal(web['Cookie'], 'SID=secret');
   assert.equal(web['Origin'], 'https://www.youtube.com');
+
+  // Live HLS manifests and .ts segments encode client tag as path segments (/c/IOS/, /c/VISIONOS/, /c/TVHTML5/)
+  const iosLive = buildUpstreamHeaders(
+    'https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/source/yt_live_broadcast/c/IOS/file/index.m3u8',
+    'SID=secret'
+  );
+  assert.equal(iosLive['User-Agent'], IOS_UA);
+  assert.equal(iosLive['Cookie'], undefined);
+  assert.equal(iosLive['Origin'], undefined);
+
+  const visLive = buildUpstreamHeaders(
+    'https://rr2---sn.googlevideo.com/videoplayback/id/abc/c/VISIONOS/file/seg.ts',
+    'SID=secret'
+  );
+  assert.equal(visLive['User-Agent'], VISIONOS_UA);
+  assert.equal(visLive['Cookie'], undefined);
+
+  const tvLive = buildUpstreamHeaders(
+    'https://manifest.googlevideo.com/api/manifest/hls_playlist/source/yt_live_broadcast/c/TVHTML5/file/index.m3u8',
+    'SID=secret'
+  );
+  assert.match(tvLive['User-Agent'], /Cobalt/);
+  assert.equal(tvLive['Cookie'], undefined);
+});
+
+test('FastTvSolver._buildStreamResult detects isLiveNow and rejects live responses without hlsManifestUrl', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qtube-live-solver-test-'));
+  try {
+    const solver = new FastTvSolver(dir);
+    // Live response without hlsManifestUrl must return null so cascade tries the next client
+    const missingHls = solver._buildStreamResult(
+      'live1234567',
+      {
+        videoDetails: { title: 'Test Live', author: 'Chan', isLive: true, lengthSeconds: '0' },
+        streamingData: {
+          adaptiveFormats: [{ url: 'https://rr1.googlevideo.com/videoplayback?itag=136', mimeType: 'video/mp4', height: 720 }]
+        }
+      },
+      1080,
+      'test',
+      null
+    );
+    assert.equal(missingHls, null);
+
+    // microformat liveBroadcastDetails.isLiveNow=true with hlsManifestUrl must resolve as live HLS
+    const withHls = solver._buildStreamResult(
+      'live1234567',
+      {
+        videoDetails: { title: 'Live Now', author: 'Chan', isLive: false, lengthSeconds: '123' },
+        microformat: { playerMicroformatRenderer: { liveBroadcastDetails: { isLiveNow: true } } },
+        streamingData: { hlsManifestUrl: 'https://manifest.googlevideo.com/api/manifest/hls_variant/id/x/c/IOS/file/index.m3u8' }
+      },
+      1080,
+      'test',
+      null
+    );
+    assert.ok(withHls?.result);
+    assert.equal(withHls.result.isLive, true);
+    assert.equal(withHls.result.hlsUrl, 'https://manifest.googlevideo.com/api/manifest/hls_variant/id/x/c/IOS/file/index.m3u8');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('handleMediaProxy seamlessly recovers from mid-chunk upstream reset and transient 503 without dropping response', async () => {

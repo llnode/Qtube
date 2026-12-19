@@ -10,6 +10,7 @@ import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADV
 import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { isNativeApiMode } from '../player/BridgePreferences';
+import { sortCardsChronologically } from '../player/LocalApiHelpers';
 import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 
@@ -51,6 +52,7 @@ export struct NativeBrowsePage {
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
   onSignIn: () => void = () => {};
+  onSignOut: () => void = () => {};
   onDownloads: () => void = () => {};
   onProfile: (profile?: BrowseSnapshot) => void = () => {};
   @Builder emptySettings() {}
@@ -86,7 +88,8 @@ export struct NativeBrowsePage {
     }
     const remote = this.snapshot?.cards ?? [];
     const localIds = new Set(this.localHistory.map(card => card.id));
-    const cards = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
+    const merged = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
+    const cards = this.section === 'subscriptions' ? sortCardsChronologically(merged) : merged;
     this.cardDataSource.replaceAll(cards);
   }
 
@@ -277,6 +280,20 @@ export struct NativeBrowsePage {
       }
       if (data.tabs && data.tabs.length > 0) {
         this.channelTabs = data.tabs;
+      }
+      if (this.section === 'subscriptions' && data.cards.length > 1) {
+        data = {
+          title: data.title,
+          subtitle: data.subtitle,
+          description: data.description,
+          avatar: data.avatar,
+          signedIn: data.signedIn,
+          ready: data.ready,
+          links: data.links,
+          tabs: data.tabs,
+          cards: sortCardsChronologically(data.cards),
+          hasMore: data.hasMore
+        };
       }
       this.snapshot = data;
       this.noMore = data.hasMore === false;
@@ -476,6 +493,7 @@ export struct NativeBrowsePage {
         const known = new Set(before.cards.map(card => cardKey(card)));
         const additional = next.cards.filter(card => !known.has(cardKey(card)));
         if (additional.length > 0) {
+          const mergedCards = before.cards.concat(additional);
           const snapshot: BrowseSnapshot = {
             title: before.title,
             subtitle: before.subtitle,
@@ -485,7 +503,7 @@ export struct NativeBrowsePage {
             ready: before.ready,
             links: before.links,
             tabs: before.tabs,
-            cards: before.cards.concat(additional),
+            cards: this.section === 'subscriptions' ? sortCardsChronologically(mergedCards) : mergedCards,
             hasMore: next.hasMore
           };
           this.snapshot = snapshot;
@@ -718,10 +736,17 @@ export struct NativeBrowsePage {
               .fontSize(12.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           if (this.snapshot?.signedIn) {
-            Button(this.uiLocale.startsWith('zh') ? '频道' : 'Profile', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-              .height(34).fontSize(12.5).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
-              .padding({ left: 12, right: 12 })
-              .onClick(() => this.openProfile())
+            Row({ space: 6 }) {
+              Button(this.uiLocale.startsWith('zh') ? '频道' : 'Profile', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(32).fontSize(12).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
+                .padding({ left: 10, right: 10 })
+                .onClick(() => this.openProfile())
+              Button(tr('退出登录', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(32).fontSize(12).fontColor('#D93025').backgroundColor($r('app.color.page_raised'))
+                .padding({ left: 10, right: 10 })
+                .accessibilityText(tr('退出 YouTube 账号', this.uiLocale))
+                .onClick(() => this.onSignOut())
+            }
           } else {
             Button(this.uiLocale.startsWith('zh') ? '登录' : 'Sign in', { type: ButtonType.Capsule })
               .height(34).fontSize(12.5).fontColor(Color.White).backgroundColor(this.accent)

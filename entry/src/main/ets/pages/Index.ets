@@ -410,6 +410,8 @@ struct Index {
   @State watchAspect: number = 16 / 9;
   @State miniOffsetX: number = 0;
   @State miniOffsetY: number = 0;
+  @State private miniDragging: boolean = false;
+  @State private youtubeSignOutBusy: boolean = false;
   private miniDragStartX: number = 0;
   private miniDragStartY: number = 0;
   private miniDragAnchorX: number = Number.NaN;
@@ -2820,7 +2822,7 @@ struct Index {
       if (this.watchSystemPip) {
         this.watchNavigation.stopPip();
       }
-      this.watchMinimized = false;
+      this.setWatchMinimized(false);
       return;
     }
     if (this.watchParams?.shorts && !params.shorts) {
@@ -3008,7 +3010,21 @@ struct Index {
     return Math.max(minY, Math.min(0, offset));
   }
 
+  private setWatchMinimized(minimized: boolean): void {
+    if (this.watchMinimized === minimized) {
+      return;
+    }
+    if (this.watchSystemPip || this.inBackground || this.watchParams?.shorts) {
+      this.watchMinimized = minimized;
+      return;
+    }
+    this.getUIContext().animateTo({ duration: 280, curve: Curve.FastOutSlowIn }, () => {
+      this.watchMinimized = minimized;
+    });
+  }
+
   private beginMiniDrag(globalX: number, globalY: number): void {
+    this.miniDragging = true;
     this.miniDragStartX = this.clampMiniOffsetX(this.miniOffsetX);
     this.miniDragStartY = this.clampMiniOffsetY(this.miniOffsetY);
     this.miniDragAnchorX = globalX;
@@ -3025,6 +3041,7 @@ struct Index {
   }
 
   private endMiniDrag(): void {
+    this.miniDragging = false;
     this.miniDragAnchorX = Number.NaN;
     this.miniDragAnchorY = Number.NaN;
     this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
@@ -3191,7 +3208,7 @@ struct Index {
           this.watchNavigation.fullscreen = false;
           AppStorage.setOrCreate('qtubeWatchFullscreen', false);
         }
-        this.watchMinimized = true;
+        this.setWatchMinimized(true);
       }
     }
     const route = BROWSE_PREFIX + path;
@@ -3540,6 +3557,116 @@ struct Index {
     }
   }
 
+  private confirmSignOutYouTube(): void {
+    if (this.youtubeSignOutBusy) {
+      return;
+    }
+    const bridgeAdmin = isBridgeActiveNow() &&
+      !isClientTerminalToken(this.bridgeToken) &&
+      this.bridgeTokenRole !== 'client';
+    const message = bridgeAdmin
+      ? tr('将清除本机 YouTube 登录状态并退出 qCloud 上已同步的 YouTube 会话（保留 QID 登录与服务器连接配置）。', this.uiLocale)
+      : tr('将清除本机 YouTube 登录状态与本地缓存，之后可随时重新登录或切换账号。', this.uiLocale);
+    this.getUIContext().showAlertDialog({
+      title: tr('退出 YouTube 账号', this.uiLocale),
+      message,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: tr('取消', this.uiLocale),
+        action: () => {}
+      },
+      secondaryButton: {
+        value: tr('退出登录', this.uiLocale),
+        fontColor: '#D93025',
+        action: () => {
+          this.signOutYouTube();
+        }
+      }
+    });
+  }
+
+  private async signOutYouTube(): Promise<void> {
+    if (this.youtubeSignOutBusy) {
+      return;
+    }
+    this.youtubeSignOutBusy = true;
+    let cloudCleared = false;
+    let cloudFailed = false;
+    const isBridgeAdmin = isBridgeActiveNow() &&
+      !isClientTerminalToken(this.bridgeToken) &&
+      this.bridgeTokenRole !== 'client';
+    const isBridgeClient = isBridgeActiveNow() && !isBridgeAdmin;
+    try {
+      await QtubeQidService.clearLocalYouTubeCookies();
+      if (isBridgeAdmin) {
+        try {
+          await RemoteBridgeClient.logoutSession();
+          cloudCleared = true;
+          if (this.bridgeVault) {
+            this.bridgeVault = {
+              qidBound: this.bridgeVault.qidBound,
+              qidSub: this.bridgeVault.qidSub,
+              qidName: this.bridgeVault.qidName,
+              qidEmail: this.bridgeVault.qidEmail,
+              qidAvatar: this.bridgeVault.qidAvatar,
+              boundAt: this.bridgeVault.boundAt,
+              hasCookie: false,
+              account: undefined,
+              proxyMedia: this.bridgeVault.proxyMedia,
+              maxHeight: this.bridgeVault.maxHeight,
+              updatedAt: Date.now(),
+              sourceDevice: ''
+            };
+          }
+        } catch (_) {
+          cloudFailed = true;
+        }
+      }
+      RemoteBridgeClient.clearStreamManifestCache();
+      ShortsPreloader.clearAll();
+      LocalStreamSolver.prewarmInBackground();
+      await this.homeCache?.clearAll().catch(() => {});
+      this.profileDetails = undefined;
+      this.signingInFinish = false;
+      this.loginWebRevision++;
+      this.loginRevision++;
+      const paths = this.appearanceRoutes.getAllPathName();
+      if (paths[paths.length - 1] === PROFILE_ROUTE) {
+        this.appearanceRoutes.pop(!IS_PC_DEVICE);
+        this.syncNavDepth();
+      }
+      this.homeFallback = false;
+      this.publicFallback = false;
+      this.refreshNativeHome();
+      this.shortsCards = [];
+      this.shortsHasMore = true;
+      this.shortsBridgeLoadedAt = 0;
+      this.syncShortsDataSource();
+      if (this.activeTab === 1) {
+        if (isNativeApiMode()) {
+          this.loadShortsList(true, false);
+        } else {
+          this.resetShortsRefreshWeb();
+        }
+      }
+      const notice = cloudFailed
+        ? tr('已清除本机登录状态，qCloud 云端退出失败，请稍后重试', this.uiLocale)
+        : (isBridgeClient
+          ? tr('已退出本机 YouTube 账号（云端会话需在主设备退出）', this.uiLocale)
+          : (cloudCleared
+            ? tr('已退出 YouTube 账号并清理 qCloud 同步会话', this.uiLocale)
+            : tr('已退出 YouTube 账号', this.uiLocale)));
+      this.bridgeStatusText = notice;
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: notice });
+      } catch (_) {}
+      QmartBugSdk.addBreadcrumb('auth', 'Signed out of YouTube');
+    } finally {
+      this.youtubeSignOutBusy = false;
+    }
+  }
+
   @Builder
   pcSubpageHeader(title: string, useSettingsBg: boolean = false) {
     Row({ space: 8 }) {
@@ -3810,6 +3937,12 @@ struct Index {
             }
             if (!this.profileDetails?.signedIn) {
               Button(tr('登录 YouTube', this.uiLocale)).onClick(() => this.openNativeSignIn())
+            } else {
+              Button(tr('退出 YouTube 账号', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(38).fontSize(13.5).fontColor('#D93025').backgroundColor(LIGHT)
+                .padding({ left: 16, right: 16 })
+                .enabled(!this.youtubeSignOutBusy)
+                .onClick(() => this.confirmSignOutYouTube())
             }
             Button(tr('网页版 / 浏览器验证', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
               .height(38).fontSize(13.5).fontColor(this.accent).backgroundColor(LIGHT)
@@ -5960,6 +6093,13 @@ struct Index {
                 (this.bridgeVault.account.handle ? ' (' + this.bridgeVault.account.handle + ')' : ''))
               : (this.bridgeVault.hasCookie ? this.l10n('qCloud 已保存 YouTube 登录态', 'qCloud YouTube session ready') : this.l10n('qCloud 尚未上传 YouTube 登录态', 'No YouTube session on qCloud')))
               .fontSize(13).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+            if (this.bridgeVault.hasCookie && !isClientTerminalToken(this.bridgeToken) && this.bridgeTokenRole !== 'client') {
+              Button(tr('退出登录', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(30).fontSize(12).fontColor('#D93025').backgroundColor(LIGHT)
+                .padding({ left: 10, right: 10 })
+                .enabled(!this.youtubeSignOutBusy)
+                .onClick(() => this.confirmSignOutYouTube())
+            }
           }.width('100%')
           Row({ space: 8 }) {
             Circle().width(8).height(8).fill(this.bridgeVault.qidBound ? '#0A59F7' : '#94A3B8')
@@ -6812,6 +6952,7 @@ struct Index {
                 onVideo: card => this.openHomeCard(card),
                 onBrowse: (path, title) => this.openBrowse(path, title),
                 onSignIn: () => this.openNativeSignIn(),
+                onSignOut: () => this.confirmSignOutYouTube(),
                 onDownloads: () => this.pushRoute(DOWNLOADS_ROUTE),
                 onProfile: (profile?: BrowseSnapshot) => {
                   this.profileDetails = profile;
@@ -7072,20 +7213,32 @@ struct Index {
         this.openYouTubeBrowser(url, returnVideoId, retryOnReturn)
     }).width(this.watchMinimized ? this.miniPlayerWidth() : '100%')
       .height(this.watchMinimized ? this.miniPlayerHeight() : '100%')
-      .translate({ x: this.watchTranslateXForSlot(slotKey), y: this.watchTranslateYForSlot(slotKey, params) })
       .borderRadius(this.watchMinimized ? 12 : 0)
       .clip(this.watchMinimized)
       .shadow(this.watchMinimized ? { radius: 16, color: '#55000000', offsetY: 4 } : { radius: 0, color: Color.Transparent })
+      .margin({ bottom: this.watchMinimized ? this.miniDefaultBottomMargin() : 0, right: this.watchMinimized ? MINI_PLAYER_MARGIN : 0 })
+      .animation(!this.miniDragging && !this.watchSystemPip && !this.inBackground && !params.shorts
+        ? { duration: 280, curve: Curve.FastOutSlowIn }
+        : { duration: 0 })
+      .translate({ x: this.watchTranslateXForSlot(slotKey), y: this.watchTranslateYForSlot(slotKey, params) })
       .zIndex(this.watchSystemPip || !this.watchParams ? -1 : (this.isActiveSlot(slotKey) ? 1 : 2))
       .hitTestBehavior(this.isActiveSlot(slotKey) && !this.shortsSliding ? HitTestMode.Default : HitTestMode.None)
       .accessibilityLevel(this.watchSystemPip || !this.isActiveSlot(slotKey) ? 'no-hide-descendants' : 'auto')
-      .margin({ bottom: this.watchMinimized ? this.miniDefaultBottomMargin() : 0, right: this.watchMinimized ? MINI_PLAYER_MARGIN : 0 })
+      .transition(params.shorts || this.watchSystemPip
+        ? TransitionEffect.IDENTITY
+        : TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseOut })
+          .combine(TransitionEffect.translate({ y: 28 }).animation({ duration: 240, curve: Curve.FastOutSlowIn })))
   }
 
   pageTransition() {
     if (IS_PC_DEVICE) {
       PageTransitionEnter({ duration: 0 })
       PageTransitionExit({ duration: 0 })
+    } else {
+      PageTransitionEnter({ duration: 240, curve: Curve.FastOutSlowIn })
+        .slide(SlideEffect.Right)
+      PageTransitionExit({ duration: 220, curve: Curve.FastOutSlowIn })
+        .opacity(0.92)
     }
   }
 

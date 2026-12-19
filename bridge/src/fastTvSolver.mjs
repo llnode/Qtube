@@ -400,8 +400,12 @@ export class FastTvSolver {
   _buildStreamResult(videoId, data, cappedHeight, resolvedBy, state) {
     const sd = data.streamingData || {};
     const vdInfo = data.videoDetails || {};
-    const isLive = Boolean(vdInfo.isLive || (vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0));
+    const isLiveNow = data?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow === true;
+    const isLive = Boolean(vdInfo.isLive || isLiveNow || (vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0));
     const hlsUrl = isLive ? this._decipherHlsUrl(String(sd.hlsManifestUrl || ''), state?.preprocessedPlayer || '') : '';
+    if (isLive && !hlsUrl) {
+      return null;
+    }
 
     const adaptive = this._decipherFormats(Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [], state?.preprocessedPlayer || '');
     const muxed = this._decipherFormats(Array.isArray(sd.formats) ? sd.formats : [], state?.preprocessedPlayer || '');

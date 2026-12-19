@@ -153,18 +153,23 @@ export function isNativeApiMode(): boolean {
   return true;
 }
 
+function hasYouTubeClientTag(rawUrl: string, clientName: string): boolean {
+  const u = rawUrl || '';
+  return new RegExp('(?:[/?&]|%2[fF]|%3[fF]|%26)c(?:=|/|%3[dD]|%2[fF])' + clientName + '(?=[/?&#]|%2[fF]|%3[fF]|%26|$)', 'i').test(u);
+}
+
 export function resolveDirectYouTubeUserAgent(rawUrl: string): string {
   const u = rawUrl || '';
-  if (u.includes('c=VISIONOS') || u.includes('c%3DVISIONOS')) {
+  if (hasYouTubeClientTag(u, 'VISIONOS')) {
     return VISIONOS_UA;
   }
-  if (u.includes('c=IOS') || u.includes('c%3DIOS')) {
+  if (hasYouTubeClientTag(u, 'IOS')) {
     return IOS_UA;
   }
-  if (u.includes('c=ANDROID_VR') || u.includes('c%3DANDROID_VR')) {
+  if (hasYouTubeClientTag(u, 'ANDROID_VR')) {
     return ANDROID_VR_UA;
   }
-  if (u.includes('c=TVHTML5') || u.includes('c%3DTVHTML5')) {
+  if (hasYouTubeClientTag(u, 'TVHTML5')) {
     return TV_COBALT_UA;
   }
   return WEB_UA;

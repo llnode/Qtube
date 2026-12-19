@@ -11,6 +11,7 @@ import {
   extractCommentToolbarActions,
   isAllChipLabel,
   resolveCommentEmojiRuns,
+  sortCardsChronologically,
   WEB_CLIENT_VERSION,
   WEB_UA,
   YT_ORIGIN
@@ -1793,7 +1794,12 @@ export class LocalInnerTubeClient {
         const body: Record<string, Object> = {};
         body['browseId'] = 'FEsubscriptions';
         const data = await LocalInnerTubeClient.postInnerTube('browse', body, hl, gl, 14000);
-        collectRawVideoCards(data, seen, cards, { forceShorts: false, skipShortsShelves: false, onlyShorts: false, limit: 48, continuations: conts });
+        const collected: HomeCard[] = [];
+        collectRawVideoCards(data, seen, collected, { forceShorts: false, skipShortsShelves: false, onlyShorts: false, limit: 60, continuations: conts });
+        const sorted = sortCardsChronologically(collected);
+        for (let i = 0; i < sorted.length; i++) {
+          cards.push(sorted[i]);
+        }
       }
     } else if (cleanPath === '/feed/channels') {
       title = isZh ? '全部频道' : 'All Channels';

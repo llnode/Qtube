@@ -393,3 +393,41 @@ test('Comment custom emoji runs & translation helpers match between Cloud and Lo
   assert.equal(isAllowedMediaUrl('https://www.youtube.com/s/gaming/emoji/7ff574f2/emoji_u1f44d.png'), true);
   assert.equal(isAllowedMediaUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), false);
 });
+
+test('Live HLS path-segment client tags & chronological subscriptions sorting match Cloud and LocalApiHelpers', async () => {
+  const local = await loadLocalApiHelpers();
+  const { parseRelativeAgeMinutes, sortCardsChronologically } = await import('../src/feedSort.mjs');
+  const { buildUpstreamHeaders } = await import('../src/mediaProxy.mjs');
+
+  const hlsUrls = [
+    'https://manifest.googlevideo.com/api/manifest/hls_variant/c/IOS/file/index.m3u8',
+    'https://rr1.googlevideo.com/videoplayback/id/abc/c/VISIONOS/file/seg.ts',
+    'https://manifest.googlevideo.com/api/manifest/hls_playlist/c/TVHTML5/file/index.m3u8',
+  ];
+  for (const url of hlsUrls) {
+    const cloudHdr = buildUpstreamHeaders(url, 'SID=secret');
+    const localHdr = local.buildUpstreamMediaHeaders(url, '', 'SID=secret', true);
+    assert.equal(localHdr['User-Agent'], cloudHdr['User-Agent'], `UA mismatch for ${url}`);
+    assert.equal(localHdr['Cookie'], undefined);
+    assert.equal(cloudHdr['Cookie'], undefined);
+  }
+
+  const mixed = [
+    { id: 'old1', title: 'Old', stats: '50K views · 3 weeks ago', duration: '10:00' },
+    { id: 'yr1', title: 'Year', stats: '1M views · 1 year ago', duration: '12:00' },
+    { id: 'es1', title: 'ES recent', stats: '2K visualizaciones · hace 2 horas', duration: '4:00' },
+    { id: 'zh1', title: 'ZH newest', stats: '300次观看 · 15分钟前', duration: '3:00' },
+    { id: 'tw1', title: 'TW day', stats: '1K 次觀看 · 1天前', duration: '6:00' },
+    { id: 'live1', title: 'Live', stats: '4.2K watching', duration: 'LIVE' },
+    { id: 'an1', title: 'An hour', stats: '900 views · Streamed an hour ago', duration: '50:00' },
+    { id: 'unk1', title: 'Unknown A', stats: '100 views', duration: '1:00' },
+    { id: 'unk2', title: 'Unknown B', stats: '200 views', duration: '2:00' },
+  ];
+  for (const c of mixed) {
+    assert.equal(local.parseRelativeAgeMinutes(c.stats, c.duration), parseRelativeAgeMinutes(c.stats, c.duration));
+  }
+  const cloudSorted = sortCardsChronologically(mixed).map((c) => c.id);
+  const localSorted = local.sortCardsChronologically(mixed).map((c) => c.id);
+  assert.deepEqual(localSorted, cloudSorted);
+  assert.deepEqual(cloudSorted, ['live1', 'zh1', 'an1', 'es1', 'tw1', 'old1', 'yr1', 'unk1', 'unk2']);
+});

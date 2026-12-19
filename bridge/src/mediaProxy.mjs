@@ -73,10 +73,16 @@ export function isAllowedMediaUrl(rawUrl) {
   return ALLOWED_HOST_SUFFIXES.some(suffix => host.endsWith(suffix) && host.length > suffix.length);
 }
 
+function hasYouTubeClientTag(rawUrl, clientName) {
+  const u = String(rawUrl || '');
+  return new RegExp(`(?:[/?&]|%2[fF]|%3[fF]|%26)c(?:=|/|%3[dD]|%2[fF])${clientName}(?=[/?&#]|%2[fF]|%3[fF]|%26|$)`, 'i').test(u);
+}
+
 export function buildUpstreamHeaders(targetUrl, cookieHeader) {
-  const isVisionOs = targetUrl.includes('c=VISIONOS') || targetUrl.includes('c%3DVISIONOS');
-  const isIosStream = targetUrl.includes('c=IOS') || targetUrl.includes('c%3DIOS');
-  const isTvStream = targetUrl.includes('c=TVHTML5') || targetUrl.includes('c%3DTVHTML5');
+  const isVisionOs = hasYouTubeClientTag(targetUrl, 'VISIONOS');
+  const isIosStream = hasYouTubeClientTag(targetUrl, 'IOS');
+  const isAndroidVr = hasYouTubeClientTag(targetUrl, 'ANDROID_VR');
+  const isTvStream = hasYouTubeClientTag(targetUrl, 'TVHTML5');
   if (isVisionOs) {
     // VISIONOS 1.02 uses Safari/visionOS UA and must NOT receive Web Cookie / Origin / Referer.
     return {
@@ -89,6 +95,13 @@ export function buildUpstreamHeaders(targetUrl, cookieHeader) {
     // Native Apple client streams MUST NOT receive Web Cookie / Origin / Referer or Google returns 403.
     return {
       'User-Agent': 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+  }
+  if (isAndroidVr) {
+    return {
+      'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
       'Accept': '*/*',
       'Accept-Encoding': 'identity'
     };
@@ -723,10 +736,13 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   const baseHeaders = buildUpstreamHeaders(targetUrl, cookieHeader);
 
   // Use transparent bounded chunked-range streaming ONLY for VOD googlevideo.com /videoplayback? URLs
-  // (NOT live HLS .ts/.m3u8 segments whose path is /videoplayback/id/.../file/seg.ts).
-  const isLiveHlsAsset = targetUrl.includes('/file/seg.ts') ||
+  // (NOT live HLS .ts/.m3u8 segments whose path is /videoplayback/id/.../file/seg.ts or manifest.googlevideo.com).
+  const isLiveHlsAsset = targetUrl.includes('/file/seg.') ||
     targetUrl.includes('/playlist/index.m3u8') ||
+    targetUrl.includes('/hls_playlist/') ||
+    targetUrl.includes('/hls_variant/') ||
     targetUrl.includes('/source/yt_live_broadcast/') ||
+    targetUrl.includes('manifest.googlevideo.com') ||
     targetUrl.includes('.m3u8');
   if (targetUrl.includes('googlevideo.com/videoplayback?') && !isLiveHlsAsset) {
     return await handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetchImpl);
@@ -778,7 +794,11 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   }
 
   const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
-  const isHls = contentType.includes('mpegurl') || targetUrl.includes('.m3u8') || targetUrl.includes('/playlist/index.m3u8');
+  const isHls = contentType.includes('mpegurl') ||
+    targetUrl.includes('.m3u8') ||
+    targetUrl.includes('/playlist/index.m3u8') ||
+    targetUrl.includes('/hls_playlist/') ||
+    targetUrl.includes('/hls_variant/');
 
   if (isHls && upstream.ok && req.method !== 'HEAD') {
     const hlsTimer = setTimeout(() => controller.abort(), 15_000);

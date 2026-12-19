@@ -831,9 +831,16 @@ export class LocalStreamSolver {
     const title = asStr(vd?.['title']);
     const channel = asStr(vd?.['author']);
     const durationSec = asNum(vd?.['lengthSeconds']);
-    const isLive = asBool(vd?.['isLive']) || (asBool(vd?.['isLiveContent']) && durationSec === 0);
+    const microformat = asObj(data['microformat']);
+    const playerMicroformat = asObj(microformat?.['playerMicroformatRenderer']);
+    const liveDetails = asObj(playerMicroformat?.['liveBroadcastDetails']);
+    const isLiveNow = asBool(liveDetails?.['isLiveNow']);
+    const isLive = asBool(vd?.['isLive']) || isLiveNow || (asBool(vd?.['isLiveContent']) && durationSec === 0);
     const rawHls = asStr(sd['hlsManifestUrl']).trim();
     const hlsUrl = isLive && isDirectPlayableUrl(rawHls) ? rawHls : '';
+    if (isLive && !hlsUrl) {
+      return undefined;
+    }
 
     const muxedTracks: ParsedFormatTrack[] = [];
     const rawMuxed = asArr(sd['formats']);

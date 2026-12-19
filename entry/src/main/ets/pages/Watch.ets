@@ -2502,8 +2502,8 @@ export struct WatchPage {
 
       let primaryUrl = '';
       let audioUrl = '';
-      if (manifest.isLive && manifest.hlsUrl) {
-        primaryUrl = manifest.hlsUrl;
+      if (manifest.isLive) {
+        primaryUrl = manifest.hlsUrl || manifest.playUrl;
       } else if (manifest.videoUrl && manifest.audioUrl) {
         primaryUrl = manifest.videoUrl;
         audioUrl = manifest.audioUrl;
@@ -6260,7 +6260,7 @@ export struct WatchPage {
       if (this.followingMiniDrag || Date.now() - this.miniDragEndedAt < 250) {
         return;
       }
-      this.minimized = false;
+      this.setMinimizedAnimated(false);
       this.showVideoControls();
     } else {
       this.toggleVideoControls();
@@ -6447,7 +6447,7 @@ export struct WatchPage {
       return true;
     }
     if (this.minimized) {
-      this.minimized = false;
+      this.setMinimizedAnimated(false);
       return true;
     }
     if (this.replyParent) {
@@ -6668,6 +6668,19 @@ export struct WatchPage {
     return title + ' ' + this.verticalHudPercent.toString() + '%';
   }
 
+  private setMinimizedAnimated(next: boolean): void {
+    if (this.minimized === next) {
+      return;
+    }
+    if (this.systemPip || this.inBackground || this.initialVideo.shorts) {
+      this.minimized = next;
+      return;
+    }
+    this.getUIContext().animateTo({ duration: 280, curve: Curve.FastOutSlowIn }, () => {
+      this.minimized = next;
+    });
+  }
+
   private minimizePlayer(): void {
     this.menu = '';
     if (this.fullscreen) {
@@ -6678,7 +6691,7 @@ export struct WatchPage {
         this.setFullscreen(false);
       }
     }
-    this.minimized = true;
+    this.setMinimizedAnimated(true);
   }
 
   private switchPlayerControls(official: boolean): void {
@@ -6853,7 +6866,7 @@ export struct WatchPage {
           if (this.followingMiniDrag || Date.now() - this.miniDragEndedAt < 250) {
             return;
           }
-          this.minimized = false;
+          this.setMinimizedAnimated(false);
           this.showVideoControls();
         } else if (this.initialVideo.shorts) {
           this.tapVideo();
@@ -9032,15 +9045,20 @@ export struct WatchPage {
         }.width(this.fullscreenChatWidth()).height(this.availableHeight - 142)
           .position({ x: this.availableWidth - this.fullscreenChatWidth() - 14, y: 76 })
           .backgroundColor('#C2151515').borderRadius(16).clip(true).zIndex(5)
+          .transition(TransitionEffect.move(TransitionEdge.END).animation({ duration: 220, curve: Curve.FastOutSlowIn }))
       }
       if (this.initialVideo.shorts && !this.minimized && !this.systemPip && this.commentsOpen) {
         Column() {
           this.commentsPanel()
         }.width('100%').height('68%').borderRadius({ topLeft: 24, topRight: 24 })
           .clip(true).backgroundColor($r('app.color.page_surface')).zIndex(5)
+          .transition(TransitionEffect.move(TransitionEdge.BOTTOM).animation({ duration: 240, curve: Curve.FastOutSlowIn }))
       }
       if (this.menu && !this.minimized && !this.systemPip && !this.standby) {
-        this.playerMenuOverlay()
+        Column() {
+          this.playerMenuOverlay()
+        }.width('100%').height('100%').zIndex(6)
+          .transition(TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut }))
       }
     }.width('100%').height('100%')
   }

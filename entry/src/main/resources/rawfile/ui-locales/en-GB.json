@@ -256,8 +256,15 @@
   "在内置浏览器中打开 YouTube，手动登录或完成人机验证": "Open YouTube in the built-in browser to sign in or complete verification manually",
   "完成": "Done",
   "前进": "Forward",
-  "刷新": "Refresh",
   "在系统浏览器打开": "Open in system browser",
   "已同步网页会话": "Browser session synced",
-  "无法打开系统浏览器。": "Unable to open the system browser."
+  "无法打开系统浏览器。": "Unable to open the system browser.",
+  "退出登录": "Sign out",
+  "退出 YouTube 账号": "Sign out of YouTube",
+  "将清除本机 YouTube 登录状态并退出 qCloud 上已同步的 YouTube 会话（保留 QID 登录与服务器连接配置）。": "This clears your local YouTube sign-in and signs out the synced YouTube session on qCloud (your QID login and server settings are kept).",
+  "将清除本机 YouTube 登录状态与本地缓存，之后可随时重新登录或切换账号。": "This clears your local YouTube sign-in and cached feeds. You can sign in again or switch accounts anytime.",
+  "已清除本机登录状态，qCloud 云端退出失败，请稍后重试": "Local sign-in cleared, but qCloud sign-out failed. Please try again later.",
+  "已退出本机 YouTube 账号（云端会话需在主设备退出）": "Signed out locally (sign out the cloud session from your primary device).",
+  "已退出 YouTube 账号并清理 qCloud 同步会话": "Signed out of YouTube and cleared the synced qCloud session.",
+  "已退出 YouTube 账号": "Signed out of YouTube"
 }

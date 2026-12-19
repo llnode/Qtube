@@ -240,6 +240,29 @@ export class QtubeQidService {
 
   private static webEngineCookieWarmed: boolean = false;
 
+  static async clearLocalYouTubeCookies(): Promise<void> {
+    const clearOnce = (): void => {
+      try {
+        webview.WebCookieManager.clearAllCookiesSync();
+      } catch (_) {}
+      try {
+        webview.WebCookieManager.clearSessionCookieSync();
+      } catch (_) {}
+    };
+    try {
+      clearOnce();
+    } catch (_) {
+      if (!QtubeQidService.webEngineCookieWarmed) {
+        QtubeQidService.webEngineCookieWarmed = true;
+        try {
+          webview.WebviewController.initializeWebEngine();
+        } catch (_e2) {}
+      }
+      clearOnce();
+    }
+    await webview.WebCookieManager.saveCookieAsync().catch(() => {});
+  }
+
   static readLocalYouTubeCookies(): string {
     const readOnce = (): string => {
       const www = webview.WebCookieManager.fetchCookieSync('https://www.youtube.com') || '';
