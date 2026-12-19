@@ -6975,13 +6975,13 @@ struct Index {
           if (SUPPORTS_FLOATING_TABS) {
             Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
               TabContent() {}.hitTestBehavior(HitTestMode.None)
-                .tabBar(this.floatingTabItem(0, $r('sys.symbol.house'), $r('sys.symbol.house_fill'), '首页', true))
+                .tabBar(this.floatingTabItem(0, $r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'), '首页', true))
               TabContent() {}.hitTestBehavior(HitTestMode.None)
-                .tabBar(this.floatingTabItem(1, $r('sys.symbol.play_circle'), $r('sys.symbol.play_circle_fill'), 'Shorts', false))
+                .tabBar(this.floatingTabItem(1, $r('sys.symbol.play_circle_fill'), $r('sys.symbol.play_circle_fill'), 'Shorts', false))
               TabContent() {}.hitTestBehavior(HitTestMode.None)
-                .tabBar(this.floatingTabItem(2, $r('sys.symbol.square_stack_3d'), $r('sys.symbol.square_stack_3d_fill'), '订阅', true))
+                .tabBar(this.floatingTabItem(2, $r('sys.symbol.square_stack_3d_fill'), $r('sys.symbol.square_stack_3d_fill'), '订阅', true))
               TabContent() {}.hitTestBehavior(HitTestMode.None)
-                .tabBar(this.floatingTabItem(3, $r('sys.symbol.person'), $r('sys.symbol.person_fill'), '我的', true))
+                .tabBar(this.floatingTabItem(3, $r('sys.symbol.person_fill'), $r('sys.symbol.person_fill'), '我的', true))
             }
             .width(this.floatingTabsOuterWidth())
             .height(this.tabHeight + 11 + this.feedTabInset())
@@ -7010,13 +7010,13 @@ struct Index {
             .onChange(index => this.switchTab(index))
           } else {
             Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
-              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.house'), $r('sys.symbol.house_fill'),
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'),
                 tr('首页', this.uiLocale), this.tabHeight, this.accent))
-              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_circle'), $r('sys.symbol.play_circle_fill'),
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_circle_fill'), $r('sys.symbol.play_circle_fill'),
                 'Shorts', this.tabHeight, this.accent))
-              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_stack_3d'), $r('sys.symbol.square_stack_3d_fill'),
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_stack_3d_fill'), $r('sys.symbol.square_stack_3d_fill'),
                 tr('订阅', this.uiLocale), this.tabHeight, this.accent))
-              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person_fill'), $r('sys.symbol.person_fill'),
                 tr('我的', this.uiLocale), this.tabHeight, this.accent))
             }.width('100%').height(this.tabHeight + this.feedTabInset())
               .barHeight(this.tabHeight)
