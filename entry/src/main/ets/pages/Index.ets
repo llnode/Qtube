@@ -101,8 +101,9 @@ const TAB_INACTIVE = $r('app.color.tab_inactive');
 const SURFACE = '#FFFFFF';
 const TAB_HEIGHTS: number[] = [48, 56, 64];
 const DEFAULT_TAB_HEIGHT = 56;
-const TAB_BOTTOM_MARGIN = 4;
+const TAB_BOTTOM_MARGIN = 7;
 const FLOATING_TAB_WIDTH = 264;
+const FLOATING_TAB_OUTER_WIDTH = 304;
 const HOME_DOUBLE_TAP_MS = 380;
 const MINI_PLAYER_WIDTH = 202;
 const WIDE_MINI_PLAYER_WIDTH = 280;
@@ -303,22 +304,6 @@ struct SideRailItem {
       .accessibilityText(this.localizeLabel ? tr(this.labelKey, this.locale) : this.labelKey)
       .accessibilitySelected(this.activeTab === this.index)
       .onClick(() => this.onPress())
-  }
-}
-
-class TabsBarModifier implements AttributeModifier<TabsAttribute> {
-  private floatingTab: FloatingTabBarStyle;
-
-  constructor(floatingTab: FloatingTabBarStyle) {
-    this.floatingTab = floatingTab;
-  }
-
-  applyNormalAttribute(instance: TabsAttribute): void {
-    if (HAS_SYSTEM_GLASS) {
-      instance.barFloatingStyle(this.floatingTab);
-    } else {
-      instance.barBackgroundColor($r('app.color.page_surface'));
-    }
   }
 }
 
@@ -569,23 +554,14 @@ struct Index {
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
-  // Disable continuous touch/sensor lightEffect and per-frame backdrop colorInvert readbacks (Qmart pattern).
-  private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
-    style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
+  // Match Qwitter (Qyx) HarmonyOS 6 floating liquid-glass capsule material (THIN + transparent + shadow + white rim light).
+  private readonly tabMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
+    style: uiMaterial.ImmersiveStyle.THIN,
     materialColor: Color.Transparent,
-    colorInvert: false,
-    applyShadow: false,
-    interactive: false
+    interactive: true,
+    applyShadow: true,
+    lightEffect: { color: Color.White }
   }) : undefined;
-  private floatingTab: FloatingTabBarStyle = {
-    barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
-    barSideMargin: 10,
-    barBottomMargin: TAB_BOTTOM_MARGIN,
-    maskColor: Color.Transparent,
-    maskHeight: 0,
-    systemMaterial: this.tabMaterial
-  };
-  private readonly tabBarModifier: TabsBarModifier = new TabsBarModifier(this.floatingTab);
 
   aboutToAppear(): void {
     this.loadAppearance().finally(() => {
@@ -6860,6 +6836,42 @@ struct Index {
     }.width('100%').height('100%')
   }
 
+  private floatingPillWidth(): number {
+    return this.viewportWidth > 0
+      ? Math.min(FLOATING_TAB_WIDTH, Math.max(200, this.viewportWidth - 24))
+      : FLOATING_TAB_WIDTH;
+  }
+
+  private floatingTabsOuterWidth(): number {
+    return this.viewportWidth > 0
+      ? Math.min(FLOATING_TAB_OUTER_WIDTH, this.viewportWidth)
+      : FLOATING_TAB_OUTER_WIDTH;
+  }
+
+  @Builder
+  floatingTabItem(index: number, icon: Resource, selectedIcon: Resource, labelKey: string, localizeLabel: boolean = true) {
+    Column({ space: 2 }) {
+      SymbolGlyph(this.activeTab === index ? selectedIcon : icon)
+        .fontSize(this.tabHeight === 48 ? 20 : this.tabHeight === 64 ? 23 : 21)
+        .fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor([this.activeTab === index ? this.accent : TAB_INACTIVE])
+      Text(localizeLabel ? tr(labelKey, this.uiLocale) : labelKey)
+        .width('100%')
+        .fontSize(this.tabHeight === 48 ? 10 : 10.5)
+        .lineHeight(12)
+        .textAlign(TextAlign.Center)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.activeTab === index ? this.accent : TAB_INACTIVE)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .accessibilityText(localizeLabel ? tr(labelKey, this.uiLocale) : labelKey)
+  }
+
   private tabStyle(icon: Resource, selectedIcon: Resource, label: string, height: number, accent: string): BottomTabBarStyle {
     const iconSize = height === 48 ? 20 : height === 64 ? 24 : 22;
     const symbols: TabBarSymbol = {
@@ -6955,25 +6967,62 @@ struct Index {
           this.shortsList()
         }
         if (!this.usesSideRail()) {
-          Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'),
-              tr('首页', this.uiLocale), this.tabHeight, this.accent))
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_circle_fill'), $r('sys.symbol.play_circle_fill'),
-              'Shorts', this.tabHeight, this.accent))
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_stack_3d_fill'), $r('sys.symbol.square_stack_3d_fill'),
-              tr('订阅', this.uiLocale), this.tabHeight, this.accent))
-            TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person_fill'), $r('sys.symbol.person_fill'),
-              tr('我的', this.uiLocale), this.tabHeight, this.accent))
-          }.width('100%').height(this.tabHeight + (HAS_SYSTEM_GLASS ? TAB_BOTTOM_MARGIN : this.feedTabInset()))
-            .barHeight(this.tabHeight)
-            .barOverlap(HAS_SYSTEM_GLASS)
-            .attributeModifier(this.tabBarModifier)
-            .backgroundColor(HAS_SYSTEM_GLASS ? Color.Transparent : (this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface')))
-            .padding({ bottom: HAS_SYSTEM_GLASS ? 0 : this.feedTabInset() })
-            .margin({ bottom: HAS_SYSTEM_GLASS ? this.feedTabInset() : 0 })
+          if (HAS_SYSTEM_GLASS) {
+            Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
+              TabContent() {}.hitTestBehavior(HitTestMode.None)
+                .tabBar(this.floatingTabItem(0, $r('sys.symbol.house'), $r('sys.symbol.house_fill'), '首页', true))
+              TabContent() {}.hitTestBehavior(HitTestMode.None)
+                .tabBar(this.floatingTabItem(1, $r('sys.symbol.play_circle'), $r('sys.symbol.play_circle_fill'), 'Shorts', false))
+              TabContent() {}.hitTestBehavior(HitTestMode.None)
+                .tabBar(this.floatingTabItem(2, $r('sys.symbol.square_stack_3d'), $r('sys.symbol.square_stack_3d_fill'), '订阅', true))
+              TabContent() {}.hitTestBehavior(HitTestMode.None)
+                .tabBar(this.floatingTabItem(3, $r('sys.symbol.person'), $r('sys.symbol.person_fill'), '我的', true))
+            }
+            .width(this.floatingTabsOuterWidth())
+            .height(this.tabHeight + 11 + this.feedTabInset())
             .scrollable(false)
+            .animationMode(AnimationMode.NO_ANIMATION)
+            .animationDuration(0)
+            .barMode(BarMode.Fixed)
+            .barHeight(this.tabHeight)
+            .barOverlap(true)
+            .barFloatingStyle({
+              barWidth: {
+                smallBarWidth: this.floatingPillWidth(),
+                mediumBarWidth: this.floatingPillWidth(),
+                largeBarWidth: this.floatingPillWidth()
+              },
+              barSideMargin: 12,
+              barBottomMargin: TAB_BOTTOM_MARGIN + this.feedTabInset(),
+              maskHeight: 0,
+              maskColor: Color.Transparent,
+              systemMaterial: this.tabMaterial,
+              adaptToHandedness: false
+            })
+            .backgroundColor(Color.Transparent)
+            .hitTestBehavior(HitTestMode.Transparent)
             .onTabBarClick(index => this.homeTabTapped(index))
             .onChange(index => this.switchTab(index))
+          } else {
+            Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.house'), $r('sys.symbol.house_fill'),
+                tr('首页', this.uiLocale), this.tabHeight, this.accent))
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.play_circle'), $r('sys.symbol.play_circle_fill'),
+                'Shorts', this.tabHeight, this.accent))
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.square_stack_3d'), $r('sys.symbol.square_stack_3d_fill'),
+                tr('订阅', this.uiLocale), this.tabHeight, this.accent))
+              TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.person'), $r('sys.symbol.person_fill'),
+                tr('我的', this.uiLocale), this.tabHeight, this.accent))
+            }.width('100%').height(this.tabHeight + this.feedTabInset())
+              .barHeight(this.tabHeight)
+              .barOverlap(false)
+              .barBackgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
+              .backgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
+              .padding({ bottom: this.feedTabInset() })
+              .scrollable(false)
+              .onTabBarClick(index => this.homeTabTapped(index))
+              .onChange(index => this.switchTab(index))
+          }
         }
       }.width('100%').layoutWeight(1)
     }.width('100%').height('100%').layoutWeight(1)
