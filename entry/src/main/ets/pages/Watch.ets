@@ -6466,6 +6466,29 @@ export struct WatchPage {
     return true;
   }
 
+  private handleVideoSwipe(offset: number): void {
+    if (Math.abs(offset) < 32) {
+      return;
+    }
+    if (offset > 0) {
+      if (this.fullscreen) {
+        if (this.fullScreenExit) {
+          this.fullScreenExit.exitFullScreen();
+        } else {
+          this.nativeFullscreen = false;
+          this.setFullscreen(false);
+        }
+      } else {
+        this.minimizePlayer();
+      }
+    } else if (this.minimized) {
+      this.setMinimizedAnimated(false);
+    } else if (!this.fullscreen) {
+      this.nativeFullscreen = true;
+      this.setFullscreen(true);
+    }
+  }
+
   private clearVerticalHudTimer(): void {
     if (this.verticalHudHideTimer >= 0) {
       clearTimeout(this.verticalHudHideTimer);
@@ -6552,6 +6575,11 @@ export struct WatchPage {
     if (zone === 'none') {
       return;
     }
+    if (zone === 'fullscreen') {
+      this.verticalGestureActive = true;
+      this.verticalGestureSide = 'fullscreen';
+      return;
+    }
     this.clearVerticalHudTimer();
     if (zone === 'brightness') {
       let startBrightness = this.gestureBrightnessValue;
@@ -6632,13 +6660,20 @@ export struct WatchPage {
     }
   }
 
-  private finishVerticalPlayerGesture(): void {
+  private finishVerticalPlayerGesture(offsetY: number = 0, cancelled: boolean = false): void {
     if (!this.verticalGestureActive) {
       return;
     }
+    const side = this.verticalGestureSide;
     this.verticalGestureActive = false;
     this.verticalGestureSide = 'none';
     this.verticalGestureEndedAt = Date.now();
+    if (side === 'fullscreen') {
+      if (!cancelled) {
+        this.handleVideoSwipe(offsetY);
+      }
+      return;
+    }
     this.clearVerticalHudTimer();
     this.verticalHudHideTimer = setTimeout(() => {
       this.verticalHudHideTimer = -1;
@@ -7424,7 +7459,7 @@ export struct WatchPage {
               this.onShortDragCancel();
             }
           } else if (this.verticalGestureActive) {
-            this.finishVerticalPlayerGesture();
+            this.finishVerticalPlayerGesture(event ? event.offsetY : 0, false);
           }
         })
         .onActionCancel(() => {
@@ -7432,7 +7467,7 @@ export struct WatchPage {
             this.followingShortDrag = false;
             this.onShortDragCancel();
           } else if (this.verticalGestureActive) {
-            this.finishVerticalPlayerGesture();
+            this.finishVerticalPlayerGesture(0, true);
           }
         })))
   }

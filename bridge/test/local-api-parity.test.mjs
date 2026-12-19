@@ -431,3 +431,36 @@ test('Live HLS path-segment client tags & chronological subscriptions sorting ma
   assert.deepEqual(localSorted, cloudSorted);
   assert.deepEqual(cloudSorted, ['live1', 'zh1', 'an1', 'es1', 'tw1', 'old1', 'yr1', 'unk1', 'unk2']);
 });
+
+test('PlayerGesturePolicy restricts brightness/volume to outer 25% bands and reserves middle 50% for fullscreen swipe', async () => {
+  const srcPath = path.join(ETS_PLAYER_DIR, 'PlayerGesturePolicy.ets');
+  const rawTs = fs.readFileSync(srcPath, 'utf8');
+  const jsCode = stripTypeScriptTypes(rawTs, { mode: 'strip' });
+  const tmpFile = path.join(os.tmpdir(), `qtube-gesture-policy-${process.pid}-${Date.now()}.mjs`);
+  fs.writeFileSync(tmpFile, jsCode, 'utf8');
+  let policy;
+  try {
+    policy = await import(pathToFileURL(tmpFile).href);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch (_) {}
+  }
+
+  const W = 400;
+  const H = 225;
+  // System back-gesture edges excluded
+  assert.equal(policy.classifyVerticalGestureZone(10, 110, W, H, false, false), 'none');
+  assert.equal(policy.classifyVerticalGestureZone(390, 110, W, H, false, false), 'none');
+  // Top & bottom exclusion bars
+  assert.equal(policy.classifyVerticalGestureZone(60, 20, W, H, false, false), 'none');
+  assert.equal(policy.classifyVerticalGestureZone(200, 210, W, H, false, false), 'none');
+  // Left 25% -> brightness (< 100)
+  assert.equal(policy.classifyVerticalGestureZone(30, 110, W, H, false, false), 'brightness');
+  assert.equal(policy.classifyVerticalGestureZone(99, 110, W, H, false, false), 'brightness');
+  // Center 50% -> fullscreen ([100, 300])
+  assert.equal(policy.classifyVerticalGestureZone(100, 110, W, H, false, false), 'fullscreen');
+  assert.equal(policy.classifyVerticalGestureZone(200, 110, W, H, false, false), 'fullscreen');
+  assert.equal(policy.classifyVerticalGestureZone(300, 110, W, H, false, false), 'fullscreen');
+  // Right 25% -> volume (> 300)
+  assert.equal(policy.classifyVerticalGestureZone(301, 110, W, H, false, false), 'volume');
+  assert.equal(policy.classifyVerticalGestureZone(370, 110, W, H, false, false), 'volume');
+});

@@ -1,4 +1,7 @@
-export type VerticalGestureSide = 'none' | 'brightness' | 'volume';
+export type VerticalGestureSide = 'none' | 'brightness' | 'volume' | 'fullscreen';
+
+export const LEFT_BRIGHTNESS_ZONE_RATIO = 0.25;
+export const RIGHT_VOLUME_ZONE_RATIO = 0.75;
 
 export const MIN_WINDOW_BRIGHTNESS = 0.01;
 export const MAX_WINDOW_BRIGHTNESS = 1.0;
@@ -23,7 +26,8 @@ export function classifyVerticalGestureZone(
     width <= 0 || height <= 0) {
     return 'none';
   }
-  if (width > 64 && (localX < 28 || localX > width - 28)) {
+  const edgeExclusion = width > 160 ? 28 : (width > 64 ? 12 : 0);
+  if (edgeExclusion > 0 && (localX < edgeExclusion || localX > width - edgeExclusion)) {
     return 'none';
   }
   if (height > 110) {
@@ -33,7 +37,13 @@ export function classifyVerticalGestureZone(
       return 'none';
     }
   }
-  return localX < width * 0.5 ? 'brightness' : 'volume';
+  if (localX < width * LEFT_BRIGHTNESS_ZONE_RATIO) {
+    return 'brightness';
+  }
+  if (localX > width * RIGHT_VOLUME_ZONE_RATIO) {
+    return 'volume';
+  }
+  return 'fullscreen';
 }
 
 export function computeBrightnessFromDrag(
