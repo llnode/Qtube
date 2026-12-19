@@ -12,7 +12,7 @@ import { ContinueWatchPayload, shouldUseSideRail } from '../player/DisplayLayout
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { DEFAULT_BROWSER_URL, displayHostFromUrl, resolveSafeBrowserUrl } from '../player/PlayerGesturePolicy';
 import { webview } from '@kit.ArkWeb';
-import { SymbolGlyphModifier, window } from '@kit.ArkUI';
+import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { AbilityConstant, bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
@@ -569,13 +569,21 @@ struct Index {
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
-  // Use HarmonyOS native floating tab bar material without custom tint overrides.
-  private readonly floatingTab: FloatingTabBarStyle = {
+  // Disable continuous touch/sensor lightEffect and per-frame backdrop colorInvert readbacks (Qmart pattern).
+  private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = HAS_SYSTEM_GLASS ? new uiMaterial.ImmersiveMaterial({
+    style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
+    materialColor: Color.Transparent,
+    colorInvert: false,
+    applyShadow: false,
+    interactive: false
+  }) : undefined;
+  private floatingTab: FloatingTabBarStyle = {
     barWidth: { smallBarWidth: FLOATING_TAB_WIDTH, mediumBarWidth: FLOATING_TAB_WIDTH, largeBarWidth: FLOATING_TAB_WIDTH },
     barSideMargin: 10,
     barBottomMargin: TAB_BOTTOM_MARGIN,
     maskColor: Color.Transparent,
-    maskHeight: 0
+    maskHeight: 0,
+    systemMaterial: this.tabMaterial
   };
   private readonly tabBarModifier: TabsBarModifier = new TabsBarModifier(this.floatingTab);
 
