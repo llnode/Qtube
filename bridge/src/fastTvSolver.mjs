@@ -11,6 +11,7 @@ export const TV_COBALT_UA = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
 export const TV_SAMSUNG_UA = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1';
 export const TV_CLIENT_VERSION = '5.20260707';
 export const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36';
+export const WEB_CLIENT_VERSION = '2.20260708.00.00';
 export const WEB_CREATOR_VERSION = '1.20260708.06.00';
 export const VISIONOS_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 export const VISIONOS_CLIENT_VERSION = '1.02';
@@ -23,7 +24,7 @@ const CLIENT_COOLDOWN_MS = 10 * 60 * 1000;      // Skip a bot-flagged/GVS-403 cl
 const LATE_CUTOFF_MIN_DURATION_SEC = 70;        // Probe past YouTube's ~60-65s GVS PO-token cutoff
 const LATE_CUTOFF_TARGET_SEC = 95;
 
-function buildFullSapisidAuth(cookieHeader) {
+export function buildFullSapisidAuth(cookieHeader) {
   const raw = String(cookieHeader || '');
   const sapisid = /(?:^|;\s*)SAPISID=([^;]+)/.exec(raw)?.[1] || '';
   const p1 = /(?:^|;\s*)__Secure-1PAPISID=([^;]+)/.exec(raw)?.[1] || '';
@@ -126,10 +127,10 @@ export class FastTvSolver {
             'Content-Type': 'application/json',
             'User-Agent': WEB_UA,
             'X-YouTube-Client-Name': '1',
-            'X-YouTube-Client-Version': '2.20260708.00.00'
+            'X-YouTube-Client-Version': WEB_CLIENT_VERSION
           },
           body: JSON.stringify({
-            context: { client: { clientName: 'WEB', clientVersion: '2.20260708.00.00', hl: 'en', gl: 'US' } }
+            context: { client: { clientName: 'WEB', clientVersion: WEB_CLIENT_VERSION, hl: 'en', gl: 'US' } }
           }),
           signal: AbortSignal.timeout(6_000)
         });

@@ -463,4 +463,16 @@ test('PlayerGesturePolicy restricts brightness/volume to outer 25% bands and res
   // Right 25% -> volume (> 300)
   assert.equal(policy.classifyVerticalGestureZone(301, 110, W, H, false, false), 'volume');
   assert.equal(policy.classifyVerticalGestureZone(370, 110, W, H, false, false), 'volume');
+
+  // Unfolded tablet / wide watch layout gesture invariants in Watch.ets:
+  // outer Scroll must reject built-in PAN_GESTURE when touch starts on playback surface,
+  // touch-down coordinates must anchor zone classification, and controlSurfaceTouch must match timestamp.
+  const watchSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/Watch.ets'), 'utf8');
+  assert.ok(watchSrc.includes('.onGestureRecognizerJudgeBegin('));
+  assert.ok(watchSrc.includes('GestureControl.GestureType.PAN_GESTURE'));
+  assert.ok(watchSrc.includes('GestureJudgeResult.REJECT'));
+  assert.ok(watchSrc.includes('this.playbackTouchDownWindowX - originX'));
+  assert.ok(watchSrc.includes('this.controlSurfaceTouchDownSig'));
+  assert.ok(watchSrc.includes('this.playbackTouchDownSig'));
+  assert.ok(watchSrc.includes('clearVolumeInitTimer()'));
 });

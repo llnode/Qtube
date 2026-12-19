@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
 import { warmMediaHead, sweepExpiredHeadCache } from './mediaProxy.mjs';
-import { FastTvSolver } from './fastTvSolver.mjs';
+import { FastTvSolver, buildFullSapisidAuth, WEB_UA, WEB_CLIENT_VERSION } from './fastTvSolver.mjs';
 import {
   fetchCaptionCatalogFromYouTube,
   fetchCaptionCuesFromTrack,
@@ -705,9 +705,12 @@ export class YouTubeEngine {
       const contentObj = payload?.properties?.content;
       const message = String(contentObj?.content || '');
       const runs = extractCommentRunsFromContent(contentObj, extraCustomEmojiMap);
+      const rawAvatar = String(payload?.author?.avatarThumbnailUrl || payload?.author?.avatarUrl || '').trim();
+      const avatar = (rawAvatar ? (rawAvatar.startsWith('//') ? 'https:' + rawAvatar : rawAvatar) : '') ||
+        bestThumb(payload?.author?.avatarThumbnail || payload?.author?.avatar || payload?.avatar || vm?.authorThumbnail || vm?.avatar);
       comments.push({
         id: cid,
-        avatar: String(payload?.author?.avatarThumbnailUrl || ''),
+        avatar,
         repliesLabel: isReplies ? '' : finalRepliesLabel,
         liked,
         disliked,
@@ -827,6 +830,66 @@ export class YouTubeEngine {
     };
   }
 
+  async _postInnerTubeWeb(endpoint, bodyFields = {}, hl = 'en', gl = 'US', timeoutMs = 10_000) {
+    const safeHl = /^[a-zA-Z-]{2,10}$/.test(hl) ? hl : 'en';
+    const safeGl = /^[A-Z]{2}$/i.test(gl) ? gl.toUpperCase() : 'US';
+    const origin = 'https://www.youtube.com';
+    const headers = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'User-Agent': WEB_UA,
+      'Origin': origin,
+      'Referer': `${origin}/`,
+      'X-Origin': origin,
+      'X-YouTube-Client-Name': '1',
+      'X-YouTube-Client-Version': WEB_CLIENT_VERSION,
+      'Accept-Language': `${safeHl},en;q=0.8`
+    };
+    const visitorData = this.fastTvSolver?.visitorData || '';
+    if (visitorData) {
+      headers['X-Goog-Visitor-Id'] = visitorData;
+    }
+    if (this.cookieHeader) {
+      headers['Cookie'] = this.cookieHeader;
+      headers['X-Goog-AuthUser'] = '0';
+      const auth = buildFullSapisidAuth(this.cookieHeader);
+      if (auth) {
+        headers['Authorization'] = auth;
+      }
+    }
+    const client = {
+      clientName: 'WEB',
+      clientVersion: WEB_CLIENT_VERSION,
+      hl: safeHl,
+      gl: safeGl
+    };
+    if (visitorData) {
+      client.visitorData = visitorData;
+    }
+    const resp = await fetch(`${origin}/youtubei/v1/${endpoint}?prettyPrint=false`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ context: { client }, ...bodyFields }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!resp.ok) {
+      let errStatus = '';
+      try {
+        const errText = await resp.text();
+        if (errText) {
+          const errJson = JSON.parse(errText);
+          errStatus = String(errJson?.error?.status || '');
+        }
+      } catch (_) {}
+      if (resp.status === 401 || errStatus === 'UNAUTHENTICATED') {
+        throw new Error('SIGN_IN_REQUIRED');
+      }
+      throw new Error(`InnerTube ${endpoint} HTTP ${resp.status}`);
+    }
+    const text = await resp.text();
+    return text ? JSON.parse(text) : {};
+  }
+
   async interactRating({ videoId, action = 'like' }) {
     if (!VIDEO_ID_RE.test(videoId || '')) {
       throw new Error('Invalid video ID');
@@ -834,16 +897,20 @@ export class YouTubeEngine {
     if (!this.signedIn) {
       throw new Error('SIGN_IN_REQUIRED');
     }
-    const yt = await this._getClient('en', 'US');
+    let endpoint = '';
     if (action === 'like') {
-      await yt.interact.like(videoId);
+      endpoint = 'like/like';
     } else if (action === 'dislike') {
-      await yt.interact.dislike(videoId);
+      endpoint = 'like/dislike';
     } else if (action === 'remove' || action === 'unlike' || action === 'undislike') {
-      await yt.interact.removeRating(videoId);
+      endpoint = 'like/removelike';
     } else {
       throw new Error('Invalid rating action');
     }
+    // Use direct WEB InnerTube request matching LocalInnerTubeClient: youtubei.js v13.4.0
+    // InteractionManager sends target as a bare string with client='TV', omits X-Origin/Referer,
+    // and skips SAPISID1PHASH/SAPISID3PHASH.
+    await this._postInnerTubeWeb(endpoint, { target: { videoId } }, 'en', 'US', 10_000);
     this._invalidateWatchCache(videoId);
     return {
       ok: true,

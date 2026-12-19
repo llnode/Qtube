@@ -466,7 +466,16 @@ export struct WatchPage {
   private horizontalSeekEndedAt: number = 0;
   private playbackSurfaceWidth: number = 0;
   private playbackSurfaceHeight: number = 0;
+  private playbackSurfaceGlobalX: number = 0;
+  private playbackSurfaceGlobalY: number = 0;
+  private playbackTouchActive: boolean = false;
+  private playbackTouchDownSig: string = '';
+  private playbackTouchDownAt: number = 0;
+  private playbackTouchDownWindowX: number = Number.NaN;
+  private playbackTouchDownWindowY: number = Number.NaN;
   private controlSurfaceTouch: boolean = false;
+  private controlSurfaceTouchDownSig: string = '';
+  private controlSurfaceTouchDownAt: number = 0;
   @State private verticalHudKind: string = '';
   @State private verticalHudPercent: number = 0;
   @State private volumePanelMounted: boolean = false;
@@ -475,6 +484,7 @@ export struct WatchPage {
   private verticalGestureSide: VerticalGestureSide = 'none';
   private verticalGestureEndedAt: number = 0;
   private verticalHudHideTimer: number = -1;
+  private volumeInitTimer: number = -1;
   private gestureBrightnessStart: number = DEFAULT_BRIGHTNESS_START;
   private gestureBrightnessValue: number = -1;
   private cachedWindowBrightness: number = -1;
@@ -1811,7 +1821,7 @@ export struct WatchPage {
   private commentForEachKey(comment: WebComment, extra: string = ''): string {
     const st = this.commentTranslationStateFor(comment);
     const trTag = !st ? '0' : (st.busy ? 'b' : (st.showingTranslated ? 't' : (st.error ? 'e' : 'o')));
-    return comment.id + '|' + comment.repliesLabel + '|' + comment.likes + '|' +
+    return comment.id + '|' + comment.avatar + '|' + comment.repliesLabel + '|' + comment.likes + '|' +
       comment.liked + '|' + comment.disliked + '|' + trTag + '|' +
       Object.keys(this.failedEmojiImages).length.toString() + extra;
   }
@@ -6542,12 +6552,34 @@ export struct WatchPage {
     }).catch(() => {});
   }
 
+  private touchDownSignature(event: TouchEvent): string {
+    const t = event.touches && event.touches.length > 0 ? event.touches[0] : undefined;
+    if (!t) {
+      return '';
+    }
+    const wx = Number.isFinite(Number(t.windowX)) ? Math.round(Number(t.windowX) * 10) : 0;
+    const wy = Number.isFinite(Number(t.windowY)) ? Math.round(Number(t.windowY) * 10) : 0;
+    return t.id.toString() + ':' + wx.toString() + ':' + wy.toString();
+  }
+
+  private clearVolumeInitTimer(): void {
+    if (this.volumeInitTimer >= 0) {
+      clearTimeout(this.volumeInitTimer);
+      this.volumeInitTimer = -1;
+    }
+  }
+
   private resetVerticalGestureState(restoreBrightness: boolean): void {
     this.clearVerticalHudTimer();
+    this.clearVolumeInitTimer();
     this.verticalGestureActive = false;
     this.verticalGestureSide = 'none';
     this.verticalHudKind = '';
     this.volumePanelMounted = false;
+    this.controlSurfaceTouch = false;
+    this.playbackTouchActive = false;
+    this.playbackTouchDownWindowX = Number.NaN;
+    this.playbackTouchDownWindowY = Number.NaN;
     if (restoreBrightness) {
       this.restoreWindowBrightness();
     }
@@ -6561,16 +6593,35 @@ export struct WatchPage {
       Date.now() - this.pinchEndedAt <= 250 || this.controlSurfaceTouch) {
       return;
     }
-    if (Math.abs(event.offsetX) > Math.abs(event.offsetY)) {
+    if (Math.abs(event.offsetX) > Math.abs(event.offsetY) * 1.15) {
       return;
     }
     const finger = event.fingerList && event.fingerList.length > 0 ? event.fingerList[0] : undefined;
-    if (!finger) {
+    const areaW = Number(event.target?.area?.width);
+    const areaH = Number(event.target?.area?.height);
+    const width = Number.isFinite(areaW) && areaW > 0
+      ? areaW
+      : (this.playbackSurfaceWidth > 0 ? this.playbackSurfaceWidth : this.availableWidth);
+    const height = Number.isFinite(areaH) && areaH > 0
+      ? areaH
+      : (this.playbackSurfaceHeight > 0 ? this.playbackSurfaceHeight : 220);
+    const gp = event.target?.area?.globalPosition;
+    const originX = gp && Number.isFinite(Number(gp.x)) ? Number(gp.x) : this.playbackSurfaceGlobalX;
+    const originY = gp && Number.isFinite(Number(gp.y)) ? Number(gp.y) : this.playbackSurfaceGlobalY;
+    let localX = finger ? finger.localX : Number.NaN;
+    let localY = finger ? finger.localY : Number.NaN;
+    if (Number.isFinite(this.playbackTouchDownWindowX) && Number.isFinite(this.playbackTouchDownWindowY)) {
+      const dx = this.playbackTouchDownWindowX - originX;
+      const dy = this.playbackTouchDownWindowY - originY;
+      if (dx >= 0 && dx <= width && dy >= 0 && dy <= height) {
+        localX = dx;
+        localY = dy;
+      }
+    }
+    if (!Number.isFinite(localX) || !Number.isFinite(localY)) {
       return;
     }
-    const width = this.playbackSurfaceWidth > 0 ? this.playbackSurfaceWidth : this.availableWidth;
-    const height = this.playbackSurfaceHeight > 0 ? this.playbackSurfaceHeight : 220;
-    const zone = classifyVerticalGestureZone(finger.localX, finger.localY, width, height,
+    const zone = classifyVerticalGestureZone(localX, localY, width, height,
       this.videoControlsVisible, this.fullscreen);
     if (zone === 'none') {
       return;
@@ -6581,6 +6632,7 @@ export struct WatchPage {
       return;
     }
     this.clearVerticalHudTimer();
+    this.clearVolumeInitTimer();
     if (zone === 'brightness') {
       let startBrightness = this.gestureBrightnessValue;
       if (this.mainWindowRef) {
@@ -6616,6 +6668,7 @@ export struct WatchPage {
         return;
       }
       const clampedStart = Math.max(minVol, Math.min(maxVol, Number.isFinite(currentVol) ? currentVol : minVol));
+      const wasMounted = this.volumePanelMounted;
       this.gestureVolumeMin = minVol;
       this.gestureVolumeMax = maxVol;
       this.gestureVolumeStart = clampedStart;
@@ -6625,7 +6678,21 @@ export struct WatchPage {
       this.verticalGestureSide = 'volume';
       this.verticalHudKind = 'volume';
       this.verticalHudPercent = volumePercent(clampedStart, minVol, maxVol);
-      this.updateVerticalPlayerGesture(event.offsetY);
+      const initialLevel = computeVolumeFromDrag(clampedStart, minVol, maxVol, event.offsetY, height);
+      if (wasMounted) {
+        if (initialLevel !== clampedStart) {
+          this.gestureVolumeLevel = initialLevel;
+          this.verticalHudPercent = volumePercent(initialLevel, minVol, maxVol);
+        }
+      } else if (initialLevel !== clampedStart) {
+        this.verticalHudPercent = volumePercent(initialLevel, minVol, maxVol);
+        this.volumeInitTimer = setTimeout(() => {
+          this.volumeInitTimer = -1;
+          if (this.verticalGestureActive && this.verticalGestureSide === 'volume' && this.volumePanelMounted) {
+            this.gestureVolumeLevel = initialLevel;
+          }
+        }, 16);
+      }
     } catch (_) {
       this.verticalGestureActive = false;
       this.verticalGestureSide = 'none';
@@ -6653,6 +6720,7 @@ export struct WatchPage {
         offsetY,
         height
       );
+      this.clearVolumeInitTimer();
       if (nextLevel !== this.gestureVolumeLevel) {
         this.gestureVolumeLevel = nextLevel;
         this.verticalHudPercent = volumePercent(nextLevel, this.gestureVolumeMin, this.gestureVolumeMax);
@@ -6665,6 +6733,7 @@ export struct WatchPage {
       return;
     }
     const side = this.verticalGestureSide;
+    this.clearVolumeInitTimer();
     this.verticalGestureActive = false;
     this.verticalGestureSide = 'none';
     this.verticalGestureEndedAt = Date.now();
@@ -6673,6 +6742,20 @@ export struct WatchPage {
         this.handleVideoSwipe(offsetY);
       }
       return;
+    }
+    if (side === 'volume' && !cancelled) {
+      const height = this.playbackSurfaceHeight > 0 ? this.playbackSurfaceHeight : 220;
+      const finalLevel = computeVolumeFromDrag(
+        this.gestureVolumeStart,
+        this.gestureVolumeMin,
+        this.gestureVolumeMax,
+        offsetY,
+        height
+      );
+      if (finalLevel !== this.gestureVolumeLevel) {
+        this.gestureVolumeLevel = finalLevel;
+        this.verticalHudPercent = volumePercent(finalLevel, this.gestureVolumeMin, this.gestureVolumeMax);
+      }
     }
     this.clearVerticalHudTimer();
     this.verticalHudHideTimer = setTimeout(() => {
@@ -7204,7 +7287,13 @@ export struct WatchPage {
             .title({ builder: this.centerPlaybackButton, height: 76 }, { backgroundColor: Color.Transparent })
             .width(304).height(76).backgroundColor(Color.Transparent).zIndex(3)
             .onTouch((event: TouchEvent) => {
-              this.controlSurfaceTouch = event.type === TouchType.Down || event.type === TouchType.Move;
+              if (event.type === TouchType.Down) {
+                this.controlSurfaceTouchDownSig = this.touchDownSignature(event);
+                this.controlSurfaceTouchDownAt = Date.now();
+                this.controlSurfaceTouch = true;
+              } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                this.controlSurfaceTouch = false;
+              }
             })
         }
       }.width('100%').height('100%')
@@ -7323,7 +7412,13 @@ export struct WatchPage {
           .position({ x: 0, y: IS_PC_DEVICE ? 8 : (this.fullscreen ? 16 : 8) }).backgroundColor(Color.Transparent).zIndex(3)
           .transition(TransitionEffect.OPACITY)
           .onTouch((event: TouchEvent) => {
-            this.controlSurfaceTouch = event.type === TouchType.Down || event.type === TouchType.Move;
+            if (event.type === TouchType.Down) {
+              this.controlSurfaceTouchDownSig = this.touchDownSignature(event);
+              this.controlSurfaceTouchDownAt = Date.now();
+              this.controlSurfaceTouch = true;
+            } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              this.controlSurfaceTouch = false;
+            }
             this.showVideoControls();
           })
       }
@@ -7335,7 +7430,13 @@ export struct WatchPage {
           .margin({ bottom: this.fullscreen ? 20 : Math.max(1, this.navigationInset) })
           .transition(TransitionEffect.OPACITY).zIndex(3)
           .onTouch((event: TouchEvent) => {
-            this.controlSurfaceTouch = event.type === TouchType.Down || event.type === TouchType.Move;
+            if (event.type === TouchType.Down) {
+              this.controlSurfaceTouchDownSig = this.touchDownSignature(event);
+              this.controlSurfaceTouchDownAt = Date.now();
+              this.controlSurfaceTouch = true;
+            } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+              this.controlSurfaceTouch = false;
+            }
             this.showVideoControls();
           })
       }
@@ -7343,10 +7444,33 @@ export struct WatchPage {
       .onAreaChange((_oldArea: Area, area: Area) => {
         this.playbackSurfaceWidth = Number(area.width) || 0;
         this.playbackSurfaceHeight = Number(area.height) || 0;
+        const gp = area.globalPosition;
+        this.playbackSurfaceGlobalX = gp && Number.isFinite(Number(gp.x)) ? Number(gp.x) : 0;
+        this.playbackSurfaceGlobalY = gp && Number.isFinite(Number(gp.y)) ? Number(gp.y) : 0;
       })
       .onTouch((event: TouchEvent) => {
-        if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (event.type === TouchType.Down) {
+          const sig = this.touchDownSignature(event);
+          const now = Date.now();
+          if (!this.controlSurfaceTouch || sig !== this.controlSurfaceTouchDownSig || now - this.controlSurfaceTouchDownAt > 50) {
+            this.controlSurfaceTouch = false;
+          }
+          this.playbackTouchDownSig = sig;
+          this.playbackTouchDownAt = now;
+          this.playbackTouchActive = true;
+          const t = event.touches && event.touches.length > 0 ? event.touches[0] : undefined;
+          if (t && Number.isFinite(Number(t.windowX)) && Number.isFinite(Number(t.windowY))) {
+            this.playbackTouchDownWindowX = Number(t.windowX);
+            this.playbackTouchDownWindowY = Number(t.windowY);
+          } else {
+            this.playbackTouchDownWindowX = Number.NaN;
+            this.playbackTouchDownWindowY = Number.NaN;
+          }
+        } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          this.playbackTouchActive = false;
           this.controlSurfaceTouch = false;
+          this.playbackTouchDownWindowX = Number.NaN;
+          this.playbackTouchDownWindowY = Number.NaN;
           this.endLongPressSpeed();
         }
       })
@@ -7428,7 +7552,7 @@ export struct WatchPage {
           direction: (this.minimized || this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen || this.standby)
             ? PanDirection.None
             : PanDirection.Vertical,
-          distance: this.initialVideo.shorts ? 6 : 12
+          distance: this.initialVideo.shorts ? 6 : 10
         })
         .onActionStart(event => {
           if (event && this.pinchStartZoom === undefined && this.initialVideo.shorts && !this.standby && !this.minimized &&
@@ -7448,6 +7572,9 @@ export struct WatchPage {
             this.onShortDragMove(event.offsetY);
           } else if (event && this.verticalGestureActive) {
             this.updateVerticalPlayerGesture(event.offsetY);
+          } else if (event && !this.initialVideo.shorts &&
+            Math.abs(event.offsetY) >= 12 && Math.abs(event.offsetY) >= Math.abs(event.offsetX)) {
+            this.startVerticalPlayerGesture(event);
           }
         })
         .onActionEnd(event => {
@@ -8380,23 +8507,24 @@ export struct WatchPage {
     Row({ space: 6 }) {
       if (this.channel) {
         Row() {
-          Stack() {
-            Row({ space: 6 }) {
-              if (this.channelAvatar) {
-                Image(this.channelAvatar).width(28).height(28).borderRadius(14).objectFit(ImageFit.Cover)
-                  .draggable(false).sourceSize({ width: 84, height: 84 })
-              } else {
-                SymbolGlyph($r('sys.symbol.person')).fontColor([$r('sys.color.ohos_id_color_text_primary')])
-                  .fontSize(17)
-              }
-              Text(this.channel).fontSize(13).fontWeight(FontWeight.Medium)
-                .fontColor($r('sys.color.ohos_id_color_text_primary')).flexShrink(1)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }.height(42).padding({ left: 7, right: 10 }).borderRadius(21).backgroundColor(PALE)
-          }.constraintSize({ maxWidth: '100%' }).height(42).borderRadius(21)
+          Row({ space: 6 }) {
+            if (this.channelAvatar) {
+              Image(this.channelAvatar).width(28).height(28).borderRadius(14).objectFit(ImageFit.Cover)
+                .draggable(false).sourceSize({ width: 84, height: 84 }).flexShrink(0)
+            } else {
+              SymbolGlyph($r('sys.symbol.person')).fontColor([$r('sys.color.ohos_id_color_text_primary')])
+                .fontSize(17).flexShrink(0)
+            }
+            Text(this.channel).fontSize(13).fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary')).flexShrink(1)
+              .constraintSize({ minWidth: 0 })
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.constraintSize({ maxWidth: '100%' }).height(42).padding({ left: 7, right: 10 })
+            .borderRadius(21).backgroundColor(PALE)
             .border({ width: 1, color: DETAIL_GLASS_BORDER })
+            .clip(true)
             .accessibilityText(tr('打开频道·', this.uiLocale) + this.channel).onClick(() => this.openChannel())
-        }.layoutWeight(1)
+        }.layoutWeight(1).constraintSize({ minWidth: 0 }).justifyContent(FlexAlign.Start)
       } else {
         Blank()
       }
@@ -8439,7 +8567,7 @@ export struct WatchPage {
             onPress: () => this.openOfficialVideo()
           })
         }.height(42).borderRadius(21).backgroundColor(PALE)
-      }.height(42).borderRadius(21).border({ width: 1, color: DETAIL_GLASS_BORDER })
+      }.height(42).borderRadius(21).border({ width: 1, color: DETAIL_GLASS_BORDER }).flexShrink(0)
     }.width('100%').height(46)
   }
 
@@ -8604,7 +8732,7 @@ export struct WatchPage {
           .borderRadius(16).objectFit(ImageFit.Cover).accessibilityLevel('no')
           .draggable(false).sourceSize({ width: 96, height: 96 })
       } else {
-        Text(comment.author.slice(0, 1)).width(nested ? 24 : 32).height(nested ? 24 : 32)
+        Text(comment.author.replace(/^@+/, '').slice(0, 1) || '@').width(nested ? 24 : 32).height(nested ? 24 : 32)
           .fontSize(12).fontColor(this.accent).textAlign(TextAlign.Center).borderRadius(16).backgroundColor(PALE)
       }
       Column({ space: 5 }) {
@@ -9068,6 +9196,25 @@ export struct WatchPage {
         }.width('100%').height(this.watchBodyHeight())
       }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
         .enableScrollInteraction(!this.fullscreen && !this.minimized && this.hasWideWatchLayout())
+        .onTouch((event: TouchEvent) => {
+          if (event.type === TouchType.Down) {
+            const sig = this.touchDownSignature(event);
+            const now = Date.now();
+            if (!this.playbackTouchActive || sig !== this.playbackTouchDownSig || now - this.playbackTouchDownAt > 50) {
+              this.playbackTouchActive = false;
+            }
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.playbackTouchActive = false;
+          }
+        })
+        .onGestureRecognizerJudgeBegin((_event: BaseGestureEvent, current: GestureRecognizer) => {
+          if (current.isBuiltIn() && current.getType() === GestureControl.GestureType.PAN_GESTURE &&
+            this.playbackTouchActive && !this.fullscreen && !this.minimized && !this.initialVideo.shorts &&
+            !this.officialControls && !this.usingDirectPlayer && !this.menu && !this.commentsOpen) {
+            return GestureJudgeResult.REJECT;
+          }
+          return GestureJudgeResult.CONTINUE;
+        })
         .backgroundColor(this.fullscreen || this.initialVideo.shorts ? BACKGROUND : $r('app.color.page_surface'))
         .onSizeChange((_previous, current) => {
           this.availableHeight = Number(current.height);

@@ -1460,6 +1460,11 @@ export class RemoteBridgeClient {
       JSON.stringify({ videoId, action }),
       12000
     );
+    if (data['ok'] === false) {
+      const code = asStr(data['code']);
+      const detail = asStr(data['message']) || asStr(data['error']) || 'Rating failed';
+      throw new Error(code ? (code + ':' + detail) : detail);
+    }
     return {
       ok: asBool(data['ok']),
       liked: asBool(data['liked']),
@@ -1540,6 +1545,11 @@ export class RemoteBridgeClient {
       JSON.stringify({ videoId, commentId, action }),
       12000
     );
+    if (data['ok'] === false) {
+      const code = asStr(data['code']);
+      const detail = asStr(data['message']) || asStr(data['error']) || 'Rating failed';
+      throw new Error(code ? (code + ':' + detail) : detail);
+    }
     return {
       ok: asBool(data['ok']),
       liked: asBool(data['liked']),

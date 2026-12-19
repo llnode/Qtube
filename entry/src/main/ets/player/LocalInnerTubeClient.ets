@@ -2141,10 +2141,17 @@ export class LocalInnerTubeClient {
       const contentObj = asObj(props?.['content']);
       const message = asStr(contentObj?.['content']);
       const runs = extractCommentRunsFromContent(contentObj, extraCustomEmojiMap);
+      const commentAvatar = normalizeUrl(asStr(auth?.['avatarThumbnailUrl'])) ||
+        normalizeUrl(asStr(auth?.['avatarUrl'])) ||
+        bestThumb(auth?.['avatarThumbnail']) ||
+        bestThumb(auth?.['avatar']) ||
+        bestThumb(payload?.['avatar']) ||
+        bestThumb(vm['authorThumbnail']) ||
+        bestThumb(vm['avatar']);
       comments.push({
         id: cid,
         author: asStr(auth?.['displayName']) || asStr(auth?.['handle']),
-        avatar: normalizeUrl(asStr(auth?.['avatarThumbnailUrl'])),
+        avatar: commentAvatar,
         message,
         runs: runs.length > 0 ? runs : undefined,
         date: asStr(props?.['publishedTime']),

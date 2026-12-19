@@ -52,9 +52,27 @@ const WATCH_DOM = `
   const subscribe = document.querySelector('ytd-watch-metadata ytd-subscribe-button-renderer');
   const subscribeButton = subscribe?.querySelector('button, [role="button"]');
   const subscribed = subscribe?.hasAttribute('subscribed') || Boolean(subscribe?.querySelector('[subscribed]'));
+  const normalizeAvatarUrl = raw => {
+    const s = typeof raw === 'string' ? raw.trim() : '';
+    if (!s) return '';
+    const src = s.startsWith('//') ? ('https:' + s) : s;
+    return /^https:\\/\\/(?:yt[0-9]*\\.googleusercontent\\.com|yt[0-9]*\\.ggpht\\.com|lh[0-9]+\\.googleusercontent\\.com|ci[0-9]+\\.googleusercontent\\.com)\\//i.test(src) ? src : '';
+  };
   const avatar = image => {
-    const src = image?.currentSrc || image?.src || '';
-    return /^https:\\/\\/(?:yt[1-4]\\.googleusercontent\\.com|yt[1-4]\\.ggpht\\.com|lh3\\.googleusercontent\\.com)\\//.test(src) ? src : '';
+    if (!image) return '';
+    const candidates = [
+      image.currentSrc,
+      image.src,
+      image.getAttribute?.('src'),
+      image.getAttribute?.('data-src'),
+      image.getAttribute?.('data-thumb'),
+      image.getAttribute?.('data-lazy-src')
+    ];
+    for (const c of candidates) {
+      const normalized = normalizeAvatarUrl(c);
+      if (normalized) return normalized;
+    }
+    return '';
   };
   const signedIn = window.ytcfg?.get?.('LOGGED_IN') === true;
   ${MESSAGE_RUNS_SCRIPT}
@@ -79,13 +97,77 @@ const COMMENT_TOOLS = `
   const rootComment = thread => thread.querySelector('#comment, ytd-comment-view-model, ytd-comment-renderer');
   const repliesFor = thread => thread.querySelector('ytd-comment-replies-renderer');
   const replyButton = replies => replies?.querySelector('#more-replies button, #more-replies-sub-thread button');
-  const readComment = (row, replies) => {
+  const bestAvatarFromNode = node => {
+    if (!node) return '';
+    if (typeof node === 'string') return normalizeAvatarUrl(node);
+    const list = Array.isArray(node) ? node
+      : (Array.isArray(node.sources) ? node.sources
+        : (Array.isArray(node.thumbnails) ? node.thumbnails
+          : (node.image ? (Array.isArray(node.image.sources) ? node.image.sources : (Array.isArray(node.image.thumbnails) ? node.image.thumbnails : []))
+            : (node.url ? [node] : []))));
+    let best = '';
+    let bestW = -1;
+    for (const item of list) {
+      const normalized = normalizeAvatarUrl(item?.url);
+      if (!normalized) continue;
+      const w = Number(item?.width || 0);
+      if (w >= bestW) {
+        bestW = w;
+        best = normalized;
+      }
+    }
+    return best;
+  };
+  const avatarFromPayload = (obj, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 2) return '';
+    const direct = normalizeAvatarUrl(obj?.author?.avatarThumbnailUrl)
+      || normalizeAvatarUrl(obj?.author?.avatarUrl)
+      || normalizeAvatarUrl(obj?.avatarThumbnailUrl)
+      || bestAvatarFromNode(obj?.authorThumbnail)
+      || bestAvatarFromNode(obj?.author?.avatarThumbnail)
+      || bestAvatarFromNode(obj?.author?.avatar)
+      || bestAvatarFromNode(obj?.authorAvatar)
+      || bestAvatarFromNode(obj?.avatar)
+      || bestAvatarFromNode(obj?.avatarViewModel?.image)
+      || bestAvatarFromNode(obj?.image);
+    if (direct) return direct;
+    return avatarFromPayload(obj?.commentEntityPayload, depth + 1)
+      || avatarFromPayload(obj?.commentRenderer, depth + 1)
+      || avatarFromPayload(obj?.data, depth + 1);
+  };
+  const commentAvatar = (row, thread) => {
+    const imgs = row?.querySelectorAll?.('#author-thumbnail img, #author-avatar img, yt-avatar-shape img, yt-img-shadow img') || [];
+    for (const img of imgs) {
+      const found = avatar(img);
+      if (found) return found;
+    }
+    const hosts = [
+      row?.querySelector?.('#author-thumbnail yt-img-shadow, #author-avatar yt-img-shadow'),
+      row?.querySelector?.('yt-avatar-shape'),
+      row,
+      thread
+    ];
+    for (const host of hosts) {
+      if (!host) continue;
+      const found = normalizeAvatarUrl(host.src)
+        || avatarFromPayload(host.data)
+        || avatarFromPayload(host.polymerController?.commentEntityPayload)
+        || avatarFromPayload(host.polymerController?.data)
+        || avatarFromPayload(host.polymerController)
+        || avatarFromPayload(host.__data?.commentEntityPayload)
+        || avatarFromPayload(host.__data?.data)
+        || avatarFromPayload(host.__data);
+      if (found) return found;
+    }
+    return '';
+  };
+  const readComment = (row, replies, thread) => {
     const content = row?.querySelector('#content-text');
     const runs = messageRuns(content, 4500);
     return {
       id: commentId(row),
       author: label(row?.querySelector('#author-text')),
-      avatar: avatar(row?.querySelector('#author-thumbnail img, #author-avatar img, yt-avatar-shape img')),
+      avatar: commentAvatar(row, thread),
       message: runs.map(run => run.text).join('').trim() || label(content, 4500),
       runs,
       date: label(row?.querySelector('#published-time-text')),
@@ -99,7 +181,7 @@ const COMMENT_TOOLS = `
     const seen = new Set();
     const data = [];
     for (const row of rows) {
-      const comment = readComment(threads ? rootComment(row) : row, threads ? repliesFor(row) : undefined);
+      const comment = readComment(threads ? rootComment(row) : row, threads ? repliesFor(row) : undefined, threads ? row : undefined);
       if (!comment.id || (!comment.message && !comment.runs.length) || seen.has(comment.id)) continue;
       seen.add(comment.id);
       data.push(comment);
