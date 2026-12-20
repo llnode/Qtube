@@ -8,6 +8,8 @@ export interface HomeCard {
   duration: string;
   shorts: boolean;
   browsePath?: string;
+  feedbackToken?: string;
+  dontRecommendToken?: string;
 }
 
 export interface HomeSnapshot {

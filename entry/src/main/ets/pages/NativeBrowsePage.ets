@@ -53,6 +53,7 @@ export struct NativeBrowsePage {
   @State @Watch('syncCardDataSource') localHistory: HomeCard[] = [];
   @State searchGridWidth: number = 0;
   @State private webRevision: number = 0;
+  @State private cardProgressMap: Record<string, number> = {};
   @StorageLink('qtubeSearchCardWidth') searchCardWidth: number = 0;
   @StorageLink('qtubeHomeCardWidth') subscriptionsCardWidth: number = DEFAULT_FEED_CARD_WIDTH;
   @StorageLink(HIDE_SUB_SHORTS_KEY) @Watch('syncCardDataSource') hideSubShorts: boolean = false;
@@ -83,6 +84,8 @@ export struct NativeBrowsePage {
   private pagingSeq: number = 0;
   private noMore: boolean = false;
   private historyStore?: PlaybackProgress;
+  private progressLookup?: PlaybackProgress;
+  private progressReadSeq: number = 0;
   private historyRead: number = 0;
   private historyLimit: number = 50;
   private searchPinchScale: number = 1;
@@ -102,6 +105,27 @@ export struct NativeBrowsePage {
       ? ordered.filter(card => !card.shorts && (card.duration || '').trim().toLowerCase() !== 'shorts')
       : ordered;
     this.cardDataSource.replaceAll(cards);
+    this.refreshBrowseCardProgress(cards);
+  }
+
+  private refreshBrowseCardProgress(cards: HomeCard[]): void {
+    const store = this.progressLookup;
+    if (!store || cards.length === 0) {
+      return;
+    }
+    const ids = cards.map(c => c.id).filter(id => VIDEO_ID_RE.test(id));
+    if (ids.length === 0) {
+      return;
+    }
+    const seq = ++this.progressReadSeq;
+    store.readProgressMap(ids).then((map: Map<string, number>) => {
+      if (seq !== this.progressReadSeq) return;
+      const next: Record<string, number> = {};
+      map.forEach((v: number, k: string) => {
+        next[k] = v;
+      });
+      this.cardProgressMap = next;
+    }).catch(() => {});
   }
 
   private onPathChanged(): void {
@@ -159,8 +183,9 @@ export struct NativeBrowsePage {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (context) {
       this.cache = new HomeCache(context);
+      this.progressLookup = new PlaybackProgress(context);
       if (this.path === '/feed/history') {
-        this.historyStore = new PlaybackProgress(context);
+        this.historyStore = this.progressLookup;
         this.reloadLocalHistory();
       }
       const generation = this.generation;
@@ -604,6 +629,9 @@ export struct NativeBrowsePage {
   }
 
   private reloadLocalHistory(): void {
+    if (this.snapshot?.cards.length) {
+      this.refreshBrowseCardProgress(this.snapshot.cards);
+    }
     if (!this.historyStore) {
       return;
     }
@@ -1011,6 +1039,7 @@ export struct NativeBrowsePage {
               VideoCardView({
                 card: card,
                 aspect: 16 / 9,
+                watchProgress: this.cardProgressMap[card.id] ?? 0,
                 onOpen: () => {
                   if (!this.supportsGridPinchZoom() || Date.now() - this.searchLastPinchAt > 200) {
                     this.openCard(card);
@@ -1019,7 +1048,8 @@ export struct NativeBrowsePage {
               })
             }.align(Alignment.Top)
           }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration + '|' + card.image +
-            '|' + (card.browsePath ?? '') + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0'))
+            '|' + (card.browsePath ?? '') + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0') +
+            '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString())
         }.width('100%').height('100%')
           .columnsTemplate('1fr '.repeat(this.gridColumns()).trim())
           .columnsGap(CARD_GAP).rowsGap(this.section === 'subscriptions' ? 19 : 13).cachedCount(6)

@@ -43,9 +43,10 @@ import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_
   ShortsCounts } from '../feed/ShortsFeed';
 import { WatchPage, WatchNavigation } from './Watch';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
-import { PlaybackProgress } from '../player/PlaybackProgress';
+import { HiddenFilterState, PlaybackProgress } from '../player/PlaybackProgress';
 import { AUTOPLAY_NEXT_KEY, SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   NETWORK_QUALITY_CHOICES, QUALITY_WIFI_KEY, QUALITY_CELLULAR_KEY, HIDE_SUB_SHORTS_KEY,
+  HOME_HIDE_WATCHED_KEY, SYNC_YT_HISTORY_KEY,
   youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import {
   BRIDGE_API_UPDATE_AVAILABLE_KEY,
@@ -342,6 +343,16 @@ struct Index {
   @StorageLink(QUALITY_WIFI_KEY) qualityWifi: string = DEFAULT_QUALITY;
   @StorageLink(QUALITY_CELLULAR_KEY) qualityCellular: string = DEFAULT_QUALITY;
   @StorageLink(HIDE_SUB_SHORTS_KEY) hideSubShorts: boolean = false;
+  @StorageLink(HOME_HIDE_WATCHED_KEY) homeHideWatched: boolean = true;
+  @StorageLink(SYNC_YT_HISTORY_KEY) syncYtHistory: boolean = true;
+  @StorageProp('qtubeHistoryRevision') @Watch('onHistoryRevisionChanged') historyRevision: number = 0;
+  @State private cardProgressMap: Record<string, number> = {};
+  private recentHomeShownIds: Set<string> = new Set();
+  private hiddenFilterState: HiddenFilterState = {
+    hiddenVideoIds: new Set<string>(),
+    mutedChannels: new Set<string>()
+  };
+  private homeProgressReadSeq: number = 0;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
   @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
   @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
@@ -1051,6 +1062,8 @@ struct Index {
       const qualityWifi = await store.get('qualityWifi', '');
       const qualityCellular = await store.get('qualityCellular', '');
       const hideSubShorts = await store.get('hideSubShorts', false);
+      const homeHideWatched = await store.get('homeHideWatched', true);
+      const syncYtHistory = await store.get('syncYtHistory', true);
       const resume = await store.get('resumeEnabled', true);
       const autoplayNext = await store.get('autoplayNext', true);
       const storedGlassIntensity = await store.get('glassIntensity', DEFAULT_GLASS_INTENSITY);
@@ -1079,6 +1092,8 @@ struct Index {
         this.qualityCellular = NETWORK_QUALITY_CHOICES.some(choice => choice.value === fallbackQuality) ? fallbackQuality : DEFAULT_QUALITY;
       }
       this.hideSubShorts = hideSubShorts === true;
+      this.homeHideWatched = homeHideWatched !== false;
+      this.syncYtHistory = syncYtHistory !== false;
       this.resumeEnabled = resume !== false;
       this.autoplayNext = autoplayNext !== false;
       this.glassIntensity = normalizeGlassIntensity(storedGlassIntensity);
@@ -1209,6 +1224,7 @@ struct Index {
     this.stopChipTimer();
     this.resetHomeSource();
     this.homeCards = [];
+    this.recentHomeShownIds.clear();
     this.homeDataSource.replaceAll([]);
     this.chips = [];
     this.selectedChip = '';
@@ -1523,6 +1539,8 @@ struct Index {
     }
     this.bridgeShortsFetching = true;
     try {
+      const hidden = await this.loadHiddenFilterState();
+      const progressStore = this.ensureProgressStore();
       const locale = parseBridgeLocale(youtubeLocaleParams());
       let page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, false, true);
       let cards = page.cards;
@@ -1530,13 +1548,30 @@ struct Index {
       if (generation !== this.shortsGeneration || !this.watchParams?.shorts) {
         return;
       }
+      const markWatchedInBatch = async (incoming: HomeCard[]): Promise<void> => {
+        if (!progressStore || !incoming.length) {
+          return;
+        }
+        const unchecked = incoming.map((c: HomeCard) => c.id).filter((id: string) =>
+          !!id && !this.queuedShorts.has(id) && !this.checkedShorts.has(id) && !this.playedShorts.has(id));
+        if (!unchecked.length) {
+          return;
+        }
+        try {
+          const seen = await progressStore.watchedIds(unchecked);
+          seen.forEach((id: string) => this.playedShorts.add(id));
+          unchecked.forEach((id: string) => this.checkedShorts.add(id));
+          this.trimSetCap(this.playedShorts, MAX_SHORT_TRACKING);
+          this.trimSetCap(this.checkedShorts, MAX_SHORT_TRACKING);
+        } catch (_) {}
+      };
       const appendCards = (incoming: HomeCard[]): number => {
         let firstAdded = -1;
         const existingCardIds = new Set(this.shortsCards.map(c => c.id));
         const newGridCards: HomeCard[] = [];
         for (let i = 0; i < incoming.length; i++) {
           const c = incoming[i];
-          if (!c.id) continue;
+          if (!c.id || this.isCardHidden(c, hidden)) continue;
           if (!existingCardIds.has(c.id)) {
             existingCardIds.add(c.id);
             newGridCards.push(c);
@@ -1554,15 +1589,24 @@ struct Index {
           this.shortsCards = this.shortsCards.concat(newGridCards);
           this.syncShortsDataSource();
           this.cacheShortsCards();
+          this.refreshVisibleCardProgress(newGridCards);
         }
         return firstAdded;
       };
+      await markWatchedInBatch(cards);
+      if (generation !== this.shortsGeneration || !this.watchParams?.shorts) {
+        return;
+      }
       let firstAddedIndex = appendCards(cards);
       if (firstAddedIndex < 0 && advanceAfter) {
         // Retry once with refresh=true so continuous background/PiP Shorts playback keeps pulling fresh clips.
         page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, true, false);
         cards = page.cards;
         this.shortsHasMore = page.hasMore;
+        if (generation !== this.shortsGeneration || !this.watchParams?.shorts) {
+          return;
+        }
+        await markWatchedInBatch(cards);
         if (generation !== this.shortsGeneration || !this.watchParams?.shorts) {
           return;
         }
@@ -2012,7 +2056,7 @@ struct Index {
   private listShorts(): HomeCard[] {
     const seen = new Set<string>();
     return this.shortsCards.concat(this.homeCards.filter(card => card.shorts)).filter(card => {
-      if (seen.has(card.id)) {
+      if (seen.has(card.id) || this.isCardHidden(card)) {
         return false;
       }
       seen.add(card.id);
@@ -2048,11 +2092,16 @@ struct Index {
                   aspect: SHORTS_THUMBNAIL_ASPECT,
                   firstTvCard: false,
                   compactShort: true,
-                  onOpen: () => this.openHomeCard(card)
+                  watchProgress: this.cardProgressMap[card.id] ?? 0,
+                  canDismiss: true,
+                  onOpen: () => this.openHomeCard(card),
+                  onDismiss: () => this.dismissVideoCard(card),
+                  onMuteChannel: () => this.muteVideoChannel(card)
                 })
               }.align(Alignment.Top)
             }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration + '|' + card.image +
-              '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0'))
+              '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0') +
+              '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString())
           }.columnsTemplate('1fr '.repeat(this.shortsColumnCount()).trim())
             .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(8)
             .width('100%').height('100%')
@@ -2109,9 +2158,26 @@ struct Index {
     this.shortsListLoading = true;
     this.shortsListError = false;
     try {
+      const hidden = await this.loadHiddenFilterState();
+      const progressStore = this.ensureProgressStore();
       const locale = parseBridgeLocale(youtubeLocaleParams());
       const page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, refresh, more);
-      const cards = page.cards;
+      const rawCards = page.cards.filter((c: HomeCard) => !this.isCardHidden(c, hidden));
+      let cards = rawCards;
+      if (this.homeHideWatched && progressStore && rawCards.length > 0) {
+        try {
+          const watchedList = await progressStore.watchedIds(rawCards.map((c: HomeCard) => c.id));
+          if (watchedList.length > 0) {
+            const watchedSet = new Set<string>(watchedList);
+            const unwatched = rawCards.filter((c: HomeCard) => !watchedSet.has(c.id));
+            if (more || unwatched.length >= 6) {
+              cards = unwatched;
+            } else if (unwatched.length > 0) {
+              cards = unwatched.concat(rawCards.filter((c: HomeCard) => watchedSet.has(c.id)));
+            }
+          }
+        } catch (_) {}
+      }
       if (generation !== this.shortsRefreshGeneration || this.inBackground) {
         return true;
       }
@@ -2125,6 +2191,7 @@ struct Index {
             this.shortsCards = this.shortsCards.concat(additional);
             this.syncShortsDataSource();
             this.cacheShortsCards();
+            this.refreshVisibleCardProgress(additional);
           } else if (!page.hasMore) {
             this.shortsHasMore = false;
           }
@@ -2132,6 +2199,7 @@ struct Index {
           this.shortsCards = cards;
           this.syncShortsDataSource();
           this.cacheShortsCards();
+          this.refreshVisibleCardProgress(cards);
         }
       }
       this.shortsListLoading = false;
@@ -2395,6 +2463,7 @@ struct Index {
       this.loadShortsCache();
     }
     try {
+      await this.loadHiddenFilterState();
       const results = await Promise.all([
         this.homeCache.read(this.localizedCacheKey(HOME_DEFAULT)),
         this.thumbnails ? this.thumbnails.ready() : Promise.resolve()
@@ -2438,13 +2507,18 @@ struct Index {
   }
 
   private showHome(snapshot: HomeSnapshot): void {
-    const cards = snapshot.cards.map((card: HomeCard): HomeCard => ({
-      id: card.id, title: card.title, author: card.author, stats: card.stats, duration: card.duration,
-      shorts: card.shorts, avatar: card.avatar, image: this.thumbnails?.cached(card) || card.image
-    }));
+    const cards = snapshot.cards
+      .filter((card: HomeCard) => !this.isCardHidden(card))
+      .map((card: HomeCard): HomeCard => ({
+        id: card.id, title: card.title, author: card.author, stats: card.stats, duration: card.duration,
+        shorts: card.shorts, avatar: card.avatar, image: this.thumbnails?.cached(card) || card.image,
+        feedbackToken: card.feedbackToken, dontRecommendToken: card.dontRecommendToken
+      }));
     this.homeCards = cards;
     this.homeDataSource.replaceAll(cards);
     this.syncShortsDataSource();
+    this.rememberShownHomeCards(cards);
+    this.refreshVisibleCardProgress(cards);
     this.thumbnails?.pin(cards.map(c => c.id));
     if (snapshot.labels.length > 0) {
       const visibleLabels = snapshot.labels.filter((label: string) => !/custom\s*feed|自定义信息流|自訂動態消息/i.test(label));
@@ -2466,6 +2540,7 @@ struct Index {
     }
     this.homeGeneration++;
     const generation = this.homeGeneration;
+    this.recentHomeShownIds.clear();
     this.stopChipTimer();
     this.resetHomeSource();
     this.selectedChip = label;
@@ -2527,21 +2602,262 @@ struct Index {
     this.homeBooted = true;
   }
 
+  private ensureProgressStore(): PlaybackProgress | undefined {
+    if (!this.shortsProgress) {
+      try {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        if (context) {
+          this.shortsProgress = new PlaybackProgress(context);
+        }
+      } catch (_) {
+        return undefined;
+      }
+    }
+    return this.shortsProgress;
+  }
+
+  private async loadHiddenFilterState(): Promise<HiddenFilterState> {
+    const store = this.ensureProgressStore();
+    if (!store) {
+      return this.hiddenFilterState;
+    }
+    try {
+      this.hiddenFilterState = await store.readHiddenState();
+    } catch (_) {
+      // Preserve in-memory hidden filter state if SQLite is momentarily unavailable.
+    }
+    return this.hiddenFilterState;
+  }
+
+  private isCardHidden(card: HomeCard, state: HiddenFilterState = this.hiddenFilterState): boolean {
+    if (!card.id) {
+      return true;
+    }
+    if (state.hiddenVideoIds.has(card.id)) {
+      return true;
+    }
+    const ch = (card.author || '').trim().toLowerCase();
+    if (ch && state.mutedChannels.has(ch)) {
+      return true;
+    }
+    return false;
+  }
+
+  private rememberShownHomeCards(cards: HomeCard[]): void {
+    for (let i = 0; i < cards.length; i++) {
+      const id = cards[i].id;
+      if (id) {
+        this.recentHomeShownIds.delete(id);
+        this.recentHomeShownIds.add(id);
+      }
+    }
+    this.trimSetCap(this.recentHomeShownIds, 300);
+  }
+
+  private refreshVisibleCardProgress(extraCards?: HomeCard[]): void {
+    const store = this.ensureProgressStore();
+    if (!store) {
+      return;
+    }
+    const idsSet = new Set<string>();
+    const collect = (list?: HomeCard[]): void => {
+      if (!list) {
+        return;
+      }
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id) {
+          idsSet.add(list[i].id);
+        }
+      }
+    };
+    collect(this.homeCards);
+    collect(this.shortsCards);
+    collect(extraCards);
+    const ids = Array.from(idsSet);
+    if (!ids.length) {
+      return;
+    }
+    const seq = ++this.homeProgressReadSeq;
+    store.readProgressMap(ids).then((map: Map<string, number>) => {
+      if (seq !== this.homeProgressReadSeq) {
+        return;
+      }
+      const next: Record<string, number> = {};
+      map.forEach((val: number, key: string) => {
+        next[key] = val;
+      });
+      this.cardProgressMap = next;
+    }).catch(() => {});
+  }
+
+  private onHistoryRevisionChanged(): void {
+    this.refreshVisibleCardProgress();
+  }
+
+  private dismissVideoCard(card: HomeCard): void {
+    if (!card.id) {
+      return;
+    }
+    this.hiddenFilterState.hiddenVideoIds.add(card.id);
+    this.ensureProgressStore()?.hideVideo(card.id, card.author || '').catch(() => {});
+    const nextHome = this.homeCards.filter((c: HomeCard) => c.id !== card.id);
+    if (nextHome.length !== this.homeCards.length) {
+      this.homeCards = nextHome;
+      this.homeDataSource.replaceAll(nextHome);
+      const cacheSnapshot: HomeSnapshot = {
+        cards: nextHome,
+        labels: this.chips.map((c: FeedChip) => c.label),
+        officialChannel: this.publicFallback,
+        hasMore: !this.exhaustedHome
+      };
+      this.homeCache?.replace(this.localizedCacheKey(this.homeKey), cacheSnapshot).catch(() => {});
+    }
+    const nextShorts = this.shortsCards.filter((c: HomeCard) => c.id !== card.id);
+    if (nextShorts.length !== this.shortsCards.length) {
+      this.shortsCards = nextShorts;
+      this.cacheShortsCards();
+    }
+    this.syncShortsDataSource();
+    if (card.feedbackToken) {
+      RemoteBridgeClient.interactFeedback(card.feedbackToken).catch(() => {});
+    }
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: tr('已隐藏该视频', this.uiLocale) });
+    } catch (_) {}
+  }
+
+  private muteVideoChannel(card: HomeCard): void {
+    const channelName = (card.author || '').trim();
+    const channelKey = channelName.toLowerCase();
+    if (channelKey) {
+      this.hiddenFilterState.mutedChannels.add(channelKey);
+      this.ensureProgressStore()?.muteChannel(channelName).catch(() => {});
+    } else if (card.id) {
+      this.hiddenFilterState.hiddenVideoIds.add(card.id);
+      this.ensureProgressStore()?.hideVideo(card.id, '').catch(() => {});
+    }
+    const keepCard = (c: HomeCard): boolean => {
+      if (c.id === card.id) {
+        return false;
+      }
+      if (channelKey && (c.author || '').trim().toLowerCase() === channelKey) {
+        return false;
+      }
+      return true;
+    };
+    const nextHome = this.homeCards.filter(keepCard);
+    if (nextHome.length !== this.homeCards.length) {
+      this.homeCards = nextHome;
+      this.homeDataSource.replaceAll(nextHome);
+      const cacheSnapshot: HomeSnapshot = {
+        cards: nextHome,
+        labels: this.chips.map((c: FeedChip) => c.label),
+        officialChannel: this.publicFallback,
+        hasMore: !this.exhaustedHome
+      };
+      this.homeCache?.replace(this.localizedCacheKey(this.homeKey), cacheSnapshot).catch(() => {});
+    }
+    const nextShorts = this.shortsCards.filter(keepCard);
+    if (nextShorts.length !== this.shortsCards.length) {
+      this.shortsCards = nextShorts;
+      this.cacheShortsCards();
+    }
+    this.syncShortsDataSource();
+    const token = card.dontRecommendToken || card.feedbackToken || '';
+    if (token) {
+      RemoteBridgeClient.interactFeedback(token).catch(() => {});
+    }
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: tr('已减少推荐该频道', this.uiLocale) });
+    } catch (_) {}
+  }
+
   private async refreshHomeViaBridge(generation: number, forceRefresh: boolean = true): Promise<boolean> {
     const requestedKey = this.homeKey;
     const requestedChip = this.requestedChip;
     try {
+      const hidden = await this.loadHiddenFilterState();
+      const progressStore = this.ensureProgressStore();
       const locale = parseBridgeLocale(youtubeLocaleParams());
       const snapshot = await RemoteBridgeClient.fetchHomeFeed(locale.hl, locale.gl, requestedChip, forceRefresh, false);
       if (generation !== this.homeGeneration || this.inBackground) {
         return true;
       }
       if (snapshot.cards.length > 0) {
-        this.homeCards = snapshot.cards;
+        const seenRaw = new Set<string>();
+        const freshPool: HomeCard[] = [];
+        const repeatUnwatchedPool: HomeCard[] = [];
+        const watchedFallbackPool: HomeCard[] = [];
+        const prevShown = forceRefresh ? new Set<string>(this.recentHomeShownIds) : new Set<string>();
+
+        const classifyBatch = async (batch: HomeCard[]): Promise<void> => {
+          const candidates: HomeCard[] = [];
+          for (let i = 0; i < batch.length; i++) {
+            const c = batch[i];
+            if (!c.id || seenRaw.has(c.id) || this.isCardHidden(c, hidden)) {
+              continue;
+            }
+            seenRaw.add(c.id);
+            candidates.push(c);
+          }
+          if (!candidates.length) {
+            return;
+          }
+          let watchedSet = new Set<string>();
+          if (this.homeHideWatched && progressStore) {
+            try {
+              const wIds = await progressStore.watchedIds(candidates.map((c: HomeCard) => c.id));
+              watchedSet = new Set<string>(wIds);
+            } catch (_) {}
+          }
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            if (watchedSet.has(c.id)) {
+              watchedFallbackPool.push(c);
+            } else if (forceRefresh && prevShown.has(c.id)) {
+              repeatUnwatchedPool.push(c);
+            } else {
+              freshPool.push(c);
+            }
+          }
+        };
+
+        await classifyBatch(snapshot.cards);
+        let hasMore = snapshot.hasMore !== false;
+        if (this.homeHideWatched && freshPool.length < 14 && hasMore) {
+          for (let backfill = 0; backfill < 2 && freshPool.length < 14 && hasMore; backfill++) {
+            try {
+              const extra = await RemoteBridgeClient.fetchHomeFeed(locale.hl, locale.gl, requestedChip, false, true);
+              if (generation !== this.homeGeneration || this.inBackground) {
+                return true;
+              }
+              hasMore = extra.hasMore !== false;
+              if (!extra.cards.length) {
+                break;
+              }
+              await classifyBatch(extra.cards);
+            } catch (_) {
+              break;
+            }
+          }
+        }
+        if (generation !== this.homeGeneration || this.inBackground) {
+          return true;
+        }
+        let displayCards: HomeCard[] = freshPool.slice();
+        if (displayCards.length < 8 && repeatUnwatchedPool.length > 0) {
+          displayCards = displayCards.concat(repeatUnwatchedPool);
+        }
+        if (displayCards.length === 0 && watchedFallbackPool.length > 0) {
+          displayCards = watchedFallbackPool;
+        }
+        this.homeCards = displayCards;
         this.homeDataSource.replaceAll(this.homeCards);
+        this.rememberShownHomeCards(this.homeCards);
+        this.refreshVisibleCardProgress(this.homeCards);
         this.publicFallback = snapshot.officialChannel;
         this.homeSourceKey = requestedKey;
-        this.exhaustedHome = snapshot.hasMore === false;
+        this.exhaustedHome = !hasMore;
         this.retryMore = false;
         if (snapshot.labels.length > 0) {
           const visibleLabels = snapshot.labels.filter((label: string) => !/custom\s*feed|自定义信息流|自訂動態消息/i.test(label));
@@ -2552,10 +2868,10 @@ struct Index {
           }
         }
         const cacheSnapshot: HomeSnapshot = {
-          cards: snapshot.cards,
+          cards: displayCards,
           labels: this.chips.length > 0 ? this.chips.map((c: FeedChip) => c.label) : snapshot.labels,
           officialChannel: snapshot.officialChannel,
-          hasMore: snapshot.hasMore
+          hasMore: hasMore
         };
         this.homeCache?.replace(this.localizedCacheKey(requestedKey), cacheSnapshot).catch(() => {});
         this.finishHome();
@@ -2717,29 +3033,52 @@ struct Index {
       this.homePaging = true;
       this.retryMore = false;
       try {
+        const hidden = await this.loadHiddenFilterState();
+        const progressStore = this.ensureProgressStore();
         const locale = parseBridgeLocale(youtubeLocaleParams());
-        const page = await RemoteBridgeClient.fetchHomeFeed(locale.hl, locale.gl, chip, false, true);
+        const seen = new Set(this.homeCards.map(c => c.id));
+        let additional: HomeCard[] = [];
+        let hasMore = true;
+        for (let attempt = 0; attempt < 2 && additional.length === 0 && hasMore; attempt++) {
+          const page = await RemoteBridgeClient.fetchHomeFeed(locale.hl, locale.gl, chip, false, true);
+          if (generation !== this.homeGeneration || this.inBackground) {
+            return;
+          }
+          hasMore = page.hasMore !== false;
+          const unhidden = page.cards.filter((c: HomeCard) => !!c.id && !seen.has(c.id) && !this.isCardHidden(c, hidden));
+          unhidden.forEach((c: HomeCard) => seen.add(c.id));
+          if (this.homeHideWatched && progressStore && unhidden.length > 0) {
+            let watchedSet = new Set<string>();
+            try {
+              const wIds = await progressStore.watchedIds(unhidden.map((c: HomeCard) => c.id));
+              watchedSet = new Set<string>(wIds);
+            } catch (_) {}
+            additional = unhidden.filter((c: HomeCard) => !watchedSet.has(c.id));
+          } else {
+            additional = unhidden;
+          }
+        }
         if (generation !== this.homeGeneration || this.inBackground) {
           return;
         }
-        const seen = new Set(this.homeCards.map(c => c.id));
-        const additional = page.cards.filter(c => !seen.has(c.id));
         if (additional.length > 0) {
           const merged = this.homeCards.concat(additional);
           this.homeCards = merged;
           this.homeDataSource.replaceAll(merged);
+          this.rememberShownHomeCards(additional);
+          this.refreshVisibleCardProgress(additional);
           const snap: HomeSnapshot = {
             cards: merged,
             labels: this.chips.map((c: FeedChip) => c.label),
             officialChannel: this.publicFallback,
-            hasMore: page.hasMore
+            hasMore: hasMore
           };
           this.homeCache?.replace(this.localizedCacheKey(category), snap).catch(() => {});
-          this.exhaustedHome = page.hasMore === false;
+          this.exhaustedHome = !hasMore;
           this.retryMore = false;
         } else {
-          this.exhaustedHome = page.hasMore === false;
-          this.retryMore = page.hasMore !== false;
+          this.exhaustedHome = !hasMore;
+          this.retryMore = hasMore;
         }
       } catch (err) {
         hilog.warn(0x0, 'QtubeBridge', 'Home bridge more error: %{public}s', String((err as Error)?.message || err));
@@ -4291,6 +4630,32 @@ struct Index {
               Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
               Column({ space: 0 }) {
                 Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.arrow_clockwise'))
+                  Column({ space: 4 }) {
+                    Text(tr('首页隐藏已看视频', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(tr('刷新首页时自动过滤已看与近期刷过的视频，并自动补拉新内容。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.homeHideWatched }).selectedColor(this.accent)
+                    .accessibilityText(tr('首页隐藏已看视频', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.homeHideWatched = enabled;
+                      this.storeSetting('homeHideWatched', enabled);
+                    })
+                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.clock'))
+                  Column({ space: 4 }) {
+                    Text(tr('同步 YouTube 观看历史', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(tr('登录态播放时向 YouTube 上报观看进度，帮助推荐算法持续更新。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.syncYtHistory }).selectedColor(this.accent)
+                    .accessibilityText(tr('同步 YouTube 观看历史', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.syncYtHistory = enabled;
+                      this.storeSetting('syncYtHistory', enabled);
+                    })
+                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+                Row({ space: 12 }) {
                   this.qmartRowIconBadge($r('sys.symbol.play_circle'))
                   Column({ space: 4 }) {
                     Text(tr('在订阅页隐藏 Shorts', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
@@ -5188,6 +5553,7 @@ struct Index {
     this.selectedChip = '';
     this.chips = [];
     this.homeCards = [];
+    this.recentHomeShownIds.clear();
     this.homeDataSource.replaceAll([]);
     this.shortsCards = [];
     this.shortsHasMore = true;
@@ -7072,11 +7438,16 @@ struct Index {
                     aspect: 16 / 9,
                     firstTvCard: TELEVISION && index === 0,
                     compactShort: false,
-                    onOpen: () => this.openHomeGridCard(card)
+                    watchProgress: this.cardProgressMap[card.id] ?? 0,
+                    canDismiss: true,
+                    onOpen: () => this.openHomeGridCard(card),
+                    onDismiss: () => this.dismissVideoCard(card),
+                    onMuteChannel: () => this.muteVideoChannel(card)
                   })
                 }.align(Alignment.Top)
               }, (card: HomeCard, index: number) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration +
                 '|' + card.image + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0') +
+                '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString() +
                 (TELEVISION && index === 0 ? '|tv0' : ''))
             }.columnsTemplate('1fr '.repeat(this.homeColumnCount()).trim()).columnsGap(HOME_GRID_GAP).rowsGap(19)
               .cachedCount(6)

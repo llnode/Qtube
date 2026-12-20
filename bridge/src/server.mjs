@@ -18,7 +18,7 @@ import {
 } from './publicUrl.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.17';
+export const BRIDGE_VERSION = '1.3.18';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -1003,6 +1003,31 @@ const server = http.createServer(async (req, res) => {
         videoId: String(body.videoId || ''),
         commentId: String(body.commentId || ''),
         action: String(body.action || 'like')
+      });
+      return sendJson(res, 200, data);
+    }
+    if (req.method === 'POST' && pathname === '/api/v1/interact/feedback') {
+      const body = await readJsonBody(req);
+      const data = await engine.interactFeedback({
+        feedbackToken: String(body.feedbackToken || '')
+      });
+      return sendJson(res, 200, data);
+    }
+    if (req.method === 'POST' && pathname === '/api/v1/interact/watchtime') {
+      const body = await readJsonBody(req);
+      const data = await engine.reportPlaybackStats({
+        videoId: String(body.videoId || ''),
+        trackingUrl: String(body.trackingUrl || ''),
+        kind: String(body.kind || 'watchtime'),
+        cpn: String(body.cpn || ''),
+        st: Number(body.st || 0),
+        et: Number(body.et || 0),
+        cmt: Number(body.cmt || 0),
+        duration: Number(body.duration || 0),
+        state: String(body.state || 'playing'),
+        final: body.final === true,
+        hl: String(body.hl || 'en'),
+        gl: String(body.gl || 'US')
       });
       return sendJson(res, 200, data);
     }

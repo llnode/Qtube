@@ -273,5 +273,14 @@
   "按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。": "Seleciona automaticamente a qualidade conforme a rede (usa a predefinição geral se a rede for desconhecida).",
   "在订阅页隐藏 Shorts": "Ocultar Shorts nas Subscrições",
   "隐藏 Shorts": "Ocultar Shorts",
-  "开启后订阅页将过滤 Shorts 短视频。": "Filtra os vídeos Shorts na página de Subscrições."
+  "开启后订阅页将过滤 Shorts 短视频。": "Filtra os vídeos Shorts na página de Subscrições.",
+  "首页隐藏已看视频": "Ocultar vídeos vistos no Início",
+  "刷新首页时自动过滤已看与近期刷过的视频，并自动补拉新内容。": "Filtra vídeos vistos ou recentes ao atualizar o Início e carrega novos automaticamente.",
+  "同步 YouTube 观看历史": "Sincronizar histórico do YouTube",
+  "登录态播放时向 YouTube 上报观看进度，帮助推荐算法持续更新。": "Envia o progresso de reprodução ao YouTube com sessão iniciada para melhorar recomendações.",
+  "已看": "Visto",
+  "不感兴趣 / 隐藏": "Sem interesse / Ocultar",
+  "不再推荐此频道": "Não recomendar este canal",
+  "已隐藏该视频": "Vídeo ocultado",
+  "已减少推荐该频道": "Este canal não será recomendado"
 }

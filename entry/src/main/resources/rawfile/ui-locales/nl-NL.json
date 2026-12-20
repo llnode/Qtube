@@ -273,5 +273,14 @@
   "按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。": "Kiest automatisch de standaardkwaliteit op basis van het netwerk (valt terug op standaard bij onbekend netwerk).",
   "在订阅页隐藏 Shorts": "Shorts verbergen in Abonnementen",
   "隐藏 Shorts": "Shorts verbergen",
-  "开启后订阅页将过滤 Shorts 短视频。": "Filtert Shorts uit de feed met abonnementen."
+  "开启后订阅页将过滤 Shorts 短视频。": "Filtert Shorts uit de feed met abonnementen.",
+  "首页隐藏已看视频": "Bekeken video's op Home verbergen",
+  "刷新首页时自动过滤已看与近期刷过的视频，并自动补拉新内容。": "Filtert bekeken en recente video's bij vernieuwen en laadt automatisch nieuwe bij.",
+  "同步 YouTube 观看历史": "YouTube-kijkgeschiedenis synchroniseren",
+  "登录态播放时向 YouTube 上报观看进度，帮助推荐算法持续更新。": "Meldt afspeelvoortgang bij YouTube wanneer je bent ingelogd voor betere aanbevelingen.",
+  "已看": "Bekeken",
+  "不感兴趣 / 隐藏": "Niet geïnteresseerd / Verbergen",
+  "不再推荐此频道": "Kanaal niet meer aanbevelen",
+  "已隐藏该视频": "Video verborgen",
+  "已减少推荐该频道": "Kanaal wordt niet meer aanbevolen"
 }

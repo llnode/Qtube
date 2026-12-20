@@ -29,7 +29,7 @@ import { util } from '@kit.ArkTS';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, SYNC_YT_HISTORY_KEY, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
 import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, bestSabrHeight, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
@@ -48,6 +48,7 @@ import {
   BridgeStreamFormat,
   BridgeStreamManifest,
   parseBridgeLocale,
+  PlaybackStatsReport,
   RemoteBridgeClient
 } from '../player/RemoteBridgeClient';
 import {
@@ -618,6 +619,12 @@ export struct WatchPage {
   private webRecoveryUntil: number = 0;
   private nativeSurfaceId: string = '';
   private bridgeManifest?: BridgeStreamManifest;
+  private ytStatsVideoId: string = '';
+  private ytStatsCpn: string = '';
+  private ytStatsPlaybackSent: boolean = false;
+  private ytStatsSegmentStart: number = 0;
+  private ytStatsLastReportAt: number = 0;
+  private ytStatsFinalSent: boolean = false;
   private activeBridgeVideoUrl: string = '';
   private activeBridgeAudioUrl: string = '';
   private bridgeInitialStartedGen: number = -1;
@@ -1242,6 +1249,7 @@ export struct WatchPage {
     } else {
       this.isPlaying = false;
       this.saveCheckpoint(true);
+      this.reportYtPlaybackProgress('paused', false);
       if (this.initialVideo.shorts && !this.standby && this.nativeVisible && this.playbackStarted) {
         this.reportShortProgress(this.params?.id ?? this.initialVideo.id, native.currentTime());
       }
@@ -1294,6 +1302,7 @@ export struct WatchPage {
         completed ? 0 : this.nativeControl.currentTime(), completed, completed);
     }
     this.saveCheckpoint(true);
+    this.reportYtPlaybackProgress('paused', true);
     this.stopPlayerPolling();
     this.backgroundPlayback?.close();
     this.artworkUrl = '';
@@ -2757,6 +2766,9 @@ export struct WatchPage {
         return false;
       }
       this.bridgeManifest = manifest;
+      if (this.ytStatsVideoId !== id) {
+        this.resetYtStats(id, start);
+      }
       this.activeBridgeVideoUrl = primaryUrl;
       this.activeBridgeAudioUrl = audioUrl;
       let started = false;
@@ -2888,10 +2900,113 @@ export struct WatchPage {
       this.checkpointAt = now;
       const position = this.nativeVisible ? this.nativeControl?.currentTime() ?? this.playbackTime : this.playbackTime;
       if (AppStorage.get<boolean>('qtubeResumeEnabled') !== false) {
-        this.progressStore?.save(id, position, this.duration).catch(() => {});
+        this.progressStore?.save(id, position, this.duration).then(() => {
+          if (force) {
+            AppStorage.setOrCreate('qtubeHistoryRevision', (AppStorage.get<number>('qtubeHistoryRevision') ?? 0) + 1);
+          }
+        }).catch(() => {});
       }
       this.syncContinueState(position);
     }
+  }
+
+  private generateYtCpn(): string {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    let out = '';
+    for (let i = 0; i < 16; i++) {
+      out += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+    }
+    return out;
+  }
+
+  private resetYtStats(videoId: string, startSec: number = 0): void {
+    this.ytStatsVideoId = videoId;
+    this.ytStatsCpn = this.generateYtCpn();
+    this.ytStatsPlaybackSent = false;
+    this.ytStatsSegmentStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    this.ytStatsLastReportAt = 0;
+    this.ytStatsFinalSent = false;
+  }
+
+  private reportYtPlaybackProgress(state: 'playing' | 'paused', isFinal: boolean = false): void {
+    if (AppStorage.get<boolean>(SYNC_YT_HISTORY_KEY) === false) {
+      return;
+    }
+    if (this.standby || this.params?.localPath || this.params?.kids || !this.playbackStarted) {
+      return;
+    }
+    const id = this.params?.id || '';
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) {
+      return;
+    }
+    if (this.ytStatsVideoId !== id) {
+      this.resetYtStats(id, this.requestedStart);
+    }
+    if (isFinal && this.ytStatsFinalSent) {
+      return;
+    }
+    const rawPos = this.nativeVisible ? (this.nativeControl?.currentTime() ?? this.playbackTime) : this.playbackTime;
+    const cmt = Math.max(0, Number.isFinite(rawPos) ? rawPos : 0);
+    const dur = this.duration > 0 && Number.isFinite(this.duration) ? this.duration : 0;
+    const now = Date.now();
+    const locale = parseBridgeLocale(youtubeLocaleParams());
+
+    if (!this.ytStatsPlaybackSent) {
+      const watchedEnough = cmt >= 3 ||
+        (this.historyStartedAt > 0 && now - this.historyStartedAt >= 3000) ||
+        (isFinal && this.nativeCompleted);
+      if (!watchedEnough) {
+        return;
+      }
+      this.ytStatsPlaybackSent = true;
+      this.ytStatsLastReportAt = now;
+      const playbackReport: PlaybackStatsReport = {
+        videoId: id,
+        trackingUrl: this.bridgeManifest?.playbackTrackingUrl || '',
+        kind: 'playback',
+        cpn: this.ytStatsCpn,
+        st: this.ytStatsSegmentStart,
+        et: cmt,
+        cmt: cmt,
+        duration: dur,
+        state: state,
+        hl: locale.hl,
+        gl: locale.gl
+      };
+      RemoteBridgeClient.reportPlaybackStats(playbackReport).catch(() => {});
+      if (!isFinal) {
+        return;
+      }
+    }
+
+    if (!isFinal && state === 'playing' && now - this.ytStatsLastReportAt < 25000) {
+      return;
+    }
+    if (isFinal) {
+      this.ytStatsFinalSent = true;
+    }
+    let st = this.ytStatsSegmentStart;
+    if (st > cmt || (state === 'playing' && cmt - st > 120)) {
+      st = Math.max(0, cmt - 25);
+    }
+    const et = Math.max(st, cmt);
+    this.ytStatsLastReportAt = now;
+    this.ytStatsSegmentStart = cmt;
+    const watchtimeReport: PlaybackStatsReport = {
+      videoId: id,
+      trackingUrl: this.bridgeManifest?.watchtimeTrackingUrl || '',
+      kind: 'watchtime',
+      cpn: this.ytStatsCpn,
+      st: st,
+      et: et,
+      cmt: cmt,
+      duration: dur,
+      state: state,
+      final: isFinal,
+      hl: locale.hl,
+      gl: locale.gl
+    };
+    RemoteBridgeClient.reportPlaybackStats(watchtimeReport).catch(() => {});
   }
 
   private recordWatch(): void {
@@ -3572,6 +3687,7 @@ export struct WatchPage {
       } else {
         this.isPlaying = false;
         this.saveCheckpoint(true);
+        this.reportYtPlaybackProgress('paused', false);
         if (this.initialVideo.shorts && this.nativeVisible && this.playbackStarted) {
           this.reportShortProgress(this.params?.id ?? this.initialVideo.id, native.currentTime());
         }
@@ -3783,6 +3899,7 @@ export struct WatchPage {
       return;
     }
     this.saveCheckpoint(true);
+    this.reportYtPlaybackProgress('paused', true);
     if (this.initialVideo.shorts) {
       this.reportShortProgress(this.params?.id ?? this.initialVideo.id, 0, true, true);
       const willAdvance = this.isAutoplayNextEnabled();
@@ -4576,6 +4693,7 @@ export struct WatchPage {
           if (this.nativeVisible && native.isPlaying()) {
             this.recordWatch();
             this.saveCheckpoint();
+            this.reportYtPlaybackProgress('playing', false);
             if (this.initialVideo.shorts && !this.standby && this.playbackStarted) {
               this.reportShortProgress(this.params?.id ?? this.initialVideo.id, currentClock);
             }
@@ -4663,6 +4781,7 @@ export struct WatchPage {
           this.playbackStarted = true;
           this.recordWatch();
           this.saveCheckpoint();
+          this.reportYtPlaybackProgress('playing', false);
         }
         if (sample.state === 0 && this.playNextRecommendation()) {
           return;
@@ -6295,6 +6414,7 @@ export struct WatchPage {
       return false;
     }
     this.saveCheckpoint(true);
+    this.reportYtPlaybackProgress('paused', true);
     this.stopPlayerPolling();
     if (this.params?.shorts && this.nativeControl && this.playbackStarted) {
       const completed = this.nativeCompleted || (this.nativeControl instanceof MpvControlPlayer && this.nativeControl.isCompleted());
@@ -6329,6 +6449,7 @@ export struct WatchPage {
     this.title = video.title;
     this.historyStartedAt = 0;
     this.historyMetadata = '';
+    this.resetYtStats(video.id, shortPosition);
     this.checkpointAt = 0;
     this.isLiveStream = false;
     this.liveChat = false;

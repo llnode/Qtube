@@ -262,7 +262,24 @@ export interface BridgeStreamManifest {
   height: number;
   aspect: number;
   formats: BridgeStreamFormat[];
+  playbackTrackingUrl?: string;
+  watchtimeTrackingUrl?: string;
   fromCache: boolean;
+}
+
+export interface PlaybackStatsReport {
+  videoId: string;
+  trackingUrl: string;
+  kind: 'playback' | 'watchtime';
+  cpn: string;
+  st: number;
+  et: number;
+  cmt: number;
+  duration: number;
+  state: 'playing' | 'paused';
+  final?: boolean;
+  hl?: string;
+  gl?: string;
 }
 
 export interface BridgeCaptionTrack {
@@ -356,6 +373,8 @@ function parseCard(raw: JsonObj, cfg: BridgeConfig): HomeCard | undefined {
   const rawBrowsePath = asStr(raw['browsePath']);
   // Video cards carry an 11-char YouTube video ID and must never be routed as browse/channel cards.
   const browsePath = /^[A-Za-z0-9_-]{11}$/.test(id) ? '' : rawBrowsePath;
+  const fbTok = asStr(raw['feedbackToken']);
+  const drTok = asStr(raw['dontRecommendToken']);
   return {
     id,
     title,
@@ -365,7 +384,9 @@ function parseCard(raw: JsonObj, cfg: BridgeConfig): HomeCard | undefined {
     image: wrapMedia(asStr(raw['image']), cfg),
     duration: asStr(raw['duration']),
     shorts: asBool(raw['shorts']),
-    browsePath: browsePath || undefined
+    browsePath: browsePath || undefined,
+    feedbackToken: fbTok || undefined,
+    dontRecommendToken: drTok || undefined
   };
 }
 
@@ -552,6 +573,8 @@ function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig):
     height: asNum(data['height']),
     aspect: asNum(data['aspect'], 16 / 9),
     formats,
+    playbackTrackingUrl: asStr(data['playbackTrackingUrl']) || undefined,
+    watchtimeTrackingUrl: asStr(data['watchtimeTrackingUrl']) || undefined,
     fromCache: asBool(data['fromCache'])
   };
 }
@@ -1679,6 +1702,53 @@ export class RemoteBridgeClient {
     };
   }
 
+  static async interactFeedback(feedbackToken: string): Promise<boolean> {
+    const tok = (feedbackToken || '').trim();
+    if (!tok) {
+      return false;
+    }
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.interactFeedback(tok);
+    }
+    try {
+      const data = await RemoteBridgeClient.requestJson(
+        cfg.serverUrl,
+        cfg.token,
+        '/api/v1/interact/feedback',
+        http.RequestMethod.POST,
+        JSON.stringify({ feedbackToken: tok }),
+        8000
+      );
+      return data['ok'] === true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static async reportPlaybackStats(report: PlaybackStatsReport): Promise<boolean> {
+    if (!report.videoId) {
+      return false;
+    }
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.reportPlaybackStats(report);
+    }
+    try {
+      const data = await RemoteBridgeClient.requestJson(
+        cfg.serverUrl,
+        cfg.token,
+        '/api/v1/interact/watchtime',
+        http.RequestMethod.POST,
+        JSON.stringify(report),
+        6000
+      );
+      return data['ok'] === true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static invalidateStreamManifest(videoId: string, maxHeight?: number): void {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
@@ -1717,6 +1787,8 @@ export class RemoteBridgeClient {
           height: cached.height,
           aspect: cached.aspect,
           formats: cached.formats,
+          playbackTrackingUrl: cached.playbackTrackingUrl,
+          watchtimeTrackingUrl: cached.watchtimeTrackingUrl,
           fromCache: true
         };
       }

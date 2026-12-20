@@ -252,6 +252,19 @@ function parseTrack(raw: Object | null | undefined, muxedHint: boolean): ParsedF
   };
 }
 
+function safeStatsTrackingUrl(rawUrl: string): string {
+  const u = (rawUrl || '').trim();
+  if (!u.startsWith('https://')) return '';
+  const slash = u.indexOf('/', 8);
+  if (slash <= 8) return '';
+  const host = u.slice(8, slash).toLowerCase();
+  const pathPart = u.slice(slash);
+  if ((host === 's.youtube.com' || host === 'www.youtube.com') && pathPart.startsWith('/api/stats/')) {
+    return u;
+  }
+  return '';
+}
+
 function projectManifestForHeight(
   cached: CachedBaseManifest,
   cappedHeight: number,
@@ -273,6 +286,8 @@ function projectManifestForHeight(
       height: base.height,
       aspect: base.aspect,
       formats: base.formats,
+      playbackTrackingUrl: base.playbackTrackingUrl,
+      watchtimeTrackingUrl: base.watchtimeTrackingUrl,
       fromCache
     };
   }
@@ -306,6 +321,8 @@ function projectManifestForHeight(
     height: chosenHeight,
     aspect,
     formats: base.formats,
+    playbackTrackingUrl: base.playbackTrackingUrl,
+    watchtimeTrackingUrl: base.watchtimeTrackingUrl,
     fromCache
   };
 }
@@ -1009,6 +1026,10 @@ export class LocalStreamSolver {
       return undefined;
     }
 
+    const trackingObj = asObj(data['playbackTracking']);
+    const playbackTrackingUrl = safeStatsTrackingUrl(asStr(asObj(trackingObj?.['videostatsPlaybackUrl'])?.['baseUrl']));
+    const watchtimeTrackingUrl = safeStatsTrackingUrl(asStr(asObj(trackingObj?.['videostatsWatchtimeUrl'])?.['baseUrl']));
+
     return {
       manifest: {
         id: videoId,
@@ -1024,6 +1045,8 @@ export class LocalStreamSolver {
         height: height || 720,
         aspect,
         formats,
+        playbackTrackingUrl,
+        watchtimeTrackingUrl,
         fromCache: false
       },
       formatWidths,
@@ -1203,6 +1226,8 @@ export class LocalStreamSolver {
         height: manifest.height,
         aspect: manifest.aspect,
         formats: [],
+        playbackTrackingUrl: manifest.playbackTrackingUrl,
+        watchtimeTrackingUrl: manifest.watchtimeTrackingUrl,
         fromCache: manifest.fromCache
       };
     }
@@ -1253,6 +1278,8 @@ export class LocalStreamSolver {
       height: manifest.height,
       aspect: manifest.aspect,
       formats: wrappedFormats,
+      playbackTrackingUrl: manifest.playbackTrackingUrl,
+      watchtimeTrackingUrl: manifest.watchtimeTrackingUrl,
       fromCache: manifest.fromCache
     };
   }

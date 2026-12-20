@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
@@ -128,6 +129,71 @@ function channelPathFromAuthor(author) {
   return '';
 }
 
+function extractCardFeedbackTokens(item) {
+  let feedbackToken = '';
+  let dontRecommendToken = '';
+  const seenObjs = new Set();
+  const walk = (node, depth = 0, labelHint = '') => {
+    if (!node || typeof node !== 'object' || depth > 9 || seenObjs.has(node)) return;
+    if (feedbackToken && dontRecommendToken) return;
+    seenObjs.add(node);
+    if (Array.isArray(node)) {
+      for (const el of node) walk(el, depth + 1, labelHint);
+      return;
+    }
+    const localText = textOf(node.text || node.title || node.label || node.accessibility_text || '') || labelHint;
+    const tok = typeof node.feedbackToken === 'string'
+      ? node.feedbackToken
+      : (typeof node.feedback_token === 'string' ? node.feedback_token : '');
+    if (tok && tok.length >= 12) {
+      const low = localText.toLowerCase();
+      if (/don't recommend|do not recommend|不再推荐|不推荐此频道|不推薦此頻道|チャンネルをおすすめに表示しない|채널 추천 안함/i.test(low)) {
+        if (!dontRecommendToken) dontRecommendToken = tok;
+      } else if (/not interested|不感兴趣|不感興趣|興味なし|관심 없음|no me interesa/i.test(low)) {
+        if (!feedbackToken) feedbackToken = tok;
+      } else if (!feedbackToken && !/report|举报|檢舉|save|保存|queue|队列|share|分享|watch later|稍后/i.test(low)) {
+        feedbackToken = tok;
+      }
+    }
+    for (const k of ['menu', 'menu_button', 'items', 'list_items', 'contents', 'service_endpoint', 'serviceEndpoint', 'feedbackEndpoint', 'endpoint', 'payload', 'command', 'on_tap', 'onTap', 'innertubeCommand', 'sheet_items', 'renderer_context', 'command_context']) {
+      if (node[k]) walk(node[k], depth + 1, localText);
+    }
+  };
+  if (item?.menu) walk(item.menu, 0, '');
+  if (item?.metadata?.menu_button) walk(item.metadata.menu_button, 0, '');
+  if (item?.menu_button) walk(item.menu_button, 0, '');
+  return { feedbackToken, dontRecommendToken };
+}
+
+function extractReelSeedParam(item) {
+  const candidates = [
+    item?.on_tap_endpoint?.payload?.params,
+    item?.on_tap?.payload?.params,
+    item?.onTap?.payload?.params,
+    item?.endpoint?.payload?.params,
+    item?.on_tap?.innertubeCommand?.reelWatchEndpoint?.params,
+    item?.onTap?.innertubeCommand?.reelWatchEndpoint?.params,
+    item?.navigationEndpoint?.reelWatchEndpoint?.params,
+    item?.command?.reelWatchEndpoint?.params
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.length >= 6) return c;
+  }
+  return '';
+}
+
+function safeStatsTrackingUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s.startsWith('https://')) return '';
+  try {
+    const u = new URL(s);
+    if ((u.hostname === 's.youtube.com' || u.hostname === 'www.youtube.com') && u.pathname.startsWith('/api/stats/')) {
+      return u.toString();
+    }
+  } catch (_) {}
+  return '';
+}
+
 function extractCard(item, forceShorts = false) {
   if (!item || typeof item !== 'object') return null;
 
@@ -169,6 +235,7 @@ function extractCard(item, forceShorts = false) {
       if (duration) break;
     }
     const shorts = forceShorts || item.content_type === 'LOCKUP_CONTENT_TYPE_SHORT';
+    const fb = extractCardFeedbackTokens(item);
     return {
       id,
       title,
@@ -177,7 +244,9 @@ function extractCard(item, forceShorts = false) {
       stats,
       image,
       duration: shorts ? 'Shorts' : duration,
-      shorts
+      shorts,
+      ...(fb.feedbackToken ? { feedbackToken: fb.feedbackToken } : {}),
+      ...(fb.dontRecommendToken ? { dontRecommendToken: fb.dontRecommendToken } : {})
     };
   }
 
@@ -188,6 +257,7 @@ function extractCard(item, forceShorts = false) {
     const title = textOf(item.overlay_metadata?.primary_text || item.title || item.accessibility_text);
     const stats = textOf(item.overlay_metadata?.secondary_text || item.views);
     const image = bestThumb(item.thumbnail || item.thumbnails) || fallbackThumb(id, true);
+    const fb = extractCardFeedbackTokens(item);
     return {
       id,
       title: title || 'Shorts',
@@ -196,7 +266,9 @@ function extractCard(item, forceShorts = false) {
       stats,
       image,
       duration: 'Shorts',
-      shorts: true
+      shorts: true,
+      ...(fb.feedbackToken ? { feedbackToken: fb.feedbackToken } : {}),
+      ...(fb.dontRecommendToken ? { dontRecommendToken: fb.dontRecommendToken } : {})
     };
   }
 
@@ -216,6 +288,7 @@ function extractCard(item, forceShorts = false) {
   const shorts = forceShorts || Boolean(item.is_short) || /\/shorts\//.test(String(item.endpoint?.metadata?.url || ''));
   const image = bestThumb(item.thumbnails || item.best_thumbnail ? (item.thumbnails || [item.best_thumbnail]) : []) || fallbackThumb(id, shorts);
 
+  const fb = extractCardFeedbackTokens(item);
   return {
     id,
     title,
@@ -224,7 +297,9 @@ function extractCard(item, forceShorts = false) {
     stats,
     image,
     duration: isLive ? 'LIVE' : (shorts ? 'Shorts' : duration),
-    shorts
+    shorts,
+    ...(fb.feedbackToken ? { feedbackToken: fb.feedbackToken } : {}),
+    ...(fb.dontRecommendToken ? { dontRecommendToken: fb.dontRecommendToken } : {})
   };
 }
 
@@ -456,9 +531,12 @@ export class YouTubeEngine {
     this.homeContinuations = new Map();
     this.homeLabelsByLocale = new Map();
     this.shortsContinuations = new Map();
+    this.shortsReelContinuations = new Map();
+    this.shortsSeedParams = new Map();
     this.searchContinuations = new Map();
     this.browseContinuations = new Map();
     this.shortsRefreshRound = 0;
+    this.recentHomeIds = new Set();
     this.recentShortsIds = new Set();
     this.watchCache = new Map();
     this.commentsCache = new Map();
@@ -590,8 +668,11 @@ export class YouTubeEngine {
     this.homeContinuations.clear();
     this.homeLabelsByLocale.clear();
     this.shortsContinuations.clear();
+    this.shortsReelContinuations.clear();
+    this.shortsSeedParams.clear();
     this.searchContinuations.clear();
     this.browseContinuations.clear();
+    this.recentHomeIds.clear();
     this.recentShortsIds.clear();
     this.watchCache.clear();
     this.commentsCache.clear();
@@ -611,8 +692,11 @@ export class YouTubeEngine {
     this.homeContinuations.clear();
     this.homeLabelsByLocale.clear();
     this.shortsContinuations.clear();
+    this.shortsReelContinuations.clear();
+    this.shortsSeedParams.clear();
     this.searchContinuations.clear();
     this.browseContinuations.clear();
+    this.recentHomeIds.clear();
     this.recentShortsIds.clear();
     this.watchCache.clear();
     this.commentsCache.clear();
@@ -1172,6 +1256,86 @@ export class YouTubeEngine {
     };
   }
 
+  async interactFeedback({ feedbackToken = '' } = {}) {
+    const tok = String(feedbackToken || '').trim();
+    if (!tok || tok.length < 8) {
+      return { ok: false, error: 'Missing feedbackToken' };
+    }
+    if (!this.signedIn) {
+      return { ok: false, code: 'SIGN_IN_REQUIRED', error: 'Sign in to YouTube first' };
+    }
+    await this._postInnerTubeWeb('feedback', {
+      feedbackTokens: [tok],
+      isFeedbackTokenUnencrypted: false,
+      shouldMerge: false
+    }, 'en', 'US', 8_000);
+    this.feedCache.clear();
+    return { ok: true };
+  }
+
+  async reportPlaybackStats({
+    videoId = '',
+    trackingUrl = '',
+    kind = 'watchtime',
+    cpn = '',
+    st = 0,
+    et = 0,
+    cmt = 0,
+    duration = 0,
+    state = 'playing',
+    final = false,
+    hl = 'en',
+    gl = 'US'
+  } = {}) {
+    const id = String(videoId || '').trim();
+    if (!VIDEO_ID_RE.test(id)) {
+      return { ok: false, error: 'Invalid video ID' };
+    }
+    if (!this.signedIn || !this.cookieHeader) {
+      return { ok: false, skipped: true, reason: 'not_signed_in' };
+    }
+    const cleanKind = kind === 'playback' ? 'playback' : 'watchtime';
+    const safeBase = safeStatsTrackingUrl(trackingUrl) || `https://s.youtube.com/api/stats/${cleanKind}`;
+    const u = new URL(safeBase);
+    const cleanCpn = /^[A-Za-z0-9_-]{8,24}$/.test(String(cpn || '')) ? String(cpn) : crypto.randomBytes(12).toString('base64url').slice(0, 16);
+    const safeDur = Number.isFinite(Number(duration)) && Number(duration) > 0 ? Number(duration).toFixed(3) : '';
+    const safeCmt = Number.isFinite(Number(cmt)) && Number(cmt) >= 0 ? Number(cmt).toFixed(3) : '0.000';
+    const safeSt = Number.isFinite(Number(st)) && Number(st) >= 0 ? Number(st).toFixed(3) : '0.000';
+    const safeEt = Number.isFinite(Number(et)) && Number(et) >= Number(safeSt) ? Number(et).toFixed(3) : safeSt;
+
+    if (!u.searchParams.get('ns')) u.searchParams.set('ns', 'yt');
+    if (!u.searchParams.get('ver')) u.searchParams.set('ver', '2');
+    if (!u.searchParams.get('docid')) u.searchParams.set('docid', id);
+    if (!u.searchParams.get('el')) u.searchParams.set('el', 'detailpage');
+    u.searchParams.set('cpn', cleanCpn);
+    u.searchParams.set('hl', /^[a-zA-Z-]{2,10}$/.test(hl) ? hl : 'en');
+    u.searchParams.set('cr', /^[A-Z]{2}$/i.test(gl) ? gl.toUpperCase() : 'US');
+    u.searchParams.set('cmt', safeCmt);
+    u.searchParams.set('muted', '0');
+    if (safeDur) u.searchParams.set('len', safeDur);
+    if (cleanKind === 'watchtime') {
+      u.searchParams.set('st', safeSt);
+      u.searchParams.set('et', safeEt);
+      u.searchParams.set('state', state === 'paused' ? 'paused' : 'playing');
+      if (final) u.searchParams.set('final', '1');
+    } else {
+      u.searchParams.set('rt', safeEt);
+    }
+
+    const resp = await fetch(u.toString(), {
+      method: 'GET',
+      headers: {
+        'User-Agent': WEB_UA,
+        'Origin': 'https://www.youtube.com',
+        'Referer': `https://www.youtube.com/watch?v=${id}`,
+        'Cookie': this.cookieHeader
+      },
+      signal: AbortSignal.timeout(5_000)
+    });
+    try { await resp.body?.cancel(); } catch (_) {}
+    return { ok: resp.status >= 200 && resp.status < 300, status: resp.status, kind: cleanKind };
+  }
+
   async _getClient(hl = 'en', gl = 'US') {
     const safeHl = /^[a-zA-Z-]{2,10}$/.test(hl) ? hl : 'en';
     const safeGl = /^[A-Z]{2}$/i.test(gl) ? gl.toUpperCase() : 'US';
@@ -1403,7 +1567,12 @@ export class YouTubeEngine {
     }
   }
 
-  _collectPersonalizedShortsFromFeed(feed, seen, cards, limit = 40) {
+  _collectPersonalizedShortsFromFeed(feed, seen, cards, limit = 40, seedOut = null) {
+    const captureSeed = (node) => {
+      if (!seedOut || seedOut.value) return;
+      const p = extractReelSeedParam(node) || extractReelSeedParam(node?.content);
+      if (p) seedOut.value = p;
+    };
     const pageItems = this._extractFeedNodes(feed);
     for (const node of pageItems) {
       if (cards.length >= limit) break;
@@ -1412,9 +1581,11 @@ export class YouTubeEngine {
         const inner = node?.content?.contents || node?.contents || [];
         const hasShortsNodes = inner.some(x => x?.content?.type === 'ShortsLockupView' || x?.type === 'ShortsLockupView' || x?.type === 'ReelItem');
         if (/shorts/i.test(title) || hasShortsNodes) {
+          for (const child of inner) captureSeed(child);
           collectCardsFromArray(inner, seen, cards, true, limit);
         }
       } else if (node?.content?.type === 'ShortsLockupView' || node?.type === 'ShortsLockupView' || node?.type === 'ReelItem') {
+        captureSeed(node);
         const card = extractCard(node, true);
         if (card && !seen.has(card.id)) {
           seen.add(card.id);
@@ -1576,9 +1747,23 @@ export class YouTubeEngine {
       }
     }
 
+    let orderedCards = cards;
+    if (refresh && !more && this.recentHomeIds.size > 0 && cards.length > 0) {
+      const freshOnly = cards.filter(c => !this.recentHomeIds.has(c.id));
+      const stale = cards.filter(c => this.recentHomeIds.has(c.id));
+      orderedCards = freshOnly.length >= 10 ? freshOnly : freshOnly.concat(stale);
+    }
+    for (const c of orderedCards) {
+      this.recentHomeIds.add(c.id);
+    }
+    while (this.recentHomeIds.size > 240) {
+      const oldest = this.recentHomeIds.values().next().value;
+      this.recentHomeIds.delete(oldest);
+    }
+
     const hasMore = Boolean(feed?.has_continuation);
     const data = {
-      cards,
+      cards: orderedCards,
       labels,
       hasMore,
       officialChannel,
@@ -1588,13 +1773,120 @@ export class YouTubeEngine {
     if (!more) {
       this.feedCache.set(cacheKey, { at: Date.now(), data });
       this._trimCache(this.feedCache);
-      this._prefetchStreams(cards, 4, 2);
+      this._prefetchStreams(orderedCards, 4, 2);
     }
     return { ...data, fromCache: false };
   }
 
+  async _hydrateShortsOembed(cards) {
+    const need = cards.filter(c => c?.id && (!c.title || c.title === 'Shorts')).slice(0, 12);
+    if (need.length === 0) return;
+    await Promise.all(need.map(async (c) => {
+      try {
+        const resp = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/shorts/${c.id}&format=json`, {
+          headers: { 'User-Agent': WEB_UA },
+          signal: AbortSignal.timeout(2_500)
+        });
+        if (!resp.ok) return;
+        const j = await resp.json();
+        if (typeof j?.title === 'string' && j.title.trim()) {
+          c.title = j.title.trim().slice(0, 220);
+        }
+        if (typeof j?.author_name === 'string' && j.author_name.trim() && !c.author) {
+          c.author = j.author_name.trim().slice(0, 100);
+        }
+      } catch (_) {}
+    }));
+  }
+
+  async _fetchShortsReelSequence({ hl = 'en', gl = 'US', seedParams = '', reset = false, targetCount = 16, seen = new Set() } = {}) {
+    const key = `reel|${hl}|${gl}`;
+    const collected = [];
+    let state = reset ? null : this._getUnexpired(this.shortsReelContinuations, key, CONTINUATION_TTL_MS);
+    let contToken = state?.token || '';
+    let hasMore = false;
+
+    const collectEntries = (resp) => {
+      const entries = Array.isArray(resp?.entries) ? resp.entries : [];
+      for (const entry of entries) {
+        const ep = entry?.command?.reelWatchEndpoint;
+        const vid = String(ep?.videoId || '').trim();
+        if (!VIDEO_ID_RE.test(vid) || seen.has(vid)) continue;
+        seen.add(vid);
+        if (ep?.params && !this.shortsSeedParams.get(key)) {
+          this.shortsSeedParams.set(key, ep.params);
+        }
+        const thumb = bestThumb(ep?.thumbnail?.thumbnails || ep?.thumbnail) || `https://i.ytimg.com/vi/${vid}/frame0.jpg`;
+        const ov = ep?.overlay?.reelPlayerOverlayRenderer;
+        const hdr = ov?.reelPlayerHeaderSupportedRenderers?.reelPlayerHeaderRenderer;
+        const title = textOf(hdr?.reelTitleText) || 'Shorts';
+        const author = textOf(hdr?.channelTitleText) || '';
+        collected.push({
+          id: vid,
+          title,
+          author,
+          avatar: bestThumb(hdr?.channelThumbnail?.thumbnails),
+          stats: '',
+          image: thumb,
+          duration: 'Shorts',
+          shorts: true
+        });
+      }
+      const nextTok = String(
+        resp?.continuationEndpoint?.continuationCommand?.token ||
+        resp?.continuationEndpoint?.reelWatchSequenceEndpoint?.continuation ||
+        resp?.continuation ||
+        ''
+      ).trim();
+      return nextTok;
+    };
+
+    try {
+      if (!contToken) {
+        const savedSeed = seedParams || this.shortsSeedParams.get(key) || '';
+        const initBody = savedSeed
+          ? { sequenceParams: savedSeed }
+          : { inputType: 'REEL_WATCH_INPUT_TYPE_SEEDLESS', sequenceParams: 'CA8%3D' };
+        let initResp = await this._postInnerTubeWeb('reel/reel_watch_sequence', initBody, hl, gl, 8_000).catch(() => null);
+        let nextTok = collectEntries(initResp);
+        if (!nextTok && savedSeed) {
+          initResp = await this._postInnerTubeWeb('reel/reel_watch_sequence', {
+            inputType: 'REEL_WATCH_INPUT_TYPE_SEEDLESS',
+            sequenceParams: 'CA8%3D'
+          }, hl, gl, 8_000).catch(() => null);
+          nextTok = collectEntries(initResp);
+        }
+        contToken = nextTok;
+      }
+
+      for (let step = 0; step < 3 && collected.length < targetCount && contToken; step++) {
+        const resp = await this._postInnerTubeWeb('reel/reel_watch_sequence', { continuation: contToken }, hl, gl, 8_000);
+        const nextTok = collectEntries(resp);
+        if (!nextTok || nextTok === contToken) {
+          contToken = '';
+          break;
+        }
+        contToken = nextTok;
+      }
+      if (contToken) {
+        hasMore = true;
+        this._putBounded(this.shortsReelContinuations, key, { token: contToken, at: Date.now() }, MAX_SHORTS_CONTINUATIONS);
+      } else {
+        this.shortsReelContinuations.delete(key);
+      }
+    } catch (err) {
+      console.warn('[SHORTS_REEL_SEQ_ERR]', err?.message || err);
+    }
+
+    if (collected.length > 0) {
+      await this._hydrateShortsOembed(collected);
+    }
+    return { cards: collected, hasMore };
+  }
+
   async getShortsFeed({ hl = 'en', gl = 'US', refresh = false, more = false } = {}) {
     const cacheKey = `shorts|${hl}|${gl}`;
+    const seedKey = `reel|${hl}|${gl}`;
     const cached = this.feedCache.get(cacheKey);
     if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
       return { ...cached.data, fromCache: true };
@@ -1603,56 +1895,54 @@ export class YouTubeEngine {
     const yt = await this._getClient(hl, gl);
     const cards = [];
     const seen = new Set();
-
-    // 1. Pull REAL personalized Shorts from the user's signed-in Home ShortsLockupView shelves across continuations!
-    let cursorState = this._getUnexpired(this.shortsContinuations, cacheKey, CONTINUATION_TTL_MS);
+    const seedHolder = { value: this.shortsSeedParams.get(seedKey) || '' };
     let feed = null;
-    try {
-      if ((more || refresh) && cursorState?.feed?.has_continuation && cursorState.page < 12) {
-        feed = await cursorState.feed.getContinuation();
-        cursorState = { feed, page: cursorState.page + 1, at: Date.now() };
-        this._putBounded(this.shortsContinuations, cacheKey, cursorState, MAX_SHORTS_CONTINUATIONS);
-      } else {
-        feed = await yt.getHomeFeed();
-        cursorState = { feed, page: 1, at: Date.now() };
-        this._putBounded(this.shortsContinuations, cacheKey, cursorState, MAX_SHORTS_CONTINUATIONS);
-      }
-      this._collectPersonalizedShortsFromFeed(feed, seen, cards, 36);
+    let reelHasMore = false;
 
-      // Walk up to 3 extra personalized Home continuations to gather a rich batch (16-30+ real Shorts!)
-      for (let step = 0; step < 3 && cards.length < 18 && feed?.has_continuation; step++) {
-        try {
-          feed = await feed.getContinuation();
-          cursorState = { feed, page: (cursorState?.page || 1) + 1, at: Date.now() };
-          this._putBounded(this.shortsContinuations, cacheKey, cursorState, MAX_SHORTS_CONTINUATIONS);
-          this._collectPersonalizedShortsFromFeed(feed, seen, cards, 36);
-        } catch (_) {
-          break;
-        }
-      }
-    } catch (_) {}
-
-    // 2. Supplement with personalized Shorts from subscribed channels when signed in and batch is still small
-    if (this.signedIn && cards.length < 14 && !more) {
+    // 1. On initial load or pull-to-refresh, pull personalized Shorts shelves from Home (max 2 folds)
+    //    and Subscriptions, capturing a real reelWatchEndpoint seed for personalized sequence pagination.
+    if (!more) {
       try {
-        const sub = await yt.getSubscriptionsFeed();
-        this._collectPersonalizedShortsFromFeed(sub, seen, cards, 36);
+        feed = await yt.getHomeFeed();
+        this._collectPersonalizedShortsFromFeed(feed, seen, cards, 28, seedHolder);
+        if (cards.length < 16 && feed?.has_continuation) {
+          try {
+            const page2 = await feed.getContinuation();
+            if (page2) {
+              feed = page2;
+              this._collectPersonalizedShortsFromFeed(feed, seen, cards, 28, seedHolder);
+            }
+          } catch (_) {}
+        }
       } catch (_) {}
+
+      if (this.signedIn && cards.length < 16) {
+        try {
+          const sub = await yt.getSubscriptionsFeed();
+          this._collectPersonalizedShortsFromFeed(sub, seen, cards, 28, seedHolder);
+        } catch (_) {}
+      }
+      if (seedHolder.value) {
+        this.shortsSeedParams.set(seedKey, seedHolder.value);
+      }
     }
 
-    // 3. Only use generic Shorts search fallback if signed out or YouTube returned almost no Shorts shelves
-    let usedGuestShortsFallback = false;
-    if (cards.length < 8) {
-      const SHORTS_QUERIES = ['#shorts', 'youtube shorts', 'trending shorts', 'viral shorts', 'funny shorts', 'music shorts'];
-      const round = (refresh || more) ? (++this.shortsRefreshRound) : 0;
-      try {
-        const q = SHORTS_QUERIES[round % SHORTS_QUERIES.length];
-        const search = await yt.search(q, { type: 'video' });
-        collectCardsFromArray(search.videos || search.results || [], seen, cards, true, 24);
-        if (cards.length > 0) {
-          usedGuestShortsFallback = true;
-        }
-      } catch (_) {}
+    // 2. For infinite swipe pagination (`more=true`) or when Home/Subscriptions shelves have < 14 Shorts,
+    //    use YouTube's real `/youtubei/v1/reel/reel_watch_sequence` personalized sequence instead of
+    //    generic hashtag search fallback queries (which caused unrelated ad/clickbait Shorts).
+    if (more || cards.length < 14) {
+      const seq = await this._fetchShortsReelSequence({
+        hl,
+        gl,
+        seedParams: seedHolder.value,
+        reset: Boolean(refresh && !more),
+        targetCount: more ? 16 : Math.max(12, 22 - cards.length),
+        seen
+      });
+      for (const c of seq.cards) {
+        cards.push(c);
+      }
+      reelHasMore = seq.hasMore;
     }
 
     let finalCards = cards;
@@ -1674,7 +1964,7 @@ export class YouTubeEngine {
 
     const data = {
       cards: finalCards.map(c => ({ ...c, shorts: true, duration: 'Shorts' })),
-      hasMore: Boolean(feed?.has_continuation) || usedGuestShortsFallback,
+      hasMore: reelHasMore || Boolean(feed?.has_continuation) || finalCards.length >= 6,
       personalized: this.signedIn,
       updatedAt: Date.now()
     };
@@ -2494,6 +2784,10 @@ export class YouTubeEngine {
     const height = Number(chosen?.height || bestMuxed?.height || 0);
     const aspect = width > 0 && height > 0 ? width / height : (16 / 9);
 
+    const tracking = data?.playbackTracking || {};
+    const playbackTrackingUrl = safeStatsTrackingUrl(tracking?.videostatsPlaybackUrl?.baseUrl);
+    const watchtimeTrackingUrl = safeStatsTrackingUrl(tracking?.videostatsWatchtimeUrl?.baseUrl);
+
     return {
       id,
       title: String(vdInfo.title || ''),
@@ -2509,6 +2803,8 @@ export class YouTubeEngine {
       height,
       aspect,
       formats: qualityList.slice(0, 8),
+      playbackTrackingUrl,
+      watchtimeTrackingUrl,
       resolvedBy: 'innertube-visionos',
       resolvedAt: Date.now()
     };

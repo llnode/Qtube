@@ -65,6 +65,18 @@ function computeLateProbeByte(clen, durationSec) {
   return Math.max(65536, Math.min(clen - 1, target));
 }
 
+function safeStatsTrackingUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s.startsWith('https://')) return '';
+  try {
+    const u = new URL(s);
+    if ((u.hostname === 's.youtube.com' || u.hostname === 'www.youtube.com') && u.pathname.startsWith('/api/stats/')) {
+      return u.toString();
+    }
+  } catch (_) {}
+  return '';
+}
+
 export class FastTvSolver {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -490,6 +502,10 @@ export class FastTvSolver {
     const height = Number(chosen?.height || bestMuxed?.height || 0);
     const aspect = width > 0 && height > 0 ? width / height : (16 / 9);
 
+    const tracking = data?.playbackTracking || {};
+    const playbackTrackingUrl = safeStatsTrackingUrl(tracking?.videostatsPlaybackUrl?.baseUrl);
+    const watchtimeTrackingUrl = safeStatsTrackingUrl(tracking?.videostatsWatchtimeUrl?.baseUrl);
+
     return {
       result: {
         id: videoId,
@@ -506,6 +522,8 @@ export class FastTvSolver {
         height,
         aspect,
         formats: qualityList.slice(0, 8),
+        playbackTrackingUrl,
+        watchtimeTrackingUrl,
         resolvedBy,
         resolvedAt: Date.now()
       },

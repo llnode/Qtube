@@ -47,9 +47,25 @@ export struct VideoCardView {
   @Prop aspect: number = 16 / 9;
   @Prop firstTvCard: boolean = false;
   @Prop compactShort: boolean = false;
+  @Prop watchProgress: number = 0;
+  @Prop canDismiss: boolean = false;
   @StorageProp('qtubeUiLocale') locale: string = 'zh-Hans';
   @StorageProp('qtubeColorMode') colorMode: string = 'system';
   onOpen: () => void = () => {};
+  onDismiss: () => void = () => {};
+  onMuteChannel: () => void = () => {};
+
+  @Builder
+  cardContextMenu() {
+    Menu() {
+      MenuItem({ content: tr('不感兴趣 / 隐藏', this.locale) })
+        .onClick(() => this.onDismiss())
+      if (this.card.author) {
+        MenuItem({ content: tr('不再推荐此频道', this.locale) })
+          .onClick(() => this.onMuteChannel())
+      }
+    }
+  }
 
   build() {
     if (this.compactShort) {
@@ -87,6 +103,21 @@ export struct VideoCardView {
         .padding({ left: 10, right: 10, bottom: 10, top: 8 })
         .alignItems(HorizontalAlign.Start)
         .hitTestBehavior(HitTestMode.None)
+        if (this.watchProgress >= 1) {
+          Text(tr('已看', this.locale))
+            .fontSize(10).fontWeight(FontWeight.Medium).fontColor(SURFACE)
+            .backgroundColor('#B8000000').borderRadius(4)
+            .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+            .position({ x: 8, y: 8 })
+            .hitTestBehavior(HitTestMode.None)
+        }
+        if (this.watchProgress > 0) {
+          Stack({ alignContent: Alignment.Start }) {
+            Row().width('100%').height(3).backgroundColor('#66000000')
+            Row().width(Math.max(4, Math.min(100, Math.round(this.watchProgress * 100))).toString() + '%')
+              .height(3).backgroundColor('#FF0033')
+          }.width('100%').height(3).hitTestBehavior(HitTestMode.None)
+        }
       }
       .width('100%')
       .aspectRatio(this.aspect)
@@ -102,16 +133,32 @@ export struct VideoCardView {
         strokeWidth: LengthMetrics.vp(3)
       })
       .accessibilityText(this.card.title).onClick(() => this.onOpen(), 12)
+      .bindContextMenu(this.canDismiss ? this.cardContextMenu : undefined, ResponseType.LongPress)
     } else {
       Column({ space: 4 }) {
         Stack({ alignContent: Alignment.BottomEnd }) {
           Image(this.card.image).width('100%').height('100%').objectFit(ImageFit.Cover)
             .sourceSize({ width: 320, height: 180 })
             .draggable(false)
+          if (this.watchProgress >= 1) {
+            Text(tr('已看', this.locale))
+              .fontSize(10).fontWeight(FontWeight.Medium).fontColor(SURFACE)
+              .backgroundColor('#B8000000').borderRadius(4)
+              .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+              .position({ x: 6, y: 6 })
+              .hitTestBehavior(HitTestMode.None)
+          }
           if (this.card.duration || this.card.shorts) {
             Text(tr(this.card.duration, this.locale) || 'Shorts').fontSize(10).fontColor(SURFACE)
               .backgroundColor('#D9212523').borderRadius(4).padding({ left: 5, right: 5, top: 3, bottom: 3 })
-              .margin({ right: 5, bottom: 5 })
+              .margin({ right: 5, bottom: this.watchProgress > 0 ? 7 : 5 })
+          }
+          if (this.watchProgress > 0) {
+            Stack({ alignContent: Alignment.Start }) {
+              Row().width('100%').height(3).backgroundColor('#66000000')
+              Row().width(Math.max(4, Math.min(100, Math.round(this.watchProgress * 100))).toString() + '%')
+                .height(3).backgroundColor('#FF0033')
+            }.width('100%').height(3).hitTestBehavior(HitTestMode.None)
           }
         }.width('100%').aspectRatio(this.aspect).backgroundColor(LIGHT).borderRadius(10).clip(true)
         Row({ space: 6 }) {
@@ -121,7 +168,7 @@ export struct VideoCardView {
           }
           Text(this.card.title).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
             .fontSize(14).lineHeight(19)
-            .fontWeight(FontWeight.Medium).fontColor(INK)
+            .fontWeight(FontWeight.Medium).fontColor(this.watchProgress >= 1 ? MUTED : INK)
         }.width('100%').alignItems(VerticalAlign.Top).margin({ top: 2 })
         if (this.card.author) {
           Text(this.card.author).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -141,6 +188,7 @@ export struct VideoCardView {
           strokeWidth: LengthMetrics.vp(3)
         })
         .accessibilityText(this.card.title).onClick(() => this.onOpen(), 0)
+        .bindContextMenu(this.canDismiss ? this.cardContextMenu : undefined, ResponseType.LongPress)
     }
   }
 }
