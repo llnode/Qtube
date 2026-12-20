@@ -20,7 +20,11 @@ export const IOS_CLIENT_VERSION = '21.26.4';
 
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const VISITOR_DATA_TTL_MS = 25 * 60 * 1000;     // 25 minutes
-const CLIENT_COOLDOWN_MS = 10 * 60 * 1000;      // Skip a bot-flagged/GVS-403 client for 10 min
+const CLIENT_COOLDOWN_STEPS_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000]; // Progressive per-client backoff (1m -> 2m -> 5m)
+const PLAYER_FETCH_TIMEOUT_MS = 3_500;          // Fast failover per InnerTube client
+const LATE_PROBE_TIMEOUT_MS = 2_500;            // Short late-byte PO-token probe
+const RESOLVE_BUDGET_MS = 12_000;               // Cap total cascade wall time below client timeout
+const MAX_ALT_AUDIO_PROBES = 2;                 // Probe at most 2 alternate audio tracks in parallel
 const LATE_CUTOFF_MIN_DURATION_SEC = 70;        // Probe past YouTube's ~60-65s GVS PO-token cutoff
 const LATE_CUTOFF_TARGET_SEC = 95;
 
@@ -75,12 +79,17 @@ export class FastTvSolver {
     this.visitorDataAt = 0;
     this.visitorPromise = null;
     this.clientCooldownUntil = new Map(); // clientKey -> epochMs
+    this.clientCooldownStrikes = new Map(); // clientKey -> consecutive failure count
   }
 
   warmup() {
     this._ensureVisitorData(false).catch(() => {});
     this._ensureReady('tv', false).catch((err) => {
       console.error('[FAST_TV_WARMUP_ERR]', err?.message || err);
+    });
+    // Prewarm 'tcl' alongside 'tv' so first signed-in playback doesn't stall on cold JS download + sync vm preprocess.
+    this._ensureReady('tcl', false).catch((err) => {
+      console.error('[FAST_TCL_WARMUP_ERR]', err?.message || err);
     });
   }
 
@@ -92,9 +101,17 @@ export class FastTvSolver {
     return Date.now() < (this.clientCooldownUntil.get(name) || 0);
   }
 
+  _clearClientCooldown(name) {
+    this.clientCooldownUntil.delete(name);
+    this.clientCooldownStrikes.delete(name);
+  }
+
   _coolDownClient(name, reason = '') {
-    this.clientCooldownUntil.set(name, Date.now() + CLIENT_COOLDOWN_MS);
-    console.warn(`[FAST_SOLVER] Cooling down ${name} for 10m (${reason})`);
+    const strikes = (this.clientCooldownStrikes.get(name) || 0) + 1;
+    this.clientCooldownStrikes.set(name, strikes);
+    const ms = CLIENT_COOLDOWN_STEPS_MS[Math.min(strikes - 1, CLIENT_COOLDOWN_STEPS_MS.length - 1)];
+    this.clientCooldownUntil.set(name, Date.now() + ms);
+    console.warn(`[FAST_SOLVER] Cooling down ${name} for ${Math.round(ms / 1000)}s (strike ${strikes}, ${reason})`);
   }
 
   async _ensureVisitorData(forceRefresh = false) {
@@ -209,7 +226,7 @@ export class FastTvSolver {
     try {
       const resp = await fetch('https://www.youtube.com/tv', {
         headers: { 'User-Agent': TV_COBALT_UA },
-        signal: AbortSignal.timeout(8_000)
+        signal: AbortSignal.timeout(PLAYER_FETCH_TIMEOUT_MS)
       });
       if (resp.ok) {
         const html = await resp.text();
@@ -411,16 +428,22 @@ export class FastTvSolver {
     const adaptive = this._decipherFormats(Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [], state?.preprocessedPlayer || '');
     const muxed = this._decipherFormats(Array.isArray(sd.formats) ? sd.formats : [], state?.preprocessedPlayer || '');
 
-    // Prefer original audio track (not auto-dubbed) & mp4a AAC for instant hardware compatibility
+    // Prefer original audio track (not auto-dubbed) & stereo AAC-LC (mp4a.40.*) over ec-3/ac-3 for HarmonyOS compatibility
     const audioList = adaptive
       .filter(f => f?.url && typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/'))
       .sort((a, b) => {
         const aDefault = a.audioTrack?.audioIsDefault ? 2 : (a.audioTrack ? 0 : 1);
         const bDefault = b.audioTrack?.audioIsDefault ? 2 : (b.audioTrack ? 0 : 1);
         if (aDefault !== bDefault) return bDefault - aDefault;
-        const aMp4 = a.mimeType.startsWith('audio/mp4') ? 1 : 0;
-        const bMp4 = b.mimeType.startsWith('audio/mp4') ? 1 : 0;
-        if (aMp4 !== bMp4) return bMp4 - aMp4;
+        const codecTier = (mime) => {
+          const m = String(mime || '').toLowerCase();
+          if (m.includes('ec-3') || m.includes('ac-3') || m.includes('eac3')) return 0;
+          if (m.includes('mp4a.40.') || (m.startsWith('audio/mp4') && !m.includes('ec-3') && !m.includes('ac-3'))) return 2;
+          return 1;
+        };
+        const aTier = codecTier(a.mimeType);
+        const bTier = codecTier(b.mimeType);
+        if (aTier !== bTier) return bTier - aTier;
         return Number(b.bitrate || 0) - Number(a.bitrate || 0);
       });
     const bestAudio = audioList[0] || null;
@@ -513,7 +536,7 @@ export class FastTvSolver {
         method: 'GET',
         headers: { ...headers, Range: `bytes=${bytePos}-${bytePos}` },
         redirect: 'follow',
-        signal: AbortSignal.timeout(4_000)
+        signal: AbortSignal.timeout(LATE_PROBE_TIMEOUT_MS)
       });
       const status = resp.status;
       try { await resp.body?.cancel(); } catch (_) {}
@@ -556,21 +579,26 @@ export class FastTvSolver {
 
     if (aStatus === 403 && Array.isArray(audioCandidates) && audioCandidates.length > 1) {
       // Some TVHTML5 videos block default itag=140 while alternate xtags/opus tracks return 206 across 0..100%.
-      for (let i = 1; i < audioCandidates.length; i++) {
-        const alt = audioCandidates[i];
-        if (!alt?.url || alt.url === result.audioUrl) continue;
+      // Cap at MAX_ALT_AUDIO_PROBES run in parallel so a flagged IP cannot stall 5x4s=20s per client.
+      const altList = audioCandidates
+        .slice(1)
+        .filter(alt => alt?.url && alt.url !== result.audioUrl)
+        .slice(0, MAX_ALT_AUDIO_PROBES);
+      const probed = await Promise.all(altList.map(async (alt) => {
         const altClen = parseClenFromUrl(alt.url);
         const altPos = computeLateProbeByte(altClen, dur);
         const altStatus = altPos > 0 ? await this._probeSingleByte(alt.url, altPos, headers) : 206;
-        if (altStatus === 206 || altStatus === 200) {
-          result.audioUrl = alt.url;
-          for (const fmt of result.formats) {
-            fmt.audioUrl = alt.url;
-            fmt.acodec = String(alt.mimeType || fmt.acodec || '');
-          }
-          console.log(`[FAST_SOLVER] ${clientCfg.key} switched to verified audio itag=${alt.itag} (HTTP ${altStatus} @ ${altPos})`);
-          return true;
+        return { alt, altPos, altStatus };
+      }));
+      const winner = probed.find(p => p.altStatus === 206 || p.altStatus === 200);
+      if (winner) {
+        result.audioUrl = winner.alt.url;
+        for (const fmt of result.formats) {
+          fmt.audioUrl = winner.alt.url;
+          fmt.acodec = String(winner.alt.mimeType || fmt.acodec || '');
         }
+        console.log(`[FAST_SOLVER] ${clientCfg.key} switched to verified audio itag=${winner.alt.itag} (HTTP ${winner.altStatus} @ ${winner.altPos})`);
+        return true;
       }
       console.warn(`[FAST_SOLVER] ${clientCfg.key} rejected by late-byte audio probe (HTTP 403 @ ${aPos}/${aClen}, dur=${dur}s)`);
       return false;
@@ -634,7 +662,7 @@ export class FastTvSolver {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(8_000)
+      signal: AbortSignal.timeout(PLAYER_FETCH_TIMEOUT_MS)
     });
     if (!resp.ok) {
       if (!retried && !clientCfg.useCookie && resp.status === 400) {
@@ -790,9 +818,14 @@ export class FastTvSolver {
       resolvedBy: 'innertube-ios'
     });
 
+    const deadline = Date.now() + RESOLVE_BUDGET_MS;
     for (const cfg of candidates) {
       if (this._isClientCooledDown(cfg.key)) {
         continue;
+      }
+      if (Date.now() >= deadline) {
+        console.warn(`[FAST_SOLVER] Budget (${RESOLVE_BUDGET_MS}ms) exhausted before ${cfg.key} for ${videoId}`);
+        break;
       }
       try {
         let state = null;
@@ -806,6 +839,7 @@ export class FastTvSolver {
         }
         const res = await this._tryInnerTubeClient(cfg, videoId, cappedHeight, cookieHeader, visitorData, state);
         if (res && (res.hlsUrl || (res.videoUrl && res.audioUrl) || res.muxedUrl)) {
+          this._clearClientCooldown(cfg.key);
           return res;
         }
       } catch (err) {

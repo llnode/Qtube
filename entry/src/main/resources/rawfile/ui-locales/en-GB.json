@@ -266,5 +266,12 @@
   "已清除本机登录状态，qCloud 云端退出失败，请稍后重试": "Local sign-in cleared, but qCloud sign-out failed. Please try again later.",
   "已退出本机 YouTube 账号（云端会话需在主设备退出）": "Signed out locally (sign out the cloud session from your primary device).",
   "已退出 YouTube 账号并清理 qCloud 同步会话": "Signed out of YouTube and cleared the synced qCloud session.",
-  "已退出 YouTube 账号": "Signed out of YouTube"
+  "已退出 YouTube 账号": "Signed out of YouTube",
+  "韩国": "South Korea",
+  "WLAN 默认清晰度": "Default Wi-Fi quality",
+  "移动数据默认清晰度": "Default mobile data quality",
+  "按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。": "Automatically selects default video quality by network type (falls back to general default if unknown).",
+  "在订阅页隐藏 Shorts": "Hide Shorts in Subscriptions",
+  "隐藏 Shorts": "Hide Shorts",
+  "开启后订阅页将过滤 Shorts 短视频。": "Filters Shorts entries out of the Subscriptions feed."
 }

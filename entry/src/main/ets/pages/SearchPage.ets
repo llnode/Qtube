@@ -29,6 +29,7 @@ export struct SearchPage {
   @StorageProp('qtubeInBackground') @Watch('onBackgroundChanged') inBackground: boolean = false;
   @Prop viewportWidth: number = 0;
   @Prop bottomPadding: number = 16;
+  @Prop @Watch('onRouteActiveChanged') routeActive: boolean = true;
   @State input: string = '';
   @State submitted: string = '';
   @State filter: string = '';
@@ -42,6 +43,7 @@ export struct SearchPage {
   private historyPromise?: Promise<preferences.Preferences | undefined>;
   private historyCleared: boolean = false;
   private timer: number = -1;
+  private focusTimer: number = -1;
   private generation: number = 0;
 
   aboutToAppear(): void {
@@ -49,15 +51,58 @@ export struct SearchPage {
     if (context) {
       this.readHistory(context);
     }
+    this.scheduleInputFocus(220);
   }
 
   aboutToDisappear(): void {
     this.cancelSuggestions();
+    this.cancelInputFocus();
+    this.clearInputFocus();
+  }
+
+  private onRouteActiveChanged(): void {
+    if (this.routeActive) {
+      this.scheduleInputFocus(160);
+    } else {
+      this.cancelInputFocus();
+      this.clearInputFocus();
+    }
+  }
+
+  private cancelInputFocus(): void {
+    if (this.focusTimer >= 0) {
+      clearTimeout(this.focusTimer);
+      this.focusTimer = -1;
+    }
+  }
+
+  private clearInputFocus(): void {
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (_) {}
+  }
+
+  private scheduleInputFocus(delayMs: number = 180): void {
+    this.cancelInputFocus();
+    if (!this.routeActive || this.inBackground || this.submitted.length > 0) {
+      return;
+    }
+    this.focusTimer = setTimeout(() => {
+      this.focusTimer = -1;
+      if (!this.routeActive || this.inBackground || this.submitted.length > 0) {
+        return;
+      }
+      try {
+        this.getUIContext().getFocusController().requestFocus('qtube-search-input');
+      } catch (_) {}
+    }, delayMs);
   }
 
   private onBackgroundChanged(): void {
     if (this.inBackground) {
       this.cancelSuggestions();
+      this.cancelInputFocus();
+      this.clearInputFocus();
     }
   }
 
@@ -188,6 +233,7 @@ export struct SearchPage {
         Row({ space: 6 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(16).fontColor([MUTED]).margin({ left: 12 })
           TextInput({ placeholder: tr('搜索 YouTube', this.uiLocale), text: this.input })
+            .id('qtube-search-input')
             .layoutWeight(1).height(42).fontColor(TEXT).backgroundColor(Color.Transparent)
             .enterKeyType(EnterKeyType.Search).onChange(value => this.edit(value)).onSubmit(() => this.submit(this.input))
           if (this.input.length > 0) {

@@ -266,5 +266,12 @@
   "最小化为小窗": "Zum Mini-Player minimieren",
   "网页版 / 浏览器验证": "Web / Browser-Verifizierung",
   "网页验证": "Web-Verifizierung",
-  "音量": "Lautstärke"
+  "音量": "Lautstärke",
+  "韩国": "Südkorea",
+  "WLAN 默认清晰度": "Standardqualität im WLAN",
+  "移动数据默认清晰度": "Standardqualität im Mobilfunknetz",
+  "按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。": "Wählt die Standardqualität automatisch nach Netzwerktyp (bei unbekanntem Netz Fallback auf Standard).",
+  "在订阅页隐藏 Shorts": "Shorts in Abos ausblenden",
+  "隐藏 Shorts": "Shorts ausblenden",
+  "开启后订阅页将过滤 Shorts 短视频。": "Filtert Shorts-Videos im Abos-Feed aus."
 }

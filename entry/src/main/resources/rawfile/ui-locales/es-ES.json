@@ -266,5 +266,12 @@
   "最小化为小窗": "Minimizar a minirreproductor",
   "网页版 / 浏览器验证": "Web / Verificación en navegador",
   "网页验证": "Verificación web",
-  "音量": "Volumen"
+  "音量": "Volumen",
+  "韩国": "Corea del Sur",
+  "WLAN 默认清晰度": "Calidad predeterminada en Wi-Fi",
+  "移动数据默认清晰度": "Calidad predeterminada en datos móviles",
+  "按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。": "Selecciona automáticamente la calidad según la red (si no se detecta, usa la calidad predeterminada general).",
+  "在订阅页隐藏 Shorts": "Ocultar Shorts en Suscripciones",
+  "隐藏 Shorts": "Ocultar Shorts",
+  "开启后订阅页将过滤 Shorts 短视频。": "Filtra y oculta los Shorts en la página de Suscripciones."
 }

@@ -1,4 +1,5 @@
 import { url as arkUrl } from '@kit.ArkTS';
+import { connection } from '@kit.NetworkKit';
 
 export interface SettingChoice {
   value: string;
@@ -6,6 +7,10 @@ export interface SettingChoice {
 }
 
 export const DEFAULT_QUALITY = 'hd1080';
+export const QUALITY_WIFI_KEY = 'qtubeQualityWifi';
+export const QUALITY_CELLULAR_KEY = 'qtubeQualityCellular';
+export const QUALITY_DEFAULT_KEY = 'qtubePlaybackQuality';
+export const HIDE_SUB_SHORTS_KEY = 'qtubeHideSubShorts';
 export const AUTOPLAY_NEXT_KEY = 'qtubeAutoplayNext';
 export type GlassIntensity = 'strong' | 'balanced' | 'subtle' | 'off';
 export const GLASS_INTENSITY_KEY = 'qtubeGlassIntensity';
@@ -37,6 +42,15 @@ export const QUALITY_CHOICES: SettingChoice[] = [
   { value: 'hd720', label: '720p' },
   { value: 'auto', label: '自动' }
 ];
+export const NETWORK_QUALITY_CHOICES: SettingChoice[] = [
+  { value: 'auto', label: '自动' },
+  { value: 'hd2160', label: '4K · 2160p' },
+  { value: 'hd1440', label: '2K · 1440p' },
+  { value: 'hd1080', label: '高清 · 1080p' },
+  { value: 'hd720', label: '720p' },
+  { value: 'large', label: '480p' },
+  { value: 'medium', label: '360p' }
+];
 export const STREAM_QUALITIES: SettingChoice[] = [
   { value: 'highres', label: '4320p' },
   { value: 'hd2160', label: '2160p' },
@@ -67,8 +81,59 @@ export const CONTENT_REGIONS: SettingChoice[] = [
   { value: 'US', label: '美国' },
   { value: 'GB', label: '英国' },
   { value: 'JP', label: '日本' },
+  { value: 'KR', label: '韩国' },
   { value: 'SG', label: '新加坡' }
 ];
+
+export function qualityChoiceToMaxHeight(choice: string, fallbackHeight: number = 1080): number {
+  const safeFallback = Number.isFinite(fallbackHeight) && fallbackHeight >= 144 ? Math.round(fallbackHeight) : 1080;
+  if (choice === 'highres') return 2160;
+  if (choice === 'hd2160') return 2160;
+  if (choice === 'hd1440') return 1440;
+  if (choice === 'hd1080') return 1080;
+  if (choice === 'hd720') return 720;
+  if (choice === 'large') return 480;
+  if (choice === 'medium') return 360;
+  if (choice === 'small') return 240;
+  if (choice === 'tiny') return 144;
+  return safeFallback;
+}
+
+export function detectNetworkKind(): 'wifi' | 'cellular' | 'unknown' {
+  try {
+    const net = connection.getDefaultNetSync();
+    if (!net || net.netId === 0) {
+      return 'unknown';
+    }
+    const caps = connection.getNetCapabilitiesSync(net);
+    const bearers = caps?.bearerTypes ?? [];
+    if (bearers.includes(connection.NetBearType.BEARER_WIFI) ||
+      bearers.includes(connection.NetBearType.BEARER_ETHERNET)) {
+      return 'wifi';
+    }
+    if (bearers.includes(connection.NetBearType.BEARER_CELLULAR)) {
+      return 'cellular';
+    }
+    return 'unknown';
+  } catch (_) {
+    return 'unknown';
+  }
+}
+
+export function resolvePreferredPlaybackHeight(fallbackHeight: number = 1080): number {
+  const baseChoice = AppStorage.get<string>(QUALITY_DEFAULT_KEY) || DEFAULT_QUALITY;
+  const baseHeight = qualityChoiceToMaxHeight(baseChoice, fallbackHeight);
+  const kind = detectNetworkKind();
+  if (kind === 'wifi') {
+    const wifiChoice = AppStorage.get<string>(QUALITY_WIFI_KEY) || baseChoice;
+    return qualityChoiceToMaxHeight(wifiChoice, baseHeight);
+  }
+  if (kind === 'cellular') {
+    const cellChoice = AppStorage.get<string>(QUALITY_CELLULAR_KEY) || baseChoice;
+    return qualityChoiceToMaxHeight(cellChoice, baseHeight);
+  }
+  return baseHeight;
+}
 
 export function youtubeLocaleParams(): string {
   const language = AppStorage.get<string>('qtubeContentLanguage') || '';

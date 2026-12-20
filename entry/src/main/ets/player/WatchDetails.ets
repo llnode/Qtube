@@ -258,7 +258,8 @@ export function readWatchDetails(id: string): string {
       channelAvatar: ownerImage,
       channelPath: ownerPath,
       description: label(document.querySelector('ytd-watch-metadata #description-inline-expander #expanded '
-        + 'yt-attributed-string, ytd-watch-metadata #description-inline-expander #description'), 6000),
+        + 'yt-attributed-string, ytd-watch-metadata #description-inline-expander #description'), 6000) ||
+        (playerDataMatches ? String(window.ytInitialPlayerResponse?.videoDetails?.shortDescription || '').slice(0, 6000) : ''),
       subscribed: Boolean(subscribed),
       disliked: dislike?.getAttribute('aria-pressed') === 'true',
       liveChat: Boolean(document.querySelector('ytd-live-chat-frame:not([hidden])')),

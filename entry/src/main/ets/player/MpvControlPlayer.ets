@@ -34,6 +34,7 @@ export class MpvControlPlayer {
   private speed: number = 1;
   private zoom: number = 0;
   private videoOutputEnabled: boolean = true;
+  private muted: boolean = false;
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
   private lastTickAt: number = 0;
@@ -70,6 +71,7 @@ export class MpvControlPlayer {
     this.surfaceWidth = width;
     this.surfaceHeight = height;
     this.videoOutputEnabled = videoOutputEnabled;
+    this.muted = muted;
     AudioSyncManager.init();
     const initialAudioDelaySec = AudioSyncManager.getEffectiveDelaySec();
     this.appliedAudioDelaySec = initialAudioDelaySec;
@@ -480,8 +482,24 @@ export class MpvControlPlayer {
     this.settleUntilMs = Date.now() + 1500;
     this.externalMismatchPolls = 0;
     if (playAfter) {
-      bridge.setPlaying(this.id, true);
-      this.background?.update(true, this.title, true);
+      if (!this.muted && this.background !== undefined && !BackgroundPlayback.isAudioSessionReady()) {
+        const seq = ++this.playRequestSeq;
+        this.pendingPlayApply = true;
+        const resumeAfterFocus = (): void => {
+          if (seq === this.playRequestSeq) {
+            this.pendingPlayApply = false;
+          }
+          if (this.id > 0 && this.wantsPlay && !this.completed && seq === this.playRequestSeq) {
+            bridge.setPlaying(this.id, true);
+            this.background?.update(true, this.title, true);
+            this.schedulePoll(35);
+          }
+        };
+        this.background.prepareAudioFocus().then(resumeAfterFocus).catch(resumeAfterFocus);
+      } else {
+        bridge.setPlaying(this.id, true);
+        this.background?.update(true, this.title, true);
+      }
     }
     this.schedulePoll(35);
     return true;

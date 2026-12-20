@@ -7,10 +7,15 @@ import { HomeCache } from '../feed/HomeCache';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot, decodeNativeBrowse, READ_NATIVE_BROWSE, ADVANCE_NATIVE_BROWSE, isNativeBrowsePath }
   from '../feed/NativeBrowseData';
-import { youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { youtubeLocalizedUrl, youtubeLocaleParams, HIDE_SUB_SHORTS_KEY } from '../player/PlaybackPreferences';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { isNativeApiMode } from '../player/BridgePreferences';
 import { sortCardsChronologically } from '../player/LocalApiHelpers';
+import {
+  computeFeedGridColumns,
+  computeResizedFeedCardWidth,
+  DEFAULT_FEED_CARD_WIDTH
+} from '../player/DisplayLayoutPolicy';
 import { parseBridgeLocale, RemoteBridgeClient } from '../player/RemoteBridgeClient';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 
@@ -49,12 +54,15 @@ export struct NativeBrowsePage {
   @State searchGridWidth: number = 0;
   @State private webRevision: number = 0;
   @StorageLink('qtubeSearchCardWidth') searchCardWidth: number = 0;
+  @StorageLink('qtubeHomeCardWidth') subscriptionsCardWidth: number = DEFAULT_FEED_CARD_WIDTH;
+  @StorageLink(HIDE_SUB_SHORTS_KEY) @Watch('syncCardDataSource') hideSubShorts: boolean = false;
   onVideo: (card: HomeCard) => void = () => {};
   onBrowse: (path: string, title: string) => void = () => {};
   onSignIn: () => void = () => {};
   onSignOut: () => void = () => {};
   onDownloads: () => void = () => {};
   onProfile: (profile?: BrowseSnapshot) => void = () => {};
+  onToggleHideSubShorts: (hide: boolean) => void = () => {};
   @Builder emptySettings() {}
   @BuilderParam mineSettings: () => void = this.emptySettings;
   private web: webview.WebviewController = new webview.WebviewController();
@@ -89,7 +97,10 @@ export struct NativeBrowsePage {
     const remote = this.snapshot?.cards ?? [];
     const localIds = new Set(this.localHistory.map(card => card.id));
     const merged = this.localHistory.concat(remote.filter(card => !localIds.has(card.id)));
-    const cards = this.section === 'subscriptions' ? sortCardsChronologically(merged) : merged;
+    const ordered = this.section === 'subscriptions' ? sortCardsChronologically(merged) : merged;
+    const cards = (this.section === 'subscriptions' && this.hideSubShorts)
+      ? ordered.filter(card => !card.shorts && (card.duration || '').trim().toLowerCase() !== 'shorts')
+      : ordered;
     this.cardDataSource.replaceAll(cards);
   }
 
@@ -633,9 +644,32 @@ export struct NativeBrowsePage {
     }
   }
 
+  private supportsGridPinchZoom(): boolean {
+    return this.section === 'search' || this.section === 'subscriptions';
+  }
+
+  private subscriptionsColumns(): number {
+    return computeFeedGridColumns(this.resultWidth(), this.subscriptionsCardWidth, 2);
+  }
+
+  private resizeSubscriptionsCards(): void {
+    const available = this.resultWidth();
+    if (available <= 0) {
+      return;
+    }
+    const current = this.subscriptionsColumns();
+    const resized = computeResizedFeedCardWidth(available, current, this.searchPinchScale, 2);
+    if (resized !== undefined) {
+      this.subscriptionsCardWidth = resized;
+    }
+  }
+
   private gridColumns(): number {
     if (this.section === 'search') {
       return this.searchColumns();
+    }
+    if (this.section === 'subscriptions') {
+      return this.subscriptionsColumns();
     }
     const available = this.resultWidth();
     if (available <= 0) {
@@ -814,8 +848,18 @@ export struct NativeBrowsePage {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
-      Row() {
+      Row({ space: 8 }) {
         this.linkButton({ title: '全部频道', path: '/feed/channels', avatar: '' }, true)
+        Button(tr('隐藏 Shorts', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+          .height(37).padding({ left: 12, right: 12 }).fontSize(13)
+          .fontColor(this.hideSubShorts ? Color.White : TEXT)
+          .backgroundColor(this.hideSubShorts ? this.accent : $r('app.color.page_raised'))
+          .accessibilityText(tr('在订阅页隐藏 Shorts', this.uiLocale))
+          .onClick(() => {
+            const next = !this.hideSubShorts;
+            this.hideSubShorts = next;
+            this.onToggleHideSubShorts(next);
+          })
       }.width('100%')
     }
     if (this.channelTabs.length) {
@@ -968,7 +1012,7 @@ export struct NativeBrowsePage {
                 card: card,
                 aspect: 16 / 9,
                 onOpen: () => {
-                  if (this.section !== 'search' || Date.now() - this.searchLastPinchAt > 200) {
+                  if (!this.supportsGridPinchZoom() || Date.now() - this.searchLastPinchAt > 200) {
                     this.openCard(card);
                   }
                 }
@@ -978,7 +1022,7 @@ export struct NativeBrowsePage {
             '|' + (card.browsePath ?? '') + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0'))
         }.width('100%').height('100%')
           .columnsTemplate('1fr '.repeat(this.gridColumns()).trim())
-          .columnsGap(CARD_GAP).rowsGap(13).cachedCount(6)
+          .columnsGap(CARD_GAP).rowsGap(this.section === 'subscriptions' ? 19 : 13).cachedCount(6)
           .padding({ top: 13, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding })
           .scrollBar(BarState.Off)
           .onReachEnd(() => this.more())
@@ -989,28 +1033,32 @@ export struct NativeBrowsePage {
             }
           })
           .onTouch(event => {
-            if (this.section === 'search' && event.touches.length > 1) {
+            if (this.supportsGridPinchZoom() && event.touches.length > 1) {
               this.searchLastPinchAt = Date.now();
             }
           })
           .priorityGesture(PinchGesture({ fingers: 2, distance: 6 })
             .onActionStart((event: GestureEvent) => {
-              if (this.section !== 'search') return;
+              if (!this.supportsGridPinchZoom()) return;
               this.searchLastPinchAt = Date.now();
               this.searchPinchScale = event.scale;
             })
             .onActionUpdate((event: GestureEvent) => {
-              if (this.section === 'search') {
+              if (this.supportsGridPinchZoom()) {
                 this.searchPinchScale = event.scale;
               }
             })
             .onActionEnd(() => {
-              if (this.section !== 'search') return;
+              if (!this.supportsGridPinchZoom()) return;
               this.searchLastPinchAt = Date.now();
-              this.resizeSearchCards();
+              if (this.section === 'subscriptions') {
+                this.resizeSubscriptionsCards();
+              } else {
+                this.resizeSearchCards();
+              }
             })
             .onActionCancel(() => {
-              if (this.section === 'search') {
+              if (this.supportsGridPinchZoom()) {
                 this.searchLastPinchAt = Date.now();
               }
             }))

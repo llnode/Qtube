@@ -28,10 +28,29 @@ const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const FEED_CACHE_TTL_MS = 90_000;
 const STREAM_CACHE_TTL_MS = 25 * 60_000;
 const WATCH_CACHE_TTL_MS = 5 * 60_000;
+const COMMENTS_CACHE_TTL_MS = 3 * 60_000;
 const CAPTION_CATALOG_TTL_MS = 15 * 60_000;
 const CAPTION_CUES_TTL_MS = 20 * 60_000;
 const MAX_CAPTION_CATALOG_ENTRIES = 120;
 const MAX_CAPTION_CUES_ENTRIES = 80;
+const MAX_COMMENTS_CACHE_ENTRIES = 120;
+const COMMENTS_SECTION_PANEL_ID = 'engagement-panel-comments-section';
+
+export function buildInitialCommentsContinuationToken(videoId) {
+  const id = String(videoId || '').trim();
+  if (!VIDEO_ID_RE.test(id)) return '';
+  const idBuf = Buffer.from(id, 'ascii');
+  const panelBuf = Buffer.from(COMMENTS_SECTION_PANEL_ID, 'ascii');
+  const payload = Buffer.concat([
+    Buffer.from([0x12, 0x0d, 0x12, 0x0b]),
+    idBuf,
+    Buffer.from([0x18, 0x06, 0x32, 0x38, 0x22, 0x11, 0x22, 0x0b]),
+    idBuf,
+    Buffer.from([0x30, 0x00, 0x78, 0x02, 0x30, 0x01, 0x42, 0x21]),
+    panelBuf,
+  ]);
+  return encodeURIComponent(payload.toString('base64'));
+}
 const CONTINUATION_TTL_MS = 15 * 60_000;
 const COMMENT_META_TTL_MS = 30 * 60_000;
 const CACHE_SWEEP_INTERVAL_MS = 2 * 60_000;
@@ -442,12 +461,15 @@ export class YouTubeEngine {
     this.shortsRefreshRound = 0;
     this.recentShortsIds = new Set();
     this.watchCache = new Map();
+    this.commentsCache = new Map();
+    this.commentsInFlight = new Map();
     this.streamCache = new Map();
     this.streamInFlight = new Map();
     this.captionCatalogCache = new Map();
     this.captionCueCache = new Map();
     this.captionCueInFlight = new Map();
     this.visionOsBlockedUntil = 0;
+    this.visionOsFailureCount = 0;
     this.commentActionCache = new Map(); // `${videoId}:${commentId}` -> { likeAction, unlikeAction, dislikeAction, undislikeAction, replyParams, repliesContinuation }
     this.videoCommentParams = new Map(); // `${videoId}` -> createCommentParams
     this.prefetchInFlight = new Set();
@@ -510,6 +532,7 @@ export class YouTubeEngine {
     const evicted =
       evictOlder(this.feedCache, FEED_CACHE_TTL_MS) +
       evictOlder(this.watchCache, WATCH_CACHE_TTL_MS) +
+      evictOlder(this.commentsCache, COMMENTS_CACHE_TTL_MS) +
       evictOlder(this.streamCache, STREAM_CACHE_TTL_MS) +
       evictOlder(this.captionCatalogCache, CAPTION_CATALOG_TTL_MS) +
       evictOlder(this.captionCueCache, CAPTION_CUES_TTL_MS) +
@@ -571,6 +594,8 @@ export class YouTubeEngine {
     this.browseContinuations.clear();
     this.recentShortsIds.clear();
     this.watchCache.clear();
+    this.commentsCache.clear();
+    this.commentsInFlight.clear();
     this.commentActionCache.clear();
     this.videoCommentParams.clear();
     return { ok: true, signedIn: this.signedIn };
@@ -590,6 +615,8 @@ export class YouTubeEngine {
     this.browseContinuations.clear();
     this.recentShortsIds.clear();
     this.watchCache.clear();
+    this.commentsCache.clear();
+    this.commentsInFlight.clear();
     this.commentActionCache.clear();
     this.videoCommentParams.clear();
     return { ok: true, signedIn: false };
@@ -621,6 +648,14 @@ export class YouTubeEngine {
     for (const key of Array.from(this.watchCache.keys())) {
       if (key.startsWith(`watch|${videoId}|`)) {
         this.watchCache.delete(key);
+      }
+    }
+  }
+
+  _invalidateCommentsCache(videoId) {
+    for (const key of Array.from(this.commentsCache.keys())) {
+      if (key.startsWith(`comments|${videoId}|`)) {
+        this.commentsCache.delete(key);
       }
     }
   }
@@ -785,23 +820,67 @@ export class YouTubeEngine {
     return { ...parsed, rawNext: data };
   }
 
+  async _fetchInitialCommentsFast(videoId, hl = 'en', gl = 'US') {
+    const fastTok = buildInitialCommentsContinuationToken(videoId);
+    if (fastTok) {
+      try {
+        const data = await this._postInnerTubeWeb('next', { continuation: fastTok }, hl, gl, 10_000);
+        const parsed = this._extractCommentsFromNextResponse(videoId, data, false);
+        if (parsed.comments.length > 0 || parsed.commentCount) {
+          return { ...parsed, rawNext: null };
+        }
+      } catch (_) {
+        // Fall back to standard 2-step section token fetch (e.g. disabled comments or token drift).
+      }
+    }
+    const yt = await this._getClient(hl, gl);
+    return await this._fetchInitialComments(yt, videoId);
+  }
+
   async getCommentsPage({ videoId, continuation = '', hl = 'en', gl = 'US' }) {
     if (!VIDEO_ID_RE.test(videoId || '')) {
       throw new Error('Invalid video ID');
     }
-    const yt = await this._getClient(hl, gl);
-    if (continuation) {
-      const cResp = await yt.actions.execute('/next', { continuation });
-      return this._extractCommentsFromNextResponse(videoId, cResp?.data, false);
+    const cleanCont = String(continuation || '').trim();
+    if (cleanCont) {
+      try {
+        const data = await this._postInnerTubeWeb('next', { continuation: cleanCont }, hl, gl, 10_000);
+        return this._extractCommentsFromNextResponse(videoId, data, false);
+      } catch (_) {
+        const yt = await this._getClient(hl, gl);
+        const cResp = await yt.actions.execute('/next', { continuation: cleanCont });
+        return this._extractCommentsFromNextResponse(videoId, cResp?.data, false);
+      }
     }
-    const res = await this._fetchInitialComments(yt, videoId);
-    return {
-      comments: res.comments,
-      commentCount: res.commentCount,
-      continuation: res.continuation,
-      hasMore: res.hasMore,
-      canComment: res.canComment
-    };
+    const cacheKey = `comments|${videoId}|${hl}|${gl}`;
+    const cached = this._getUnexpired(this.commentsCache, cacheKey, COMMENTS_CACHE_TTL_MS);
+    if (cached?.data) {
+      return cached.data;
+    }
+    const inFlight = this.commentsInFlight.get(cacheKey);
+    if (inFlight) {
+      return await inFlight;
+    }
+    const task = (async () => {
+      const res = await this._fetchInitialCommentsFast(videoId, hl, gl);
+      const page = {
+        comments: res.comments,
+        commentCount: res.commentCount,
+        continuation: res.continuation,
+        hasMore: res.hasMore,
+        canComment: res.canComment
+      };
+      this._putBounded(this.commentsCache, cacheKey, { at: Date.now(), data: page }, MAX_COMMENTS_CACHE_ENTRIES);
+      return page;
+    })();
+    this.commentsInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this.commentsInFlight.get(cacheKey) === task) {
+        this.commentsInFlight.delete(cacheKey);
+      }
+    }
   }
 
   async getRepliesPage({ videoId, commentId = '', continuation = '', hl = 'en', gl = 'US' }) {
@@ -989,6 +1068,7 @@ export class YouTubeEngine {
       respData = resp?.data || null;
     }
     this._invalidateWatchCache(videoId);
+    this._invalidateCommentsCache(videoId);
     const acc = await this.getAccountSummary();
     const runs = extractCommentRunsFromContent({ content: cleanText });
     return {
@@ -1033,6 +1113,7 @@ export class YouTubeEngine {
       createReplyParams: cached.replyParams,
       commentText: cleanText
     });
+    this._invalidateCommentsCache(videoId);
     const acc = await this.getAccountSummary();
     const runs = extractCommentRunsFromContent({ content: cleanText });
     return {
@@ -1080,6 +1161,7 @@ export class YouTubeEngine {
     await yt.actions.execute('/comment/perform_comment_action', {
       actions: [token]
     });
+    this._invalidateCommentsCache(videoId);
     return {
       ok: true,
       videoId,
@@ -2083,6 +2165,8 @@ export class YouTubeEngine {
       return cached.data;
     }
 
+    // Kick off 1-shot fast initial comments in parallel with yt.getInfo(id) instead of serially after it.
+    const commentsPromise = this.getCommentsPage({ videoId: id, continuation: '', hl, gl }).catch(() => null);
     const yt = await this._getClient(hl, gl);
     const info = await yt.getInfo(id);
     const basic = info.basic_info || {};
@@ -2100,13 +2184,24 @@ export class YouTubeEngine {
     let canComment = this.signedIn;
     let rawNext = null;
     try {
-      const initialComments = await this._fetchInitialComments(yt, id);
-      comments = initialComments.comments;
-      commentCount = initialComments.commentCount;
-      commentsContinuation = initialComments.continuation;
-      commentsHasMore = initialComments.hasMore;
-      canComment = initialComments.canComment;
-      rawNext = initialComments.rawNext;
+      // Bound wait on initial comments so slow comments never hold back watch title/description/likes/related.
+      let graceTimer = null;
+      const gracePromise = new Promise((resolve) => {
+        graceTimer = setTimeout(() => resolve(null), 1_800);
+      });
+      const initialComments = await Promise.race([
+        commentsPromise.finally(() => {
+          if (graceTimer) clearTimeout(graceTimer);
+        }),
+        gracePromise
+      ]);
+      if (initialComments) {
+        comments = initialComments.comments;
+        commentCount = initialComments.commentCount;
+        commentsContinuation = initialComments.continuation;
+        commentsHasMore = initialComments.hasMore;
+        canComment = initialComments.canComment;
+      }
     } catch (_) {}
 
     let liked = false;
@@ -2531,19 +2626,28 @@ export class YouTubeEngine {
         console.error('[FAST_TV_ERR]', id, err?.message || err);
       }
 
-      // 2. Secondary fast path (~180ms): cookieless VISIONOS (auto-skipped for 15 min if IP is bot-flagged)
-      if (Date.now() >= this.visionOsBlockedUntil) {
+      // 2. Secondary fast path (~180ms): cookieless VISIONOS only when FastTvSolver did not already cool it down.
+      //    Uses short progressive backoff (30s -> 60s -> 120s) instead of a 15-minute unconditional block.
+      const visionCooledInSolver = this.fastTvSolver?._isClientCooledDown?.('VISIONOS') === true;
+      if (!visionCooledInSolver && Date.now() >= this.visionOsBlockedUntil) {
         try {
           const fastData = await this._resolveViaVisionOs(id, cappedHeight);
           if (isUsableStream(fastData)) {
+            this.visionOsFailureCount = 0;
             this.streamCache.set(cacheKey, { at: Date.now(), data: fastData });
             this._trimCache(this.streamCache);
             return fastData;
           }
-          this.visionOsBlockedUntil = Date.now() + 15 * 60_000;
+          const fails = (this.visionOsFailureCount || 0) + 1;
+          this.visionOsFailureCount = fails;
+          const backoffMs = Math.min(120_000, 30_000 * Math.pow(2, fails - 1));
+          this.visionOsBlockedUntil = Date.now() + backoffMs;
         } catch (err) {
           console.error('[VISIONOS_ERR]', id, err?.message || err);
-          this.visionOsBlockedUntil = Date.now() + 15 * 60_000;
+          const fails = (this.visionOsFailureCount || 0) + 1;
+          this.visionOsFailureCount = fails;
+          const backoffMs = Math.min(120_000, 30_000 * Math.pow(2, fails - 1));
+          this.visionOsBlockedUntil = Date.now() + backoffMs;
         }
       }
 

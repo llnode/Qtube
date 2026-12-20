@@ -266,5 +266,12 @@
   "最小化为小窗": "Minimaliseren naar minispeler",
   "网页版 / 浏览器验证": "Web / Browserverificatie",
   "网页验证": "Webverificatie",
-  "音量": "Volume"
+  "音量": "Volume",
+  "韩国": "Zuid-Korea",
+  "WLAN 默认清晰度": "Standaardkwaliteit op wifi",
+  "移动数据默认清晰度": "Standaardkwaliteit op mobiele data",
+  "按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。": "Kiest automatisch de standaardkwaliteit op basis van het netwerk (valt terug op standaard bij onbekend netwerk).",
+  "在订阅页隐藏 Shorts": "Shorts verbergen in Abonnementen",
+  "隐藏 Shorts": "Shorts verbergen",
+  "开启后订阅页将过滤 Shorts 短视频。": "Filtert Shorts uit de feed met abonnementen."
 }

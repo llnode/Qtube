@@ -46,7 +46,7 @@ export interface ContinueWatchPayload {
 }
 
 const BIG_LANDSCAPE_MIN_WIDTH_VP = 720;
-const SIDE_RAIL_MIN_WIDTH_VP = 720;
+const SIDE_RAIL_MIN_WIDTH_VP = 640;
 const AUTO_MAXIMIZE_COVERAGE_RATIO = 0.8;
 const AUTO_MAXIMIZE_HEIGHT_COVERAGE_RATIO = 0.85;
 const DISPLAY_STATE_ON = 2;
@@ -171,11 +171,16 @@ export function evaluateDisplayPolicy(input: DisplayPolicyInput): DisplayPolicyD
   };
 }
 
+/**
+ * Matches Qwitter's tablet/foldable/PC left side rail threshold (>= 640vp, independent of
+ * portrait vs landscape aspect so near-square foldables never oscillate when safe areas toggle).
+ */
 export function shouldUseSideRail(viewportWidthVp: number, viewportHeightVp: number, isTelevision: boolean): boolean {
   return !isTelevision &&
+    Number.isFinite(viewportWidthVp) &&
+    Number.isFinite(viewportHeightVp) &&
     viewportWidthVp >= SIDE_RAIL_MIN_WIDTH_VP &&
-    viewportHeightVp > 0 &&
-    viewportWidthVp > viewportHeightVp;
+    viewportHeightVp > 0;
 }
 
 /**
@@ -187,21 +192,171 @@ export function computeCompactSideRailWidth(viewportWidthVp: number): number {
 
 /**
  * Computes the right-hand Shorts comments sidebar width for tablet/PC wide layouts,
- * always reserving at least 300vp for the Shorts video playback stage.
+ * aligned with Qgram's compact wide comments panel widths (252 / 276 / 304 / 332vp)
+ * while always reserving at least 300vp for the Shorts video playback stage.
  */
 export function computeShortsCommentsSidebarWidth(stageWidthVp: number): number {
   if (!Number.isFinite(stageWidthVp) || stageWidthVp < 560) {
     return 0;
   }
-  let preferred = 290;
-  if (stageWidthVp >= 1160) {
-    preferred = 380;
-  } else if (stageWidthVp >= 960) {
-    preferred = 350;
-  } else if (stageWidthVp >= 800) {
-    preferred = 320;
+  let preferred = 252;
+  if (stageWidthVp >= 1200) {
+    preferred = 332;
+  } else if (stageWidthVp >= 970) {
+    preferred = 304;
+  } else if (stageWidthVp >= 810) {
+    preferred = 276;
   }
-  return Math.max(260, Math.min(preferred, Math.floor(stageWidthVp - 300)));
+  return Math.max(240, Math.min(preferred, Math.floor(stageWidthVp - 300)));
+}
+
+/**
+ * Computes the right-hand docked comments sidebar width for regular (non-Shorts) videos
+ * on unfolded tablets/foldables and PC windows, matching Shorts comments sidebar proportions.
+ * Requires >= 680vp width and tall enough viewport (>= 500vp on tablet/foldable, >= 420vp on PC)
+ * so landscape phones remain unaffected.
+ */
+export function computeWatchCommentsSidebarWidth(
+  stageWidthVp: number,
+  stageHeightVp: number,
+  isPcDevice: boolean,
+  isTelevision: boolean
+): number {
+  if (isTelevision || !Number.isFinite(stageWidthVp) || !Number.isFinite(stageHeightVp)) {
+    return 0;
+  }
+  const minHeight = isPcDevice ? 420 : 500;
+  if (stageWidthVp < 680 || stageHeightVp < minHeight) {
+    return 0;
+  }
+  return computeShortsCommentsSidebarWidth(stageWidthVp);
+}
+
+export interface HomeChipPartition {
+  inlineChips: string[];
+  overflowChips: string[];
+  selectedInOverflow: boolean;
+}
+
+function estimateHomeChipWidthVp(label: string): number {
+  let width = 18;
+  for (let i = 0; i < label.length; i++) {
+    const code = label.charCodeAt(i);
+    width += (code > 0x2E7F) ? 13 : 7.5;
+  }
+  return Math.min(104, Math.max(42, Math.ceil(width)));
+}
+
+/**
+ * Partitions YouTube Home filter chips (e.g. All / News / Music / ...) into a compact
+ * TiktoQ-style segmented pill group (primary inline chips + overflow category popover).
+ */
+export function partitionHomeFilterChips(
+  chips: string[],
+  selectedChip: string,
+  availableWidthVp: number,
+  isPcWindow: boolean = false
+): HomeChipPartition {
+  if (!Array.isArray(chips) || chips.length === 0) {
+    return { inlineChips: [], overflowChips: [], selectedInOverflow: false };
+  }
+  const safeWidth = Number.isFinite(availableWidthVp) && availableWidthVp > 0 ? availableWidthVp : 390;
+  const maxInlineCount = safeWidth >= 760 ? 5 : (safeWidth >= 520 ? 4 : 3);
+  const pcReserve = isPcWindow ? 140 : 0;
+  // Reserve left/right header padding (28), right search capsule (36), and center gap (12).
+  const maxPillWidth = Math.max(196, safeWidth - 76 - pcReserve);
+
+  // If every chip fits cleanly inside the inline cap and pill width budget, skip the overflow menu.
+  if (chips.length <= maxInlineCount) {
+    let totalW = 6;
+    for (let i = 0; i < chips.length; i++) {
+      totalW += estimateHomeChipWidthVp(chips[i]) + (i > 0 ? 2 : 0);
+    }
+    if (totalW <= maxPillWidth) {
+      return {
+        inlineChips: chips.slice(),
+        overflowChips: [],
+        selectedInOverflow: false
+      };
+    }
+  }
+
+  // Reserve room for the trailing dropdown button ("分类 ▾" or selected overflow chip label + chevron).
+  const dropdownReserve = 78;
+  const inlineBudget = Math.max(88, maxPillWidth - dropdownReserve);
+  const inlineChips: string[] = [chips[0]];
+  let usedWidth = 6 + estimateHomeChipWidthVp(chips[0]);
+
+  for (let i = 1; i < chips.length && inlineChips.length < maxInlineCount; i++) {
+    const nextWidth = estimateHomeChipWidthVp(chips[i]) + 2;
+    if (usedWidth + nextWidth > inlineBudget) {
+      break;
+    }
+    inlineChips.push(chips[i]);
+    usedWidth += nextWidth;
+  }
+
+  const overflowChips = chips.slice(inlineChips.length);
+  const selectedInOverflow = Boolean(selectedChip) && overflowChips.includes(selectedChip);
+  return {
+    inlineChips,
+    overflowChips,
+    selectedInOverflow
+  };
+}
+
+export const FEED_GRID_INSET = 14;
+export const FEED_GRID_GAP = 10;
+export const DEFAULT_FEED_CARD_WIDTH = 220;
+export const MIN_FEED_CARD_WIDTH = 128;
+export const MAX_FEED_CARD_WIDTH = 292;
+
+/**
+ * Computes responsive 16:9 video feed grid column count shared by Home and Subscriptions,
+ * guaranteeing identical card sizes across phone, unfolded foldable, tablet, and PC.
+ */
+export function computeFeedGridColumns(
+  gridWidthVp: number,
+  preferredCardWidthVp: number = DEFAULT_FEED_CARD_WIDTH,
+  minColumns: number = 2
+): number {
+  const safeMin = Math.max(1, Math.floor(minColumns));
+  if (!Number.isFinite(gridWidthVp) || gridWidthVp <= 0) {
+    return safeMin;
+  }
+  const preferred = Number.isFinite(preferredCardWidthVp) && preferredCardWidthVp > 0
+    ? Math.max(MIN_FEED_CARD_WIDTH, Math.min(MAX_FEED_CARD_WIDTH, preferredCardWidthVp))
+    : DEFAULT_FEED_CARD_WIDTH;
+  const stride = preferred + FEED_GRID_GAP;
+  return Math.max(safeMin, Math.ceil((gridWidthVp + FEED_GRID_GAP) / stride));
+}
+
+/**
+ * Computes the updated preferred card width after a 2-finger pinch gesture on Home/Subscriptions.
+ * Returns undefined when the pinch scale is within deadzone or hits min/max card width bounds.
+ */
+export function computeResizedFeedCardWidth(
+  gridWidthVp: number,
+  currentColumns: number,
+  pinchScale: number,
+  minColumns: number = 2
+): number | undefined {
+  if (!Number.isFinite(gridWidthVp) || gridWidthVp <= 0 || !Number.isFinite(pinchScale)) {
+    return undefined;
+  }
+  if (pinchScale > 0.88 && pinchScale < 1.12) {
+    return undefined;
+  }
+  const safeMin = Math.max(1, Math.floor(minColumns));
+  const targetColumns = currentColumns + (pinchScale >= 1.12 ? -1 : 1);
+  if (targetColumns < safeMin) {
+    return undefined;
+  }
+  const cardWidth = (gridWidthVp - (targetColumns - 1) * FEED_GRID_GAP) / targetColumns;
+  if (cardWidth >= MIN_FEED_CARD_WIDTH && cardWidth <= MAX_FEED_CARD_WIDTH) {
+    return Math.ceil(cardWidth);
+  }
+  return undefined;
 }
 
 export function parseContinuePayload(params?: Record<string, Object>): ContinueWatchPayload | undefined {

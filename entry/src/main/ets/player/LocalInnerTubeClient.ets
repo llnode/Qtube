@@ -5,6 +5,7 @@ import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
 import { RelatedVideo, WatchDetails, WebComment } from './WatchDetails';
 import { QtubeQidService } from '../qid/QtubeQidService';
 import {
+  buildInitialCommentsContinuationToken,
   cleanHomeLabels,
   collectCustomEmojisFromHeaderObj,
   extractCommentRunsFromContent,
@@ -41,11 +42,13 @@ const TAG = 'QtubeLocalApi';
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const FEED_CACHE_TTL_MS = 180 * 1000;
 const WATCH_CACHE_TTL_MS = 180 * 1000;
+const COMMENTS_CACHE_TTL_MS = 180 * 1000;
 const ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000;
 const CONTINUATION_TTL_MS = 15 * 60 * 1000;
 const COMMENT_META_TTL_MS = 30 * 60 * 1000;
 const MAX_FEED_CACHE_ENTRIES = 24;
 const MAX_WATCH_CACHE_ENTRIES = 64;
+const MAX_COMMENTS_CACHE_ENTRIES = 80;
 const MAX_CONTINUATION_ENTRIES = 24;
 const MAX_COMMENT_META_ENTRIES = 300;
 const MAX_SHORTS_SEEN = 200;
@@ -91,6 +94,11 @@ interface TimedBrowseSnapshot {
 interface TimedWatchResult {
   at: number;
   data: BridgeWatchDetailsResult;
+}
+
+interface TimedCommentsPageResult {
+  at: number;
+  data: BridgeCommentsPageResult;
 }
 
 export interface LocalAccountSummary {
@@ -873,6 +881,8 @@ export class LocalInnerTubeClient {
   private static shortsFeedCache: Map<string, TimedShortsResult> = new Map();
   private static searchFeedCache: Map<string, TimedBrowseSnapshot> = new Map();
   private static watchCache: Map<string, TimedWatchResult> = new Map();
+  private static commentsPageCache: Map<string, TimedCommentsPageResult> = new Map();
+  private static commentsPageInFlight: Map<string, Promise<BridgeCommentsPageResult>> = new Map();
   private static accountCache?: TimedAccountSummary = undefined;
   private static shortsRefreshRound: number = 0;
   private static homeChips: Map<string, HomeChipMeta[]> = new Map();
@@ -892,6 +902,8 @@ export class LocalInnerTubeClient {
     LocalInnerTubeClient.shortsFeedCache.clear();
     LocalInnerTubeClient.searchFeedCache.clear();
     LocalInnerTubeClient.watchCache.clear();
+    LocalInnerTubeClient.commentsPageCache.clear();
+    LocalInnerTubeClient.commentsPageInFlight.clear();
     LocalInnerTubeClient.accountCache = undefined;
     LocalInnerTubeClient.shortsRefreshRound = 0;
     LocalInnerTubeClient.homeChips.clear();
@@ -913,6 +925,46 @@ export class LocalInnerTubeClient {
         LocalInnerTubeClient.watchCache.delete(keys[i]);
       }
     }
+  }
+
+  private static invalidateCommentsCache(videoId: string): void {
+    const prefix = videoId + '|';
+    const keys = Array.from(LocalInnerTubeClient.commentsPageCache.keys());
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].startsWith(prefix)) {
+        LocalInnerTubeClient.commentsPageCache.delete(keys[i]);
+      }
+    }
+  }
+
+  static getCachedCommentsPage(videoId: string, hl: string, gl: string): BridgeCommentsPageResult | undefined {
+    LocalInnerTubeClient.syncCookieScope();
+    const cacheKey = videoId + '|' + (hl || 'en') + '|' + (gl || 'US');
+    const cached = LocalInnerTubeClient.commentsPageCache.get(cacheKey);
+    if (!cached) {
+      return undefined;
+    }
+    if (Date.now() - cached.at >= COMMENTS_CACHE_TTL_MS) {
+      LocalInnerTubeClient.commentsPageCache.delete(cacheKey);
+      return undefined;
+    }
+    return cached.data;
+  }
+
+  static prefetchComments(videoId: string, hl: string, gl: string): void {
+    if (!VIDEO_ID_RE.test(videoId || '')) {
+      return;
+    }
+    const safeHl = hl || 'en';
+    const safeGl = gl || 'US';
+    if (LocalInnerTubeClient.getCachedCommentsPage(videoId, safeHl, safeGl)) {
+      return;
+    }
+    const cacheKey = videoId + '|' + safeHl + '|' + safeGl;
+    if (LocalInnerTubeClient.commentsPageInFlight.has(cacheKey)) {
+      return;
+    }
+    LocalInnerTubeClient.fetchCommentsPage(videoId, '', safeHl, safeGl).catch(() => {});
   }
 
   private static mergeCommentAction(
@@ -2050,7 +2102,7 @@ export class LocalInnerTubeClient {
     data: JsonObj,
     signedIn: boolean,
     isReplies: boolean = false
-  ): ParsedCommentsOut {
+  ): BridgeCommentsPageResult {
     const commentByKey = new Map<string, JsonObj>();
     const stateByKey = new Map<string, JsonObj>();
     const surfaceByKey = new Map<string, JsonObj>();
@@ -2257,6 +2309,7 @@ export class LocalInnerTubeClient {
 
     const body: Record<string, Object> = {};
     body['videoId'] = videoId;
+    const fastCommentsPromise = LocalInnerTubeClient.fetchCommentsPage(videoId, '', hl, gl).catch(() => undefined);
     const data = await LocalInnerTubeClient.postInnerTube('next', body, hl, gl, 14000);
 
     const twoCol = asObj(asObj(data['contents'])?.['twoColumnWatchNextResults']);
@@ -2367,25 +2420,41 @@ export class LocalInnerTubeClient {
     });
     const related: RelatedVideo[] = relatedCards;
 
-    // Initial comments page
+    // Initial comments page (already fetched in parallel via 1-shot token; fallback to section token only if empty)
     let comments: WebComment[] = [];
     let commentCount = '';
     let commentsContinuation = '';
     let commentsHasMore = false;
     let canComment = signedIn;
-    const commentTok = LocalInnerTubeClient.extractCommentSectionToken(data);
-    if (commentTok) {
-      try {
-        const cBody: Record<string, Object> = {};
-        cBody['continuation'] = commentTok;
-        const cData = await LocalInnerTubeClient.postInnerTube('next', cBody, hl, gl, 10000);
-        const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, cData, signedIn, false);
-        comments = parsed.comments;
-        commentCount = parsed.commentCount;
-        commentsContinuation = parsed.continuation;
-        commentsHasMore = parsed.hasMore;
-        canComment = parsed.canComment;
-      } catch (_) {}
+    const fastComments = await fastCommentsPromise;
+    if (fastComments && (fastComments.comments.length > 0 || fastComments.commentCount)) {
+      comments = fastComments.comments;
+      commentCount = fastComments.commentCount;
+      commentsContinuation = fastComments.continuation;
+      commentsHasMore = fastComments.hasMore;
+      canComment = fastComments.canComment;
+    } else {
+      const commentTok = LocalInnerTubeClient.extractCommentSectionToken(data);
+      if (commentTok) {
+        try {
+          const cBody: Record<string, Object> = {};
+          cBody['continuation'] = commentTok;
+          const cData = await LocalInnerTubeClient.postInnerTube('next', cBody, hl, gl, 10000);
+          const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, cData, signedIn, false);
+          comments = parsed.comments;
+          commentCount = parsed.commentCount;
+          commentsContinuation = parsed.continuation;
+          commentsHasMore = parsed.hasMore;
+          canComment = parsed.canComment;
+          const fallbackEntry: TimedCommentsPageResult = { at: Date.now(), data: parsed };
+          LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+            LocalInnerTubeClient.commentsPageCache,
+            videoId + '|' + (hl || 'en') + '|' + (gl || 'US'),
+            fallbackEntry,
+            MAX_COMMENTS_CACHE_ENTRIES
+          );
+        } catch (_) {}
+      }
     }
 
     const details: WatchDetails = {
@@ -2427,20 +2496,88 @@ export class LocalInnerTubeClient {
   static async fetchCommentsPage(videoId: string, continuation: string, hl: string, gl: string): Promise<BridgeCommentsPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
     const signedIn = isSignedInYouTubeCookie(cookie);
-    let tok = (continuation || '').trim();
-    if (!tok) {
+    const safeHl = hl || 'en';
+    const safeGl = gl || 'US';
+    const tok = (continuation || '').trim();
+    if (tok) {
+      const body: Record<string, Object> = {};
+      body['continuation'] = tok;
+      const data = await LocalInnerTubeClient.postInnerTube('next', body, safeHl, safeGl, 12000);
+      return LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn, false);
+    }
+    const cacheKey = videoId + '|' + safeHl + '|' + safeGl;
+    const cached = LocalInnerTubeClient.commentsPageCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < COMMENTS_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    const pending = LocalInnerTubeClient.commentsPageInFlight.get(cacheKey);
+    if (pending) {
+      return await pending;
+    }
+    const task = (async (): Promise<BridgeCommentsPageResult> => {
+      const fastTok = buildInitialCommentsContinuationToken(videoId);
+      if (fastTok) {
+        try {
+          const fastBody: Record<string, Object> = {};
+          fastBody['continuation'] = fastTok;
+          const fastData = await LocalInnerTubeClient.postInnerTube('next', fastBody, safeHl, safeGl, 10000);
+          const parsedFast = LocalInnerTubeClient.parseCommentsResponse(videoId, fastData, signedIn, false);
+          if (parsedFast.comments.length > 0 || parsedFast.commentCount) {
+            const fastEntry: TimedCommentsPageResult = { at: Date.now(), data: parsedFast };
+            LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+              LocalInnerTubeClient.commentsPageCache,
+              cacheKey,
+              fastEntry,
+              MAX_COMMENTS_CACHE_ENTRIES
+            );
+            return parsedFast;
+          }
+        } catch (_) {
+          // Fall through to 2-step section token lookup.
+        }
+      }
       const initBody: Record<string, Object> = {};
       initBody['videoId'] = videoId;
-      const initData = await LocalInnerTubeClient.postInnerTube('next', initBody, hl, gl, 12000);
-      tok = LocalInnerTubeClient.extractCommentSectionToken(initData);
+      const initData = await LocalInnerTubeClient.postInnerTube('next', initBody, safeHl, safeGl, 12000);
+      const sectionTok = LocalInnerTubeClient.extractCommentSectionToken(initData);
+      if (!sectionTok) {
+        const empty: BridgeCommentsPageResult = {
+          comments: [],
+          commentCount: '',
+          continuation: '',
+          hasMore: false,
+          canComment: signedIn
+        };
+        const emptyEntry: TimedCommentsPageResult = { at: Date.now(), data: empty };
+        LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+          LocalInnerTubeClient.commentsPageCache,
+          cacheKey,
+          emptyEntry,
+          MAX_COMMENTS_CACHE_ENTRIES
+        );
+        return empty;
+      }
+      const body: Record<string, Object> = {};
+      body['continuation'] = sectionTok;
+      const data = await LocalInnerTubeClient.postInnerTube('next', body, safeHl, safeGl, 12000);
+      const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn, false);
+      const parsedEntry: TimedCommentsPageResult = { at: Date.now(), data: parsed };
+      LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+        LocalInnerTubeClient.commentsPageCache,
+        cacheKey,
+        parsedEntry,
+        MAX_COMMENTS_CACHE_ENTRIES
+      );
+      return parsed;
+    })();
+    LocalInnerTubeClient.commentsPageInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (LocalInnerTubeClient.commentsPageInFlight.get(cacheKey) === task) {
+        LocalInnerTubeClient.commentsPageInFlight.delete(cacheKey);
+      }
     }
-    if (!tok) {
-      return { comments: [], commentCount: '', continuation: '', hasMore: false, canComment: signedIn };
-    }
-    const body: Record<string, Object> = {};
-    body['continuation'] = tok;
-    const data = await LocalInnerTubeClient.postInnerTube('next', body, hl, gl, 12000);
-    return LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn, false);
   }
 
   static async fetchRepliesPage(videoId: string, commentId: string, continuation: string, hl: string, gl: string): Promise<BridgeRepliesPageResult> {
@@ -2557,6 +2694,7 @@ export class LocalInnerTubeClient {
     body['commentText'] = cleanText;
     const respData = await LocalInnerTubeClient.postInnerTube('comment/create_comment', body, 'en', 'US', 12000);
     LocalInnerTubeClient.invalidateWatchCache(videoId);
+    LocalInnerTubeClient.invalidateCommentsCache(videoId);
     const acc = await LocalInnerTubeClient.getAccountSummary('zh-CN', 'US');
     const actions = asArr(respData['actions']);
     const realCommentId = actions.length > 0
@@ -2604,6 +2742,7 @@ export class LocalInnerTubeClient {
     body['createReplyParams'] = meta.replyParams;
     body['commentText'] = cleanText;
     await LocalInnerTubeClient.postInnerTube('comment/create_comment_reply', body, 'en', 'US', 12000);
+    LocalInnerTubeClient.invalidateCommentsCache(videoId);
     const acc = await LocalInnerTubeClient.getAccountSummary('zh-CN', 'US');
     const runs = resolveCommentEmojiRuns(cleanText);
     return {
@@ -2648,6 +2787,7 @@ export class LocalInnerTubeClient {
     const body: Record<string, Object> = {};
     body['actions'] = [actionTok];
     await LocalInnerTubeClient.postInnerTube('comment/perform_comment_action', body, 'en', 'US', 10000);
+    LocalInnerTubeClient.invalidateCommentsCache(videoId);
     return {
       ok: true,
       liked: action === 'like',

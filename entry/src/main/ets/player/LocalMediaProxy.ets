@@ -8,7 +8,8 @@ import {
 } from './LocalApiHelpers';
 
 const TAG = 'QtubeLocalProxy';
-const MAX_ENTRIES = 320;
+const MAX_ENTRIES = 1024;
+const MAX_LIVE_SEGMENT_ENTRIES = 128;
 const ENTRY_TTL_MS = 35 * 60 * 1000;
 const MAX_CONNECTIONS = 32;
 const MAX_CHUNK_RETRIES = 3;
@@ -263,7 +264,9 @@ export class LocalMediaProxy {
   private static listenPromise?: Promise<number>;
   private static encoder: util.TextEncoder = new util.TextEncoder();
   private static entries: Map<string, LocalProxyEntry> = new Map();
+  private static segmentEntries: Map<string, LocalProxyEntry> = new Map();
   private static urlToToken: Map<string, string> = new Map();
+  private static segmentUrlToToken: Map<string, string> = new Map();
   private static tokenSeq: number = 0;
   private static activeConnections: number = 0;
   private static totalHeadBytes: number = 0;
@@ -273,9 +276,62 @@ export class LocalMediaProxy {
 
   static clearCache(): void {
     LocalMediaProxy.entries.clear();
+    LocalMediaProxy.segmentEntries.clear();
     LocalMediaProxy.urlToToken.clear();
+    LocalMediaProxy.segmentUrlToToken.clear();
     LocalMediaProxy.warmingTokens.clear();
     LocalMediaProxy.totalHeadBytes = 0;
+  }
+
+  private static touchEntry(token: string, entry: LocalProxyEntry): void {
+    const map = entry.isSegment ? LocalMediaProxy.segmentEntries : LocalMediaProxy.entries;
+    map.delete(token);
+    map.set(token, entry);
+  }
+
+  private static lookupEntry(token: string, touchLru: boolean = true): LocalProxyEntry | undefined {
+    const vod = LocalMediaProxy.entries.get(token);
+    if (vod) {
+      if (Date.now() - vod.createdAt >= ENTRY_TTL_MS) {
+        LocalMediaProxy.deleteEntry(token);
+        return undefined;
+      }
+      if (touchLru) {
+        LocalMediaProxy.touchEntry(token, vod);
+      }
+      return vod;
+    }
+    const seg = LocalMediaProxy.segmentEntries.get(token);
+    if (seg) {
+      if (Date.now() - seg.createdAt >= ENTRY_TTL_MS) {
+        LocalMediaProxy.deleteEntry(token);
+        return undefined;
+      }
+      if (touchLru) {
+        LocalMediaProxy.touchEntry(token, seg);
+      }
+      return seg;
+    }
+    return undefined;
+  }
+
+  /**
+   * Checks whether a local proxy URL (`http://127.0.0.1:<port>/yt?k=...`) still maps to a live,
+   * unexpired token (refreshing its LRU recency so active manifests keep audio & video paired).
+   */
+  static hasProxyUrl(proxyUrl: string): boolean {
+    if (!proxyUrl || !proxyUrl.startsWith('http://127.0.0.1:')) {
+      return true;
+    }
+    const qIdx = proxyUrl.indexOf('?k=');
+    if (qIdx < 0) {
+      return false;
+    }
+    const token = decodeURIComponent(proxyUrl.slice(qIdx + 3).split('&')[0]);
+    if (!token) {
+      return false;
+    }
+    return LocalMediaProxy.lookupEntry(token, true) !== undefined;
   }
 
   private static async acquireWarmSlot(): Promise<void> {
@@ -342,13 +398,17 @@ export class LocalMediaProxy {
     isSegment: boolean
   ): string {
     const resolvedLength = contentLength > 0 ? Math.floor(contentLength) : parseClenFromUrl(upstreamUrl);
-    const existingTok = LocalMediaProxy.urlToToken.get(upstreamUrl);
+    const urlMap = isSegment ? LocalMediaProxy.segmentUrlToToken : LocalMediaProxy.urlToToken;
+    const entryMap = isSegment ? LocalMediaProxy.segmentEntries : LocalMediaProxy.entries;
+    const existingTok = urlMap.get(upstreamUrl);
     if (existingTok) {
-      const existing = LocalMediaProxy.entries.get(existingTok);
+      const existing = entryMap.get(existingTok);
       if (existing && Date.now() - existing.createdAt < ENTRY_TTL_MS) {
         if (resolvedLength > 0 && existing.contentLength <= 0) {
           existing.contentLength = resolvedLength;
         }
+        // Refresh LRU recency so shared audioUrl tokens are never evicted while sibling videoUrls remain alive.
+        LocalMediaProxy.touchEntry(existingTok, existing);
         return 'http://127.0.0.1:' + port.toString() + '/yt?k=' + existingTok + (isHls ? '&hls=1' : '');
       }
       LocalMediaProxy.deleteEntry(existingTok);
@@ -367,8 +427,8 @@ export class LocalMediaProxy {
       mimeType: isHls ? 'application/vnd.apple.mpegurl' : cleanMimeType(mimeType),
       createdAt: Date.now()
     };
-    LocalMediaProxy.entries.set(token, entry);
-    LocalMediaProxy.urlToToken.set(upstreamUrl, token);
+    entryMap.set(token, entry);
+    urlMap.set(upstreamUrl, token);
     LocalMediaProxy.evictEntriesIfNeeded();
     return 'http://127.0.0.1:' + port.toString() + '/yt?k=' + token + (isHls ? '&hls=1' : '');
   }
@@ -409,8 +469,8 @@ export class LocalMediaProxy {
     const qIdx = (proxyUrl || '').indexOf('?k=');
     if (qIdx < 0) return;
     const token = decodeURIComponent(proxyUrl.slice(qIdx + 3).split('&')[0]);
-    const entry = LocalMediaProxy.entries.get(token);
-    if (!entry || entry.isHls || entry.isSegment || Date.now() - entry.createdAt >= ENTRY_TTL_MS) {
+    const entry = LocalMediaProxy.lookupEntry(token, true);
+    if (!entry || entry.isHls || entry.isSegment) {
       return;
     }
     const want = Math.max(65536, Math.min(MAX_HEAD_CACHE_PER_ENTRY, Math.round(bytes || 512 * 1024)));
@@ -458,14 +518,23 @@ export class LocalMediaProxy {
 
   private static deleteEntry(token: string): void {
     const e = LocalMediaProxy.entries.get(token);
-    if (!e) return;
-    if (e.headBytes) {
-      LocalMediaProxy.totalHeadBytes = Math.max(0, LocalMediaProxy.totalHeadBytes - e.headBytes.byteLength);
-      e.headBytes = undefined;
+    if (e) {
+      if (e.headBytes) {
+        LocalMediaProxy.totalHeadBytes = Math.max(0, LocalMediaProxy.totalHeadBytes - e.headBytes.byteLength);
+        e.headBytes = undefined;
+      }
+      LocalMediaProxy.entries.delete(token);
+      if (LocalMediaProxy.urlToToken.get(e.upstreamUrl) === token) {
+        LocalMediaProxy.urlToToken.delete(e.upstreamUrl);
+      }
+      return;
     }
-    LocalMediaProxy.entries.delete(token);
-    if (LocalMediaProxy.urlToToken.get(e.upstreamUrl) === token) {
-      LocalMediaProxy.urlToToken.delete(e.upstreamUrl);
+    const seg = LocalMediaProxy.segmentEntries.get(token);
+    if (seg) {
+      LocalMediaProxy.segmentEntries.delete(token);
+      if (LocalMediaProxy.segmentUrlToToken.get(seg.upstreamUrl) === token) {
+        LocalMediaProxy.segmentUrlToToken.delete(seg.upstreamUrl);
+      }
     }
   }
 
@@ -477,11 +546,21 @@ export class LocalMediaProxy {
         expired.push(tok);
       }
     });
+    LocalMediaProxy.segmentEntries.forEach((e: LocalProxyEntry, tok: string) => {
+      if (now - e.createdAt >= ENTRY_TTL_MS) {
+        expired.push(tok);
+      }
+    });
     for (let i = 0; i < expired.length; i++) {
       LocalMediaProxy.deleteEntry(expired[i]);
     }
     while (LocalMediaProxy.entries.size > MAX_ENTRIES) {
       const oldest = LocalMediaProxy.entries.keys().next().value as string | undefined;
+      if (!oldest) break;
+      LocalMediaProxy.deleteEntry(oldest);
+    }
+    while (LocalMediaProxy.segmentEntries.size > MAX_LIVE_SEGMENT_ENTRIES) {
+      const oldest = LocalMediaProxy.segmentEntries.keys().next().value as string | undefined;
       if (!oldest) break;
       LocalMediaProxy.deleteEntry(oldest);
     }
@@ -595,11 +674,7 @@ export class LocalMediaProxy {
         cleaned = true;
         clearHeaderTimer();
         LocalMediaProxy.activeConnections = Math.max(0, LocalMediaProxy.activeConnections - 1);
-        try {
-          conn.off('message');
-          conn.off('close');
-          conn.off('error');
-        } catch (_) {}
+        // Do NOT call conn.off(...) before or after close: NetStack destroys the client event manager.
         conn.close().catch(() => {});
       }
     };
@@ -641,8 +716,9 @@ export class LocalMediaProxy {
           .finally(() => abortAndClose());
         return;
       }
-      const entry = LocalMediaProxy.entries.get(parsed.token);
-      if (!entry || Date.now() - entry.createdAt >= ENTRY_TTL_MS) {
+      const entry = LocalMediaProxy.lookupEntry(parsed.token, true);
+      if (!entry) {
+        hilog.warn(0x0, TAG, 'Missing or expired proxy token=%{public}s', parsed.token);
         LocalMediaProxy.sendText(conn, 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
           .catch(() => {})
           .finally(() => abortAndClose());
@@ -960,7 +1036,8 @@ export class LocalMediaProxy {
         cursor += sentInChunk;
       }
 
-      const chunkSucceeded = !threwErr && !badContent && (httpStatus === 206 || httpStatus === 200) && sentInChunk > 0;
+      const statusOk = chunkStart > 0 ? httpStatus === 206 : (httpStatus === 206 || httpStatus === 200);
+      const chunkSucceeded = !threwErr && !badContent && statusOk && sentInChunk > 0;
       if (chunkSucceeded) {
         consecutiveFailures = 0;
         if (captureHead && headLen > 0 && sentInChunk === expectedChunkBytes) {

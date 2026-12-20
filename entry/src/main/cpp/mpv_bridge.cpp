@@ -489,7 +489,7 @@ napi_value Create(napi_env env, napi_callback_info info)
                 "live_start_index=-3,allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
         } else {
             mpv.option(handle, "stream-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=2");
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
         }
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
         mpv.option(handle, "network-timeout", "20");
@@ -505,7 +505,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         if (IsDirectGoogleVideoUrl(audioUrl)) {
             mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(audioUrl));
             mpv.option(handle, "stream-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=4xx,5xx,reconnect_delay_max=2");
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
             mpv.option(handle, "network-timeout", "20");
         }
     } else {

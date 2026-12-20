@@ -373,8 +373,9 @@ export function buildUpstreamMediaHeaders(
 }
 
 /**
- * Prefers original default audio track (not auto-dubbed), then AAC/mp4a, then highest bitrate.
- * Matches `bridge/src/fastTvSolver.mjs` lines 410-420.
+ * Prefers original default audio track (not auto-dubbed), then stereo AAC-LC (mp4a.40.*) over
+ * multi-channel ec-3/ac-3 for reliable HarmonyOS ao_ohaudio output, then highest bitrate.
+ * Matches `bridge/src/fastTvSolver.mjs`.
  */
 export function scoreAudioCandidate(
   audioIsDefault: boolean,
@@ -386,9 +387,13 @@ export function scoreAudioCandidate(
   const defaultTier = audioIsDefault ? 2 : (hasAudioTrackMeta ? 0 : 1);
   const lowMime = (mimeType || '').toLowerCase();
   const lowCodec = (acodec || '').toLowerCase();
-  const isMp4 = (lowMime.startsWith('audio/mp4') || lowCodec.includes('mp4a')) ? 1 : 0;
+  const isSurroundDolby = lowMime.includes('ec-3') || lowMime.includes('ac-3') || lowMime.includes('eac3') ||
+    lowCodec.includes('ec-3') || lowCodec.includes('ac-3') || lowCodec.includes('eac3');
+  const isAac = !isSurroundDolby &&
+    (lowCodec.includes('mp4a.40.') || lowMime.includes('mp4a.40.') || lowMime.startsWith('audio/mp4') || lowCodec.includes('mp4a'));
+  const codecTier = isSurroundDolby ? 0 : (isAac ? 2 : 1);
   const safeBitrate = Math.max(0, Math.min(999999, Math.floor(bitrate || 0)));
-  return defaultTier * 10000000 + isMp4 * 1000000 + safeBitrate;
+  return defaultTier * 10000000 + codecTier * 1000000 + safeBitrate;
 }
 
 /**
@@ -1092,4 +1097,50 @@ export function sortCardsChronologically<T extends ChronologicalCardLike>(cards:
     out.push(indexed[i].card);
   }
   return out;
+}
+
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const COMMENTS_SECTION_PANEL_ID = 'engagement-panel-comments-section';
+const VALID_YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+function encodeBase64Bytes(bytes: number[]): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] & 0xFF;
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? (bytes[i + 1] & 0xFF) : 0;
+    const b2 = has2 ? (bytes[i + 2] & 0xFF) : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    out += B64_ALPHABET.charAt((n >> 18) & 63);
+    out += B64_ALPHABET.charAt((n >> 12) & 63);
+    out += has1 ? B64_ALPHABET.charAt((n >> 6) & 63) : '=';
+    out += has2 ? B64_ALPHABET.charAt(n & 63) : '=';
+  }
+  return out;
+}
+
+/**
+ * Builds YouTube's deterministic initial comments-section continuation token for an 11-char
+ * video ID so clients can fetch the first page of comments in a single `/youtubei/v1/next`
+ * request without a preliminary `/next { videoId }` round-trip.
+ */
+export function buildInitialCommentsContinuationToken(videoId: string): string {
+  const id = (videoId || '').trim();
+  if (!VALID_YT_VIDEO_ID_RE.test(id)) {
+    return '';
+  }
+  const bytes: number[] = [0x12, 0x0d, 0x12, 0x0b];
+  for (let i = 0; i < id.length; i++) {
+    bytes.push(id.charCodeAt(i) & 0xFF);
+  }
+  bytes.push(0x18, 0x06, 0x32, 0x38, 0x22, 0x11, 0x22, 0x0b);
+  for (let i = 0; i < id.length; i++) {
+    bytes.push(id.charCodeAt(i) & 0xFF);
+  }
+  bytes.push(0x30, 0x00, 0x78, 0x02, 0x30, 0x01, 0x42, 0x21);
+  for (let i = 0; i < COMMENTS_SECTION_PANEL_ID.length; i++) {
+    bytes.push(COMMENTS_SECTION_PANEL_ID.charCodeAt(i) & 0xFF);
+  }
+  return encodeURIComponent(encodeBase64Bytes(bytes));
 }

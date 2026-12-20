@@ -33,7 +33,12 @@ const TAG = 'QtubeLocalStream';
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const STREAM_CACHE_TTL_MS = 25 * 60 * 1000;
 const STREAM_CACHE_MAX = 64;
-const CLIENT_COOLDOWN_MS = 10 * 60 * 1000;
+const CLIENT_COOLDOWN_STEPS_MS: number[] = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000];
+const PLAYER_CONNECT_TIMEOUT_MS = 3500;
+const PLAYER_READ_TIMEOUT_MS = 4500;
+const LATE_PROBE_TIMEOUT_MS = 2500;
+const RESOLVE_BUDGET_MS = 14000;
+const MAX_ALT_AUDIO_PROBES = 2;
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_WARM_BYTES = 1024 * 1024;
 const MAX_WARM_BYTES = 2 * 1024 * 1024;
@@ -318,6 +323,7 @@ export class LocalStreamSolver {
   private static inFlight: Map<string, Promise<CachedBaseManifest>> = new Map();
   private static prefetchInFlight: Set<string> = new Set();
   private static clientCooldownUntil: Map<string, number> = new Map();
+  private static clientCooldownStrikes: Map<string, number> = new Map();
   private static cacheDir: string = '';
   private static ejsStates: Map<string, EjsPlayerState> = new Map();
   private static ejsInitPromises: Map<string, Promise<EjsPlayerState | undefined>> = new Map();
@@ -355,10 +361,27 @@ export class LocalStreamSolver {
     }
   }
 
+  private static hasLiveProxyTokens(entry: CachedBaseManifest): boolean {
+    const m = entry.manifest;
+    if (m.isLive) {
+      return !m.hlsUrl || LocalMediaProxy.hasProxyUrl(m.hlsUrl);
+    }
+    if (m.videoUrl && !LocalMediaProxy.hasProxyUrl(m.videoUrl)) {
+      return false;
+    }
+    if (m.audioUrl && !LocalMediaProxy.hasProxyUrl(m.audioUrl)) {
+      return false;
+    }
+    if (!m.videoUrl && m.muxedUrl && !LocalMediaProxy.hasProxyUrl(m.muxedUrl)) {
+      return false;
+    }
+    return true;
+  }
+
   static getCachedManifest(videoId: string, maxHeight: number = 1080): BridgeStreamManifest | undefined {
     const hit = LocalStreamSolver.cache.get(videoId);
     if (!hit) return undefined;
-    if (Date.now() - hit.at >= STREAM_CACHE_TTL_MS) {
+    if (Date.now() - hit.at >= STREAM_CACHE_TTL_MS || !LocalStreamSolver.hasLiveProxyTokens(hit)) {
       LocalStreamSolver.cache.delete(videoId);
       return undefined;
     }
@@ -383,9 +406,18 @@ export class LocalStreamSolver {
     return Date.now() < until;
   }
 
+  private static clearClientCooldown(key: string): void {
+    LocalStreamSolver.clientCooldownUntil.delete(key);
+    LocalStreamSolver.clientCooldownStrikes.delete(key);
+  }
+
   private static coolDownClient(key: string, reason: string): void {
-    LocalStreamSolver.clientCooldownUntil.set(key, Date.now() + CLIENT_COOLDOWN_MS);
-    hilog.warn(0, TAG, 'Cooldown client=%{public}s for 10m (%{public}s)', key, reason);
+    const strikes = (LocalStreamSolver.clientCooldownStrikes.get(key) ?? 0) + 1;
+    LocalStreamSolver.clientCooldownStrikes.set(key, strikes);
+    const ms = CLIENT_COOLDOWN_STEPS_MS[Math.min(strikes - 1, CLIENT_COOLDOWN_STEPS_MS.length - 1)];
+    LocalStreamSolver.clientCooldownUntil.set(key, Date.now() + ms);
+    hilog.warn(0, TAG, 'Cooldown client=%{public}s for %{public}ds (strike=%{public}d, %{public}s)',
+      key, Math.round(ms / 1000), strikes, reason);
   }
 
   private static ejsCacheFilePath(variant: string): string {
@@ -802,8 +834,8 @@ export class LocalStreamSolver {
         extraData: JSON.stringify(payload),
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
-        connectTimeout: 6000,
-        readTimeout: 8500
+        connectTimeout: PLAYER_CONNECT_TIMEOUT_MS,
+        readTimeout: PLAYER_READ_TIMEOUT_MS
       });
       if (resp.responseCode < 200 || resp.responseCode >= 300 || typeof resp.result !== 'string') {
         return { status: resp.responseCode };
@@ -1020,8 +1052,8 @@ export class LocalStreamSolver {
         header: headers,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         usingCache: false,
-        connectTimeout: 4000,
-        readTimeout: 4000
+        connectTimeout: LATE_PROBE_TIMEOUT_MS,
+        readTimeout: LATE_PROBE_TIMEOUT_MS
       });
       return resp.responseCode;
     } catch (_) {
@@ -1050,6 +1082,14 @@ export class LocalStreamSolver {
     const aClen = parseClenFromUrl(manifest.audioUrl);
     const shouldCheck = dur >= LATE_CUTOFF_MIN_DURATION_SEC || aClen > 1200 * 1024;
     if (!shouldCheck) {
+      // Quick byte-0 probe on short videos' separate audio track to catch immediate 403 silent streams.
+      if (manifest.audioUrl) {
+        const shortAudioStatus = await LocalStreamSolver.probeSingleByte(manifest.audioUrl, 0, def, cookieHeader);
+        if (shortAudioStatus === 403) {
+          hilog.warn(0, TAG, '%{public}s rejected by byte-0 audio probe (HTTP 403, dur=%{public}ds)', def.key, dur);
+          return false;
+        }
+      }
       return true;
     }
 
@@ -1074,22 +1114,29 @@ export class LocalStreamSolver {
     }
 
     if (aStatus === 403 && built.audioCandidates.length > 1) {
-      for (let i = 1; i < built.audioCandidates.length; i++) {
+      const altList: ParsedFormatTrack[] = [];
+      for (let i = 1; i < built.audioCandidates.length && altList.length < MAX_ALT_AUDIO_PROBES; i++) {
         const alt = built.audioCandidates[i];
-        if (!alt.url || alt.url === manifest.audioUrl) continue;
+        if (alt.url && alt.url !== manifest.audioUrl) {
+          altList.push(alt);
+        }
+      }
+      const statuses = await Promise.all(altList.map(async (alt: ParsedFormatTrack): Promise<number> => {
         const altClen = alt.contentLength || parseClenFromUrl(alt.url);
         const altPos = computeLateProbeByte(altClen, dur);
-        const altStatus = altPos > 0
-          ? await LocalStreamSolver.probeSingleByte(alt.url, altPos, def, cookieHeader)
-          : 206;
+        return altPos > 0 ? await LocalStreamSolver.probeSingleByte(alt.url, altPos, def, cookieHeader) : 206;
+      }));
+      for (let i = 0; i < altList.length; i++) {
+        const alt = altList[i];
+        const altStatus = statuses[i];
         if (altStatus === 206 || altStatus === 200) {
           manifest.audioUrl = alt.url;
           for (let j = 0; j < manifest.formats.length; j++) {
             manifest.formats[j].audioUrl = alt.url;
             manifest.formats[j].acodec = alt.mimeType || alt.acodec || manifest.formats[j].acodec;
           }
-          hilog.warn(0, TAG, '%{public}s switched to verified audio itag=%{public}d (HTTP %{public}d @ %{public}d)',
-            def.key, alt.itag, altStatus, altPos);
+          hilog.warn(0, TAG, '%{public}s switched to verified audio itag=%{public}d (HTTP %{public}d)',
+            def.key, alt.itag, altStatus);
           return true;
         }
       }
@@ -1294,8 +1341,11 @@ export class LocalStreamSolver {
       LocalStreamSolver.cache.delete(videoId);
     } else {
       const cached = LocalStreamSolver.cache.get(videoId);
-      if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS) {
+      if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS && LocalStreamSolver.hasLiveProxyTokens(cached)) {
         return cached;
+      }
+      if (cached) {
+        LocalStreamSolver.cache.delete(videoId);
       }
       const existing = LocalStreamSolver.inFlight.get(videoId);
       if (existing) {
@@ -1311,10 +1361,15 @@ export class LocalStreamSolver {
 
       let lastErr = 'No direct stream available';
       const t0 = Date.now();
+      const deadline = t0 + RESOLVE_BUDGET_MS;
       for (let i = 0; i < candidates.length; i++) {
         const def = candidates[i];
         if (LocalStreamSolver.isClientCooledDown(def.key)) {
           continue;
+        }
+        if (Date.now() >= deadline) {
+          lastErr = 'resolve budget exhausted (' + RESOLVE_BUDGET_MS.toString() + 'ms)';
+          break;
         }
         try {
           let ejsState: EjsPlayerState | undefined = undefined;
@@ -1335,6 +1390,7 @@ export class LocalStreamSolver {
             false
           );
           if (resolved) {
+            LocalStreamSolver.clearClientCooldown(def.key);
             LocalStreamSolver.putCache(videoId, resolved);
             hilog.warn(0, TAG, 'Solved id=%{public}s via=%{public}s %{public}dp live=%{public}s fmts=%{public}d in %{public}dms',
               videoId, def.key, resolved.manifest.height, resolved.manifest.isLive ? '1' : '0',

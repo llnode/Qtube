@@ -491,28 +491,249 @@ test('Tablet/PC Shorts layout: Qwitter-width icon-only left rail + docked right 
   }
 
   // Left compact icon-only rail matches Qwitter tablet width (64 < 840, 68 >= 840)
+  assert.equal(policy.computeCompactSideRailWidth(640), 64);
   assert.equal(policy.computeCompactSideRailWidth(720), 64);
   assert.equal(policy.computeCompactSideRailWidth(839), 64);
   assert.equal(policy.computeCompactSideRailWidth(840), 68);
   assert.equal(policy.computeCompactSideRailWidth(1280), 68);
 
-  // Right Shorts comments sidebar hides on narrow stages and scales cleanly while keeping >=300vp for video
+  // Side rail triggers at >= 640vp regardless of portrait/landscape aspect so near-square foldables
+  // (e.g. 747x724 vs 747x790 when safe areas toggle) NEVER oscillate and freeze the UI thread.
+  assert.equal(policy.shouldUseSideRail(412, 915, false), false); // phone portrait
+  assert.equal(policy.shouldUseSideRail(639, 800, false), false);
+  assert.equal(policy.shouldUseSideRail(640, 800, false), true);
+  assert.equal(policy.shouldUseSideRail(747, 724, false), true); // unfolded foldable with safe areas
+  assert.equal(policy.shouldUseSideRail(747, 790, false), true); // unfolded foldable ignoring safe areas
+  assert.equal(policy.shouldUseSideRail(1280, 800, true), false); // TV excluded
+
+  // Right Shorts comments sidebar matches Qgram widths (252 / 276 / 304 / 332vp) while keeping >=300vp for video
   assert.equal(policy.computeShortsCommentsSidebarWidth(559), 0);
-  assert.equal(policy.computeShortsCommentsSidebarWidth(656), 290); // 720 - 64
-  assert.equal(policy.computeShortsCommentsSidebarWidth(800), 320);
-  assert.equal(policy.computeShortsCommentsSidebarWidth(960), 350);
-  assert.equal(policy.computeShortsCommentsSidebarWidth(1212), 380); // 1280 - 68
+  assert.equal(policy.computeShortsCommentsSidebarWidth(656), 252); // 720 - 64
+  assert.equal(policy.computeShortsCommentsSidebarWidth(812), 276); // 880 - 68
+  assert.equal(policy.computeShortsCommentsSidebarWidth(972), 304); // 1040 - 68
+  assert.equal(policy.computeShortsCommentsSidebarWidth(1212), 332); // 1280 - 68
   assert.ok(560 - policy.computeShortsCommentsSidebarWidth(560) >= 300);
 
-  // Structural checks in Index.ets and Watch.ets
+  // Regular video docked right comments on unfolded tablet/foldable & PC (matching Shorts sidebar width)
+  assert.equal(policy.computeWatchCommentsSidebarWidth(390, 844, false, false), 0); // folded phone portrait
+  assert.equal(policy.computeWatchCommentsSidebarWidth(844, 390, false, false), 0); // phone landscape (<500h)
+  assert.equal(policy.computeWatchCommentsSidebarWidth(1280, 800, false, true), 0); // TV excluded
+  assert.equal(policy.computeWatchCommentsSidebarWidth(747, 813, false, false), 252); // unfolded foldable
+  assert.equal(policy.computeWatchCommentsSidebarWidth(1040, 720, false, false), 304); // tablet landscape
+  assert.equal(policy.computeWatchCommentsSidebarWidth(1280, 800, true, false), 332); // PC window
+  assert.equal(policy.computeWatchCommentsSidebarWidth(900, 460, true, false), 276); // compact PC window
+
+  // TiktoQ-style Home filter chip partitioning
+  const ytChips = ['All', 'News', 'Music', 'Gaming', 'Live', 'Podcasts', 'Tech'];
+  const phonePart = policy.partitionHomeFilterChips(ytChips, 'Podcasts', 390, false);
+  assert.equal(phonePart.inlineChips[0], 'All');
+  assert.ok(phonePart.inlineChips.length >= 2 && phonePart.inlineChips.length <= 3);
+  assert.ok(phonePart.overflowChips.includes('Podcasts'));
+  assert.equal(phonePart.selectedInOverflow, true);
+
+  const shortList = policy.partitionHomeFilterChips(['All', 'News', 'Music'], 'News', 390, false);
+  assert.deepEqual(shortList.inlineChips, ['All', 'News', 'Music']);
+  assert.deepEqual(shortList.overflowChips, []);
+  assert.equal(shortList.selectedInOverflow, false);
+
+  const tabletPart = policy.partitionHomeFilterChips(ytChips, 'All', 1000, false);
+  assert.equal(tabletPart.inlineChips.length, 5);
+  assert.deepEqual(tabletPart.overflowChips, ['Podcasts', 'Tech']);
+  assert.equal(tabletPart.selectedInOverflow, false);
+
+  // Subscriptions & Home shared video card grid sizing + pinch-to-zoom bounds
+  assert.equal(policy.computeFeedGridColumns(362, 220, 2), 2); // phone portrait
+  assert.equal(policy.computeFeedGridColumns(655, 220, 2), 3); // unfolded foldable (matches Home, not oversized 2-col)
+  assert.equal(policy.computeFeedGridColumns(1184, 220, 2), 6); // 1280vp tablet/PC
+  // Pinch in (smaller cards -> more columns) & pinch out (larger cards -> fewer columns)
+  const zoomedOutW = policy.computeResizedFeedCardWidth(655, 3, 0.80, 2);
+  assert.ok(typeof zoomedOutW === 'number' && zoomedOutW >= 128 && zoomedOutW < 220);
+  assert.equal(policy.computeFeedGridColumns(655, zoomedOutW, 2), 4);
+  const zoomedInW = policy.computeResizedFeedCardWidth(655, 4, 1.25, 2);
+  assert.ok(typeof zoomedInW === 'number' && zoomedInW >= 200 && zoomedInW <= 292);
+  assert.equal(policy.computeFeedGridColumns(655, zoomedInW, 2), 3);
+  assert.equal(policy.computeResizedFeedCardWidth(655, 3, 1.05, 2), undefined); // deadzone
+  assert.equal(policy.computeResizedFeedCardWidth(655, 3, 1.25, 2), undefined); // 2-col (322.5vp) exceeds max 292vp
+
+  // Structural checks in Index.ets, Watch.ets, and NativeBrowsePage.ets
   const indexSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/Index.ets'), 'utf8');
   const watchSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/Watch.ets'), 'utf8');
+  const browseSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/NativeBrowsePage.ets'), 'utf8');
+  assert.ok(browseSrc.includes("StorageLink('qtubeHomeCardWidth')"));
+  assert.ok(browseSrc.includes('supportsGridPinchZoom()'));
+  assert.ok(browseSrc.includes('resizeSubscriptionsCards()'));
+  assert.ok(browseSrc.includes('computeFeedGridColumns('));
   assert.ok(indexSrc.includes('computeCompactSideRailWidth'));
   assert.ok(indexSrc.includes('isShortsSideRailMode()'));
   assert.ok(indexSrc.includes('this.sideRail(true)'));
   assert.ok(indexSrc.includes('shortsDesktopLayout: this.isShortsSideRailMode()'));
+  assert.ok(indexSrc.includes('if (IS_PC_DEVICE || this.isShortsSideRailMode())'));
+  assert.ok(indexSrc.includes('this.isShortsSideRailMode()) {\n      edges.push(LayoutSafeAreaEdge.BOTTOM)'));
+  assert.ok(indexSrc.includes('homeCategoryPillGroup()'));
+  assert.ok(indexSrc.includes('buildHomeChipsPopup()'));
+  assert.ok(indexSrc.includes('prefetchDockedShortsComments('));
+  assert.ok(!indexSrc.includes('this.filters()'));
   assert.ok(watchSrc.includes('computeShortsCommentsSidebarWidth'));
+  assert.ok(watchSrc.includes('computeWatchCommentsSidebarWidth'));
   assert.ok(watchSrc.includes('hasDockedShortsComments()'));
+  assert.ok(watchSrc.includes('hasDockedWatchComments()'));
+  assert.ok(watchSrc.includes('hasDockedComments()'));
   assert.ok(watchSrc.includes('this.commentsPanel(true)'));
   assert.ok(watchSrc.includes('ensureDockedShortsCommentsLoaded('));
+  assert.ok(watchSrc.includes('getCachedCommentsPage('));
+});
+
+test('1-shot initial comments token parity + YouTubeEngine fast comments cache/fallback', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const localHelpers = await loadLocalApiHelpers();
+
+  const vid = 'dQw4w9WgXcQ';
+  const localTok = localHelpers.buildInitialCommentsContinuationToken(vid);
+  assert.ok(localTok.length > 60);
+  assert.equal(localHelpers.buildInitialCommentsContinuationToken('bad'), '');
+
+  // Decode token bytes and verify exact protobuf structure + video ID + engagement panel ID
+  const decoded = Buffer.from(decodeURIComponent(localTok), 'base64');
+  assert.equal(decoded.length, 75);
+  assert.ok(decoded.includes(Buffer.from(vid, 'ascii')));
+  assert.ok(decoded.includes(Buffer.from('engagement-panel-comments-section', 'ascii')));
+
+  // Run YouTubeEngine behavioral check with lightweight youtubei.js mock hook
+  const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qtube-comments-hook-'));
+  const hookPath = path.join(mockDir, 'mock-youtubei.mjs');
+  fs.writeFileSync(
+    hookPath,
+    `import { registerHooks } from 'node:module';
+const mockSrc = 'export class Innertube { static async create() { throw new Error("Innertube.create must not be called on fast path"); } } export const Log = { Level: { NONE: 0 }, setLevel() {} };';
+registerHooks({
+  resolve(specifier, ctx, next) {
+    if (specifier === 'youtubei.js') {
+      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(mockSrc) };
+    }
+    return next(specifier, ctx);
+  }
+});
+`,
+    'utf8'
+  );
+  const script = `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { YouTubeEngine, buildInitialCommentsContinuationToken } from './src/youtubeEngine.mjs';
+
+const vid = ${JSON.stringify(vid)};
+const localTok = ${JSON.stringify(localTok)};
+const cloudTok = buildInitialCommentsContinuationToken(vid);
+assert.equal(cloudTok, localTok);
+assert.equal(buildInitialCommentsContinuationToken('bad'), '');
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qtube-comments-fast-'));
+const engine = new YouTubeEngine(tmpDir);
+try {
+  let getClientCalls = 0;
+  let fastCalls = 0;
+  engine._getClient = async () => {
+    getClientCalls++;
+    throw new Error('Should not initialize Innertube on fast path');
+  };
+  engine._postInnerTubeWeb = async (endpoint, bodyFields) => {
+    fastCalls++;
+    assert.equal(endpoint, 'next');
+    assert.equal(bodyFields.continuation, cloudTok);
+    return {
+      onResponseReceivedEndpoints: [
+        {
+          reloadContinuationItemsCommand: {
+            continuationItems: [
+              {
+                commentThreadRenderer: {
+                  commentViewModel: {
+                    commentViewModel: { commentId: 'c1', commentKey: 'ck1' }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      frameworkUpdates: {
+        entityBatchUpdate: {
+          mutations: [
+            {
+              entityKey: 'ck1',
+              payload: {
+                commentEntityPayload: {
+                  key: 'ck1',
+                  properties: {
+                    commentId: 'c1',
+                    content: { content: 'Fast comment!' },
+                    publishedTime: '1m ago'
+                  },
+                  author: {
+                    displayName: '@tester',
+                    avatarThumbnailUrl: 'https://yt3.ggpht.com/a=s88'
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    };
+  };
+
+  // Concurrent calls deduplicate in-flight and cache subsequent hits
+  const [p1, p2] = await Promise.all([
+    engine.getCommentsPage({ videoId: vid, hl: 'en', gl: 'US' }),
+    engine.getCommentsPage({ videoId: vid, hl: 'en', gl: 'US' })
+  ]);
+  assert.equal(fastCalls, 1);
+  assert.equal(getClientCalls, 0);
+  assert.equal(p1.comments.length, 1);
+  assert.equal(p1.comments[0].message, 'Fast comment!');
+  assert.deepEqual(p2, p1);
+
+  const p3 = await engine.getCommentsPage({ videoId: vid, hl: 'en', gl: 'US' });
+  assert.equal(fastCalls, 1);
+  assert.deepEqual(p3, p1);
+
+  // Invalidating comments cache forces a fresh fetch
+  engine._invalidateCommentsCache(vid);
+  await engine.getCommentsPage({ videoId: vid, hl: 'en', gl: 'US' });
+  assert.equal(fastCalls, 2);
+
+  // Empty fast-path response falls back cleanly to 2-step _fetchInitialComments
+  let fallbackCalls = 0;
+  engine._invalidateCommentsCache(vid);
+  engine._postInnerTubeWeb = async () => ({});
+  engine._getClient = async () => {
+    getClientCalls++;
+    return {};
+  };
+  engine._fetchInitialComments = async () => {
+    fallbackCalls++;
+    return { comments: [], commentCount: '0', continuation: '', hasMore: false, canComment: false, rawNext: null };
+  };
+  const pFallback = await engine.getCommentsPage({ videoId: vid, hl: 'en', gl: 'US' });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(getClientCalls, 1);
+  assert.equal(pFallback.commentCount, '0');
+  console.log('FAST_COMMENTS_OK');
+} finally {
+  engine.shutdown();
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+}
+`;
+  try {
+    const out = execFileSync(process.execPath, [`--import=${hookPath}`, '--input-type=module', '-e', script], {
+      cwd: path.join(ROOT, 'bridge'),
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.ok(out.includes('FAST_COMMENTS_OK'));
+  } finally {
+    try { fs.rmSync(mockDir, { recursive: true, force: true }); } catch (_) {}
+  }
 });

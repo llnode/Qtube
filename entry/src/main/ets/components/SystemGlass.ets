@@ -56,6 +56,48 @@ export function createFloatingTabMaterial(): uiMaterial.ImmersiveMaterial | unde
   }
 }
 
+let cachedHeaderGlassMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
+
+export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+  if (!hasSystemGlass()) {
+    return undefined;
+  }
+  if (!cachedHeaderGlassMaterial) {
+    try {
+      cachedHeaderGlassMaterial = new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.THIN,
+        materialColor: Color.Transparent,
+        interactive: false,
+        applyShadow: false,
+        colorInvert: false
+      });
+    } catch (_) {
+      return undefined;
+    }
+  }
+  return cachedHeaderGlassMaterial;
+}
+
+export class HeaderGlassModifier implements AttributeModifier<CommonAttribute> {
+  private fallback: ResourceColor;
+  private borderColor: ResourceColor;
+
+  constructor(fallback: ResourceColor, borderColor: ResourceColor) {
+    this.fallback = fallback;
+    this.borderColor = borderColor;
+  }
+
+  applyNormalAttribute(instance: CommonAttribute): void {
+    const mat = createHeaderGlassMaterial();
+    if (mat) {
+      instance.systemMaterial(mat);
+    } else {
+      instance.backgroundColor(this.fallback);
+    }
+    instance.border({ width: 0.6, color: this.borderColor });
+  }
+}
+
 export function playerGlassFallbackColor(intensity: GlassIntensity): ResourceColor {
   if (intensity === 'off') {
     return '#CC161618';

@@ -29,7 +29,8 @@ import { util } from '@kit.ArkTS';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { LocalStreamSolver } from '../player/LocalStreamSolver';
 import { MpvControlPlayer } from '../player/MpvControlPlayer';
 import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, bestSabrHeight, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
 import { SabrProtocolException } from '../player/sabr/upstream/extractor/sabr/SabrProtocolException';
@@ -58,7 +59,10 @@ import {
 } from '../player/LocalApiHelpers';
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
-import { computeShortsCommentsSidebarWidth } from '../player/DisplayLayoutPolicy';
+import {
+  computeShortsCommentsSidebarWidth,
+  computeWatchCommentsSidebarWidth
+} from '../player/DisplayLayoutPolicy';
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
 import {
@@ -190,6 +194,7 @@ export class WatchNavigation {
   applyWindowMode(context: common.Context, immersive: boolean,
     orientation?: window.Orientation, explicitFullscreen: boolean = false): void {
     AppStorage.setOrCreate('qtubeWatchFullscreen', explicitFullscreen);
+    AppStorage.setOrCreate('qtubeWindowLayoutFullScreen', immersive);
     WindowDisplayAdapter.runWindowTransition(async () => {
       let mainWindow: window.Window | undefined = undefined;
       try {
@@ -294,11 +299,13 @@ export struct WatchPage {
   @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
   @StorageProp('qtubeBridgeActive') bridgeActive: boolean = false;
   @State private bridgeFallbackWeb: boolean = false;
+  @State private apiFallbackWeb: boolean = false;
   @Prop initialVideo: WatchParams;
   @Prop shortsCounts: ShortsCounts | undefined = undefined;
   @Prop @Watch('shortsDesktopLayoutChanged') shortsDesktopLayout: boolean = false;
   @Prop @Watch('standbyChanged') standby: boolean = false;
   @Prop shortResume: number = 0;
+  @Prop topInset: number = 0;
   @Prop navigationInset: number = 0;
   @Link @Watch('syncShortsWindow') minimized: boolean;
   @Link @Watch('syncShortsWindow') systemPip: boolean;
@@ -442,6 +449,7 @@ export struct WatchPage {
   private videoDownload?: VideoDownload;
   @State comments: WebComment[] = [];
   @State commentsOpen: boolean = false;
+  @State private wideWatchCommentsCollapsed: boolean = false;
   @State replyParent: WebComment | undefined = undefined;
   @State replies: WebComment[] = [];
   @State repliesHasMore: boolean = false;
@@ -544,6 +552,7 @@ export struct WatchPage {
   @State private detailsWebRevision: number = 0;
   private detailsMountTimer: number = -1;
   private detailsReady: boolean = false;
+  private detailsWebReady: boolean = false;
   private detailsLoadedId: string = '';
   private detailsSrcId: string = '';
   private detailsRenderRetries: number = 0;
@@ -614,6 +623,7 @@ export struct WatchPage {
   private bridgeInitialStartedGen: number = -1;
   private bridgeChannelId: string = '';
   private bridgeCommentsContinuation: string = '';
+  private commentsLoadedId: string = '';
   private bridgeRepliesContinuation: string = '';
   private bridgeCanComment: boolean = false;
   private bridgeSignedIn: boolean = false;
@@ -640,7 +650,19 @@ export struct WatchPage {
   private mediaArtwork?: image.PixelMap;
 
   private shouldUseBridgeMedia(): boolean {
-    return !this.params?.localPath && isNativeApiMode() && (!isBridgeActiveNow() || readBridgeConfigFromStorage().proxyMedia);
+    // Always use native API resolution (qCloud proxy when enabled & proxyMedia=true,
+    // hybrid VPS metadata + LocalStreamSolver when proxyMedia=false, or LocalStreamSolver standalone).
+    return !this.params?.localPath && isNativeApiMode();
+  }
+
+  private effectiveTopOverlayY(baseFullscreenY: number, baseNormalY: number): number {
+    if (IS_PC_DEVICE) {
+      return baseNormalY;
+    }
+    if (this.topInset > 0) {
+      return this.topInset + 6;
+    }
+    return this.fullscreen ? baseFullscreenY : baseNormalY;
   }
 
   private wrapBridgeImage(url: string): string {
@@ -686,6 +708,7 @@ export struct WatchPage {
     }
     if (this.shouldUseBridgeMedia() && !(this.inBackground && this.standby)) {
       this.bridgeFallbackWeb = false;
+      this.apiFallbackWeb = false;
       this.bridgeInitialStartedGen = this.generation;
       this.openInitialVideo();
     }
@@ -695,12 +718,13 @@ export struct WatchPage {
     // Do NOT auto-mount detailsController for Shorts (prevents a 2nd heavy YouTube watch WebView
     // per swipe); Shorts mounts details lazily on Comments/Like/Subscribe tap.
     if (this.params?.id && !this.params.localPath && !this.initialVideo.shorts && !this.detailsMounted && !this.inBackground) {
-      if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+      if (isNativeApiMode() && !this.apiFallbackWeb) {
         const gen = this.generation;
         const vid = this.params.id;
         this.detailsFetching = true;
         this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
           if (!ok && gen === this.generation && this.params?.id === vid && !this.detailsMounted && !this.inBackground) {
+            this.apiFallbackWeb = true;
             this.mountDetails();
           }
         });
@@ -727,6 +751,8 @@ export struct WatchPage {
     } else if (this.navigation.fullscreen) {
       this.nativeFullscreen = true;
       this.setFullscreen(true);
+    } else {
+      this.ensureDockedShortsCommentsLoaded();
     }
     this.onVideoAspect(this.videoAspect);
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -961,6 +987,7 @@ export struct WatchPage {
       this.detailsMounted = false;
       this.detailsAttached = false;
       this.detailsReady = false;
+      this.detailsWebReady = false;
       this.detailsLoadedId = '';
       this.artworkUrl = '';
       this.releaseMediaArtwork();
@@ -1057,7 +1084,7 @@ export struct WatchPage {
     clearTimeout(this.detailsFetchTimer);
     this.detailsFetchTimer = setTimeout(() => {
       this.detailsFetchTimer = -1;
-      if (this.detailsFetching && !this.detailsReady) {
+      if (this.detailsFetching && !this.detailsWebReady) {
         this.detailsFetching = false;
         this.syncDetailsWebPower();
       }
@@ -1074,6 +1101,7 @@ export struct WatchPage {
     this.detailsController = new webview.WebviewController();
     this.detailsAttached = false;
     this.detailsReady = false;
+    this.detailsWebReady = false;
     this.detailsSrcId = this.params.id;
     this.detailsFetching = true;
     this.armDetailsFetchTimeout();
@@ -1382,7 +1410,7 @@ export struct WatchPage {
   }
 
   private async loadDetails(generation: number, attempt: number): Promise<void> {
-    if (generation !== this.detailGeneration || !this.params?.id || !this.detailsReady ||
+    if (generation !== this.detailGeneration || !this.params?.id || !this.detailsWebReady ||
       (this.inBackground && !this.systemPip)) {
       if (generation === this.detailGeneration) {
         this.detailsFetching = false;
@@ -1430,7 +1458,9 @@ export struct WatchPage {
       this.channelAvatar = details.channelAvatar;
     }
     this.updateMediaArtwork();
-    this.description = details.description;
+    if (details.description) {
+      this.description = details.description;
+    }
     this.subscribed = details.subscribed;
     this.disliked = details.disliked;
     this.liveChat = details.liveChat;
@@ -1565,20 +1595,63 @@ export struct WatchPage {
     return this.shortsDockedCommentsWidth() > 0;
   }
 
+  private canDockWatchComments(): boolean {
+    if (this.initialVideo.shorts || this.minimized || this.systemPip || this.fullscreen || this.params?.localPath) {
+      return false;
+    }
+    return computeWatchCommentsSidebarWidth(this.availableWidth, this.availableHeight, IS_PC_DEVICE, TELEVISION) > 0;
+  }
+
+  private watchDockedCommentsWidth(): number {
+    if (!this.canDockWatchComments() || this.wideWatchCommentsCollapsed || this.liveChatOpen) {
+      return 0;
+    }
+    return computeWatchCommentsSidebarWidth(this.availableWidth, this.availableHeight, IS_PC_DEVICE, TELEVISION);
+  }
+
+  private hasDockedWatchComments(): boolean {
+    return this.watchDockedCommentsWidth() > 0;
+  }
+
+  private dockedCommentsWidth(): number {
+    return this.initialVideo.shorts ? this.shortsDockedCommentsWidth() : this.watchDockedCommentsWidth();
+  }
+
+  private hasDockedComments(): boolean {
+    return this.dockedCommentsWidth() > 0;
+  }
+
+  private watchVideoStageWidth(): number {
+    return Math.max(0, this.availableWidth - this.dockedCommentsWidth());
+  }
+
   private isCommentsVisible(): boolean {
-    return this.commentsOpen || this.hasDockedShortsComments();
+    return this.commentsOpen || this.hasDockedComments();
   }
 
   private shortsDesktopLayoutChanged(): void {
-    if (this.hasDockedShortsComments() && this.commentsOpen) {
+    if (this.hasDockedComments() && this.commentsOpen) {
       this.commentsOpen = false;
     }
     this.syncShortsWindow();
     this.ensureDockedShortsCommentsLoaded();
   }
 
+  private triggerShortsDetailsQuietly(gen: number, vid: string): void {
+    if (!this.initialVideo.shorts || this.detailsReady || this.detailsFetching ||
+      !isNativeApiMode() || this.apiFallbackWeb || this.inBackground || this.standby) {
+      return;
+    }
+    this.detailsFetching = true;
+    this.loadDetailsViaBridge(gen, vid).catch(() => {
+      if (gen === this.generation && this.params?.id === vid) {
+        this.detailsFetching = false;
+      }
+    });
+  }
+
   private ensureDockedShortsCommentsLoaded(forceRetry: boolean = false): void {
-    if (!this.hasDockedShortsComments() || this.standby || this.inBackground ||
+    if (!this.hasDockedComments() || this.standby || this.inBackground ||
       !this.params?.id || this.params.localPath) {
       return;
     }
@@ -1586,23 +1659,41 @@ export struct WatchPage {
       return;
     }
     const vid = this.params.id;
-    if (!forceRetry && (this.comments.length > 0 || (this.detailsReady && this.detailsLoadedId === vid))) {
+    if (!forceRetry && (this.comments.length > 0 || this.commentsLoadedId === vid)) {
       return;
     }
-    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.apiFallbackWeb) {
       const gen = this.generation;
-      this.commentsBusy = true;
-      this.commentsRetry = false;
-      this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      if (!forceRetry) {
+        const cached = RemoteBridgeClient.getCachedCommentsPage(vid, locale.hl, locale.gl);
+        if (cached) {
+          if (cached.commentCount) {
+            this.commentCount = cached.commentCount;
+          }
+          this.comments = cached.comments;
+          this.bridgeCommentsContinuation = cached.continuation;
+          this.commentsHasMore = cached.hasMore;
+          this.bridgeCanComment = cached.canComment;
+          this.commentsLoadedId = vid;
+          this.commentsBusy = false;
+          this.commentsRetry = false;
+          this.triggerShortsDetailsQuietly(gen, vid);
+          return;
+        }
+      }
+      this.loadBridgeComments(vid, true).then((ok: boolean) => {
         if (gen !== this.generation || this.params?.id !== vid || !this.isCommentsVisible()) {
           return;
         }
         if (ok) {
-          this.commentsBusy = false;
+          this.triggerShortsDetailsQuietly(gen, vid);
           return;
         }
-        this.mountDetails();
-        this.restoreComments();
+        if (this.comments.length === 0) {
+          this.mountDetails();
+          this.restoreComments();
+        }
       });
       return;
     }
@@ -1616,7 +1707,9 @@ export struct WatchPage {
       this.openLiveChat();
       return;
     }
-    if (this.hasDockedShortsComments()) {
+    if (this.hasDockedShortsComments() || this.canDockWatchComments()) {
+      this.wideWatchCommentsCollapsed = false;
+      this.commentsOpen = false;
       this.replyParent = undefined;
       try {
         this.commentsScroller.scrollEdge(Edge.Top);
@@ -1626,26 +1719,42 @@ export struct WatchPage {
     }
     this.commentsOpen = true;
     this.replyParent = undefined;
-    if (isNativeApiMode() && !this.bridgeFallbackWeb && this.params?.id) {
-      if (this.detailsReady && this.comments.length > 0) {
+    if (isNativeApiMode() && !this.apiFallbackWeb && this.params?.id) {
+      const gen = this.generation;
+      const vid = this.params.id;
+      if (this.comments.length > 0 && (this.commentsLoadedId === vid || this.detailsReady)) {
         this.commentsBusy = false;
         this.commentsRetry = false;
         return;
       }
-      const gen = this.generation;
-      const vid = this.params.id;
-      this.commentsBusy = true;
-      this.commentsRetry = false;
-      this.loadDetailsViaBridge(gen, vid).then((ok: boolean) => {
+      const locale = parseBridgeLocale(youtubeLocaleParams());
+      const cached = RemoteBridgeClient.getCachedCommentsPage(vid, locale.hl, locale.gl);
+      if (cached) {
+        if (cached.commentCount) {
+          this.commentCount = cached.commentCount;
+        }
+        this.comments = cached.comments;
+        this.bridgeCommentsContinuation = cached.continuation;
+        this.commentsHasMore = cached.hasMore;
+        this.bridgeCanComment = cached.canComment;
+        this.commentsLoadedId = vid;
+        this.commentsBusy = false;
+        this.commentsRetry = false;
+        this.triggerShortsDetailsQuietly(gen, vid);
+        return;
+      }
+      this.loadBridgeComments(vid, true).then((ok: boolean) => {
         if (gen !== this.generation || this.params?.id !== vid || !this.isCommentsVisible()) {
           return;
         }
         if (ok) {
-          this.commentsBusy = false;
+          this.triggerShortsDetailsQuietly(gen, vid);
           return;
         }
-        this.mountDetails();
-        this.restoreComments();
+        if (this.comments.length === 0) {
+          this.mountDetails();
+          this.restoreComments();
+        }
       });
       return;
     }
@@ -1660,6 +1769,9 @@ export struct WatchPage {
     this.replyParent = undefined;
     this.commentsOpen = false;
     this.commentsRetry = false;
+    if (this.hasDockedWatchComments()) {
+      this.wideWatchCommentsCollapsed = true;
+    }
   }
 
   private openReplies(parent: WebComment): void {
@@ -1668,7 +1780,7 @@ export struct WatchPage {
     this.repliesHasMore = false;
     this.bridgeRepliesContinuation = '';
     this.replyParent = parent;
-    if (isNativeApiMode() && !this.bridgeFallbackWeb && this.params?.id) {
+    if (isNativeApiMode() && !this.apiFallbackWeb && this.params?.id) {
       this.loadBridgeReplies(this.params.id, parent, true);
       return;
     }
@@ -1687,7 +1799,7 @@ export struct WatchPage {
     }
   }
 
-  private async loadBridgeComments(id: string, reset: boolean): Promise<void> {
+  private async loadBridgeComments(id: string, reset: boolean): Promise<boolean> {
     const generation = ++this.commentGeneration;
     this.commentsBusy = true;
     this.commentsRetry = false;
@@ -1696,11 +1808,11 @@ export struct WatchPage {
       const cont = reset ? '' : this.bridgeCommentsContinuation;
       if (!reset && !cont) {
         this.commentsHasMore = false;
-        return;
+        return true;
       }
       const res = await RemoteBridgeClient.fetchCommentsPage(id, cont, locale.hl, locale.gl);
       if (generation !== this.commentGeneration || this.params?.id !== id) {
-        return;
+        return true;
       }
       if (res.commentCount) {
         this.commentCount = res.commentCount;
@@ -1710,15 +1822,25 @@ export struct WatchPage {
       this.bridgeCanComment = res.canComment;
       if (reset) {
         this.comments = res.comments;
+        this.commentsLoadedId = id;
+        if (res.comments.length > 0) {
+          const cachedPage: WatchCommentsPage = {
+            comments: res.comments,
+            hasMore: res.hasMore
+          };
+          this.commentCache?.write(id, '', cachedPage).catch(() => {});
+        }
       } else {
         const seen = new Set(this.comments.map(c => c.id));
         const fresh = res.comments.filter(c => c.id && !seen.has(c.id));
         this.comments = this.comments.concat(fresh);
       }
+      return true;
     } catch (_) {
       if (generation === this.commentGeneration) {
         this.commentsRetry = true;
       }
+      return false;
     } finally {
       if (generation === this.commentGeneration) {
         this.commentsBusy = false;
@@ -1763,7 +1885,7 @@ export struct WatchPage {
     if (!message || this.commentActionBusy || !videoId) {
       return;
     }
-    if (!isNativeApiMode() || this.bridgeFallbackWeb) {
+    if (!isNativeApiMode() || this.apiFallbackWeb) {
       return;
     }
     const generation = this.commentGeneration;
@@ -2011,7 +2133,7 @@ export struct WatchPage {
     if (!this.isCommentsVisible() || this.commentsBusy || !this.params?.id || this.inBackground) {
       return;
     }
-    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.apiFallbackWeb) {
       if (this.replyParent) {
         this.loadBridgeReplies(this.params.id, this.replyParent, this.replies.length === 0);
       } else {
@@ -2051,7 +2173,7 @@ export struct WatchPage {
       const requestMore = attempt % 3 === 0;
       const script = parent ? readWatchReplies(id, parent, target, requestMore) :
         readWatchComments(id, target, requestMore);
-      const page = this.detailsReady ? decodeWatchComments(await WebPowerCoordinator.runJs(this.detailsController, script)) : undefined;
+      const page = this.detailsWebReady ? decodeWatchComments(await WebPowerCoordinator.runJs(this.detailsController, script)) : undefined;
       if (this.commentGeneration !== generation) {
         return;
       }
@@ -2072,7 +2194,7 @@ export struct WatchPage {
           // Rehydrate the source thread if the user opened it from a cached later page.
           await WebPowerCoordinator.runJs(this.detailsController, readWatchComments(id, Math.max(target, this.comments.length), true));
         }
-      } else if (parent && this.detailsReady && requestMore) {
+      } else if (parent && this.detailsWebReady && requestMore) {
         await WebPowerCoordinator.runJs(this.detailsController, readWatchComments(id, this.comments.length, true));
       }
     } catch (_) {
@@ -2096,7 +2218,7 @@ export struct WatchPage {
     if (!videoId || this.commentActionBusy) {
       return;
     }
-    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.apiFallbackWeb) {
       const generation = this.commentGeneration;
       this.commentActionBusy = true;
       this.commentFeedback = '';
@@ -2141,7 +2263,7 @@ export struct WatchPage {
       }
       return;
     }
-    if (!this.detailsReady) {
+    if (!this.detailsWebReady) {
       this.mountDetails();
       this.commentFeedback = tr('正在连接 YouTube，请稍后再试。', this.uiLocale);
       return;
@@ -2226,7 +2348,7 @@ export struct WatchPage {
     if (!recipient || !message || this.commentActionBusy || !videoId) {
       return;
     }
-    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.apiFallbackWeb) {
       const generation = this.commentGeneration;
       this.commentActionBusy = true;
       this.commentFeedback = '';
@@ -2257,7 +2379,7 @@ export struct WatchPage {
       }
       return;
     }
-    if (!this.detailsReady) {
+    if (!this.detailsWebReady) {
       this.mountDetails();
       this.commentFeedback = tr('正在连接 YouTube，请稍后再试。', this.uiLocale);
       return;
@@ -2300,7 +2422,7 @@ export struct WatchPage {
       (action === 'dislike' ? tr('登录 YouTube 后可点踩。', this.uiLocale) : tr('登录 YouTube 后可点赞。', this.uiLocale));
     const failedMessage = action === 'subscribe' ? tr('YouTube 暂时无法处理订阅。', this.uiLocale) :
       (action === 'dislike' ? tr('YouTube 暂时无法处理点踩。', this.uiLocale) : tr('YouTube 暂时无法处理点赞。', this.uiLocale));
-    if (isNativeApiMode() && !this.bridgeFallbackWeb) {
+    if (isNativeApiMode() && !this.apiFallbackWeb) {
       const detailGen = this.detailGeneration;
       this.feedback = '';
       this.likeBusy = true;
@@ -2333,7 +2455,7 @@ export struct WatchPage {
       }
       return;
     }
-    if (!this.detailsReady) {
+    if (!this.detailsWebReady) {
       this.mountDetails();
       this.feedback = tr('正在连接 YouTube，请稍后再试。', this.uiLocale);
       return;
@@ -2481,10 +2603,11 @@ export struct WatchPage {
     const isShorts = this.params?.shorts === true;
     const useBridge = this.shouldUseBridgeMedia();
     const bridgeCfg = useBridge ? readBridgeConfigFromStorage() : undefined;
-    // Start Bridge stream fetch immediately in parallel with local resume-progress lookup to shave startup latency.
+    const preferredHeight = bridgeCfg ? resolvePreferredPlaybackHeight(bridgeCfg.maxHeight) : 1080;
+    // Start stream fetch immediately in parallel with local resume-progress lookup to shave startup latency.
     const bridgeManifestPromise: Promise<BridgeStreamManifest | undefined> | undefined =
       (useBridge && id && bridgeCfg)
-        ? RemoteBridgeClient.fetchStreamManifest(id, bridgeCfg.maxHeight).catch((err: Error) => {
+        ? RemoteBridgeClient.fetchStreamManifest(id, preferredHeight).catch((err: Error) => {
             hilog.warn(0x0, 'QtubeBridge', 'Prefetch manifest error for %{public}s: %{public}s', id, String(err?.message || err));
             return undefined;
           })
@@ -2548,9 +2671,25 @@ export struct WatchPage {
     }
     try {
       const cfg = readBridgeConfigFromStorage();
-      const manifest = !forceRefresh && prefetchedManifest
-        ? (await prefetchedManifest) ?? (await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight, false))
-        : await RemoteBridgeClient.fetchStreamManifest(id, cfg.maxHeight, forceRefresh);
+      const targetHeight = resolvePreferredPlaybackHeight(cfg.maxHeight);
+      const bridgeActive = isBridgeActiveNow();
+      let streamSource = bridgeActive ? (cfg.proxyMedia ? 'qcloud-proxy' : 'hybrid-local') : 'local-solver';
+      let manifest: BridgeStreamManifest;
+      try {
+        manifest = !forceRefresh && prefetchedManifest
+          ? (await prefetchedManifest) ?? (await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, false))
+          : await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, forceRefresh);
+      } catch (bridgeErr) {
+        if (bridgeActive && cfg.proxyMedia) {
+          // If VPS datacenter IP hits 403/timeout, try on-device LocalStreamSolver before dropping to slow WebView.
+          hilog.warn(0x0, 'QtubeBridge', 'qCloud stream failed for %{public}s; trying LocalStreamSolver: %{public}s',
+            id, String((bridgeErr as Error)?.message || bridgeErr));
+          manifest = await LocalStreamSolver.resolveStream(id, targetHeight, forceRefresh);
+          streamSource = 'local-fallback-after-bridge-error';
+        } else {
+          throw bridgeErr instanceof Error ? bridgeErr : new Error(String(bridgeErr));
+        }
+      }
       const canReuse = reuseMpv !== undefined && this.nativeControl === reuseMpv && reuseMpv.isActive();
       if (generation !== this.generation || (!canReuse && this.nativeControl?.isActive())) {
         return true;
@@ -2674,8 +2813,8 @@ export struct WatchPage {
         }
         this.ensurePlaybackPolling();
         this.syncSourceWebPower(true);
-        hilog.warn(0x0, 'QtubeBridge', 'Bridge stream started id=%{public}s h=%{public}d fetch=%{public}dms cache=%{public}s local=%{public}s audio=%{public}s standby=%{public}s',
-          id, manifest.height, fetchMs, manifest.fromCache ? 'hit' : 'miss', usedLocalPreload ? 'disk' : 'net', audioUrl ? 'separate' : 'muxed', this.standby ? '1' : '0');
+        hilog.warn(0x0, 'QtubeBridge', 'Stream started id=%{public}s source=%{public}s h=%{public}d fetch=%{public}dms cache=%{public}s local=%{public}s audio=%{public}s standby=%{public}s',
+          id, streamSource, manifest.height, fetchMs, manifest.fromCache ? 'hit' : 'miss', usedLocalPreload ? 'disk' : 'net', audioUrl ? 'separate' : 'muxed', this.standby ? '1' : '0');
         return true;
       }
       this.bridgeManifest = undefined;
@@ -2714,10 +2853,16 @@ export struct WatchPage {
       this.liveChat = details.liveChat;
       if (details.related.length > 0) this.related = details.related;
       if (details.commentCount) this.commentCount = details.commentCount;
-      if (details.comments.length > 0) this.comments = details.comments;
+      if (this.comments.length === 0 && details.comments.length > 0) {
+        this.comments = details.comments;
+        this.bridgeCommentsContinuation = ext.commentsContinuation;
+        this.commentsHasMore = ext.commentsHasMore;
+        this.commentsLoadedId = id;
+      } else if (!this.bridgeCommentsContinuation && ext.commentsContinuation) {
+        this.bridgeCommentsContinuation = ext.commentsContinuation;
+        this.commentsHasMore = ext.commentsHasMore;
+      }
       this.bridgeChannelId = ext.channelId;
-      this.bridgeCommentsContinuation = ext.commentsContinuation;
-      this.commentsHasMore = ext.commentsHasMore;
       this.bridgeCanComment = ext.canComment;
       this.bridgeSignedIn = ext.signedIn;
       this.detailsReady = true;
@@ -3119,10 +3264,10 @@ export struct WatchPage {
         native.setVideoOutput(true);
         return;
       }
-      // Fast foreground recovery: for Cloud Bridge / local stream proxy / local downloads (both Shorts and regular videos),
-      // restore video directly on the live libmpv instance (~50-250ms) instead of spawning a 2nd Vulkan player
-      // and freezing the previous frame for 1.5-7.5s during the speed-catchup loop.
-      if (!this.isLiveStream && (this.bridgeManifest !== undefined || this.params?.localPath)) {
+      // For Shorts, restore video in-place (skipping replaceMedia/seek while actively playing audio
+      // so audio never cuts out). For regular non-live VODs, always use dual-surface restoreForegroundVideo()
+      // so background audio continues uninterrupted until the decoded video frame swaps in (fixes BUG-000153).
+      if (this.initialVideo.shorts && !this.isLiveStream && (this.bridgeManifest !== undefined || this.params?.localPath)) {
         const startGen = this.generation;
         this.cancelQualityStage();
         native.syncNow();
@@ -3131,7 +3276,8 @@ export struct WatchPage {
         }
         const pos = Math.max(0, native.currentTime());
         const seekTarget = this.duration > 0 ? Math.max(0, Math.min(pos, Math.max(0, this.duration - 0.25))) : pos;
-        if (this.initialVideo.shorts) {
+        const shouldSeek = offMs >= 500 && native.shouldPlay();
+        if (!native.shouldPlay()) {
           const id = this.params?.id || '';
           const localPreload = (!this.params?.localPath && id)
             ? ShortsPreloader.getReadyLocalFiles(id, Boolean(this.activeBridgeAudioUrl))
@@ -3140,7 +3286,7 @@ export struct WatchPage {
             this.activeBridgeVideoUrl = localPreload.videoPath;
             this.activeBridgeAudioUrl = localPreload.audioPath;
             native.setVideoOutput(true);
-            if (native.replaceMedia(localPreload.videoPath, localPreload.audioPath, seekTarget, native.shouldPlay())) {
+            if (native.replaceMedia(localPreload.videoPath, localPreload.audioPath, seekTarget, false)) {
               this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
               this.applyVideoFraming();
               this.playbackTime = seekTarget;
@@ -3153,11 +3299,10 @@ export struct WatchPage {
           }
         }
         native.setVideoOutput(true);
-        let restoredInPlace = native.seek(seekTarget);
+        let restoredInPlace = shouldSeek ? native.seek(seekTarget) : true;
         if (!restoredInPlace && this.activeBridgeVideoUrl) {
-          const kind = this.initialVideo.shorts ? 'short' : 'video';
           if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, native.shouldPlay())) {
-            this.attachNativeMpvHandlers(this.generation, native, kind, false, false);
+            this.attachNativeMpvHandlers(this.generation, native, 'short', false, false);
             restoredInPlace = true;
           }
         }
@@ -3166,8 +3311,8 @@ export struct WatchPage {
           this.playbackTime = seekTarget;
           this.nativeProgressAt = Date.now();
           this.lastNativeProgress = seekTarget;
-          hilog.info(0, 'QtubeStartup', 'Fast foreground restore in-place at %{public}d ms (shorts=%{public}s off=%{public}d ms)',
-            Math.round(seekTarget * 1000), this.initialVideo.shorts ? '1' : '0', offMs);
+          hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore in-place at %{public}d ms (seek=%{public}s off=%{public}d ms)',
+            Math.round(seekTarget * 1000), shouldSeek ? '1' : '0', offMs);
           return;
         }
       }
@@ -3259,6 +3404,7 @@ export struct WatchPage {
         } else if (this.detailsAttached && this.detailsLoadedId !== this.params.id) {
           try {
             this.detailsReady = false;
+            this.detailsWebReady = false;
             this.detailsFetching = true;
             this.armDetailsFetchTimeout();
             this.detailsSrcId = this.params.id;
@@ -3268,7 +3414,7 @@ export struct WatchPage {
             this.detailsFetching = false;
             this.syncDetailsWebPower();
           }
-        } else if (this.detailsReady && (!this.title || !this.related.length)) {
+        } else if (this.detailsWebReady && (!this.title || !this.related.length)) {
           this.beginDetails();
         }
       }
@@ -4916,7 +5062,7 @@ export struct WatchPage {
           }
           this.requestedStart = candidate.currentTime();
           this.requestedAutoplay = candidate.shouldPlay();
-          this.usingFragments = this.startSurfacePlayback(generation, manifestArg, isSabr, hardware, candidate);
+          this.usingFragments = this.startSurfacePlayback(generation, manifestArg, isSabr, hardware, candidate, audioUrl);
           if (this.rate > 0 && this.rate !== 1) {
             candidate.setSpeed(this.rate);
           }
@@ -6192,6 +6338,9 @@ export struct WatchPage {
     this.commentCount = '';
     this.commentNotice = '';
     this.detailsReady = false;
+    this.detailsWebReady = false;
+    this.bridgeFallbackWeb = false;
+    this.apiFallbackWeb = false;
     this.detailsLoadedId = '';
     this.detailsRenderRetries = 0;
     this.sourceRenderRetries = 0;
@@ -6217,6 +6366,8 @@ export struct WatchPage {
     this.bridgeInitialStartedGen = -1;
     this.bridgeChannelId = '';
     this.bridgeCommentsContinuation = '';
+    this.commentsLoadedId = '';
+    this.wideWatchCommentsCollapsed = false;
     this.bridgeRepliesContinuation = '';
     this.bridgeCanComment = false;
     this.bridgeSignedIn = false;
@@ -6259,6 +6410,7 @@ export struct WatchPage {
       if (isNativeApiMode()) {
         const gen = this.generation;
         this.detailsFetching = true;
+        this.ensureDockedShortsCommentsLoaded();
         this.loadDetailsViaBridge(gen, video.id).then((ok: boolean) => {
           if (!ok && gen === this.generation && this.params?.id === video.id) {
             this.mountDetails(true);
@@ -6355,8 +6507,20 @@ export struct WatchPage {
   }
 
   private shortsFitsWindow(): boolean {
-    return this.initialVideo.shorts === true && !this.minimized && this.availableWidth > 0 &&
-      this.availableHeight > 0 && (this.availableWidth >= this.availableHeight) === (this.videoAspect >= 1);
+    if (this.initialVideo.shorts !== true || this.minimized || this.availableHeight <= 0) {
+      return false;
+    }
+    const stageWidth = this.watchVideoStageWidth();
+    if (stageWidth <= 0) {
+      return false;
+    }
+    if (this.hasDockedShortsComments()) {
+      // Match Qgram ReelsView.shouldFillStage: fill portrait/near-square video stages edge-to-edge,
+      // while keeping wide landscape stages uncropped top-to-bottom.
+      const stageIsPortrait = stageWidth < this.availableHeight * 0.82;
+      return stageIsPortrait && this.videoAspect < 0.85;
+    }
+    return (stageWidth >= this.availableHeight) === (this.videoAspect >= 1);
   }
 
   private syncShortsWindow(): void {
@@ -6448,7 +6612,8 @@ export struct WatchPage {
     if (this.fullscreen || this.minimized || !this.hasWideWatchLayout()) {
       return undefined;
     }
-    const naturalHeight = this.availableWidth / this.videoAspect;
+    const stageWidth = this.watchVideoStageWidth() || this.availableWidth;
+    const naturalHeight = stageWidth / this.videoAspect;
     if (this.videoAspect < 1) {
       return Math.min(naturalHeight, this.availableHeight * 0.68);
     }
@@ -6461,12 +6626,11 @@ export struct WatchPage {
   }
 
   private watchBodyHeight(): Length {
-    if (this.availableHeight <= 0) {
+    const video = this.wideWatchVideoHeight();
+    if (video === undefined || this.availableHeight <= 0) {
       return '100%';
     }
-    const video = this.wideWatchVideoHeight();
-    return video === undefined ? this.availableHeight :
-      Math.max(this.availableHeight, video + Math.min(350, this.availableHeight * 0.46));
+    return Math.max(this.availableHeight, video + Math.min(350, this.availableHeight * 0.46));
   }
 
   private startFullscreenPinch(): void {
@@ -6507,7 +6671,7 @@ export struct WatchPage {
       this.closeLiveChat();
       return true;
     }
-    if (this.initialVideo.shorts && this.hasDockedShortsComments() && this.replyParent) {
+    if (this.hasDockedComments() && this.replyParent) {
       this.backToComments();
       return true;
     }
@@ -6919,7 +7083,7 @@ export struct WatchPage {
       }
     }.width('100%').height('100%').padding({
       left: 20,
-      right: (IS_PC_DEVICE && !this.hasDockedShortsComments()) ? (20 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 20
+      right: (IS_PC_DEVICE && !this.hasDockedComments()) ? (20 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 20
     })
   }
 
@@ -6961,6 +7125,9 @@ export struct WatchPage {
     const width = Math.round(ui.vp2px(Number(area.width)));
     const height = Math.round(ui.vp2px(Number(area.height)));
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return;
+    }
+    if (width === this.nativeSurfaceWidth && height === this.nativeSurfaceHeight) {
       return;
     }
     this.nativeSurfaceWidth = width;
@@ -7381,7 +7548,7 @@ export struct WatchPage {
           }.height(32).padding({ left: 14, right: 14 }).borderRadius(16)
             .backgroundColor('#C8181818').border({ width: 0.75, color: '#33FFFFFF' })
         }.width('100%').justifyContent(FlexAlign.Center)
-          .position({ x: 0, y: IS_PC_DEVICE ? 12 : (this.fullscreen ? 20 : 12) })
+          .position({ x: 0, y: this.effectiveTopOverlayY(20, 12) })
           .hitTestBehavior(HitTestMode.None).accessibilityLevel('no').zIndex(4)
       }
       if (this.volumePanelMounted && !this.minimized && !this.standby && !this.inBackground) {
@@ -7463,7 +7630,7 @@ export struct WatchPage {
       if (this.initialVideo.shorts && this.videoControlsVisible && !this.minimized && !this.systemPip && !this.commentsOpen) {
         Column() {
           this.shortOverlay()
-        }.width('100%').margin({ bottom: this.videoControlsVisible ? 58 : 24 })
+        }.width('100%').margin({ bottom: (this.videoControlsVisible ? 58 : 24) + this.navigationInset })
           .zIndex(3).hitTestBehavior(HitTestMode.Transparent)
       }
       if (this.minimized && !this.systemPip && !this.standby) {
@@ -7484,7 +7651,7 @@ export struct WatchPage {
           .hideToolBar(true)
           .title({ builder: this.videoHeader, height: IS_PC_DEVICE ? 40 : 42 }, { backgroundColor: Color.Transparent })
           .height(IS_PC_DEVICE ? 40 : 42).width('100%')
-          .position({ x: 0, y: IS_PC_DEVICE ? 8 : (this.fullscreen ? 16 : 8) }).backgroundColor(Color.Transparent).zIndex(3)
+          .position({ x: 0, y: this.effectiveTopOverlayY(16, 8) }).backgroundColor(Color.Transparent).zIndex(3)
           .transition(TransitionEffect.OPACITY)
           .onTouch((event: TouchEvent) => {
             if (event.type === TouchType.Down) {
@@ -8411,9 +8578,9 @@ export struct WatchPage {
       .shadow({ radius: 24, color: '#40000000', offsetY: 8 })
       .clip(true)
       .margin({
-        top: IS_PC_DEVICE ? 54 : (this.fullscreen ? 64 : 56),
-        right: this.hasDockedShortsComments()
-          ? (16 + this.shortsDockedCommentsWidth())
+        top: IS_PC_DEVICE ? 54 : (this.topInset > 0 ? this.topInset + 52 : (this.fullscreen ? 64 : 56)),
+        right: this.hasDockedComments()
+          ? (16 + this.dockedCommentsWidth())
           : (IS_PC_DEVICE ? (16 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 16)
       })
     }
@@ -8758,7 +8925,9 @@ export struct WatchPage {
                 Text(this.feedback).fontSize(13).fontColor(SECONDARY)
               }
 
-              this.collapsedCommentPreview()
+              if (!this.hasDockedWatchComments() || this.liveChat || this.isLiveStream) {
+                this.collapsedCommentPreview()
+              }
 
               if (this.related.length > 0) {
                 Text(tr('接着看', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 4 })
@@ -8791,13 +8960,16 @@ export struct WatchPage {
   }
 
   private relatedColumnCount(): number {
-    const width = this.availableWidth - 2 * DETAIL_SIDE_INSET;
-    return Math.max(this.hasWideWatchLayout() ? 3 : 2, Math.ceil((width + RELATED_CARD_GAP) / (235 + RELATED_CARD_GAP)));
+    const stageWidth = this.watchVideoStageWidth() || this.availableWidth;
+    const width = stageWidth - 2 * DETAIL_SIDE_INSET;
+    return Math.max(this.hasWideWatchLayout() && !this.hasDockedWatchComments() ? 3 : 2,
+      Math.ceil((width + RELATED_CARD_GAP) / (235 + RELATED_CARD_GAP)));
   }
 
   private relatedCardWidth(): number {
     const columns = this.relatedColumnCount();
-    const width = Math.max(320, this.availableWidth) - 2 * DETAIL_SIDE_INSET;
+    const stageWidth = this.watchVideoStageWidth() || this.availableWidth;
+    const width = Math.max(320, stageWidth) - 2 * DETAIL_SIDE_INSET;
     return (width - (columns - 1) * RELATED_CARD_GAP) / columns;
   }
 
@@ -8969,16 +9141,20 @@ export struct WatchPage {
           }.width(38).height(38).accessibilityText(tr('返回评论', this.uiLocale)).onClick(() => this.backToComments())
         }
         Text(this.replyParent ? tr('回复', this.uiLocale) : tr('评论', this.uiLocale)).fontSize(19).fontColor(INK).fontWeight(FontWeight.Bold)
-        if (!this.replyParent && this.commentCount && !['评论', '評論'].includes(this.commentCount)) {
-          Text(this.commentCount).fontSize(12).fontColor(SECONDARY)
+        if (!this.replyParent && (this.commentCount || (this.initialVideo.shorts ? (this.shortsCounts?.comments || '') : '')) &&
+          !['评论', '評論'].includes(this.commentCount)) {
+          Text(this.commentCount || (this.initialVideo.shorts ? (this.shortsCounts?.comments || '') : '')).fontSize(12).fontColor(SECONDARY)
         }
         Blank()
-        if (!docked) {
+        if (!docked || !this.initialVideo.shorts) {
           Button(tr('关闭', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(13).fontColor(this.accent).height(40)
             .accessibilityText(tr('关闭评论', this.uiLocale)).onClick(() => this.closeComments())
         }
       }.width('100%').height(docked && IS_PC_DEVICE ? 56 : 52)
-        .padding({ left: 17, right: docked && IS_PC_DEVICE ? (12 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 12 })
+        .padding({
+          left: docked ? 14 : 17,
+          right: docked && IS_PC_DEVICE ? (12 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : (docked ? 10 : 12)
+        })
       Divider().color(COMMENT_LINE)
       Stack({ alignContent: Alignment.TopStart }) {
         Scroll(this.commentsScroller) {
@@ -8992,7 +9168,7 @@ export struct WatchPage {
             if (!this.replyParent) {
               this.commentsFooter(false)
             }
-          }.width('100%').padding({ left: 17, right: 17, top: 17, bottom: 17 + this.navigationInset }).alignItems(HorizontalAlign.Start)
+          }.width('100%').padding({ left: docked ? 14 : 17, right: docked ? 14 : 17, top: 14, bottom: 17 + this.navigationInset }).alignItems(HorizontalAlign.Start)
         }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
           .visibility(this.replyParent ? Visibility.Hidden : Visibility.Visible)
           .accessibilityLevel(this.replyParent ? 'no-hide-descendants' : 'auto')
@@ -9015,7 +9191,7 @@ export struct WatchPage {
                   ':' + (index === this.replies.length - 1 && !this.repliesHasMore).toString()))
                 this.commentsFooter(true)
               }.width('100%').padding({ left: 15 }).alignItems(HorizontalAlign.Start)
-            }.width('100%').padding({ left: 17, right: 17, top: 17, bottom: 17 + this.navigationInset }).alignItems(HorizontalAlign.Start)
+            }.width('100%').padding({ left: docked ? 14 : 17, right: docked ? 14 : 17, top: 14, bottom: 17 + this.navigationInset }).alignItems(HorizontalAlign.Start)
           }.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off)
             .onReachEnd(() => {
               if (this.repliesHasMore && !this.commentsRetry) {
@@ -9030,10 +9206,11 @@ export struct WatchPage {
       }
       if (this.replyDraftTo) {
         this.replyComposer()
-      } else if (!this.replyParent && isNativeApiMode() && !this.bridgeFallbackWeb) {
+      } else if (!this.replyParent && isNativeApiMode() && !this.apiFallbackWeb) {
         this.commentComposer()
       }
     }.width('100%').layoutWeight(1).backgroundColor($r('app.color.page_surface'))
+      .padding({ top: (docked && !IS_PC_DEVICE && this.topInset > 0) ? this.topInset : 0 })
   }
 
   @Builder
@@ -9187,6 +9364,7 @@ export struct WatchPage {
             WebPowerCoordinator.noteRendererExited(this.detailsWebOwner, event?.renderExitReason);
             this.detailsAttached = false;
             this.detailsReady = false;
+            this.detailsWebReady = false;
             this.detailsFetching = false;
             this.detailsLoadedId = '';
             this.detailsSrcId = '';
@@ -9227,6 +9405,7 @@ export struct WatchPage {
               clearTimeout(this.detailsFetchTimer);
               this.detailsFetchTimer = -1;
               this.detailsReady = true;
+              this.detailsWebReady = true;
               this.detailsRenderRetries = 0;
               this.detailsLoadedId = this.params?.id || '';
               this.beginDetails();
@@ -9268,7 +9447,7 @@ export struct WatchPage {
                 }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
               } else if (this.liveChatOpen) {
                 this.liveChatPanel()
-              } else if (this.commentsOpen) {
+              } else if (this.commentsOpen && !this.hasDockedWatchComments()) {
                 this.commentsPanel()
               } else {
                 this.videoInfo()
@@ -9298,18 +9477,23 @@ export struct WatchPage {
           })
           .backgroundColor(this.fullscreen || this.initialVideo.shorts ? BACKGROUND : $r('app.color.page_surface'))
 
-        if (this.hasDockedShortsComments()) {
+        if (this.hasDockedComments()) {
           Column() {
             this.commentsPanel(true)
-          }.width(this.shortsDockedCommentsWidth()).height('100%')
+          }.width(this.dockedCommentsWidth()).height('100%')
             .backgroundColor($r('app.color.page_surface'))
             .border({ width: { left: 0.5 }, color: $r('app.color.page_rule') })
         }
       }.width('100%').height('100%')
         .backgroundColor(this.fullscreen || this.initialVideo.shorts ? BACKGROUND : $r('app.color.page_surface'))
         .onSizeChange((_previous, current) => {
-          this.availableHeight = Number(current.height);
-          this.availableWidth = Number(current.width);
+          const nextH = Math.round(Number(current.height) || 0);
+          const nextW = Math.round(Number(current.width) || 0);
+          if (Math.abs(nextH - this.availableHeight) < 1 && Math.abs(nextW - this.availableWidth) < 1) {
+            return;
+          }
+          if (nextH > 0) this.availableHeight = nextH;
+          if (nextW > 0) this.availableWidth = nextW;
           this.syncShortsWindow();
           this.ensureDockedShortsCommentsLoaded();
         })

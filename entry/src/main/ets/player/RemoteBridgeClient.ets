@@ -321,8 +321,15 @@ interface CachedCaptionCuesEntry {
   data: BridgeCaptionCuesResult;
 }
 
+interface CachedCommentsPageEntry {
+  at: number;
+  data: BridgeCommentsPageResult;
+}
+
 const CAPTION_CLIENT_CACHE_TTL_MS = 10 * 60 * 1000;
 const CAPTION_CLIENT_CACHE_MAX = 32;
+const COMMENTS_CLIENT_CACHE_TTL_MS = 3 * 60 * 1000;
+const COMMENTS_CLIENT_CACHE_MAX = 80;
 
 function asStr(v: Object | null | undefined): string {
   return typeof v === 'string' ? v : '';
@@ -554,6 +561,36 @@ export class RemoteBridgeClient {
   private static streamManifestInFlight: Map<string, Promise<BridgeStreamManifest>> = new Map();
   private static captionCatalogCache: Map<string, CachedCaptionCatalogEntry> = new Map();
   private static captionCuesCache: Map<string, CachedCaptionCuesEntry> = new Map();
+  private static commentsPageCache: Map<string, CachedCommentsPageEntry> = new Map();
+  private static commentsPageInFlight: Map<string, Promise<BridgeCommentsPageResult>> = new Map();
+
+  private static commentsCacheKey(cfg: BridgeConfig, videoId: string, hl: string, gl: string): string {
+    return cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + videoId + '|' + (hl || 'en') + '|' + (gl || 'US');
+  }
+
+  private static putCommentsPageCache(key: string, data: BridgeCommentsPageResult): void {
+    if (RemoteBridgeClient.commentsPageCache.has(key)) {
+      RemoteBridgeClient.commentsPageCache.delete(key);
+    }
+    RemoteBridgeClient.commentsPageCache.set(key, { at: Date.now(), data });
+    while (RemoteBridgeClient.commentsPageCache.size > COMMENTS_CLIENT_CACHE_MAX) {
+      const first = RemoteBridgeClient.commentsPageCache.keys().next();
+      if (first.done) {
+        break;
+      }
+      RemoteBridgeClient.commentsPageCache.delete(first.value);
+    }
+  }
+
+  private static invalidateCommentsPageCache(videoId: string): void {
+    const marker = '|' + videoId + '|';
+    const keys = Array.from(RemoteBridgeClient.commentsPageCache.keys());
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].includes(marker)) {
+        RemoteBridgeClient.commentsPageCache.delete(keys[i]);
+      }
+    }
+  }
 
   private static streamCacheKey(cfg: BridgeConfig, targetHeight: number, videoId: string): string {
     return cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + targetHeight.toString() + '|' + videoId;
@@ -577,9 +614,47 @@ export class RemoteBridgeClient {
     RemoteBridgeClient.streamManifestCache.clear();
     RemoteBridgeClient.captionCatalogCache.clear();
     RemoteBridgeClient.captionCuesCache.clear();
+    RemoteBridgeClient.commentsPageCache.clear();
+    RemoteBridgeClient.commentsPageInFlight.clear();
     LocalStreamSolver.clearCaches();
     LocalInnerTubeClient.clearCaches();
     LocalCaptionClient.clearCaches();
+  }
+
+  static getCachedCommentsPage(videoId: string, hl: string, gl: string): BridgeCommentsPageResult | undefined {
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return LocalInnerTubeClient.getCachedCommentsPage(videoId, hl, gl);
+    }
+    const key = RemoteBridgeClient.commentsCacheKey(cfg, videoId, hl, gl);
+    const entry = RemoteBridgeClient.commentsPageCache.get(key);
+    if (!entry) {
+      return undefined;
+    }
+    if (Date.now() - entry.at >= COMMENTS_CLIENT_CACHE_TTL_MS) {
+      RemoteBridgeClient.commentsPageCache.delete(key);
+      return undefined;
+    }
+    return entry.data;
+  }
+
+  static prefetchComments(videoId: string, hl: string, gl: string): void {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId || '')) {
+      return;
+    }
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      LocalInnerTubeClient.prefetchComments(videoId, hl, gl);
+      return;
+    }
+    if (RemoteBridgeClient.getCachedCommentsPage(videoId, hl, gl)) {
+      return;
+    }
+    const key = RemoteBridgeClient.commentsCacheKey(cfg, videoId, hl, gl);
+    if (RemoteBridgeClient.commentsPageInFlight.has(key)) {
+      return;
+    }
+    RemoteBridgeClient.fetchCommentsPage(videoId, '', hl, gl).catch(() => {});
   }
 
   static getCachedStreamManifest(videoId: string, maxHeight?: number): BridgeStreamManifest | undefined {
@@ -1176,6 +1251,8 @@ export class RemoteBridgeClient {
       JSON.stringify(payload),
       15000
     );
+    RemoteBridgeClient.commentsPageCache.clear();
+    RemoteBridgeClient.commentsPageInFlight.clear();
     return {
       ok: asBool(data['ok']),
       signedIn: asBool(data['signedIn']),
@@ -1417,9 +1494,51 @@ export class RemoteBridgeClient {
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
       return await LocalInnerTubeClient.fetchCommentsPage(videoId, continuation, hl, gl);
     }
-    const qs = '?hl=' + encodeURIComponent(hl || 'en') +
-      '&gl=' + encodeURIComponent(gl || 'US') +
-      (continuation ? '&continuation=' + encodeURIComponent(continuation) : '');
+    const safeHl = hl || 'en';
+    const safeGl = gl || 'US';
+    const cleanCont = (continuation || '').trim();
+    if (!cleanCont) {
+      const key = RemoteBridgeClient.commentsCacheKey(cfg, videoId, safeHl, safeGl);
+      const cached = RemoteBridgeClient.commentsPageCache.get(key);
+      if (cached && Date.now() - cached.at < COMMENTS_CLIENT_CACHE_TTL_MS) {
+        return cached.data;
+      }
+      const pending = RemoteBridgeClient.commentsPageInFlight.get(key);
+      if (pending) {
+        return await pending;
+      }
+      const task = (async (): Promise<BridgeCommentsPageResult> => {
+        const qs = '?hl=' + encodeURIComponent(safeHl) + '&gl=' + encodeURIComponent(safeGl);
+        const data = await RemoteBridgeClient.requestJson(
+          cfg.serverUrl,
+          cfg.token,
+          '/api/v1/watch/' + encodeURIComponent(videoId) + '/comments' + qs,
+          http.RequestMethod.GET,
+          undefined,
+          16000
+        );
+        const result: BridgeCommentsPageResult = {
+          comments: parseCommentList(data['comments'], cfg),
+          commentCount: asStr(data['commentCount']),
+          continuation: asStr(data['continuation']),
+          hasMore: asBool(data['hasMore']),
+          canComment: asBool(data['canComment'])
+        };
+        RemoteBridgeClient.putCommentsPageCache(key, result);
+        return result;
+      })();
+      RemoteBridgeClient.commentsPageInFlight.set(key, task);
+      try {
+        return await task;
+      } finally {
+        if (RemoteBridgeClient.commentsPageInFlight.get(key) === task) {
+          RemoteBridgeClient.commentsPageInFlight.delete(key);
+        }
+      }
+    }
+    const qs = '?hl=' + encodeURIComponent(safeHl) +
+      '&gl=' + encodeURIComponent(safeGl) +
+      '&continuation=' + encodeURIComponent(cleanCont);
     const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + '/comments' + qs, http.RequestMethod.GET, undefined, 16000);
     return {
       comments: parseCommentList(data['comments'], cfg),
@@ -1506,6 +1625,7 @@ export class RemoteBridgeClient {
       15000
     );
     const rawC = data['comment'];
+    RemoteBridgeClient.invalidateCommentsPageCache(videoId);
     return {
       ok: asBool(data['ok']),
       comment: (rawC && typeof rawC === 'object') ? parseCommentItem(rawC as JsonObj, cfg) : undefined
@@ -1526,6 +1646,7 @@ export class RemoteBridgeClient {
       15000
     );
     const rawR = data['reply'];
+    RemoteBridgeClient.invalidateCommentsPageCache(videoId);
     return {
       ok: asBool(data['ok']),
       comment: (rawR && typeof rawR === 'object') ? parseCommentItem(rawR as JsonObj, cfg) : undefined
@@ -1550,6 +1671,7 @@ export class RemoteBridgeClient {
       const detail = asStr(data['message']) || asStr(data['error']) || 'Rating failed';
       throw new Error(code ? (code + ':' + detail) : detail);
     }
+    RemoteBridgeClient.invalidateCommentsPageCache(videoId);
     return {
       ok: asBool(data['ok']),
       liked: asBool(data['liked']),
@@ -1572,7 +1694,7 @@ export class RemoteBridgeClient {
   ): Promise<BridgeStreamManifest> {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
       return await LocalStreamSolver.resolveStream(videoId, targetHeight, forceRefresh);
     }
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
@@ -1610,7 +1732,7 @@ export class RemoteBridgeClient {
       '/api/v1/stream/' + encodeURIComponent(videoId) + qs,
       http.RequestMethod.GET,
       undefined,
-      25000
+      14000
     ).then((data: JsonObj): BridgeStreamManifest => {
       const manifest = parseStreamManifest(data, videoId, cfg);
       RemoteBridgeClient.putStreamManifestCache(cacheKey, manifest);
@@ -1634,7 +1756,7 @@ export class RemoteBridgeClient {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
     const result = new Map<string, BridgeStreamManifest>();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
       const localMap = await LocalStreamSolver.preloadBatch(ids, targetHeight, warmBytes);
       const lKeys = Object.keys(localMap);
       for (let i = 0; i < lKeys.length; i++) {

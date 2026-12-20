@@ -55,7 +55,6 @@ export struct VideoCardView {
     if (this.compactShort) {
       Stack({ alignContent: Alignment.BottomStart }) {
         Image(this.card.image).width('100%').height('100%').objectFit(ImageFit.Cover)
-          .sourceSize({ width: 360, height: 600 })
           .draggable(false)
         Column()
           .width('100%')
