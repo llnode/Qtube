@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
+import { tr, trf } from '../i18n/UiLanguage';
 import qtubeSsh, { SshExecResult, SshTestResult } from 'libqtube_ssh.so';
 
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
@@ -362,7 +363,7 @@ export async function verifyDomainDns(rawDomain: string, expectedVpsIp: string =
       ips: [],
       matchesVpsIp: false,
       likelyCloudflare: false,
-      summary: '请输入有效的域名（例如 yt.example.com）'
+      summary: tr('请输入有效的域名（例如 yt.example.com）')
     };
   }
   const cleanIp = (expectedVpsIp || '').trim();
@@ -377,20 +378,20 @@ export async function verifyDomainDns(rawDomain: string, expectedVpsIp: string =
       ips: [],
       matchesVpsIp: false,
       likelyCloudflare: false,
-      summary: `暂未查到 ${domain} 的 A 记录（如刚添加请等待 30–60 秒后重试）`
+      summary: trf('暂未查到 {0} 的 A 记录（如刚添加请等待 30–60 秒后重试）', [domain])
     };
   }
   const matchesVpsIp = Boolean(cleanIp && ips.includes(cleanIp));
   const likelyCloudflare = ips.some((ip: string) => isLikelyCloudflareIp(ip));
   let summary = '';
   if (matchesVpsIp) {
-    summary = `✓ DNS 已生效，${domain} 已直连解析到 ${cleanIp}`;
+    summary = trf('✓ DNS 已生效，{0} 已直连解析到 {1}', [domain, cleanIp]);
   } else if (likelyCloudflare) {
-    summary = `✓ 检测到 Cloudflare 代理 IP（${ips.join(', ')}），可直接部署 HTTPS（兼容 CF 自动/灵活/完全模式，无需改严格模式）`;
+    summary = trf('✓ 检测到 Cloudflare 代理 IP（{0}），可直接部署 HTTPS（兼容 CF 自动/灵活/完全模式，无需改严格模式）', [ips.join(', ')]);
   } else if (cleanIp) {
-    summary = `已解析到 ${ips.join(', ')}（与当前服务器 IP ${cleanIp} 不同；若使用了 CDN/反代请确认源站已指向 ${cleanIp}）`;
+    summary = trf('已解析到 {0}（与当前服务器 IP {1} 不同；若使用了 CDN/反代请确认源站已指向 {1}）', [ips.join(', '), cleanIp]);
   } else {
-    summary = `✓ DNS 已解析到 ${ips.join(', ')}`;
+    summary = trf('✓ DNS 已解析到 {0}', [ips.join(', ')]);
   }
   return {
     resolved: true,
@@ -408,7 +409,7 @@ export async function testVpsSshConnection(
 ): Promise<SshTestResult> {
   const parsed = parseHostAndPort(rawHost);
   if (!parsed.host) {
-    return { ok: false, banner: '', error: '请输入 qCloud 服务器 IP 地址' };
+    return { ok: false, banner: '', error: tr('请输入 qCloud 服务器 IP 地址') };
   }
   return await qtubeSsh.testConnection(
     parsed.host,
@@ -432,14 +433,14 @@ export async function deployBridgeViaSsh(
   if (!parsed.host) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: '', port: 8788, version: '',
-      error: '请输入有效的 qCloud 服务器 IP 地址'
+      error: tr('请输入有效的 qCloud 服务器 IP 地址')
     };
   }
   const cleanDomain = normalizeDomainInput(rawDomain);
   if (rawDomain.trim().length > 0 && !cleanDomain) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: '', port: 8788, version: '',
-      error: '域名格式无效，请填写如 yt.example.com 的域名'
+      error: tr('域名格式无效，请填写如 yt.example.com 的域名')
     };
   }
 
@@ -449,7 +450,7 @@ export async function deployBridgeViaSsh(
   } catch (_) {
     return {
       ok: false, url: '', token: '', domain: cleanDomain, https: false, httpsVerified: false, ip: '', port: 8788, version: '',
-      error: '读取内置服务端部署包失败'
+      error: tr('读取内置服务端部署包失败')
     };
   }
 
@@ -495,7 +496,7 @@ export async function deployBridgeViaSsh(
     ip: parsed.host,
     port: 8788,
     version: '',
-    error: summarizeSshError(execRes, '远程部署未返回有效结果，请展开日志查看详情')
+    error: summarizeSshError(execRes, tr('远程部署未返回有效结果，请展开日志查看详情'))
   };
 }
 
@@ -510,7 +511,7 @@ export async function upgradeBridgeServiceViaSsh(
   if (!parsed.host || !(username || '').trim() || !password) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: parsed.host, port: 8788, version: '',
-      error: '缺少完整的 qCloud SSH 服务器信息（IP、用户名与密码）'
+      error: tr('缺少完整的 qCloud SSH 服务器信息（IP、用户名与密码）')
     };
   }
 
@@ -520,7 +521,7 @@ export async function upgradeBridgeServiceViaSsh(
   } catch (_) {
     return {
       ok: false, url: '', token: '', domain: '', https: false, httpsVerified: false, ip: parsed.host, port: 8788, version: '',
-      error: '读取内置服务端部署包失败'
+      error: tr('读取内置服务端部署包失败')
     };
   }
 
@@ -553,6 +554,6 @@ export async function upgradeBridgeServiceViaSsh(
     ip: parsed.host,
     port: 8788,
     version: '',
-    error: summarizeSshError(execRes, '自动升级 qCloud 服务端未完成，请检查 SSH 凭据或稍后重试')
+    error: summarizeSshError(execRes, tr('自动升级 qCloud 服务端未完成，请检查 SSH 凭据或稍后重试'))
   };
 }

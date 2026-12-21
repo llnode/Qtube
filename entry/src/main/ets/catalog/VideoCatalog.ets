@@ -3,6 +3,7 @@ import { ApiKey } from './ApiKey';
 import { CatalogStore } from './CatalogStore';
 import { SearchResults, Video } from './Models';
 import { YouTubeApi } from './YouTubeApi';
+import { tr } from '../i18n/UiLanguage';
 
 const SEARCH_TTL = 6 * 60 * 60 * 1000;
 
@@ -68,7 +69,7 @@ export class VideoCatalog {
       if (age !== undefined) {
         return { videos: await store.searchResults(term), stale: true };
       }
-      throw new Error((error as Error).message || '搜索暂时不可用');
+      throw new Error((error as Error).message || tr('搜索暂时不可用'));
     }
   }
 

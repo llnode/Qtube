@@ -8,20 +8,28 @@ export const UI_LANGUAGES: SettingChoice[] = [
   { value: 'system', label: '跟随系统' },
   { value: 'zh-Hans', label: '简体中文' }, { value: 'zh-Hant', label: '繁體中文' },
   { value: 'en-US', label: 'English (US)' }, { value: 'en-GB', label: 'English (UK)' },
-  { value: 'fr-FR', label: 'Français' }, { value: 'de-DE', label: 'Deutsch' },
+  { value: 'de-DE', label: 'Deutsch' }, { value: 'es-ES', label: 'Español' },
+  { value: 'fr-FR', label: 'Français' }, { value: 'it-IT', label: 'Italiano' },
   { value: 'ja-JP', label: '日本語' }, { value: 'ko-KR', label: '한국어' },
-  { value: 'it-IT', label: 'Italiano' }, { value: 'nl-NL', label: 'Nederlands' },
-  { value: 'es-ES', label: 'Español' }, { value: 'pt-PT', label: 'Português' },
-  { value: 'ru-RU', label: 'Русский' }, { value: 'pl-PL', label: 'Polski' }
+  { value: 'nl-NL', label: 'Nederlands' }, { value: 'pl-PL', label: 'Polski' },
+  { value: 'pt-PT', label: 'Português' }, { value: 'ru-RU', label: 'Русский' },
+  { value: 'tr-TR', label: 'Türkçe' }, { value: 'ar-SA', label: 'العربية' }
 ];
 
 let dictionary: Record<string, string> = {};
+let enFallbackDictionary: Record<string, string> = {};
+let enFallbackLoaded: boolean = false;
 let locale = '';
 let choice = 'system';
 let generation = 0;
+let updatingSystemLanguage = false;
 
-function resolveLocale(tag: string): string {
-  const parts = tag.toLowerCase().replace(/_/g, '-').split('-');
+export function resolveUiLocale(tag: string): string {
+  const raw = (tag || '').trim();
+  if (!raw) {
+    return 'en-US';
+  }
+  const parts = raw.toLowerCase().replace(/_/g, '-').split('-');
   if (parts[0] === 'zh') {
     return parts.includes('hant') || (!parts.includes('hans') &&
       parts.some(part => ['hk', 'mo', 'tw'].includes(part))) ? 'zh-Hant' : 'zh-Hans';
@@ -29,7 +37,27 @@ function resolveLocale(tag: string): string {
   if (parts[0] === 'en') {
     return parts.includes('gb') ? 'en-GB' : 'en-US';
   }
+  if (parts[0] === 'ar') {
+    return 'ar-SA';
+  }
   return UI_LANGUAGES.find(option => option.value.startsWith(parts[0] + '-'))?.value ?? 'en-US';
+}
+
+export function resolveSystemUiLocale(): string {
+  try {
+    return resolveUiLocale(i18n.System.getSystemLanguage());
+  } catch (_) {
+    return 'en-US';
+  }
+}
+
+export function isRtlLocale(tag?: string): boolean {
+  const target = (tag && tag.length > 0) ? tag : (locale || resolveSystemUiLocale());
+  return resolveUiLocale(target) === 'ar-SA';
+}
+
+export function getActiveUiLocale(): string {
+  return locale || resolveSystemUiLocale();
 }
 
 const ZH_HANS_DISPLAY: Record<string, string> = {
@@ -41,12 +69,33 @@ const ZH_HANS_DISPLAY: Record<string, string> = {
 };
 
 export function tr(source: string, _locale: string = ''): string {
-  return dictionary[source] || ZH_HANS_DISPLAY[source] || source;
+  const effectiveLocale = locale || resolveSystemUiLocale();
+  if (effectiveLocale === 'zh-Hans') {
+    return ZH_HANS_DISPLAY[source] || source;
+  }
+  const hit = dictionary[source];
+  if (hit && hit.length > 0) {
+    return hit;
+  }
+  const fallback = enFallbackDictionary[source];
+  if (fallback && fallback.length > 0) {
+    return fallback;
+  }
+  return source;
+}
+
+export function trf(source: string, args: string[], _locale: string = ''): string {
+  let text = tr(source, _locale);
+  for (let i = 0; i < args.length; i++) {
+    const token = '{' + i.toString() + '}';
+    text = text.split(token).join(args[i] ?? '');
+  }
+  return text;
 }
 
 export async function setUiLanguage(context: common.UIAbilityContext, language: string,
   persist: boolean = false): Promise<void> {
-  const nextLocale = resolveLocale(language === 'system' ? i18n.System.getSystemLanguage() : language);
+  const nextLocale = language === 'system' ? resolveSystemUiLocale() : resolveUiLocale(language);
   if (locale === nextLocale && choice === language && !persist) {
     return;
   }
@@ -55,6 +104,16 @@ export async function setUiLanguage(context: common.UIAbilityContext, language: 
   if (nextLocale !== 'zh-Hans') {
     const bytes = await context.resourceManager.getRawFileContent('ui-locales/' + nextLocale + '.json');
     next = JSON.parse(new util.TextDecoder('utf-8').decodeWithStream(bytes)) as Record<string, string>;
+    if (nextLocale === 'en-US') {
+      enFallbackDictionary = next;
+      enFallbackLoaded = true;
+    } else if (!enFallbackLoaded) {
+      try {
+        const enBytes = await context.resourceManager.getRawFileContent('ui-locales/en-US.json');
+        enFallbackDictionary = JSON.parse(new util.TextDecoder('utf-8').decodeWithStream(enBytes)) as Record<string, string>;
+        enFallbackLoaded = true;
+      } catch (_) {}
+    }
   }
   if (revision !== generation) return;
   if (persist) {
@@ -79,7 +138,13 @@ export async function initializeUiLanguage(context: common.UIAbilityContext): Pr
 }
 
 export function updateSystemUiLanguage(context: common.UIAbilityContext): void {
-  if (locale && choice === 'system') {
-    setUiLanguage(context, 'system').catch(() => {});
+  if (updatingSystemLanguage || !locale || choice !== 'system') {
+    return;
   }
+  updatingSystemLanguage = true;
+  setUiLanguage(context, 'system')
+    .catch(() => {})
+    .finally(() => {
+      updatingSystemLanguage = false;
+    });
 }

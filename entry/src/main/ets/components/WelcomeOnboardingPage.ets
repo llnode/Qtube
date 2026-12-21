@@ -1,3 +1,4 @@
+import { isRtlLocale, tr } from '../i18n/UiLanguage';
 import { LegalDocId } from '../legal/QtubeLegalDocuments';
 import { appIconResource, DEFAULT_APP_ICON_ID } from '../theme/AppIconCatalog';
 
@@ -19,18 +20,14 @@ export struct WelcomeOnboardingPage {
   onOpenLegal: (docId: LegalDocId) => void = () => {};
   onAgreedChange: (agreed: boolean) => void = () => {};
 
-  private isZh(): boolean {
-    return this.uiLocale.toLowerCase().startsWith('zh');
-  }
-
   private primaryButtonLabel(): string {
     if (this.busy) {
-      return this.isZh() ? '正在连接 QID…' : 'Connecting to QID…';
+      return tr('正在连接 QID…', this.uiLocale);
     }
     if (this.pending) {
-      return this.isZh() ? '重新打开 QID 登录' : 'Reopen QID Sign-In';
+      return tr('重新打开 QID 登录', this.uiLocale);
     }
-    return this.isZh() ? '使用 QID 登录' : 'Sign in with QID';
+    return tr('使用 QID 登录', this.uiLocale);
   }
 
   build() {
@@ -55,15 +52,13 @@ export struct WelcomeOnboardingPage {
 
           // 2. Hero headline & value proposition (Qly GoogleWelcomePage rhythm)
           Column({ space: 16 }) {
-            Text(this.isZh() ? '纯粹视频，流畅呈现。' : 'Pure video, effortlessly smooth.')
+            Text(tr('纯粹视频，流畅呈现。', this.uiLocale))
               .fontSize($r('sys.float.Title_L'))
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.page_text'))
               .textAlign(TextAlign.Center)
               .width('100%')
-            Text(this.isZh()
-              ? '登录 QID 统一通行证，自动同步 qCloud 私有云、加密凭据与多端配置；也可先以本地模式开始体验。'
-              : 'Sign in with QID to sync your qCloud setup, encrypted credentials, and preferences across devices, or start in local mode.')
+            Text(tr('登录 QID 统一通行证，自动同步 qCloud 私有云、加密凭据与多端配置；也可先以本地模式开始体验。', this.uiLocale))
               .fontSize($r('sys.float.Body_L'))
               .lineHeight(22)
               .fontColor($r('app.color.page_secondary'))
@@ -73,16 +68,14 @@ export struct WelcomeOnboardingPage {
 
           // 3. Privacy Policy & Terms of Use Card (Qly paper card + interactive consent)
           Column({ space: 10 }) {
-            Text(this.isZh()
-              ? '开始使用前，请阅读隐私条款和使用条款。浏览与播放将直接请求 YouTube 服务；登录 QID 后仅获取基本资料，可选的 qCloud 节点信息会经 AES-256-GCM 加密托管于你的 QID 保险库。'
-              : 'Before getting started, please review our Privacy Policy and Terms of Use. Browsing and playback request content from YouTube; QID sign-in retrieves only your basic profile, and optional qCloud credentials are encrypted with AES-256-GCM in your QID vault.')
+            Text(tr('开始使用前，请阅读隐私条款和使用条款。浏览与播放将直接请求 YouTube 服务；登录 QID 后仅获取基本资料，可选的 qCloud 节点信息会经 AES-256-GCM 加密托管于你的 QID 保险库。', this.uiLocale))
               .fontSize($r('sys.float.Body_M'))
               .lineHeight(20)
               .fontColor($r('app.color.page_text'))
               .width('100%')
 
             Row({ space: 16 }) {
-              Button(this.isZh() ? '隐私条款' : 'Privacy Policy')
+              Button(tr('隐私条款', this.uiLocale))
                 .id('qtube-welcome-privacy')
                 .fontSize($r('sys.float.Body_M'))
                 .fontWeight(FontWeight.Medium)
@@ -90,7 +83,7 @@ export struct WelcomeOnboardingPage {
                 .backgroundColor(Color.Transparent)
                 .padding({ left: 0, right: 4, top: 4, bottom: 4 })
                 .onClick(() => this.onOpenLegal('privacy'))
-              Button(this.isZh() ? '使用条款' : 'Terms of Use')
+              Button(tr('使用条款', this.uiLocale))
                 .id('qtube-welcome-terms')
                 .fontSize($r('sys.float.Body_M'))
                 .fontWeight(FontWeight.Medium)
@@ -112,7 +105,7 @@ export struct WelcomeOnboardingPage {
                     this.onAgreedChange(value);
                   }
                 })
-              Text(this.isZh() ? '我已阅读并同意《隐私条款》与《使用条款》' : 'I have read and agree to the Privacy Policy and Terms of Use')
+              Text(tr('我已阅读并同意《隐私条款》与《使用条款》', this.uiLocale))
                 .fontSize(13)
                 .lineHeight(18)
                 .fontColor($r('app.color.page_text'))
@@ -143,14 +136,14 @@ export struct WelcomeOnboardingPage {
               Column({ space: 10 }) {
                 Row({ space: 8 }) {
                   LoadingProgress().width(18).height(18).color(this.accent)
-                  Text(this.isZh() ? '在系统浏览器完成 QID 授权后，返回这里继续。' : 'Finish QID sign-in in your browser, then return here.')
+                  Text(tr('在系统浏览器完成 QID 授权后，返回这里继续。', this.uiLocale))
                     .fontSize($r('sys.float.Body_M'))
                     .fontColor($r('app.color.page_secondary'))
                     .layoutWeight(1)
                 }.width('100%').alignItems(VerticalAlign.Center)
 
                 Row({ space: 12 }) {
-                  Button(this.isZh() ? '刷新状态' : 'Check Status', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                  Button(tr('刷新状态', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
                     .layoutWeight(1)
                     .height(36)
                     .fontSize(13)
@@ -158,7 +151,7 @@ export struct WelcomeOnboardingPage {
                     .fontColor(this.accent)
                     .backgroundColor($r('app.color.page_raised'))
                     .onClick(() => this.onRefreshPoll())
-                  Button(this.isZh() ? '取消等待' : 'Cancel', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                  Button(tr('取消等待', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
                     .layoutWeight(1)
                     .height(36)
                     .fontSize(13)
@@ -174,7 +167,7 @@ export struct WelcomeOnboardingPage {
               .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
             }
 
-            Button(this.isZh() ? '暂不登录，直接进入' : 'Continue without QID', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+            Button(tr('暂不登录，直接进入', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
               .id('qtube-welcome-skip-login')
               .width('100%')
               .height(46)
@@ -198,9 +191,7 @@ export struct WelcomeOnboardingPage {
 
           // 5. Footer assurance note (Qly bottom disclaimer)
           Column({ space: 8 }) {
-            Text(this.isZh()
-              ? 'Qtube 支持本地原生播放与可选 qCloud 私有云，不会收集你的 YouTube 密码或观看历史。'
-              : 'Qtube supports native playback and optional self-hosted qCloud without collecting your YouTube password or watch history.')
+            Text(tr('Qtube 支持本地原生播放与可选 qCloud 私有云，不会收集你的 YouTube 密码或观看历史。', this.uiLocale))
               .fontSize($r('sys.float.Body_M'))
               .lineHeight(19)
               .fontColor($r('app.color.page_secondary'))
@@ -230,5 +221,6 @@ export struct WelcomeOnboardingPage {
       colors: [[$r('app.color.welcome_bg_top'), 0], [$r('app.color.welcome_bg_bottom'), 1]]
     })
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

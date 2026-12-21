@@ -3,6 +3,7 @@ import { appInfoManager } from '@kit.AppGalleryKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { tr } from '../i18n/UiLanguage';
 
 export type AppIconGroupId = '01' | '02' | '03' | '04' | '05' | '06';
 
@@ -14,9 +15,7 @@ export interface AppIconGroupMeta {
 export interface AppIconOption {
   id: string;
   index: number;
-  zhName: string;
-  zhHantName: string;
-  enName: string;
+  nameKey: string;
   badgeKey: string;
   group: AppIconGroupId;
   resource: Resource;
@@ -34,9 +33,7 @@ const ERR_NO_ALTERNATE_ICON_ENABLED: number = 17700309;
 export const DEFAULT_APP_ICON_OPTION: AppIconOption = {
   id: DEFAULT_APP_ICON_ID,
   index: 0,
-  zhName: '柔弧枕屏 · 经典黑红',
-  zhHantName: '柔弧枕屏 · 經典黑紅',
-  enName: 'Pillow Stack Crimson',
+  nameKey: '柔弧枕屏 · 经典黑红',
   badgeKey: '默认',
   group: '01',
   resource: $r('app.media.qtube_icon')
@@ -53,52 +50,52 @@ export const APP_ICON_GROUPS: AppIconGroupMeta[] = [
 
 export const APP_ICON_CATALOG: AppIconOption[] = [
   // Series 01: Pillow Stack (Variant D — Default Signature Shape)
-  { id: 'qtube_01_01', index: 1, zhName: '经典黑红', zhHantName: '經典黑紅', enName: 'Classic Crimson', badgeKey: '招牌', group: '01', resource: $r('app.media.app_icon_01_01') },
-  { id: 'qtube_01_02', index: 2, zhName: '满版绯红', zhHantName: '滿版緋紅', enName: 'Full Crimson', badgeKey: '满版', group: '01', resource: $r('app.media.app_icon_01_02') },
-  { id: 'qtube_01_03', index: 3, zhName: '曜石银白', zhHantName: '曜石銀白', enName: 'Obsidian Silver', badgeKey: '极简', group: '01', resource: $r('app.media.app_icon_01_03') },
-  { id: 'qtube_01_04', index: 4, zhName: '冰川钴蓝', zhHantName: '冰川鈷藍', enName: 'Glacier Cobalt', badgeKey: '单色', group: '01', resource: $r('app.media.app_icon_01_04') },
-  { id: 'qtube_01_05', index: 5, zhName: '落日珊瑚', zhHantName: '落日珊瑚', enName: 'Sunset Coral', badgeKey: '双色', group: '01', resource: $r('app.media.app_icon_01_05') },
-  { id: 'qtube_01_06', index: 6, zhName: '翡翠青碧', zhHantName: '翡翠青碧', enName: 'Emerald Mint', badgeKey: '双色', group: '01', resource: $r('app.media.app_icon_01_06') },
+  { id: 'qtube_01_01', index: 1, nameKey: '经典黑红', badgeKey: '招牌', group: '01', resource: $r('app.media.app_icon_01_01') },
+  { id: 'qtube_01_02', index: 2, nameKey: '满版绯红', badgeKey: '满版', group: '01', resource: $r('app.media.app_icon_01_02') },
+  { id: 'qtube_01_03', index: 3, nameKey: '曜石银白', badgeKey: '极简', group: '01', resource: $r('app.media.app_icon_01_03') },
+  { id: 'qtube_01_04', index: 4, nameKey: '冰川钴蓝', badgeKey: '单色', group: '01', resource: $r('app.media.app_icon_01_04') },
+  { id: 'qtube_01_05', index: 5, nameKey: '落日珊瑚', badgeKey: '双色', group: '01', resource: $r('app.media.app_icon_01_05') },
+  { id: 'qtube_01_06', index: 6, nameKey: '翡翠青碧', badgeKey: '双色', group: '01', resource: $r('app.media.app_icon_01_06') },
 
   // Series 02: Classic Top-Left Stack (Variant A)
-  { id: 'qtube_02_01', index: 7, zhName: '经典黑红', zhHantName: '經典黑紅', enName: 'Classic Crimson', badgeKey: '招牌', group: '02', resource: $r('app.media.app_icon_02_01') },
-  { id: 'qtube_02_02', index: 8, zhName: '满版绯红', zhHantName: '滿版緋紅', enName: 'Full Crimson', badgeKey: '满版', group: '02', resource: $r('app.media.app_icon_02_02') },
-  { id: 'qtube_02_03', index: 9, zhName: '曜石银白', zhHantName: '曜石銀白', enName: 'Obsidian Silver', badgeKey: '极简', group: '02', resource: $r('app.media.app_icon_02_03') },
-  { id: 'qtube_02_04', index: 10, zhName: '冰川钴蓝', zhHantName: '冰川鈷藍', enName: 'Glacier Cobalt', badgeKey: '单色', group: '02', resource: $r('app.media.app_icon_02_04') },
-  { id: 'qtube_02_05', index: 11, zhName: '落日珊瑚', zhHantName: '落日珊瑚', enName: 'Sunset Coral', badgeKey: '双色', group: '02', resource: $r('app.media.app_icon_02_05') },
-  { id: 'qtube_02_06', index: 12, zhName: '翡翠青碧', zhHantName: '翡翠青碧', enName: 'Emerald Mint', badgeKey: '双色', group: '02', resource: $r('app.media.app_icon_02_06') },
+  { id: 'qtube_02_01', index: 7, nameKey: '经典黑红', badgeKey: '招牌', group: '02', resource: $r('app.media.app_icon_02_01') },
+  { id: 'qtube_02_02', index: 8, nameKey: '满版绯红', badgeKey: '满版', group: '02', resource: $r('app.media.app_icon_02_02') },
+  { id: 'qtube_02_03', index: 9, nameKey: '曜石银白', badgeKey: '极简', group: '02', resource: $r('app.media.app_icon_02_03') },
+  { id: 'qtube_02_04', index: 10, nameKey: '冰川钴蓝', badgeKey: '单色', group: '02', resource: $r('app.media.app_icon_02_04') },
+  { id: 'qtube_02_05', index: 11, nameKey: '落日珊瑚', badgeKey: '双色', group: '02', resource: $r('app.media.app_icon_02_05') },
+  { id: 'qtube_02_06', index: 12, nameKey: '翡翠青碧', badgeKey: '双色', group: '02', resource: $r('app.media.app_icon_02_06') },
 
   // Series 03: Tilted Fan Deck (Variant B)
-  { id: 'qtube_03_01', index: 13, zhName: '经典黑红', zhHantName: '經典黑紅', enName: 'Classic Crimson', badgeKey: '招牌', group: '03', resource: $r('app.media.app_icon_03_01') },
-  { id: 'qtube_03_02', index: 14, zhName: '满版绯红', zhHantName: '滿版緋紅', enName: 'Full Crimson', badgeKey: '满版', group: '03', resource: $r('app.media.app_icon_03_02') },
-  { id: 'qtube_03_03', index: 15, zhName: '曜石银白', zhHantName: '曜石銀白', enName: 'Obsidian Silver', badgeKey: '极简', group: '03', resource: $r('app.media.app_icon_03_03') },
-  { id: 'qtube_03_04', index: 16, zhName: '冰川钴蓝', zhHantName: '冰川鈷藍', enName: 'Glacier Cobalt', badgeKey: '单色', group: '03', resource: $r('app.media.app_icon_03_04') },
-  { id: 'qtube_03_05', index: 17, zhName: '落日珊瑚', zhHantName: '落日珊瑚', enName: 'Sunset Coral', badgeKey: '双色', group: '03', resource: $r('app.media.app_icon_03_05') },
-  { id: 'qtube_03_06', index: 18, zhName: '翡翠青碧', zhHantName: '翡翠青碧', enName: 'Emerald Mint', badgeKey: '双色', group: '03', resource: $r('app.media.app_icon_03_06') },
+  { id: 'qtube_03_01', index: 13, nameKey: '经典黑红', badgeKey: '招牌', group: '03', resource: $r('app.media.app_icon_03_01') },
+  { id: 'qtube_03_02', index: 14, nameKey: '满版绯红', badgeKey: '满版', group: '03', resource: $r('app.media.app_icon_03_02') },
+  { id: 'qtube_03_03', index: 15, nameKey: '曜石银白', badgeKey: '极简', group: '03', resource: $r('app.media.app_icon_03_03') },
+  { id: 'qtube_03_04', index: 16, nameKey: '冰川钴蓝', badgeKey: '单色', group: '03', resource: $r('app.media.app_icon_03_04') },
+  { id: 'qtube_03_05', index: 17, nameKey: '落日珊瑚', badgeKey: '双色', group: '03', resource: $r('app.media.app_icon_03_05') },
+  { id: 'qtube_03_06', index: 18, nameKey: '翡翠青碧', badgeKey: '双色', group: '03', resource: $r('app.media.app_icon_03_06') },
 
   // Series 04: Triple Queue Stack (Variant C)
-  { id: 'qtube_04_01', index: 19, zhName: '经典黑红', zhHantName: '經典黑紅', enName: 'Classic Crimson', badgeKey: '招牌', group: '04', resource: $r('app.media.app_icon_04_01') },
-  { id: 'qtube_04_02', index: 20, zhName: '满版绯红', zhHantName: '滿版緋紅', enName: 'Full Crimson', badgeKey: '满版', group: '04', resource: $r('app.media.app_icon_04_02') },
-  { id: 'qtube_04_03', index: 21, zhName: '曜石银白', zhHantName: '曜石銀白', enName: 'Obsidian Silver', badgeKey: '极简', group: '04', resource: $r('app.media.app_icon_04_03') },
-  { id: 'qtube_04_04', index: 22, zhName: '冰川钴蓝', zhHantName: '冰川鈷藍', enName: 'Glacier Cobalt', badgeKey: '单色', group: '04', resource: $r('app.media.app_icon_04_04') },
-  { id: 'qtube_04_05', index: 23, zhName: '落日珊瑚', zhHantName: '落日珊瑚', enName: 'Sunset Coral', badgeKey: '双色', group: '04', resource: $r('app.media.app_icon_04_05') },
-  { id: 'qtube_04_06', index: 24, zhName: '翡翠青碧', zhHantName: '翡翠青碧', enName: 'Emerald Mint', badgeKey: '双色', group: '04', resource: $r('app.media.app_icon_04_06') },
+  { id: 'qtube_04_01', index: 19, nameKey: '经典黑红', badgeKey: '招牌', group: '04', resource: $r('app.media.app_icon_04_01') },
+  { id: 'qtube_04_02', index: 20, nameKey: '满版绯红', badgeKey: '满版', group: '04', resource: $r('app.media.app_icon_04_02') },
+  { id: 'qtube_04_03', index: 21, nameKey: '曜石银白', badgeKey: '极简', group: '04', resource: $r('app.media.app_icon_04_03') },
+  { id: 'qtube_04_04', index: 22, nameKey: '冰川钴蓝', badgeKey: '单色', group: '04', resource: $r('app.media.app_icon_04_04') },
+  { id: 'qtube_04_05', index: 23, nameKey: '落日珊瑚', badgeKey: '双色', group: '04', resource: $r('app.media.app_icon_04_05') },
+  { id: 'qtube_04_06', index: 24, nameKey: '翡翠青碧', badgeKey: '双色', group: '04', resource: $r('app.media.app_icon_04_06') },
 
   // Series 05: Satin Soft-Glow Stack (Variant E)
-  { id: 'qtube_05_01', index: 25, zhName: '绯红微光', zhHantName: '緋紅微光', enName: 'Crimson Glow', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_01') },
-  { id: 'qtube_05_02', index: 26, zhName: '钴蓝微光', zhHantName: '鈷藍微光', enName: 'Cobalt Glow', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_02') },
-  { id: 'qtube_05_03', index: 27, zhName: '琥珀流光', zhHantName: '琥珀流光', enName: 'Amber Glow', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_03') },
-  { id: 'qtube_05_04', index: 28, zhName: '紫罗极光', zhHantName: '紫羅極光', enName: 'Violet Glow', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_04') },
-  { id: 'qtube_05_05', index: 29, zhName: '翡翠星辉', zhHantName: '翡翠星輝', enName: 'Emerald Glow', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_05') },
-  { id: 'qtube_05_06', index: 30, zhName: '珍珠曜石', zhHantName: '珍珠曜石', enName: 'Pearl Glow', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_06') },
+  { id: 'qtube_05_01', index: 25, nameKey: '绯红微光', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_01') },
+  { id: 'qtube_05_02', index: 26, nameKey: '钴蓝微光', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_02') },
+  { id: 'qtube_05_03', index: 27, nameKey: '琥珀流光', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_03') },
+  { id: 'qtube_05_04', index: 28, nameKey: '紫罗极光', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_04') },
+  { id: 'qtube_05_05', index: 29, nameKey: '翡翠星辉', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_05') },
+  { id: 'qtube_05_06', index: 30, nameKey: '珍珠曜石', badgeKey: '微光', group: '05', resource: $r('app.media.app_icon_05_06') },
 
   // Series 06: Minimalist Light Series (Variant F)
-  { id: 'qtube_06_01', index: 31, zhName: '纯白炭红', zhHantName: '純白炭紅', enName: 'Snow Crimson', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_01') },
-  { id: 'qtube_06_02', index: 32, zhName: '纯白柔弧', zhHantName: '純白柔弧', enName: 'Snow Pillow', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_02') },
-  { id: 'qtube_06_03', index: 33, zhName: '纯白轻倾', zhHantName: '純白輕傾', enName: 'Snow Tilted', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_03') },
-  { id: 'qtube_06_04', index: 34, zhName: '纯白三栈', zhHantName: '純白三棧', enName: 'Snow Queue', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_04') },
-  { id: 'qtube_06_05', index: 35, zhName: '纯白钴蓝', zhHantName: '純白鈷藍', enName: 'Snow Cobalt', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_05') },
-  { id: 'qtube_06_06', index: 36, zhName: '纯白极简黑', zhHantName: '純白極簡黑', enName: 'Snow Ink', badgeKey: '极简', group: '06', resource: $r('app.media.app_icon_06_06') }
+  { id: 'qtube_06_01', index: 31, nameKey: '纯白炭红', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_01') },
+  { id: 'qtube_06_02', index: 32, nameKey: '纯白柔弧', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_02') },
+  { id: 'qtube_06_03', index: 33, nameKey: '纯白轻倾', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_03') },
+  { id: 'qtube_06_04', index: 34, nameKey: '纯白三栈', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_04') },
+  { id: 'qtube_06_05', index: 35, nameKey: '纯白钴蓝', badgeKey: '浅色', group: '06', resource: $r('app.media.app_icon_06_05') },
+  { id: 'qtube_06_06', index: 36, nameKey: '纯白极简黑', badgeKey: '极简', group: '06', resource: $r('app.media.app_icon_06_06') }
 ];
 
 let iconApplyQueue: Promise<void> = Promise.resolve();
@@ -141,10 +138,7 @@ export function appIconResource(id?: string): Resource {
 }
 
 export function appIconDisplayName(option: AppIconOption, locale: string): string {
-  if (locale === 'zh-Hant') {
-    return option.zhHantName;
-  }
-  return locale.startsWith('zh') ? option.zhName : option.enName;
+  return tr(option.nameKey, locale);
 }
 
 export function getAppIconRows(group: AppIconGroupId): AppIconOption[][] {

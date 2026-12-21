@@ -36,7 +36,7 @@ import { HomeThumbnails } from '../feed/HomeThumbnails';
 import { WatchParams } from '../catalog/Models';
 import { NativeBrowsePage } from './NativeBrowsePage';
 import { SearchPage } from './SearchPage';
-import { initializeUiLanguage, setUiLanguage, tr, UI_LANGUAGES } from '../i18n/UiLanguage';
+import { initializeUiLanguage, isRtlLocale, setUiLanguage, tr, trf, UI_LANGUAGES } from '../i18n/UiLanguage';
 import { BrowseSnapshot, isNativeBrowsePath } from '../feed/NativeBrowseData';
 import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_COUNTS, READ_SHORTS_FEED,
   ShortsCounts } from '../feed/ShortsFeed';
@@ -563,6 +563,7 @@ struct Index {
   @State onboardingLegalAgreed: boolean = false;
   private qidPollTimer: number = -1;
   private qidPollInFlight: boolean = false;
+  private qidPulledNoticeActive: boolean = false;
   private initialFeedBootstrapped: boolean = false;
   private onboardingPrivacyResolve: ((accepted: boolean) => void) | null = null;
   private legalDocumentDialog: CustomDialogController = new CustomDialogController({
@@ -2120,6 +2121,7 @@ struct Index {
           .hitTestBehavior(HitTestMode.None)
       }
     }.width('100%').height('100%')
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 
   private shortCard(item: WatchParams): HomeCard {
@@ -3588,8 +3590,7 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor(INK)
         Blank()
-        Text(this.l10n(this.homeChipPartition().overflowChips.length.toString() + ' 个分类',
-          this.homeChipPartition().overflowChips.length.toString() + ' topics'))
+        Text(trf('{0} 个分类', [this.homeChipPartition().overflowChips.length.toString()], this.uiLocale))
           .fontSize(12)
           .fontColor(MUTED)
       }
@@ -5129,8 +5130,8 @@ struct Index {
     }
   }
 
-  private l10n(zh: string, en: string): string {
-    return this.uiLocale.startsWith('zh') ? zh : en;
+  private l10n(zh: string, _en: string): string {
+    return tr(zh, this.uiLocale);
   }
 
   private needsOnboarding(): boolean {
@@ -5356,9 +5357,10 @@ struct Index {
         if (deployed && deployed.hasToken) {
           await this.connectFromQidCloudServer(true);
         } else if (srv.domain) {
-          this.qidSyncNotice = this.l10n(
-            `QID 已登录并同步节点 ${srv.domain}，前往「qCloud」可一键部署。`,
-            `QID signed in; synced qCloud node ${srv.domain} ready for one-click deploy.`
+          this.qidSyncNotice = trf(
+            'QID 已登录并同步节点 {0}，前往「qCloud」可一键部署。',
+            [srv.domain],
+            this.uiLocale
           );
         }
       }
@@ -5416,14 +5418,15 @@ struct Index {
     if (!this.onboardingCompleted) {
       await this.completeOnboarding(true);
     }
+    this.qidPulledNoticeActive = false;
     this.qidSyncNotice = this.l10n('QID 登录成功', 'Signed in with QID');
     const url = normalizeBridgeUrl(this.bridgeUrl);
     if (!url) {
       await this.refreshQidCloudServerSummary(true);
-      if (!normalizeBridgeUrl(this.bridgeUrl) && !this.qidSyncNotice.includes('已从 qCloud')) {
+      if (!normalizeBridgeUrl(this.bridgeUrl) && !this.qidPulledNoticeActive) {
         this.qidSyncNotice = this.qidCloudServer
-          ? this.l10n(`QID 已登录（同步节点 ${this.qidCloudServer.domain || this.qidCloudServer.sshHost}），可前往「qCloud」一键部署。`,
-            `QID signed in; qCloud node ${this.qidCloudServer.domain || this.qidCloudServer.sshHost} synced.`)
+          ? trf('QID 已登录（同步节点 {0}），可前往「qCloud」一键部署。',
+            [this.qidCloudServer.domain || this.qidCloudServer.sshHost], this.uiLocale)
           : this.l10n('QID 已登录，前往「qCloud」配置或部署后即可拉取凭据。', 'QID signed in. Configure or deploy qCloud to pull credentials.');
       }
       return;
@@ -5621,6 +5624,7 @@ struct Index {
         : this.l10n('已拉取 qCloud 连接配置，但云端暂无 YouTube 登录态。', 'Pulled qCloud config, but no YouTube login is stored yet.');
       this.bridgeStatusText = msg;
       this.qidSyncNotice = msg;
+      this.qidPulledNoticeActive = pulled.signedIn;
       QmartBugSdk.addBreadcrumb('qcloud', 'Pulled credentials');
     } catch (err) {
       const errText = String((err as Error)?.message || err);
@@ -6268,12 +6272,12 @@ struct Index {
           }
           Column({ space: 2 }) {
             Text(this.bridgeUpgradePhase === 'upgrading'
-              ? (this.l10n('正在自动热更新 qCloud（v', 'Upgrading qCloud (v') + this.bridgeUpgradeRemoteVer + ' → v' + BUNDLED_BRIDGE_API_VERSION + this.l10n('）', ')'))
+              ? trf('正在自动热更新 qCloud（v{0} → v{1}）', [this.bridgeUpgradeRemoteVer, BUNDLED_BRIDGE_API_VERSION], this.uiLocale)
               : (this.bridgeUpgradePhase === 'done'
-                ? (this.l10n('✓ qCloud 已升级至 v', '✓ qCloud upgraded to v') + (this.bridgeUpgradeRemoteVer || BUNDLED_BRIDGE_API_VERSION))
+                ? trf('✓ qCloud 已升级至 v{0}', [this.bridgeUpgradeRemoteVer || BUNDLED_BRIDGE_API_VERSION], this.uiLocale)
                 : (this.bridgeUpgradePhase === 'error'
-                  ? (this.l10n('qCloud 自动升级失败（目标 v', 'qCloud auto-upgrade failed (v') + BUNDLED_BRIDGE_API_VERSION + this.l10n('）', ')'))
-                  : (this.l10n('发现 qCloud 服务端新版本（v', 'qCloud update available (v') + this.bridgeUpgradeRemoteVer + ' → v' + BUNDLED_BRIDGE_API_VERSION + this.l10n('）', ')')))))
+                  ? trf('qCloud 自动升级失败（目标 v{0}）', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale)
+                  : trf('发现 qCloud 服务端新版本（v{0} → v{1}）', [this.bridgeUpgradeRemoteVer, BUNDLED_BRIDGE_API_VERSION], this.uiLocale))))
               .fontSize(13).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(this.bridgeUpgradePhase === 'upgrading'
               ? (this.bridgeUpgradeStage || this.l10n('正在上传最新服务端代码并无感重启…', 'Uploading code & hot-reloading...'))
@@ -6727,8 +6731,8 @@ struct Index {
             symbol: $r('sys.symbol.paperplane'),
             title: this.l10n('一键部署 qCloud', 'Guided qCloud Deployment'),
             subtitle: this.qidSignedIn && this.qidCloudServer
-              ? this.l10n(`使用 QID 已托管服务器（${this.qidCloudServer.domain || this.qidCloudServer.sshHost}）一键部署`,
-                `One-click deploy (${this.qidCloudServer.domain || this.qidCloudServer.sshHost})`)
+              ? trf('使用 QID 已托管服务器（{0}）一键部署',
+                [this.qidCloudServer.domain || this.qidCloudServer.sshHost], this.uiLocale)
               : this.l10n('自动安装环境、检测 DNS、签发 HTTPS 证书并拉取密钥',
                 'Auto-installs service, checks DNS, issues HTTPS cert & pulls token'),
             onPress: () => this.pushRoute(VPS_INSTALLER_ROUTE)
@@ -6805,7 +6809,7 @@ struct Index {
         Column({ space: 8 }) {
           Text(this.l10n('qCloud 节点地址（支持共享域名 /qtube、根域名或 IP:端口）', 'qCloud URL (Shared Domain /qtube, Root Domain, or IP:Port)'))
             .fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED)
-          TextInput({ placeholder: 'https://cloud.yourdomain.com/qtube 或 https://yt.example.com', text: this.bridgeUrl })
+          TextInput({ placeholder: tr('https://cloud.yourdomain.com/qtube 或 https://yt.example.com', this.uiLocale), text: this.bridgeUrl })
             .height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
             .onChange((val: string) => { this.bridgeUrl = val; })
           Text(this.l10n('访问令牌（已绑定 QID 时可留空，点上方「从云端拉取凭据」自动获取）', 'Access Token (leave blank if QID-bound and tap Pull From qCloud)'))
@@ -7082,14 +7086,13 @@ struct Index {
             Text(this.l10n('qCloud 服务端热更新（OTA）', 'qCloud Server Hot Update (OTA)'))
               .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
             Text(this.bridgeOtaCapable
-              ? (this.l10n('✓ 免 SSH 热更新已就绪 · 内置 v', '✓ Zero-SSH OTA ready · Bundled v') + BUNDLED_BRIDGE_API_VERSION +
-                (this.remoteApiVersion ? (' / ' + this.l10n('当前 v', 'Remote v') + this.remoteApiVersion) : ''))
+              ? (trf('✓ 免 SSH 热更新已就绪 · 内置 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale) +
+                (this.remoteApiVersion ? (' / ' + trf('当前 v{0}', [this.remoteApiVersion], this.uiLocale)) : ''))
               : (this.hasAnySavedSshInfo()
-                ? (this.l10n('已保存 SSH（', 'SSH saved (') + (this.savedSshUser || 'root') + '@' + this.savedSshHost +
-                  this.l10n('）· 内置 v', ') · Bundled v') + BUNDLED_BRIDGE_API_VERSION +
-                  (this.remoteApiVersion ? (' / ' + this.l10n('当前 v', 'Remote v') + this.remoteApiVersion) : ''))
-                : (this.l10n('未开启免 SSH 热更 · 内置服务端 v', 'Legacy API · Bundled v') + BUNDLED_BRIDGE_API_VERSION +
-                  (this.remoteApiVersion ? (' / ' + this.l10n('当前 v', 'Remote v') + this.remoteApiVersion) : ''))))
+                ? (trf('已保存 SSH（{0}@{1}）· 内置 v{2}', [this.savedSshUser || 'root', this.savedSshHost, BUNDLED_BRIDGE_API_VERSION], this.uiLocale) +
+                  (this.remoteApiVersion ? (' / ' + trf('当前 v{0}', [this.remoteApiVersion], this.uiLocale)) : ''))
+                : (trf('未开启免 SSH 热更 · 内置服务端 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale) +
+                  (this.remoteApiVersion ? (' / ' + trf('当前 v{0}', [this.remoteApiVersion], this.uiLocale)) : ''))))
               .fontSize(12)
               .fontColor(this.hasBridgeApiUpdate() ? '#D97706' : (this.bridgeOtaCapable ? '#10B981' : MUTED))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -7118,8 +7121,8 @@ struct Index {
           Button(this.apiUpgrading
             ? this.l10n('升级中…', 'Upgrading...')
             : (this.bridgeOtaCapable
-              ? (this.l10n('免 SSH 热更新至 v', 'Zero-SSH OTA to v') + BUNDLED_BRIDGE_API_VERSION)
-              : (this.l10n('一键升级至 v', 'Upgrade to v') + BUNDLED_BRIDGE_API_VERSION)),
+              ? trf('免 SSH 热更新至 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale)
+              : trf('一键升级至 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale)),
             { type: ButtonType.Capsule })
             .layoutWeight(1.4).height(38).fontSize(13).fontWeight(FontWeight.Medium)
             .fontColor(SURFACE).backgroundColor(this.accent)
@@ -7194,12 +7197,13 @@ struct Index {
         onSubmitted: (bugKey: string) => {
           try {
             this.getUIContext().getPromptAction().showToast({
-              message: this.l10n('反馈已提交（', 'Feedback submitted (') + bugKey + this.l10n('）', ')')
+              message: trf('反馈已提交（{0}）', [bugKey], this.uiLocale)
             });
           } catch (_) {}
         }
       })
     }.width('100%').height('100%')
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 
   @Builder
@@ -7608,6 +7612,7 @@ struct Index {
           .hitTestBehavior(HitTestMode.Transparent)
       }
     }.width('100%').height('100%')
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 
   private floatingPillWidth(): number {
@@ -8144,5 +8149,6 @@ struct Index {
           )
       }
     }.width('100%').height('100%')
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

@@ -1,4 +1,4 @@
-import { tr } from '../i18n/UiLanguage';
+import { isRtlLocale, tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -280,5 +280,6 @@ export struct SearchPage {
         }
       }.width('100%').layoutWeight(1)
     }.width('100%').height('100%').padding({ top: 5 }).backgroundColor(SURFACE)
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

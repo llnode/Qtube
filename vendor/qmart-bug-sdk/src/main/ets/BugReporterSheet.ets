@@ -6,6 +6,7 @@ import {
   BugSeverity,
   QmartBugSdk,
 } from './QmartBugSdk';
+import { bugT, isBugSdkRtlLocale } from './BugReporterI18n';
 
 interface UploadedItem {
   uri: string;
@@ -17,40 +18,38 @@ interface UploadedItem {
 
 interface CategoryChoice {
   value: BugCategory;
-  labelZh: string;
-  labelEn: string;
+  labelKey: string;
   symbol: Resource;
 }
 
 interface SeverityChoice {
   value: BugSeverity;
-  labelZh: string;
-  labelEn: string;
+  labelKey: string;
   dotColor: string;
 }
 
 const CATEGORY_CHOICES: CategoryChoice[] = [
-  { value: 'ui', labelZh: '界面显示', labelEn: 'UI / Layout', symbol: $r('sys.symbol.paintpalette') },
-  { value: 'crash', labelZh: '闪退报错', labelEn: 'Crash', symbol: $r('sys.symbol.exclamationmark_triangle_fill') },
-  { value: 'network', labelZh: '网络加载', labelEn: 'Network', symbol: $r('sys.symbol.wifi_slash') },
-  { value: 'performance', labelZh: '卡顿耗电', labelEn: 'Performance', symbol: $r('sys.symbol.square_stack_3d') },
-  { value: 'feature', labelZh: '功能异常', labelEn: 'Feature', symbol: $r('sys.symbol.wrench_and_screwdriver') },
-  { value: 'other', labelZh: '其他建议', labelEn: 'Suggestion', symbol: $r('sys.symbol.ellipsis_message') },
+  { value: 'ui', labelKey: 'cat_ui', symbol: $r('sys.symbol.paintpalette') },
+  { value: 'crash', labelKey: 'cat_crash', symbol: $r('sys.symbol.exclamationmark_triangle_fill') },
+  { value: 'network', labelKey: 'cat_network', symbol: $r('sys.symbol.wifi_slash') },
+  { value: 'performance', labelKey: 'cat_performance', symbol: $r('sys.symbol.square_stack_3d') },
+  { value: 'feature', labelKey: 'cat_feature', symbol: $r('sys.symbol.wrench_and_screwdriver') },
+  { value: 'other', labelKey: 'cat_other', symbol: $r('sys.symbol.ellipsis_message') },
 ];
 
 const SEVERITY_CHOICES: SeverityChoice[] = [
-  { value: 'blocker', labelZh: '阻塞', labelEn: 'Blocker', dotColor: '#E84026' },
-  { value: 'high', labelZh: '高', labelEn: 'High', dotColor: '#ED6F21' },
-  { value: 'normal', labelZh: '普通', labelEn: 'Normal', dotColor: '#0A59F7' },
-  { value: 'low', labelZh: '建议', labelEn: 'Low', dotColor: '#64748B' },
+  { value: 'blocker', labelKey: 'sev_blocker', dotColor: '#E84026' },
+  { value: 'high', labelKey: 'sev_high', dotColor: '#ED6F21' },
+  { value: 'normal', labelKey: 'sev_normal', dotColor: '#0A59F7' },
+  { value: 'low', labelKey: 'sev_low', dotColor: '#64748B' },
 ];
 
 @Component
 export struct QmartBugReporterSheet {
-  @Prop appDisplayName: string = '应用';
+  @Prop appDisplayName: string = '';
   @Prop darkMode: boolean = false;
   @Prop accentColor: string = '#0A59F7';
-  @Prop locale: string = 'zh-Hans';
+  @Prop locale: string = '';
   /**
    * Optional explicit sheet container height when embedded inside a custom dialog.
    * When used inside HarmonyOS native `bindSheet`, leaving this at `'100%'` binds directly
@@ -102,9 +101,21 @@ export struct QmartBugReporterSheet {
     }
   }
 
-  private isEn(): boolean {
-    const loc = (this.locale || '').toLowerCase();
-    return loc.length > 0 && !loc.startsWith('zh');
+  private effectiveLocale(): string {
+    const raw = (this.locale || '').trim();
+    if (raw.length > 0 && raw.toLowerCase() !== 'system') {
+      return raw;
+    }
+    return QmartBugSdk.getCurrentLocale();
+  }
+
+  private t(key: string, arg0: string = ''): string {
+    return bugT(this.effectiveLocale(), key, arg0);
+  }
+
+  private resolvedAppName(): string {
+    const clean = (this.appDisplayName || '').trim();
+    return clean.length > 0 ? clean : this.t('app_default');
   }
 
   private sheetCanvasBg(): string {
@@ -153,9 +164,9 @@ export struct QmartBugReporterSheet {
     const crumbs = QmartBugSdk.getBreadcrumbCount();
     const errs = QmartBugSdk.getCapturedErrorCount();
     if (errs > 0) {
-      diagParts.push(this.isEn() ? `${errs} errors` : `${errs} 条异常`);
+      diagParts.push(this.t('errors_count', `${errs}`));
     } else if (crumbs > 0) {
-      diagParts.push(this.isEn() ? `${crumbs} events` : `${crumbs} 条轨迹`);
+      diagParts.push(this.t('events_count', `${crumbs}`));
     }
     return diagParts.join(' · ');
   }
@@ -196,7 +207,7 @@ export struct QmartBugReporterSheet {
 
   private async pickMedia(): Promise<void> {
     if (this.attachments.length >= 4) {
-      this.errorText = this.isEn() ? 'Up to 4 attachments allowed' : '最多可上传 4 个截图或录屏附件';
+      this.errorText = this.t('err_max_attachments');
       this.formScroller.scrollEdge(Edge.Top);
       return;
     }
@@ -204,7 +215,7 @@ export struct QmartBugReporterSheet {
     try {
       const ready = await QmartBugSdk.ensureReady();
       if (!ready) {
-        this.errorText = this.isEn() ? 'Feedback service unavailable. Check network.' : '无法连接反馈服务，请检查网络后重试';
+        this.errorText = this.t('err_service_unavailable');
         this.formScroller.scrollEdge(Edge.Top);
         return;
       }
@@ -241,7 +252,7 @@ export struct QmartBugReporterSheet {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.errorText = this.isEn() ? `Upload failed: ${msg}` : `附件上传失败：${msg}`;
+      this.errorText = this.t('err_upload_failed', msg);
       this.formScroller.scrollEdge(Edge.Top);
     } finally {
       this.uploading = false;
@@ -263,9 +274,7 @@ export struct QmartBugReporterSheet {
       return;
     }
     if (this.title.trim().length < 2) {
-      this.errorText = this.isEn()
-        ? 'Please enter a short summary (at least 2 characters).'
-        : '请先填写至少 2 个字的问题简述';
+      this.errorText = this.t('err_summary_too_short');
       this.formScroller.scrollEdge(Edge.Top);
       return;
     }
@@ -274,7 +283,7 @@ export struct QmartBugReporterSheet {
     try {
       const ready = await QmartBugSdk.ensureReady();
       if (!ready) {
-        this.errorText = this.isEn() ? 'Feedback service unavailable. Check network.' : '无法连接反馈服务，请检查网络后重试';
+        this.errorText = this.t('err_service_unavailable');
         this.formScroller.scrollEdge(Edge.Top);
         return;
       }
@@ -295,7 +304,7 @@ export struct QmartBugReporterSheet {
       this.onSubmitted(res.public_key);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.errorText = this.isEn() ? `Submit failed: ${msg}` : `提交失败：${msg}`;
+      this.errorText = this.t('err_submit_failed', msg);
       this.formScroller.scrollEdge(Edge.Top);
     } finally {
       this.submitting = false;
@@ -308,7 +317,7 @@ export struct QmartBugReporterSheet {
       SymbolGlyph(item.symbol)
         .fontSize(14)
         .fontColor([this.category === item.value ? Color.White : this.textSecondary()])
-      Text(this.isEn() ? item.labelEn : item.labelZh)
+      Text(this.t(item.labelKey))
         .fontSize(13)
         .fontWeight(this.category === item.value ? FontWeight.Medium : FontWeight.Normal)
         .fontColor(this.category === item.value ? Color.White : this.textPrimary())
@@ -335,13 +344,11 @@ export struct QmartBugReporterSheet {
       // 1. HarmonyOS Native Sheet Header (flexShrink: 0)
       Row({ space: 12 }) {
         Column({ space: 2 }) {
-          Text(this.isEn() ? 'Report an Issue' : '反馈问题')
+          Text(this.t('sheet_title'))
             .fontSize(20)
             .fontWeight(FontWeight.Bold)
             .fontColor(this.textPrimary())
-          Text(this.isEn()
-            ? `Sent to ${this.appDisplayName} team · Anonymous OK`
-            : `提交至 ${this.appDisplayName} 团队排查 · 支持匿名`)
+          Text(this.t('sheet_subtitle', this.resolvedAppName()))
             .fontSize(12)
             .fontColor(this.textSecondary())
             .maxLines(1)
@@ -386,13 +393,13 @@ export struct QmartBugReporterSheet {
             .alignItems(HorizontalAlign.Center)
             .margin({ top: 18 })
 
-            Text(this.isEn() ? 'Feedback Submitted' : '反馈已提交')
+            Text(this.t('submitted_title'))
               .fontSize(20)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.textPrimary())
 
             Row({ space: 8 }) {
-              Text(this.isEn() ? 'Ticket ID' : '反馈编号')
+              Text(this.t('ticket_id'))
                 .fontSize(12.5)
                 .fontColor(this.textSecondary())
               Text(this.createdKey)
@@ -403,7 +410,7 @@ export struct QmartBugReporterSheet {
                 SymbolGlyph(this.copiedTicket ? $r('sys.symbol.checkmark') : $r('sys.symbol.rectangle_on_rectangle'))
                   .fontSize(13)
                   .fontColor([this.copiedTicket ? '#0FA958' : this.textSecondary()])
-                Text(this.copiedTicket ? (this.isEn() ? 'Copied' : '已复制') : (this.isEn() ? 'Copy' : '复制'))
+                Text(this.copiedTicket ? this.t('copied') : this.t('copy'))
                   .fontSize(12)
                   .fontColor(this.copiedTicket ? '#0FA958' : this.textSecondary())
               }
@@ -416,9 +423,7 @@ export struct QmartBugReporterSheet {
             .backgroundColor(this.cardBg())
             .borderRadius(20)
 
-            Text(this.isEn()
-              ? 'Thank you for helping improve the app. Uploaded screenshots and recordings are stored privately and automatically deleted once resolved.'
-              : '感谢你的反馈，开发者会尽快排查定位；问题解决后，你上传的截图与录屏将自动清理。')
+            Text(this.t('submitted_desc'))
               .fontSize(13.5)
               .lineHeight(21)
               .textAlign(TextAlign.Center)
@@ -436,7 +441,7 @@ export struct QmartBugReporterSheet {
         .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
 
         Column() {
-          Button(this.isEn() ? 'Done' : '完成', { type: ButtonType.Capsule, stateEffect: true })
+          Button(this.t('done'), { type: ButtonType.Capsule, stateEffect: true })
             .width('100%')
             .height(44)
             .fontSize(15.5)
@@ -474,7 +479,7 @@ export struct QmartBugReporterSheet {
             // Card 1: Category + Severity (HarmonyOS Grouped Card)
             Column({ space: 14 }) {
               Column({ space: 8 }) {
-                Text(this.isEn() ? 'Category' : '问题类型')
+                Text(this.t('category_label'))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.textSecondary())
@@ -500,7 +505,7 @@ export struct QmartBugReporterSheet {
               Divider().strokeWidth(0.5).color(this.dividerColor())
 
               Column({ space: 8 }) {
-                Text(this.isEn() ? 'Severity' : '影响程度')
+                Text(this.t('severity_label'))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.textSecondary())
@@ -514,7 +519,7 @@ export struct QmartBugReporterSheet {
                         .height(6)
                         .borderRadius(3)
                         .backgroundColor(item.dotColor)
-                      Text(this.isEn() ? item.labelEn : item.labelZh)
+                      Text(this.t(item.labelKey))
                         .fontSize(13)
                         .fontWeight(this.severity === item.value ? FontWeight.Medium : FontWeight.Normal)
                         .fontColor(this.severity === item.value ? this.textPrimary() : this.textSecondary())
@@ -552,7 +557,7 @@ export struct QmartBugReporterSheet {
             // Card 2: Unified Title + Description Input Card
             Column() {
               Row({ space: 8 }) {
-                Text(this.isEn() ? 'Summary' : '问题简述')
+                Text(this.t('summary_label'))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.textSecondary())
@@ -568,7 +573,7 @@ export struct QmartBugReporterSheet {
               .padding({ left: 16, right: 16, top: 14, bottom: 2 })
 
               TextInput({
-                placeholder: this.isEn() ? 'e.g. Update progress bar stops moving' : '例如：更新界面进度条不动',
+                placeholder: this.t('summary_placeholder'),
                 text: this.title,
               })
                 .height(44)
@@ -593,9 +598,7 @@ export struct QmartBugReporterSheet {
                 .margin({ left: 16, right: 16 })
 
               TextArea({
-                placeholder: this.isEn()
-                  ? 'Steps to reproduce, actual vs. expected result (optional)'
-                  : '补充复现步骤、实际表现或期望结果（选填）',
+                placeholder: this.t('desc_placeholder'),
                 text: this.description,
               })
                 .height(104)
@@ -617,14 +620,12 @@ export struct QmartBugReporterSheet {
             // Card 3: Screenshots & Screen Recordings
             Column({ space: 10 }) {
               Row() {
-                Text(this.isEn() ? 'Screenshots & Video' : '截图或录屏')
+                Text(this.t('media_label'))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.textSecondary())
                 Blank()
-                Text(this.isEn()
-                  ? `${this.attachments.length}/4 · Auto-deleted`
-                  : `${this.attachments.length}/4 · 修复后自动清理`)
+                Text(this.t('media_hint', `${this.attachments.length}`))
                   .fontSize(11.5)
                   .fontColor(this.textTertiary())
               }
@@ -675,14 +676,14 @@ export struct QmartBugReporterSheet {
                   Column({ space: 4 }) {
                     if (this.uploading) {
                       LoadingProgress().width(20).height(20).color(this.accentColor)
-                      Text(this.isEn() ? 'Uploading' : '上传中')
+                      Text(this.t('uploading'))
                         .fontSize(10.5)
                         .fontColor(this.textSecondary())
                     } else {
                       SymbolGlyph($r('sys.symbol.plus'))
                         .fontSize(20)
                         .fontColor([this.textSecondary()])
-                      Text(this.isEn() ? 'Add' : '添加')
+                      Text(this.t('add'))
                         .fontSize(11.5)
                         .fontColor(this.textSecondary())
                     }
@@ -712,7 +713,7 @@ export struct QmartBugReporterSheet {
             // Card 4: Contact & Native HarmonyOS Diagnostics Switch
             Column() {
               Row({ space: 8 }) {
-                Text(this.isEn() ? 'Contact (Optional)' : '联系方式（选填）')
+                Text(this.t('contact_label'))
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.textSecondary())
@@ -721,9 +722,7 @@ export struct QmartBugReporterSheet {
               .padding({ left: 16, right: 16, top: 14, bottom: 2 })
 
               TextInput({
-                placeholder: this.isEn()
-                  ? 'Email for fix updates (leave blank for anonymous)'
-                  : '邮箱（留空则匿名提交，填写可接收修复通知）',
+                placeholder: this.t('contact_placeholder'),
                 text: this.contact,
               })
                 .height(44)
@@ -745,7 +744,7 @@ export struct QmartBugReporterSheet {
 
               Row({ space: 12 }) {
                 Column({ space: 3 }) {
-                  Text(this.isEn() ? 'Attach Device Diagnostics' : '附带设备与日志诊断信息')
+                  Text(this.t('attach_diag_label'))
                     .fontSize(14)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(this.textPrimary())
@@ -793,10 +792,10 @@ export struct QmartBugReporterSheet {
               }
               Text(
                 this.submitting
-                  ? (this.isEn() ? 'Submitting…' : '正在提交…')
+                  ? this.t('submitting_btn')
                   : this.uploading
-                    ? (this.isEn() ? 'Uploading Attachment…' : '附件上传中…')
-                    : (this.isEn() ? 'Submit Feedback' : '提交反馈')
+                    ? this.t('uploading_btn')
+                    : this.t('submit_btn')
               )
                 .fontSize(15.5)
                 .fontWeight(FontWeight.Medium)
@@ -819,5 +818,6 @@ export struct QmartBugReporterSheet {
     .width('100%')
     .height(this.sheetHeight)
     .backgroundColor(this.sheetCanvasBg())
+    .direction(isBugSdkRtlLocale(this.effectiveLocale()) ? Direction.Rtl : Direction.Ltr)
   }
 }

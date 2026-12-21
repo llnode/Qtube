@@ -1,3 +1,4 @@
+import { isRtlLocale, tr } from '../i18n/UiLanguage';
 import {
   LegalDocId,
   LegalSection,
@@ -12,10 +13,6 @@ export struct LegalDocumentDialog {
   @StorageProp('qtubeUiLocale') private uiLocale: string = 'zh-Hans';
   @StorageProp('videoLinkAccent') private accent: string = '#175EE8';
   @StorageLink('qtubeLegalDialogDoc') private activeDoc: LegalDocId = 'privacy';
-
-  private isZh(): boolean {
-    return this.uiLocale.toLowerCase().startsWith('zh');
-  }
 
   private closeDialog(): void {
     this.controller?.close();
@@ -35,7 +32,7 @@ export struct LegalDocumentDialog {
         .width(34)
         .height(34)
         .backgroundColor($r('app.color.page_raised'))
-        .accessibilityText(this.isZh() ? '关闭' : 'Close')
+        .accessibilityText(tr('关闭', this.uiLocale))
         .onClick(() => this.closeDialog())
       }.width('100%')
 
@@ -86,7 +83,7 @@ export struct LegalDocumentDialog {
       .constraintSize({ maxHeight: 380 })
       .scrollBar(BarState.Auto)
 
-      Button(this.isZh() ? '我知道了' : 'Got it', { type: ButtonType.Capsule })
+      Button(tr('我知道了', this.uiLocale), { type: ButtonType.Capsule })
         .width('100%')
         .height(44)
         .fontSize($r('sys.float.Body_L'))
@@ -101,5 +98,6 @@ export struct LegalDocumentDialog {
     .backgroundColor($r('app.color.settings_group_surface'))
     .borderRadius(24)
     .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+    .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

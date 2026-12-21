@@ -3,6 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
 import { decodePlayer, READ_PLAYER } from './OfficialPlayer';
+import { tr } from '../i18n/UiLanguage';
 import { DownloadLibrary } from './DownloadLibrary';
 import { WebPowerCoordinator } from './WebPowerCoordinator';
 
@@ -105,7 +106,7 @@ export class VideoDownload {
         return false;
       }
       progress(100);
-      await this.library.save(this.tempPath, id, title || 'YouTube 视频', channel, duration);
+      await this.library.save(this.tempPath, id, title || tr('YouTube 视频'), channel, duration);
       return true;
     } finally {
       DownloadLibrary.markPartDone(this.tempPath);

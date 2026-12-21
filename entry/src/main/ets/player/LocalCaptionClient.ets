@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { trf } from '../i18n/UiLanguage';
 import { QtubeQidService } from '../qid/QtubeQidService';
 import {
   ANDROID_CLIENT_VERSION,
@@ -790,7 +791,7 @@ export class LocalCaptionClient {
     }
 
     if (!orig.ok || orig.cues.length === 0) {
-      throw new Error('字幕加载失败 (HTTP ' + orig.status.toString() + ')');
+      throw new Error(trf('字幕加载失败 (HTTP {0})', [orig.status.toString()]));
     }
 
     if (!wantTranslate) {

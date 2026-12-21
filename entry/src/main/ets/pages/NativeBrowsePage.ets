@@ -1,4 +1,4 @@
-import { tr } from '../i18n/UiLanguage';
+import { isRtlLocale, tr } from '../i18n/UiLanguage';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -794,13 +794,13 @@ export struct NativeBrowsePage {
               }
             }
             Text(this.snapshot?.signedIn
-              ? (this.snapshot.subtitle || (this.uiLocale.startsWith('zh') ? '已登录 YouTube' : 'Signed in to YouTube'))
-              : (this.uiLocale.startsWith('zh') ? '登录后同步播放记录、订阅与互动' : 'Sign in for history, subscriptions & likes'))
+              ? (this.snapshot.subtitle || tr('已登录 YouTube', this.uiLocale))
+              : tr('登录后同步播放记录、订阅与互动', this.uiLocale))
               .fontSize(12.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           if (this.snapshot?.signedIn) {
             Row({ space: 6 }) {
-              Button(this.uiLocale.startsWith('zh') ? '频道' : 'Profile', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              Button(tr('频道', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
                 .height(32).fontSize(12).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
                 .padding({ left: 10, right: 10 })
                 .onClick(() => this.openProfile())
@@ -811,7 +811,7 @@ export struct NativeBrowsePage {
                 .onClick(() => this.onSignOut())
             }
           } else {
-            Button(this.uiLocale.startsWith('zh') ? '登录' : 'Sign in', { type: ButtonType.Capsule })
+            Button(tr('登录', this.uiLocale), { type: ButtonType.Capsule })
               .height(34).fontSize(12.5).fontColor(Color.White).backgroundColor(this.accent)
               .padding({ left: 14, right: 14 })
               .onClick(() => this.onSignIn())
@@ -835,8 +835,8 @@ export struct NativeBrowsePage {
           this.mineQuickTile($r('sys.symbol.star'), tr('稍后观看', this.uiLocale), () => {
             this.onBrowse('/playlist?list=WL', tr('稍后观看', this.uiLocale));
           })
-          this.mineQuickTile($r('sys.symbol.hand_thumbsup'), this.uiLocale.startsWith('zh') ? '赞过的' : 'Liked', () => {
-            this.onBrowse('/playlist?list=LL', this.uiLocale.startsWith('zh') ? '赞过的视频' : 'Liked videos');
+          this.mineQuickTile($r('sys.symbol.hand_thumbsup'), tr('赞过的', this.uiLocale), () => {
+            this.onBrowse('/playlist?list=LL', tr('赞过的视频', this.uiLocale));
           })
           this.mineQuickTile($r('sys.symbol.arrow_down_to_line'), tr('下载', this.uiLocale), () => {
             this.onDownloads();
@@ -880,7 +880,7 @@ export struct NativeBrowsePage {
       Scroll() {
         Row({ space: 7 }) {
           ForEach(this.channelTabs, (link: BrowseLink) => {
-            Button(link.title, { type: ButtonType.Capsule }).height(35).fontSize(13)
+            Button(tr(link.title, this.uiLocale), { type: ButtonType.Capsule }).height(35).fontSize(13)
               .padding({ left: 12, right: 12 })
               .fontColor(link.path === this.sourcePath() ? Color.White : TEXT)
               .backgroundColor(link.path === this.sourcePath() ? this.accent : $r('app.color.page_raised'))
@@ -1081,5 +1081,6 @@ export struct NativeBrowsePage {
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
     }.width('100%').height('100%')
       .backgroundColor(this.section === 'mine' ? $r('app.color.settings_page_bg') : $r('app.color.page_surface'))
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

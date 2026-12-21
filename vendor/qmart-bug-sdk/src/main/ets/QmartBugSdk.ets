@@ -3,6 +3,7 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { bugT } from './BugReporterI18n';
 
 export type BugSeverity = 'blocker' | 'high' | 'normal' | 'low';
 export type BugCategory = 'crash' | 'ui' | 'network' | 'performance' | 'feature' | 'other';
@@ -443,7 +444,10 @@ export class QmartBugSdk {
 
       const rawText = typeof resp.result === 'string' ? resp.result : '';
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        const friendly = QmartBugSdk.extractServerErrorMessage(rawText, `附件上传失败 (HTTP ${resp.responseCode})`);
+        const friendly = QmartBugSdk.extractServerErrorMessage(
+          rawText,
+          bugT(QmartBugSdk.getCurrentLocale(), 'err_upload_http', `${resp.responseCode}`)
+        );
         throw new Error(friendly);
       }
       return JSON.parse(rawText) as BugAttachmentUploadResult;
@@ -563,7 +567,10 @@ export class QmartBugSdk {
 
       const rawText = typeof resp.result === 'string' ? resp.result : '';
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        const friendly = QmartBugSdk.extractServerErrorMessage(rawText, `提交失败 (HTTP ${resp.responseCode})`);
+        const friendly = QmartBugSdk.extractServerErrorMessage(
+          rawText,
+          bugT(QmartBugSdk.getCurrentLocale(), 'err_submit_http', `${resp.responseCode}`)
+        );
         throw new Error(friendly);
       }
       QmartBugSdk.clearDraft();
@@ -592,9 +599,21 @@ export class QmartBugSdk {
     return fallback;
   }
 
+  static getCurrentLocale(): string {
+    try {
+      const provided = QmartBugSdk.config?.localeProvider ? QmartBugSdk.config.localeProvider() : '';
+      if (provided && provided.trim().length > 0 && provided.trim().toLowerCase() !== 'system') {
+        return provided.trim();
+      }
+    } catch (_) {
+      // ignore provider failure
+    }
+    return 'en-US';
+  }
+
   private static requireConfig(): QmartBugSdkConfig {
     if (!QmartBugSdk.config || !QmartBugSdk.config.ingestKey) {
-      throw new Error('反馈服务尚未初始化，请检查网络或配置后重试');
+      throw new Error(bugT(QmartBugSdk.getCurrentLocale(), 'err_not_initialized'));
     }
     return QmartBugSdk.config;
   }
@@ -604,11 +623,11 @@ export class QmartBugSdk {
     try {
       const stat = fileIo.statSync(file.fd);
       if (stat.size <= 0) {
-        throw new Error('所选文件为空，请重新选择');
+        throw new Error(bugT(QmartBugSdk.getCurrentLocale(), 'err_empty_file'));
       }
       if (stat.size > maxBytes) {
         const limitMb = Math.round(maxBytes / (1024 * 1024));
-        throw new Error(`单个附件超过 ${limitMb} MB 上限，请压缩或裁剪后重试`);
+        throw new Error(bugT(QmartBugSdk.getCurrentLocale(), 'err_file_too_large', `${limitMb}`));
       }
       const buf = new ArrayBuffer(stat.size);
       fileIo.readSync(file.fd, buf);

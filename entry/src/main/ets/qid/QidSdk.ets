@@ -1,6 +1,7 @@
 import { common, bundleManager, Want } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { http } from '@kit.NetworkKit';
+import { tr } from '../i18n/UiLanguage';
 import {
   QidJwk,
   generateRandomBase64Url,
@@ -458,11 +459,11 @@ export class QidSdk {
     QidSdk.requireConfig();
     const txId = QidSdk.parseQrLoginTxId(txIdOrUrl);
     if (txId.length === 0) {
-      throw new Error('未识别到有效的 QID 登录二维码');
+      throw new Error(tr('未识别到有效的 QID 登录二维码'));
     }
     const token = await QidSdk.getBearerToken();
     if (!token) {
-      throw new Error('请先在当前设备登录 QID 后再扫码');
+      throw new Error(tr('请先在当前设备登录 QID 后再扫码'));
     }
     const body: QrInspectBody = { transaction_id: txId };
     const data = await QidSdk.postJsonWithBearer<QrInspectResponseJson>(
@@ -471,13 +472,13 @@ export class QidSdk {
       token
     );
     if (!data.transaction_id) {
-      throw new Error(data.error_description || data.error || '无法解析二维码登录信息');
+      throw new Error(data.error_description || data.error || tr('无法解析二维码登录信息'));
     }
     return {
       transactionId: data.transaction_id,
       status: data.status || 'pending',
       clientId: data.client_id || '',
-      clientName: data.client_name || 'QID 应用',
+      clientName: data.client_name || tr('QID 应用'),
       appSlug: data.app_slug || '',
       scope: data.scope || '',
       deviceName: data.device_name || '',
@@ -491,11 +492,11 @@ export class QidSdk {
     QidSdk.requireConfig();
     const txId = QidSdk.parseQrLoginTxId(txIdOrUrl);
     if (txId.length === 0) {
-      throw new Error('未识别到有效的 QID 登录二维码');
+      throw new Error(tr('未识别到有效的 QID 登录二维码'));
     }
     const token = await QidSdk.getBearerToken();
     if (!token) {
-      throw new Error('QID 登录会话已失效，请重新登录当前设备');
+      throw new Error(tr('QID 登录会话已失效，请重新登录当前设备'));
     }
     const body: QrConfirmBody = { transaction_id: txId, decision: decision };
     const data = await QidSdk.postJsonWithBearer<QrConfirmResponseJson>(
@@ -504,7 +505,7 @@ export class QidSdk {
       token
     );
     if (!data.ok) {
-      throw new Error(data.error_description || data.error || '扫码确认失败');
+      throw new Error(data.error_description || data.error || tr('扫码确认失败'));
     }
     return {
       ok: true,

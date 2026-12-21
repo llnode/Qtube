@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { QidSdk } from './QidSdk';
+import { tr, trf } from '../i18n/UiLanguage';
 
 export const QID_CLOUD_VAULT_DEFAULT_ISSUER = 'https://account.qabc.net';
 
@@ -246,7 +247,7 @@ export class QidCloudVault {
     }
     const tok = await QidSdk.getBearerToken();
     if (!tok) {
-      throw new Error('请先登录 QID 账号后再访问加密服务器配置');
+      throw new Error(tr('请先登录 QID 账号后再访问加密服务器配置'));
     }
     return tok;
   }
@@ -278,7 +279,7 @@ export class QidCloudVault {
       });
       const text = typeof res.result === 'string' ? res.result : '';
       if (res.responseCode < 200 || res.responseCode >= 300) {
-        throw new Error(extractApiError(text, `QID Cloud Vault 请求失败 (HTTP ${res.responseCode})`));
+        throw new Error(extractApiError(text, trf('QID Cloud Vault 请求失败 (HTTP {0})', [res.responseCode.toString()])));
       }
       return JSON.parse(text.length > 0 ? text : '{}') as T;
     } finally {

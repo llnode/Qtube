@@ -6,7 +6,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { QmartBugSdk } from '@qmart/bug-sdk';
 import { AUTOPLAY_NEXT_KEY, DEFAULT_GLASS_INTENSITY, GLASS_INTENSITY_KEY } from './player/PlaybackPreferences';
-import { initializeUiLanguage, updateSystemUiLanguage } from './i18n/UiLanguage';
+import { initializeUiLanguage, resolveSystemUiLocale, updateSystemUiLanguage } from './i18n/UiLanguage';
 import { OnboardingPreferences } from './legal/OnboardingPreferences';
 import {
   AUDIO_DELAY_MS_KEY,
@@ -44,6 +44,7 @@ function isPcDevice(): boolean {
 
 export default class EntryAbility extends UIAbility {
   private windowStageLoaded: boolean = false;
+  private inConfigUpdate: boolean = false;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate('qtubeInBackground', false);
@@ -60,10 +61,10 @@ export default class EntryAbility extends UIAbility {
       endpoint: 'https://mart.qabc.net',
       ingestKey: 'qmb_live_WojYb_d_VW8yHO1Vfk43_eRso1_Rm9Je',
       authTokenProvider: () => QtubeQidService.getBearerToken(),
-      localeProvider: () => AppStorage.get<string>('qtubeUiLocale') ?? 'zh-Hans',
+      localeProvider: () => AppStorage.get<string>('qtubeUiLocale') || resolveSystemUiLocale(),
       diagnosticProvider: () => ({
         'app': 'Qtube',
-        'locale': AppStorage.get<string>('qtubeUiLocale') ?? 'zh-Hans',
+        'locale': AppStorage.get<string>('qtubeUiLocale') || resolveSystemUiLocale(),
         'colorMode': AppStorage.get<string>('qtubeColorMode') ?? 'system',
         'darkMode': AppStorage.get<boolean>('qtubeResolvedDark') === true,
         'qCloudEnabled': isBridgeActiveNow(),
@@ -156,8 +157,16 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    this.syncResolvedDark(newConfig.colorMode);
-    updateSystemUiLanguage(this.context);
+    if (this.inConfigUpdate) {
+      return;
+    }
+    this.inConfigUpdate = true;
+    try {
+      this.syncResolvedDark(newConfig.colorMode);
+      updateSystemUiLanguage(this.context);
+    } finally {
+      this.inConfigUpdate = false;
+    }
   }
 
   onForeground(): void {

@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { tr, trf } from '../i18n/UiLanguage';
 import { HomeCard, HomeSnapshot } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
 import { WatchDetails, WebComment } from './WatchDetails';
@@ -775,7 +776,22 @@ export class RemoteBridgeClient {
         const code = asStr(parsed['code']);
         const msg = asStr(parsed['message']);
         const errCode = asStr(parsed['error']) || ('HTTP ' + resp.responseCode.toString());
-        const detail = msg || errCode;
+        let detail = msg || errCode;
+        if (errCode === 'qid_not_bound_on_vps') {
+          detail = tr('qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据');
+        } else if (errCode === 'qid_sub_mismatch') {
+          detail = tr('当前登录的 QID 与该 qCloud 节点绑定的所有者不一致');
+        } else if (errCode === 'admin_token_required') {
+          detail = tr('仅已配置主令牌的 Qtube 终端可执行此操作。');
+        } else if (errCode === 'invalid_token' || errCode === 'Unauthorized') {
+          detail = tr('访问令牌无效或已撤销。');
+        } else if (errCode === 'token_not_found') {
+          detail = tr('未找到该令牌或已被撤销。');
+        } else if (errCode === 'missing_token_id') {
+          detail = tr('缺少要撤销的令牌 ID。');
+        } else if (resp.responseCode === 401 && !msg) {
+          detail = tr('QID 登录令牌已失效，请重新登录 QID');
+        }
         throw new Error(code ? (code + ':' + detail) : detail);
       }
       return parsed;
@@ -864,7 +880,7 @@ export class RemoteBridgeClient {
     }
     return {
       id,
-      label: asStr(raw['label']) || 'Qtube 终端',
+      label: asStr(raw['label']) || tr('Qtube 终端'),
       prefix: asStr(raw['prefix']),
       ownerQidSub: asStr(raw['ownerQidSub']),
       activated: asBool(raw['activated']),
@@ -936,7 +952,7 @@ export class RemoteBridgeClient {
     );
     const item = RemoteBridgeClient.parseClientTokenItem(data['item'] as JsonObj);
     if (!item) {
-      throw new Error('服务端返回令牌格式异常');
+      throw new Error(tr('服务端返回令牌格式异常'));
     }
     return {
       ok: asBool(data['ok']),
@@ -1040,12 +1056,12 @@ export class RemoteBridgeClient {
     const base = normalizeBridgeUrl(overrideUrl !== undefined ? overrideUrl : cfg.serverUrl);
     const tok = (overrideToken !== undefined ? overrideToken : cfg.token).trim();
     if (!base || tok.length < 16) {
-      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '未配置 qCloud 节点地址或访问令牌' };
+      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: tr('未配置 qCloud 节点地址或访问令牌') };
     }
     if (!bundleBytes || bundleBytes.byteLength < 100) {
-      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: '内置服务端升级包无效' };
+      return { ok: false, mode: 'ota', fromVersion: '', toVersion: '', requiresDockerRebuild: false, error: tr('内置服务端升级包无效') };
     }
-    if (onStage) onStage('正在通过云端 API 免 SSH 上传最新服务端升级包…');
+    if (onStage) onStage(tr('正在通过云端 API 免 SSH 上传最新服务端升级包…'));
     const client = http.createHttp();
     let respCode = 0;
     let parsed: JsonObj | null = null;
@@ -1077,7 +1093,7 @@ export class RemoteBridgeClient {
         fromVersion: '',
         toVersion: '',
         requiresDockerRebuild: false,
-        error: (err as Error)?.message || '云端热更新请求失败'
+        error: (err as Error)?.message || tr('云端热更新请求失败')
       };
     } finally {
       client.destroy();
@@ -1090,7 +1106,7 @@ export class RemoteBridgeClient {
         fromVersion: '',
         toVersion: '',
         requiresDockerRebuild: true,
-        error: '当前 qCloud 服务端版本尚不支持免 SSH 热更新，需通过 SSH 升级一次至 v1.3.0+'
+        error: tr('当前 qCloud 服务端版本尚不支持免 SSH 热更新，需通过 SSH 升级一次至 v1.3.0+')
       };
     }
     if (respCode === 409) {
@@ -1102,7 +1118,7 @@ export class RemoteBridgeClient {
         fromVersion: '',
         toVersion: '',
         requiresDockerRebuild: needRebuild,
-        error: errMsg || '本次更新需要重建容器，请通过 SSH 或终端完成升级'
+        error: errMsg || tr('本次更新需要重建容器，请通过 SSH 或终端完成升级')
       };
     }
     if (respCode < 200 || respCode >= 300 || !parsed || !asBool(parsed['ok'])) {
@@ -1113,13 +1129,13 @@ export class RemoteBridgeClient {
         fromVersion: '',
         toVersion: '',
         requiresDockerRebuild: false,
-        error: errMsg || ('云端热更新失败（HTTP ' + respCode.toString() + '）')
+        error: errMsg || trf('云端热更新失败（HTTP {0}）', [respCode.toString()])
       };
     }
 
     const fromVersion = asStr(parsed['fromVersion']);
     const toVersion = asStr(parsed['toVersion']);
-    if (onStage) onStage('服务端正在无感热重启至 v' + (toVersion || '新版') + '…');
+    if (onStage) onStage(trf('服务端正在无感热重启至 v{0}…', [toVersion || tr('新版')]));
 
     let liveVersion = '';
     for (let attempt = 0; attempt < 15; attempt++) {
@@ -1159,7 +1175,7 @@ export class RemoteBridgeClient {
     if (!base || (!idTok && !accTok && brTok.length < 16)) {
       return {
         ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
-        signedIn: false, accounts: [], error: '未配置服务器地址或 QID 登录态'
+        signedIn: false, accounts: [], error: tr('未配置服务器地址或 QID 登录态')
       };
     }
     if (brTok && isClientTerminalToken(brTok) && !idTok && !accTok) {
@@ -1197,9 +1213,9 @@ export class RemoteBridgeClient {
       if (resp.responseCode < 200 || resp.responseCode >= 300 || !parsed) {
         const errCode = parsed ? asStr(parsed['error']) : '';
         let msg = (parsed ? asStr(parsed['message']) : '') || errCode || ('HTTP ' + resp.responseCode.toString());
-        if (errCode === 'qid_not_bound_on_vps') msg = 'qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据';
-        else if (errCode === 'qid_sub_mismatch') msg = '当前登录的 QID 与该 qCloud 节点绑定的所有者不一致';
-        else if (resp.responseCode === 401) msg = 'QID 登录令牌已失效，请重新登录 QID';
+        if (errCode === 'qid_not_bound_on_vps') msg = tr('qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据');
+        else if (errCode === 'qid_sub_mismatch') msg = tr('当前登录的 QID 与该 qCloud 节点绑定的所有者不一致');
+        else if (resp.responseCode === 401) msg = tr('QID 登录令牌已失效，请重新登录 QID');
         return {
           ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
           signedIn: false, accounts: [], error: msg
@@ -1236,7 +1252,7 @@ export class RemoteBridgeClient {
     } catch (err) {
       return {
         ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
-        signedIn: false, accounts: [], error: (err as Error)?.message || '读取云端账号失败'
+        signedIn: false, accounts: [], error: (err as Error)?.message || tr('读取云端账号失败')
       };
     } finally {
       client.destroy();
@@ -1257,7 +1273,7 @@ export class RemoteBridgeClient {
     const url = normalizeBridgeUrl(overrideUrl || cfg.serverUrl);
     const tok = (overrideToken || cfg.token).trim();
     if (!url || tok.length < 16) {
-      throw new Error('请先配置 qCloud 节点地址与访问令牌');
+      throw new Error(tr('请先配置 qCloud 节点地址与访问令牌'));
     }
     const payload: Record<string, Object> = {};
     if (params.cookie !== undefined) payload['cookie'] = params.cookie;
@@ -1293,7 +1309,7 @@ export class RemoteBridgeClient {
     const url = normalizeBridgeUrl(overrideUrl || cfg.serverUrl);
     const tok = (overrideToken || cfg.token).trim();
     if (!url || tok.length < 16) {
-      throw new Error('请先配置 qCloud 节点地址与访问令牌');
+      throw new Error(tr('请先配置 qCloud 节点地址与访问令牌'));
     }
     const payload: Record<string, Object> = {};
     if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;
@@ -1319,7 +1335,7 @@ export class RemoteBridgeClient {
   static async pullCredentials(params: BridgePullParams): Promise<BridgePullResult> {
     const url = normalizeBridgeUrl(params.serverUrl);
     if (!url) {
-      throw new Error('请先填写 qCloud 节点地址');
+      throw new Error(tr('请先填写 qCloud 节点地址'));
     }
     const payload: Record<string, Object> = {};
     if (params.qidIdToken) payload['qidIdToken'] = params.qidIdToken;

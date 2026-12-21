@@ -3,6 +3,7 @@ import { url as arkUrl } from '@kit.ArkTS';
 import { YTCoreLogger } from '../common/YTCoreLogger';
 import { AuthAccountStatus, AuthStage, AuthTokenResponse } from './AuthModels';
 import { SmartTubeAuthProbe } from './SmartTubeAuthProbe';
+import { tr, trf } from '../../../../i18n/UiLanguage';
 import { CookieAuthCredential } from './CookieAuthCredential';
 import { SapisidHashUtil } from './SapisidHashUtil';
 import { HttpDownloader } from '../network/HttpDownloader';
@@ -380,7 +381,7 @@ export class AuthSessionManager {
       if (!code.deviceCode || !code.userCode) {
         this.deviceStage = AuthStage.FAILED;
         this.deviceLastErrorCode = 'empty_device_code';
-        this.deviceLastError = '无法获取设备码，请稍后重试';
+        this.deviceLastError = tr('无法获取设备码，请稍后重试');
         this.deviceFlowActive = false;
         return this.getStatus();
       }
@@ -399,7 +400,7 @@ export class AuthSessionManager {
       this.deviceStage = AuthStage.FAILED;
       this.deviceFlowActive = false;
       this.deviceLastErrorCode = 'network_error';
-      this.deviceLastError = e instanceof Error ? e.message : '网络错误';
+      this.deviceLastError = e instanceof Error ? e.message : tr('网络错误');
       logger.error(`Device login request failed: ${this.deviceLastError}`);
       return this.getStatus();
     }
@@ -802,7 +803,7 @@ export class AuthSessionManager {
       logger.error('Refresh failed');
       const status = this.getStatus();
       status.stage = AuthStage.FAILED;
-      status.lastError = '网络错误，无法刷新 token';
+      status.lastError = tr('网络错误，无法刷新 token');
       return status;
     }
   }
@@ -1079,17 +1080,17 @@ export class AuthSessionManager {
   private toUserMessage(code: string): string {
     switch (code) {
       case 'invalid_grant':
-        return '登录状态已失效，请重新登录';
+        return tr('登录状态已失效，请重新登录');
       case 'expired_token':
-        return '设备码已过期，请重新开始登录';
+        return tr('设备码已过期，请重新开始登录');
       case 'access_denied':
-        return '授权被拒绝';
+        return tr('授权被拒绝');
       case 'authorization_pending':
-        return '等待授权中';
+        return tr('等待授权中');
       case 'slow_down':
-        return '请稍后再试';
+        return tr('请稍后再试');
       default:
-        return code.length > 0 ? `登录失败：${code}` : '登录失败';
+        return code.length > 0 ? trf('登录失败：{0}', [code]) : tr('登录失败');
     }
   }
 }

@@ -1,6 +1,7 @@
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { tr } from '../i18n/UiLanguage';
 
 export class ApiKey {
   private static alias: Uint8Array = new util.TextEncoder().encodeInto('video_link_youtube_api_key');
@@ -17,14 +18,14 @@ export class ApiKey {
       if ((error as BusinessError).code === asset.ErrorCode.NOT_FOUND) {
         return '';
       }
-      throw new Error('无法读取系统密钥存储');
+      throw new Error(tr('无法读取系统密钥存储'));
     }
   }
 
   static async save(input: string): Promise<void> {
     const key = input.trim();
     if (!/^[A-Za-z0-9_-]{20,120}$/.test(key)) {
-      throw new Error('请输入有效的 Google Cloud API Key');
+      throw new Error(tr('请输入有效的 Google Cloud API Key'));
     }
     const attributes: asset.AssetMap = new Map();
     attributes.set(asset.Tag.ALIAS, ApiKey.alias);
@@ -35,7 +36,7 @@ export class ApiKey {
     try {
       await asset.add(attributes);
     } catch (_) {
-      throw new Error('无法保存到系统密钥存储');
+      throw new Error(tr('无法保存到系统密钥存储'));
     }
   }
 
@@ -46,7 +47,7 @@ export class ApiKey {
       await asset.remove(attributes);
     } catch (error) {
       if ((error as BusinessError).code !== asset.ErrorCode.NOT_FOUND) {
-        throw new Error('无法移除 API Key');
+        throw new Error(tr('无法移除 API Key'));
       }
     }
   }

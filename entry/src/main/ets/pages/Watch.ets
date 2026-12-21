@@ -1,4 +1,4 @@
-import { tr } from '../i18n/UiLanguage';
+import { isRtlLocale, tr, trf } from '../i18n/UiLanguage';
 import { isNativeBrowsePath } from '../feed/NativeBrowseData';
 import { qtubeVideoCard } from '../components/VideoCard';
 import {
@@ -7727,8 +7727,8 @@ export struct WatchPage {
           Text(this.activeCaptionText.length > 0
             ? this.activeCaptionText
             : (this.activeCaptionTlang
-              ? (this.uiLocale.startsWith('zh') ? '正在翻译字幕…' : 'Translating captions…')
-              : (this.uiLocale.startsWith('zh') ? '正在加载字幕…' : 'Loading captions…')))
+              ? tr('正在翻译字幕…', this.uiLocale)
+              : tr('正在加载字幕…', this.uiLocale)))
             .fontSize(this.nativeCaptionFontSize())
             .lineHeight(this.nativeCaptionFontSize() + 5)
             .fontColor(SURFACE)
@@ -8019,11 +8019,10 @@ export struct WatchPage {
   }
 
   private nativeCaptionSizeLabel(size: number): string {
-    const zh = this.uiLocale.startsWith('zh');
-    if (size === 0) return zh ? '小' : 'S';
-    if (size === 1) return zh ? '中' : 'M';
-    if (size === 2) return zh ? '大' : 'L';
-    return zh ? '特大' : 'XL';
+    if (size === 0) return tr('小', this.uiLocale);
+    if (size === 1) return tr('中', this.uiLocale);
+    if (size === 2) return tr('大', this.uiLocale);
+    return tr('特大', this.uiLocale);
   }
 
   private orderedTranslationLanguages(): BridgeCaptionTranslationLang[] {
@@ -8210,7 +8209,7 @@ export struct WatchPage {
       }
       this.captionTracksLoading = false;
       this.captionTracksLoaded = false;
-      this.captionError = this.uiLocale.startsWith('zh') ? '字幕列表加载失败，请重试' : 'Failed to load captions';
+      this.captionError = tr('字幕列表加载失败，请重试', this.uiLocale);
       hilog.warn(0x0, TAG, 'Failed to fetch caption catalog for %{public}s: %{public}s', id, String((err as Error)?.message || err));
     }
   }
@@ -8246,16 +8245,14 @@ export struct WatchPage {
         this.activeCaptionVssId = '';
         this.activeCaptionTlang = '';
         this.activeCaptionLabel = '';
-        this.showPipMessage(this.uiLocale.startsWith('zh')
-          ? 'qCloud 服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「qCloud」热更新）'
-          : 'Upgrade qCloud server to v1.3.9 for subtitles');
+        this.showPipMessage(tr('qCloud 服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「qCloud」热更新）', this.uiLocale));
         return;
       }
       if (res.cues.length === 0) {
         this.activeCaptionVssId = '';
         this.activeCaptionTlang = '';
         this.activeCaptionLabel = '';
-        this.captionError = this.uiLocale.startsWith('zh') ? '该字幕轨暂无内容' : 'No subtitle lines available';
+        this.captionError = tr('该字幕轨暂无内容', this.uiLocale);
         this.showPipMessage(this.captionError);
         return;
       }
@@ -8264,8 +8261,8 @@ export struct WatchPage {
       this.ensureCaptionSyncTimer();
       this.showPipMessage(
         tlang
-          ? (this.uiLocale.startsWith('zh') ? ('自动翻译 · ' + (tlangName || tlang)) : ('Auto-translate · ' + (tlangName || tlang)))
-          : (this.uiLocale.startsWith('zh') ? ('字幕 · ' + track.name) : ('Captions · ' + track.name))
+          ? trf('自动翻译 · {0}', [tlangName || tlang], this.uiLocale)
+          : trf('字幕 · {0}', [track.name], this.uiLocale)
       );
     } catch (err) {
       if (seq !== this.captionRequestSeq || this.params?.id !== id) {
@@ -8276,8 +8273,8 @@ export struct WatchPage {
       this.activeCaptionTlang = '';
       this.activeCaptionLabel = '';
       this.captionError = tlang
-        ? (this.uiLocale.startsWith('zh') ? '自动翻译字幕加载失败，请重试' : 'Failed to load auto-translated captions')
-        : (this.uiLocale.startsWith('zh') ? '字幕加载失败，请重试' : 'Failed to load captions');
+        ? tr('自动翻译字幕加载失败，请重试', this.uiLocale)
+        : tr('字幕加载失败，请重试', this.uiLocale);
       this.showPipMessage(this.captionError);
       hilog.warn(0x0, TAG, 'Failed to fetch caption cues for %{public}s: %{public}s', id, String((err as Error)?.message || err));
     }
@@ -8304,7 +8301,7 @@ export struct WatchPage {
             Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
               SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(16).fontColor([INK])
             }.width(30).height(30).onClick(() => { this.captionMenuView = 'tracks'; })
-            Text(this.uiLocale.startsWith('zh') ? '自动翻译' : 'Auto-translate')
+            Text(tr('自动翻译', this.uiLocale))
               .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
           }.width('100%')
           Scroll() {
@@ -8326,12 +8323,10 @@ export struct WatchPage {
           }.width('100%')
 
           if (this.captionUpgradeNeeded) {
-            Text(this.uiLocale.startsWith('zh')
-              ? '当前 qCloud 服务端尚未升级到 v1.3.9，暂不支持云端字幕与自动翻译。请前往「我的」→「qCloud」一键热更新（当前视频不受影响）。'
-              : 'Your qCloud server needs v1.3.9+ for native subtitles & auto-translate. Upgrade in You → qCloud.')
+            Text(tr('当前 qCloud 服务端尚未升级到 v1.3.9，暂不支持云端字幕与自动翻译。请前往「我的」→「qCloud」一键热更新（当前视频不受影响）。', this.uiLocale))
               .fontSize(12).lineHeight(18).fontColor(SECONDARY)
           } else if (this.captionTracksLoading && this.captionTracks.length === 0) {
-            Text(this.uiLocale.startsWith('zh') ? '正在获取可用字幕…' : 'Loading available captions…')
+            Text(tr('正在获取可用字幕…', this.uiLocale))
               .fontSize(13).fontColor(SECONDARY).padding({ top: 4, bottom: 4 })
           } else if (this.captionError && this.captionTracks.length === 0) {
             Text(this.captionError).fontSize(12).fontColor(SECONDARY)
@@ -8339,12 +8334,12 @@ export struct WatchPage {
               .backgroundColor(this.accent).fontColor(SURFACE)
               .onClick(() => this.loadCaptionTracks(true))
           } else if (this.captionTracksLoaded && this.captionTracks.length === 0) {
-            Text(this.uiLocale.startsWith('zh') ? '当前视频暂无可用字幕' : 'No captions available for this video')
+            Text(tr('当前视频暂无可用字幕', this.uiLocale))
               .fontSize(13).fontColor(SECONDARY).padding({ top: 4, bottom: 4 })
           } else {
             Scroll() {
               Column({ space: 2 }) {
-                Button((this.uiLocale.startsWith('zh') ? '关闭字幕' : 'Off') + (!this.activeCaptionVssId ? '  ✓' : ''),
+                Button(tr('关闭字幕', this.uiLocale) + (!this.activeCaptionVssId ? '  ✓' : ''),
                   { buttonStyle: ButtonStyleMode.TEXTUAL })
                   .width('100%').height(36).fontSize(13)
                   .fontColor(!this.activeCaptionVssId ? this.accent : INK)
@@ -8362,8 +8357,8 @@ export struct WatchPage {
                   Divider().color(COMMENT_LINE).margin({ top: 4, bottom: 4 })
                   Button(
                     this.activeCaptionTlang
-                      ? ((this.uiLocale.startsWith('zh') ? '自动翻译 · ' : 'Auto-translate · ') + (this.activeCaptionLabel || this.activeCaptionTlang) + '  ›')
-                      : (this.uiLocale.startsWith('zh') ? '自动翻译  ›' : 'Auto-translate  ›'),
+                      ? (trf('自动翻译 · {0}', [this.activeCaptionLabel || this.activeCaptionTlang], this.uiLocale) + '  ›')
+                      : (tr('自动翻译', this.uiLocale) + '  ›'),
                     { buttonStyle: ButtonStyleMode.TEXTUAL }
                   )
                     .width('100%').height(36).fontSize(13)
@@ -9201,7 +9196,7 @@ export struct WatchPage {
   @Builder
   commentComposer() {
     Row({ space: 8 }) {
-      TextArea({ placeholder: this.uiLocale.startsWith('zh') ? '添加公开评论…' : 'Add a comment…', text: this.commentDraft })
+      TextArea({ placeholder: tr('添加公开评论…', this.uiLocale), text: this.commentDraft })
         .layoutWeight(1).height(42).fontSize(14).maxLength(10000)
         .onChange(value => { this.commentDraft = value; })
       Button(tr('发送', this.uiLocale), { type: ButtonType.Capsule }).height(36).fontSize(13).backgroundColor(this.accent)
@@ -9622,7 +9617,10 @@ export struct WatchPage {
         Column() {
           this.liveChatPanel(true)
         }.width(this.fullscreenChatWidth()).height(this.availableHeight - 142)
-          .position({ x: this.availableWidth - this.fullscreenChatWidth() - 14, y: 76 })
+          .position({
+            x: isRtlLocale(this.uiLocale) ? 14 : (this.availableWidth - this.fullscreenChatWidth() - 14),
+            y: 76
+          })
           .backgroundColor('#C2151515').borderRadius(16).clip(true).zIndex(5)
           .transition(TransitionEffect.move(TransitionEdge.END).animation({ duration: 220, curve: Curve.FastOutSlowIn }))
       }
@@ -9640,5 +9638,6 @@ export struct WatchPage {
           .transition(TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut }))
       }
     }.width('100%').height('100%')
+      .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

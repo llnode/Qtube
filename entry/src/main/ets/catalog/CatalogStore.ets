@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore as rdb } from '@kit.ArkData';
 import { Video } from './Models';
+import { tr } from '../i18n/UiLanguage';
 
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
@@ -61,7 +62,7 @@ export class CatalogStore {
       await tx.commit();
     } catch (_) {
       await tx.rollback();
-      throw new Error('无法清理过期缓存');
+      throw new Error(tr('无法清理过期缓存'));
     }
   }
 
@@ -114,7 +115,7 @@ export class CatalogStore {
       await tx.commit();
     } catch (_) {
       await tx.rollback();
-      throw new Error('无法保存搜索结果');
+      throw new Error(tr('无法保存搜索结果'));
     }
   }
 
@@ -128,12 +129,12 @@ export class CatalogStore {
       for (const id of missingIds) {
         await tx.execute('INSERT INTO videos (id, title, channel, thumbnail, duration, kids, saved) ' +
           'VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET saved = excluded.saved',
-          [id, 'YouTube 视频', id, '', '', 1, now]);
+          [id, tr('YouTube 视频'), id, '', '', 1, now]);
       }
       await tx.commit();
     } catch (_) {
       await tx.rollback();
-      throw new Error('无法刷新收藏信息');
+      throw new Error(tr('无法刷新收藏信息'));
     }
   }
 
@@ -152,9 +153,17 @@ export class CatalogStore {
   }
 
   async favorites(): Promise<Video[]> {
-    return this.read("SELECT f.id, COALESCE(v.title, 'YouTube 视频'), COALESCE(v.channel, f.id), " +
+    const videos = await this.read("SELECT f.id, COALESCE(v.title, ''), COALESCE(v.channel, f.id), " +
       "COALESCE(v.thumbnail, ''), COALESCE(v.duration, ''), COALESCE(v.kids, 1) FROM favorites f " +
       'LEFT JOIN videos v ON f.id = v.id AND v.saved > ? ORDER BY f.saved DESC', [Date.now() - MAX_AGE_MS]);
+    return videos.map((video: Video): Video => video.title ? video : {
+      id: video.id,
+      title: tr('YouTube 视频'),
+      channel: video.channel,
+      thumbnail: video.thumbnail,
+      duration: video.duration,
+      kids: video.kids
+    });
   }
 
   async favoritesToRefresh(): Promise<string[]> {

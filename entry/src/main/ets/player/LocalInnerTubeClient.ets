@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { url as arkUrl } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { tr, trf } from '../i18n/UiLanguage';
 import { HomeCard, HomeSnapshot } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
 import { RelatedVideo, WatchDetails, WebComment } from './WatchDetails';
@@ -2103,7 +2104,7 @@ export class LocalInnerTubeClient {
     }
 
     if (cleanPath === '/feed/subscriptions') {
-      title = isZh ? '订阅内容' : 'Subscriptions';
+      title = tr('订阅内容');
       if (signedIn) {
         const body: Record<string, Object> = {};
         body['browseId'] = 'FEsubscriptions';
@@ -2116,16 +2117,16 @@ export class LocalInnerTubeClient {
         }
       }
     } else if (cleanPath === '/feed/channels') {
-      title = isZh ? '全部频道' : 'All Channels';
+      title = tr('全部频道');
       if (signedIn) {
         const body: Record<string, Object> = {};
         body['browseId'] = 'FEchannels';
         const data = await LocalInnerTubeClient.postInnerTube('browse', body, hl, gl, 14000);
         collectRawChannels(data, seen, cards, links, 200);
-        subtitle = isZh ? ('已订阅 ' + cards.length.toString() + ' 个频道') : (cards.length.toString() + ' subscribed channels');
+        subtitle = trf('已订阅 {0} 个频道', [cards.length.toString()]);
       }
     } else if (cleanPath === '/feed/history') {
-      title = isZh ? '历史记录' : 'History';
+      title = tr('历史记录');
       if (signedIn) {
         const body: Record<string, Object> = {};
         body['browseId'] = 'FEhistory';
@@ -2133,7 +2134,7 @@ export class LocalInnerTubeClient {
         collectRawVideoCards(data, seen, cards, { forceShorts: false, skipShortsShelves: false, onlyShorts: false, limit: 48, continuations: conts });
       }
     } else if (cleanPath === '/feed/playlists') {
-      title = isZh ? '播放列表' : 'Playlists';
+      title = tr('播放列表');
       if (signedIn) {
         const body: Record<string, Object> = {};
         body['browseId'] = 'FElibrary';
@@ -2141,7 +2142,7 @@ export class LocalInnerTubeClient {
         collectRawPlaylists(data, seen, cards, links, 60);
       }
     } else if (cleanPath === '/feed/you' || cleanPath === '/feed/library') {
-      title = isZh ? '我的' : 'You';
+      title = tr('我的');
       if (signedIn) {
         let ownChannelPath = '';
         const acc = await LocalInnerTubeClient.getAccountSummary(hl, gl);
@@ -2156,9 +2157,9 @@ export class LocalInnerTubeClient {
         if (ownChannelPath) {
           links.push({ title: title || ownChannelPath, path: ownChannelPath, avatar });
         }
-        links.push({ title: '观看历史', path: '/feed/history', avatar: '' });
-        links.push({ title: '稍后观看', path: '/playlist?list=WL', avatar: '' });
-        links.push({ title: '赞过的视频', path: '/playlist?list=LL', avatar: '' });
+        links.push({ title: tr('观看历史'), path: '/feed/history', avatar: '' });
+        links.push({ title: tr('稍后观看'), path: '/playlist?list=WL', avatar: '' });
+        links.push({ title: tr('赞过的视频'), path: '/playlist?list=LL', avatar: '' });
         try {
           const libBody: Record<string, Object> = {};
           libBody['browseId'] = 'FElibrary';
@@ -2208,19 +2209,19 @@ export class LocalInnerTubeClient {
 
         const videosTabPath = requestedTab === 'videos' ? (tabBase + '/videos') : tabBase;
         if (videosSpec) {
-          tabs.push({ title: isZh ? '视频' : 'Videos', path: videosTabPath, avatar: '', selected: requestedTab === 'default' || requestedTab === 'videos' });
+          tabs.push({ title: tr('视频'), path: videosTabPath, avatar: '', selected: requestedTab === 'default' || requestedTab === 'videos' });
         }
         if (shortsSpec) {
           tabs.push({ title: 'Shorts', path: tabBase + '/shorts', avatar: '', selected: requestedTab === 'shorts' });
         }
         if (streamsSpec) {
-          tabs.push({ title: isZh ? '直播' : 'Live', path: tabBase + '/streams', avatar: '', selected: requestedTab === 'streams' || requestedTab === 'live' });
+          tabs.push({ title: tr('直播'), path: tabBase + '/streams', avatar: '', selected: requestedTab === 'streams' || requestedTab === 'live' });
         }
         if (playlistsSpec) {
-          tabs.push({ title: isZh ? '播放列表' : 'Playlists', path: tabBase + '/playlists', avatar: '', selected: requestedTab === 'playlists' });
+          tabs.push({ title: tr('播放列表'), path: tabBase + '/playlists', avatar: '', selected: requestedTab === 'playlists' });
         }
         if (homeSpec || tabs.length === 0) {
-          tabs.push({ title: isZh ? '首页' : 'Home', path: tabBase + '/featured', avatar: '', selected: requestedTab === 'featured' });
+          tabs.push({ title: tr('首页'), path: tabBase + '/featured', avatar: '', selected: requestedTab === 'featured' });
         }
 
         let targetSpec: ChannelTabSpec | undefined = undefined;
@@ -3058,7 +3059,7 @@ export class LocalInnerTubeClient {
         avatar: acc?.avatar || '',
         message: cleanText,
         runs: runs.length > 0 ? runs : undefined,
-        date: '刚刚',
+        date: tr('刚刚'),
         likes: '',
         liked: false,
         disliked: false,
@@ -3102,7 +3103,7 @@ export class LocalInnerTubeClient {
         avatar: acc?.avatar || '',
         message: cleanText,
         runs: runs.length > 0 ? runs : undefined,
-        date: '刚刚',
+        date: tr('刚刚'),
         likes: '',
         liked: false,
         disliked: false,

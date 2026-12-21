@@ -1,5 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { isRtlLocale, tr, trf } from '../i18n/UiLanguage';
 import {
   BRIDGE_OTA_CAPABLE_KEY,
   BRIDGE_SSH_HOST_KEY,
@@ -114,8 +115,8 @@ export struct VpsInstallerWizard {
   private effectiveDeployPassword: string = '';
   private readonly logScroller: Scroller = new Scroller();
 
-  private l10n(zh: string, en: string): string {
-    return this.uiLocale.startsWith('zh') ? zh : en;
+  private l10n(zh: string, _en: string): string {
+    return tr(zh, this.uiLocale);
   }
 
   aboutToAppear(): void {
@@ -259,9 +260,9 @@ export struct VpsInstallerWizard {
     if (!clean) return;
     let safeLine = clean;
     if (clean.startsWith('QTUBE_INSTALL_RESULT=') || clean.startsWith('QCLOUD_GATEWAY_RESULT=')) {
-      safeLine = '[qtube-installer] 已拉取服务端配置与访问密钥';
+      safeLine = '[qtube-installer] ' + tr('已拉取服务端配置与访问密钥', this.uiLocale);
     } else if (clean.includes('--hub-secret')) {
-      safeLine = '[qtube-installer] 正在应用 qCloud Web 后台 OIDC 认证配置…';
+      safeLine = '[qtube-installer] ' + tr('正在应用 qCloud Web 后台 OIDC 认证配置…', this.uiLocale);
     }
     if (safeLine.includes('[STEP]')) {
       this.deployStage = safeLine.replace(/^.*\[STEP\]\s*/, '');
@@ -708,7 +709,7 @@ export struct VpsInstallerWizard {
         }
       }
 
-      this.appendLog('[Qtube] ✓ 已拉取访问令牌并保存至本机安全配置');
+      this.appendLog('[Qtube] ✓ ' + tr('已拉取访问令牌并保存至本机安全配置', this.uiLocale));
       if (this.upgradeDomainOnly && existingAccount) {
         this.step = 5;
       } else {
@@ -831,8 +832,8 @@ export struct VpsInstallerWizard {
         SymbolGlyph($r('sys.symbol.checkmark_shield')).fontSize(21).fontColor([INK])
         Column({ space: 3 }) {
           Text(srv.domain
-            ? this.l10n(`已从 QID 同步服务器：https://${srv.domain}/`, `Synced from QID: https://${srv.domain}/`)
-            : this.l10n(`已从 QID 同步服务器：${srv.sshHost}`, `Synced from QID: ${srv.sshHost}`))
+            ? trf('已从 QID 同步服务器：https://{0}/', [srv.domain], this.uiLocale)
+            : trf('已从 QID 同步服务器：{0}', [srv.sshHost], this.uiLocale))
             .fontSize(15).fontWeight(FontWeight.Bold).fontColor(INK)
           Text(`${srv.sshUsername}@${srv.sshHost}:${srv.sshPort}` +
             (srv.hasPassword
@@ -881,9 +882,10 @@ export struct VpsInstallerWizard {
 
       if (!this.upgradeDomainOnly && this.deployedQtubeInfo(srv)?.hasToken) {
         Column({ space: 8 }) {
-          Text(this.l10n(
-            `检测到同域名已部署 /qtube 服务（${this.deployedQtubeInfo(srv)?.endpointUrl || ('https://' + srv.domain + '/qtube')}）`,
-            `Existing /qtube service found (${this.deployedQtubeInfo(srv)?.endpointUrl || ('https://' + srv.domain + '/qtube')})`
+          Text(trf(
+            '检测到同域名已部署 /qtube 服务（{0}）',
+            [this.deployedQtubeInfo(srv)?.endpointUrl || ('https://' + srv.domain + '/qtube')],
+            this.uiLocale
           )).fontSize(12.5).fontWeight(FontWeight.Medium).fontColor('#188038').width('100%')
 
           Button(this.directConnectBusy
@@ -924,9 +926,10 @@ export struct VpsInstallerWizard {
 
       Button(this.sshTesting
         ? this.l10n('正在解密凭据并验证部署…', 'Verifying & deploying...')
-        : this.l10n(
-          `使用 QID 已托管服务器（${srv.domain || srv.sshHost}）一键部署`,
-          `One-Click Deploy with QID Server (${srv.domain || srv.sshHost})`
+        : trf(
+          '使用 QID 已托管服务器（{0}）一键部署',
+          [srv.domain || srv.sshHost],
+          this.uiLocale
         ),
         { type: ButtonType.Capsule })
         .width('100%').height(44).fontSize(14.5).fontWeight(FontWeight.Bold)
@@ -1022,9 +1025,10 @@ export struct VpsInstallerWizard {
 
       if (!this.qidSignedIn || !this.selectedQidServer || this.showManualForm) {
         if (this.qidSignedIn && this.selectedQidServer) {
-          Button(this.l10n(
-            `← 返回使用 QID 已托管服务器（${this.selectedQidServer.domain || this.selectedQidServer.sshHost}）`,
-            `← Back to QID Server (${this.selectedQidServer.domain || this.selectedQidServer.sshHost})`
+          Button(trf(
+            '← 返回使用 QID 已托管服务器（{0}）',
+            [this.selectedQidServer.domain || this.selectedQidServer.sshHost],
+            this.uiLocale
           ), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
             .width('100%').height(36).fontSize(12.5)
             .fontColor(this.accent).backgroundColor(CARD)
@@ -1039,7 +1043,7 @@ export struct VpsInstallerWizard {
 
         Column({ space: 6 }) {
           Text(this.l10n('qCloud 服务器 IP 地址（非 22 端口可写 IP:端口）', 'qCloud Server IP Address (or IP:Port)')).fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
-          TextInput({ text: this.hostInput, placeholder: '例如 203.0.113.10 或 203.0.113.10:2222' })
+          TextInput({ text: this.hostInput, placeholder: tr('例如 203.0.113.10 或 203.0.113.10:2222', this.uiLocale) })
             .width('100%').height(42).fontColor(INK).backgroundColor(CARD).borderRadius(12)
             .onChange((v: string) => { this.hostInput = v; })
         }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1071,7 +1075,7 @@ export struct VpsInstallerWizard {
             ? this.l10n('用户自定义域名（必填，将挂载至 https://域名/qtube）', 'Custom Domain (required, mounts at https://domain/qtube)')
             : this.l10n('用户自定义域名（推荐，将挂载至 https://域名/qtube 并启用 Web 后台）', 'Custom Domain (recommended, mounts at https://domain/qtube)'))
             .fontSize(13.5).fontWeight(FontWeight.Medium).fontColor(INK)
-          TextInput({ text: this.domainInput, placeholder: '例如 cloud.yourdomain.com' })
+          TextInput({ text: this.domainInput, placeholder: tr('例如 cloud.yourdomain.com', this.uiLocale) })
             .width('100%').height(42).fontColor(INK).backgroundColor(CARD).borderRadius(12)
             .onChange((v: string) => { this.domainInput = v; })
         }.width('100%').alignItems(HorizontalAlign.Start)
@@ -1376,9 +1380,10 @@ export struct VpsInstallerWizard {
           }
           if (this.installOutput.legacyCompatActive) {
             Divider().color(RULE)
-            Text(this.l10n(
-              `✓ 已自动开启 7 天老版本根路径兼容（到期时间：${this.installOutput.legacyCompatUntil || '7 天后'} 自动关闭）`,
-              `✓ 7-day legacy root compatibility enabled (until ${this.installOutput.legacyCompatUntil || '7 days'})`
+            Text(trf(
+              '✓ 已自动开启 7 天老版本根路径兼容（到期时间：{0} 自动关闭）',
+              [this.installOutput.legacyCompatUntil || tr('7 天后', this.uiLocale)],
+              this.uiLocale
             )).fontSize(12).lineHeight(17).fontColor('#188038').width('100%')
           }
           if (this.qidReportNote) {
@@ -1403,7 +1408,7 @@ export struct VpsInstallerWizard {
               'Sign in with your QID in browser to inspect/edit app configs, view logs, restart services, and manage 7-day legacy compat.'
             )).fontSize(12).lineHeight(17).fontColor(MUTED)
             Row({ space: 8 }) {
-              Button(this.l10n(`打开 Web 管理后台：${this.resolvedHubUrl()}`, `Open Web Console`), { type: ButtonType.Capsule })
+              Button(trf('打开 Web 管理后台：{0}', [this.resolvedHubUrl()], this.uiLocale), { type: ButtonType.Capsule })
                 .layoutWeight(1.5).height(38).fontSize(13).fontWeight(FontWeight.Medium)
                 .fontColor(SURFACE).backgroundColor(this.accent)
                 .onClick(() => this.openExternalUrl(this.resolvedHubUrl()))
@@ -1448,5 +1453,6 @@ export struct VpsInstallerWizard {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding({ left: 16, right: 16, top: 10, bottom: 28 })
+    .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

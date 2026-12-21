@@ -2,6 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { parseVideoId } from '../player/YouTubeLink';
 import { ApiKey } from './ApiKey';
 import { Video } from './Models';
+import { tr } from '../i18n/UiLanguage';
 
 interface SearchItem {
   id?: SearchId;
@@ -92,7 +93,7 @@ export class YouTubeApi {
   async key(): Promise<string> {
     const key = this.fixture ? '' : await ApiKey.read();
     if (!this.fixture && !key) {
-      throw new Error('请先在「设置」添加 YouTube Data API Key');
+      throw new Error(tr('请先在「设置」添加 YouTube Data API Key'));
     }
     return key;
   }
@@ -101,7 +102,7 @@ export class YouTubeApi {
     try {
       return JSON.parse(body) as T;
     } catch (_) {
-      throw new Error('搜索服务返回了无效数据');
+      throw new Error(tr('搜索服务返回了无效数据'));
     }
   }
 
@@ -167,7 +168,7 @@ export class YouTubeApi {
       }
       response = await client.request(base + path, options);
     } catch (_) {
-      throw new Error('无法连接搜索服务，请检查网络后重试');
+      throw new Error(tr('无法连接搜索服务，请检查网络后重试'));
     } finally {
       client.destroy();
     }
@@ -181,12 +182,12 @@ export class YouTubeApi {
       }
       if (response.responseCode === 429 || ['quotaExceeded', 'dailyLimitExceeded', 'rateLimitExceeded',
         'RESOURCE_EXHAUSTED'].includes(reason)) {
-        throw new Error('已达到搜索配额，请稍后再试');
+        throw new Error(tr('已达到搜索配额，请稍后再试'));
       }
       if (response.responseCode === 400 || response.responseCode === 403) {
-        throw new Error('Google 拒绝此请求，请检查 API Key、项目权限和限制');
+        throw new Error(tr('Google 拒绝此请求，请检查 API Key、项目权限和限制'));
       }
-      throw new Error('搜索服务暂时不可用');
+      throw new Error(tr('搜索服务暂时不可用'));
     }
     return body;
   }
