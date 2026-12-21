@@ -94,7 +94,7 @@ export class HeaderGlassModifier implements AttributeModifier<CommonAttribute> {
     } else {
       instance.backgroundColor(this.fallback);
     }
-    instance.border({ width: 0.6, color: this.borderColor });
+    instance.border({ width: 0.75, color: this.borderColor });
   }
 }
 

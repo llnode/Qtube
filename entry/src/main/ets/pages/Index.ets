@@ -21,7 +21,6 @@ import {
   partitionHomeFilterChips,
   shouldUseSideRail
 } from '../player/DisplayLayoutPolicy';
-import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { DEFAULT_BROWSER_URL, displayHostFromUrl, resolveSafeBrowserUrl } from '../player/PlayerGesturePolicy';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
@@ -185,7 +184,6 @@ const BROWSER_ROUTE = 'youtube-browser';
 const HOME_GRID_INSET = 14;
 const HOME_GRID_GAP = 10;
 const TELEVISION = deviceInfo.deviceType === 'tv';
-const HIDE_BIG_SCREEN_TOGGLE = deviceInfo.deviceType === 'tv' || deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'car';
 const MAX_WATCH_HISTORY = 50;
 const MAX_SHORT_TRACKING = 500;
 const TV_DEFAULT_HOME_COLUMNS = 4;
@@ -337,7 +335,6 @@ struct Index {
   @StorageProp('qtubeInBackground') @Watch('onBackgroundStateChanged') inBackground: boolean = false;
   @StorageProp('qtubePendingContinueSeq') @Watch('onPendingContinueChanged') pendingContinueSeq: number = 0;
   @StorageProp('qtubeAvoidRevision') @Watch('onAvoidRevisionChanged') avoidRevision: number = 0;
-  @StorageProp('qtubeBigScreenLandscape') bigScreenLandscape: boolean = false;
   @StorageLink('qtubeContentRegion') contentRegion: string = '';
   @StorageLink('qtubePlaybackQuality') quality: string = DEFAULT_QUALITY;
   @StorageLink(QUALITY_WIFI_KEY) qualityWifi: string = DEFAULT_QUALITY;
@@ -388,7 +385,7 @@ struct Index {
   @State feedCutoutRight: number = 0;
   private lastKnownTopInset: number = 0;
   @State homeChipsPopupOpen: boolean = false;
-  private headerGlassModifier: HeaderGlassModifier = new HeaderGlassModifier(LIGHT, $r('app.color.glass_outline'));
+  private headerGlassModifier: HeaderGlassModifier = new HeaderGlassModifier($r('app.color.popup_material'), $r('app.color.glass_outline'));
   private readonly onAvoidAreaChange = (): void => {
     this.updateFeedBottomInset();
   };
@@ -2082,7 +2079,7 @@ struct Index {
               LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 18 })
             }
           }.width('100%').height('100%').justifyContent(FlexAlign.Start).alignItems(HorizontalAlign.Center)
-            .padding({ top: 12, bottom: this.feedBottomReserve(20) })
+            .padding({ top: this.headerBarHeight() + 16, bottom: this.feedBottomReserve(20) })
         } else {
           Grid(this.shortsScroller) {
             LazyForEach(this.shortsDataSource, (card: HomeCard) => {
@@ -2105,7 +2102,7 @@ struct Index {
           }.columnsTemplate('1fr '.repeat(this.shortsColumnCount()).trim())
             .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(8)
             .width('100%').height('100%')
-            .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: 5, bottom: this.feedBottomReserve(24) })
+            .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: this.headerBarHeight() + 6, bottom: this.feedBottomReserve(24) })
             .scrollBar(BarState.Off)
             .onReachEnd(() => {
               if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
@@ -3582,74 +3579,65 @@ struct Index {
     return partitionHomeFilterChips(labels, this.selectedChip, this.contentViewportWidth(), IS_PC_DEVICE);
   }
 
-  private homeOverflowChipRows(chips: string[]): string[][] {
-    const rows: string[][] = [];
-    for (let i = 0; i < chips.length; i += 3) {
-      rows.push(chips.slice(i, i + 3));
-    }
-    return rows;
-  }
-
   @Builder
   buildHomeChipsPopup() {
-    Column({ space: 8 }) {
-      Row() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
         Text(this.l10n('YouTube 分类', 'YouTube Topics'))
-          .fontSize(12.5)
+          .fontSize(14.5)
           .fontWeight(FontWeight.Bold)
           .fontColor(INK)
         Blank()
         Text(this.l10n(this.homeChipPartition().overflowChips.length.toString() + ' 个分类',
           this.homeChipPartition().overflowChips.length.toString() + ' topics'))
-          .fontSize(11)
+          .fontSize(12)
           .fontColor(MUTED)
       }
       .width('100%')
-      .padding({ left: 4, right: 4 })
+      .padding({ left: 2, right: 2 })
+
+      Divider().strokeWidth(0.5).color($r('app.color.page_rule'))
 
       Scroll() {
-        Column({ space: 6 }) {
-          ForEach(this.homeOverflowChipRows(this.homeChipPartition().overflowChips), (row: string[], rIdx: number) => {
-            Row({ space: 6 }) {
-              ForEach(row, (label: string) => {
-                Button({ type: ButtonType.Normal, stateEffect: true }) {
-                  Text(label)
-                    .fontSize(12)
-                    .fontWeight(this.selectedChip === label ? FontWeight.Bold : FontWeight.Medium)
-                    .fontColor(this.selectedChip === label ? SURFACE : INK)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .layoutWeight(1)
-                .height(34)
-                .padding({ left: 8, right: 8 })
-                .borderRadius(10)
-                .backgroundColor(this.selectedChip === label ? this.accent : LIGHT)
-                .onClick(() => {
-                  this.homeChipsPopupOpen = false;
-                  this.pickChip(label);
-                })
-              }, (label: string) => label + ':' + (this.selectedChip === label ? '1' : '0'))
-              if (row.length < 3) {
-                Column().layoutWeight(1)
-              }
-              if (row.length < 2) {
-                Column().layoutWeight(1)
-              }
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start, alignItems: ItemAlign.Center }) {
+          ForEach(this.homeChipPartition().overflowChips, (label: string) => {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Text(label)
+                .fontSize(13.5)
+                .fontWeight(this.selectedChip === label ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.selectedChip === label ? SURFACE : INK)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
-            .width('100%')
-          }, (row: string[], rIdx: number) => 'hcr_' + rIdx.toString() + ':' + row.join('|') + ':' +
-            (row.includes(this.selectedChip) ? this.selectedChip : ''))
+            .height(36)
+            .padding({ left: 14, right: 14 })
+            .margin({ right: 8, bottom: 8 })
+            .backgroundColor(this.selectedChip === label ? this.accent : LIGHT)
+            .border({
+              width: this.selectedChip === label ? 0 : 0.6,
+              color: $r('app.color.glass_outline')
+            })
+            .onClick(() => {
+              this.homeChipsPopupOpen = false;
+              this.pickChip(label);
+            })
+          }, (label: string) => label + ':' + (this.selectedChip === label ? '1' : '0'))
         }
         .width('100%')
       }
-      .constraintSize({ maxHeight: 280 })
-      .scrollBar(BarState.Off)
+      .constraintSize({ maxHeight: 340 })
+      .scrollBar(BarState.Auto)
     }
-    .width(Math.min(286, Math.max(248, this.contentViewportWidth() - 32)))
-    .padding(10)
-    .borderRadius(16)
+    .width(Math.min(344, Math.max(276, this.contentViewportWidth() - 28)))
+    .padding({ left: 14, right: 14, top: 14, bottom: 8 })
+    .borderRadius(18)
+    .backgroundColor($r('app.color.settings_group_surface'))
     .border({ width: 0.75, color: $r('app.color.glass_outline') })
+    .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
+  }
+
+  private headerBarHeight(): number {
+    return IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : (this.compactLandscape() ? 44 : 48);
   }
 
   @Builder
@@ -3659,16 +3647,16 @@ struct Index {
         ForEach(this.homeChipPartition().inlineChips, (label: string) => {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Text(label)
-              .fontSize(12.5)
+              .fontSize(13)
               .fontWeight(this.selectedChip === label ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(this.selectedChip === label ? SURFACE : INK)
+              .fontColor(this.selectedChip === label ? this.accent : INK)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .height(30)
           .padding({ left: 10, right: 10 })
           .constraintSize({ maxWidth: 104 })
-          .backgroundColor(this.selectedChip === label ? this.accent : Color.Transparent)
+          .backgroundColor(Color.Transparent)
           .onClick(() => {
             this.homeChipsPopupOpen = false;
             this.pickChip(label);
@@ -3679,21 +3667,21 @@ struct Index {
           Row({ space: 3 }) {
             Text(this.homeChipPartition().selectedInOverflow
               ? this.selectedChip
-              : this.l10n('分类', 'Topics'))
-              .fontSize(12.5)
+              : tr('分类', this.uiLocale))
+              .fontSize(13)
               .fontWeight(this.homeChipPartition().selectedInOverflow ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(this.homeChipPartition().selectedInOverflow ? SURFACE : INK)
+              .fontColor(this.homeChipPartition().selectedInOverflow ? this.accent : INK)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .constraintSize({ maxWidth: 86 })
             SymbolGlyph($r('sys.symbol.chevron_down'))
               .fontSize(10)
-              .fontColor([this.homeChipPartition().selectedInOverflow ? SURFACE : INK])
+              .fontColor([this.homeChipPartition().selectedInOverflow ? this.accent : INK])
           }
           .height(30)
           .padding({ left: 10, right: 8 })
           .borderRadius(15)
-          .backgroundColor(this.homeChipPartition().selectedInOverflow ? this.accent : Color.Transparent)
+          .backgroundColor(Color.Transparent)
           .alignItems(VerticalAlign.Center)
           .onClick(() => {
             this.homeChipsPopupOpen = !this.homeChipsPopupOpen;
@@ -3703,7 +3691,8 @@ struct Index {
             placement: Placement.BottomLeft,
             enableArrow: false,
             backgroundBlurStyle: BlurStyle.NONE,
-            popupColor: $r('app.color.popup_material'),
+            popupColor: $r('app.color.settings_group_surface'),
+            radius: 18,
             onStateChange: (e) => {
               if (!e.isVisible && this.homeChipsPopupOpen) {
                 this.homeChipsPopupOpen = false;
@@ -3712,26 +3701,137 @@ struct Index {
           })
         }
       } else {
-        Text(this.publicFallback ? tr('YouTube 官方频道', this.uiLocale) : this.l10n('全部', 'All'))
-          .fontSize(12.5)
+        Text(this.publicFallback ? tr('YouTube 官方频道', this.uiLocale) : tr('全部', this.uiLocale))
+          .fontSize(13)
           .fontWeight(FontWeight.Bold)
-          .fontColor(SURFACE)
+          .fontColor(this.accent)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .height(30)
           .padding({ left: 12, right: 12 })
           .borderRadius(15)
-          .backgroundColor(this.accent)
+          .backgroundColor(Color.Transparent)
           .textAlign(TextAlign.Center)
       }
     }
     .height(36)
-    .padding({ left: 3, right: 3 })
+    .padding({ left: 4, right: 4 })
     .borderRadius(18)
+    .backgroundColor(Color.Transparent)
     .clip(true)
     .flexShrink(1)
     .alignItems(VerticalAlign.Center)
     .attributeModifier(this.headerGlassModifier)
+    .hitTestBehavior(HitTestMode.Default)
+  }
+
+  @Builder
+  shortsHeaderPillGroup() {
+    Row({ space: 2 }) {
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Text('Shorts')
+          .fontSize(13)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(this.accent)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .height(30)
+      .padding({ left: 11, right: 11 })
+      .backgroundColor(Color.Transparent)
+      .onClick(() => this.scrollHomeToTop())
+
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Text(tr('刷新', this.uiLocale))
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .height(30)
+      .padding({ left: 10, right: 10 })
+      .backgroundColor(Color.Transparent)
+      .opacity(this.shortsRefreshing ? 0.45 : 1)
+      .enabled(!this.shortsRefreshing)
+      .accessibilityText(tr('刷新', this.uiLocale))
+      .onClick(() => this.loadShortsList(true))
+    }
+    .height(36)
+    .padding({ left: 4, right: 4 })
+    .borderRadius(18)
+    .backgroundColor(Color.Transparent)
+    .clip(true)
+    .flexShrink(1)
+    .alignItems(VerticalAlign.Center)
+    .attributeModifier(this.headerGlassModifier)
+    .hitTestBehavior(HitTestMode.Default)
+  }
+
+  @Builder
+  subscriptionsHeaderPillGroup() {
+    Row({ space: 2 }) {
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Text(tr('全部', this.uiLocale))
+          .fontSize(13)
+          .fontWeight(!this.hideSubShorts ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(!this.hideSubShorts ? this.accent : INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .height(30)
+      .padding({ left: 10, right: 10 })
+      .backgroundColor(Color.Transparent)
+      .accessibilitySelected(!this.hideSubShorts)
+      .onClick(() => {
+        if (this.hideSubShorts) {
+          this.hideSubShorts = false;
+          this.storeSetting('hideSubShorts', false);
+        }
+      })
+
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Text(tr('仅视频', this.uiLocale))
+          .fontSize(13)
+          .fontWeight(this.hideSubShorts ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.hideSubShorts ? this.accent : INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .height(30)
+      .padding({ left: 10, right: 10 })
+      .backgroundColor(Color.Transparent)
+      .accessibilitySelected(this.hideSubShorts)
+      .onClick(() => {
+        if (!this.hideSubShorts) {
+          this.hideSubShorts = true;
+          this.storeSetting('hideSubShorts', true);
+        }
+      })
+
+      Button({ type: ButtonType.Capsule, stateEffect: true }) {
+        Text(tr('频道', this.uiLocale))
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(INK)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .height(30)
+      .padding({ left: 10, right: 10 })
+      .backgroundColor(Color.Transparent)
+      .accessibilityText(tr('全部频道', this.uiLocale))
+      .onClick(() => this.openBrowse('/feed/channels', tr('全部频道', this.uiLocale)))
+    }
+    .height(36)
+    .padding({ left: 4, right: 4 })
+    .borderRadius(18)
+    .backgroundColor(Color.Transparent)
+    .clip(true)
+    .flexShrink(1)
+    .alignItems(VerticalAlign.Center)
+    .attributeModifier(this.headerGlassModifier)
+    .hitTestBehavior(HitTestMode.Default)
   }
 
   @Builder
@@ -3739,22 +3839,13 @@ struct Index {
     Row({ space: 8 }) {
       if (this.activeTab === 0) {
         this.homeCategoryPillGroup()
-      } else {
-        Text([tr('首页', this.uiLocale), 'Shorts', tr('订阅', this.uiLocale), tr('我的', this.uiLocale)][this.activeTab])
-          .fontSize(19).fontWeight(FontWeight.Bold).fontColor(INK)
+      } else if (this.activeTab === 1) {
+        this.shortsHeaderPillGroup()
+      } else if (this.activeTab === 2) {
+        this.subscriptionsHeaderPillGroup()
       }
-      Blank().height('100%')
-        .gesture(TapGesture({ count: 2 }).onAction(() => this.scrollHomeToTop()))
-      if (!HIDE_BIG_SCREEN_TOGGLE && this.activeTab !== 0) {
-        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph($r('sys.symbol.display')).fontSize(20)
-            .fontColor([this.bigScreenLandscape ? this.accent : INK])
-        }.width(38).height(38)
-          .backgroundColor(this.bigScreenLandscape ? LIGHT : Color.Transparent)
-          .accessibilityText(tr(this.bigScreenLandscape ? '退出大屏横屏' : '大屏横屏', this.uiLocale))
-          .accessibilitySelected(this.bigScreenLandscape)
-          .onClick(() => WindowDisplayAdapter.toggleBigScreenLandscape())
-      }
+      Blank()
+        .hitTestBehavior(HitTestMode.None)
       if (this.activeTab === 0) {
         Row() {
           Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
@@ -3769,22 +3860,20 @@ struct Index {
         .width(36)
         .height(36)
         .borderRadius(18)
+        .backgroundColor(Color.Transparent)
         .justifyContent(FlexAlign.Center)
         .alignItems(VerticalAlign.Center)
         .attributeModifier(this.headerGlassModifier)
-      } else if (this.activeTab === 1) {
-        Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(22).fontColor([INK])
-        }.width(IS_PC_DEVICE ? 40 : 42).height(IS_PC_DEVICE ? 40 : 42).backgroundColor(Color.Transparent)
-          .accessibilityText(tr('刷新', this.uiLocale)).enabled(!this.shortsRefreshing)
-          .onClick(() => this.loadShortsList(true))
+        .hitTestBehavior(HitTestMode.Default)
       }
-    }.width('100%').height(IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : (this.compactLandscape() ? 44 : 50))
+    }.width('100%').height(this.headerBarHeight())
       .padding({
-        left: this.activeTab === 0 ? 14 : 16,
-        right: (this.activeTab === 0 ? 14 : 16) + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0)
+        left: 14,
+        right: 14 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0)
       })
       .alignItems(VerticalAlign.Center)
+      .backgroundColor(Color.Transparent)
+      .hitTestBehavior(HitTestMode.Transparent)
   }
 
   private openBrowse(path: string, title: string): void {
@@ -7420,13 +7509,16 @@ struct Index {
               .padding({ left: 10, right: 10 })
               .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
             this.homeRetryButton()
-          }.width('100%').padding({ left: 14, right: 14, bottom: 5 })
+          }.width('100%').padding({ top: this.headerBarHeight() + 4, left: 14, right: 14, bottom: 5 })
         }
         if (this.homeLoading && this.homeCards.length > 0 && !this.homeRefreshing && !this.inBackground && this.activeTab === 0) {
           Row({ space: 6 }) {
             LoadingProgress().width(16).height(16).color(this.accent)
             Text(tr('正在加载首页', this.uiLocale)).fontSize(12).fontColor(MUTED)
-          }.width('100%').justifyContent(FlexAlign.Center).padding({ top: 2, bottom: 4 })
+          }.width('100%').justifyContent(FlexAlign.Center).padding({
+            top: (this.homeNotice && this.homeCards.length > 0) ? 2 : this.headerBarHeight() + 4,
+            bottom: 4
+          })
         }
         if (this.homeCards.length > 0) {
           Refresh({ refreshing: $$this.homeRefreshing }) {
@@ -7453,7 +7545,14 @@ struct Index {
               .cachedCount(6)
               .width('100%').height('100%')
               .onAppear(() => this.focusTvHomeCard())
-              .padding({ left: HOME_GRID_INSET, right: HOME_GRID_INSET + this.feedCutoutRight, bottom: this.feedBottomReserve(16) })
+              .padding({
+                top: ((this.homeNotice && this.homeCards.length > 0) || (this.homeLoading && !this.homeRefreshing && !this.inBackground && this.activeTab === 0))
+                  ? 4
+                  : this.headerBarHeight() + 6,
+                left: HOME_GRID_INSET,
+                right: HOME_GRID_INSET + this.feedCutoutRight,
+                bottom: this.feedBottomReserve(16)
+              })
               .scrollBar(BarState.Off).onReachEnd(() => this.moreHome())
               .onTouch(event => {
                 if (event.touches.length > 1) {
@@ -7491,7 +7590,7 @@ struct Index {
                   .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
               }
             }
-          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center).padding({ top: this.headerBarHeight() })
         }
       }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
       if (this.homePaging || this.retryMore) {
@@ -7619,8 +7718,7 @@ struct Index {
 
   @Builder
   mainBody() {
-    Column() {
-      this.header()
+    Stack({ alignContent: Alignment.Top }) {
       Stack({ alignContent: Alignment.Bottom }) {
         Stack() {
           this.homeFeed()
@@ -7633,6 +7731,7 @@ struct Index {
                 path: this.activeTab === 2 ? '/feed/subscriptions' : '/feed/you',
                 section: this.activeTab === 2 ? 'subscriptions' : 'mine',
                 viewportWidth: this.contentViewportWidth(),
+                topPadding: this.activeTab === 3 ? (IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 12) : (this.headerBarHeight() + 8),
                 bottomPadding: this.feedBottomReserve(20),
                 onVideo: card => this.openHomeCard(card),
                 onBrowse: (path, title) => this.openBrowse(path, title),
@@ -7712,7 +7811,22 @@ struct Index {
               .onChange(index => this.switchTab(index))
           }
         }
-      }.width('100%').layoutWeight(1)
+      }.width('100%').height('100%')
+
+      // Tiktoq-style floating transparent Navigation().title(...) hosting Liquid Glass header button groups (ZERO top backdrop)
+      if (this.activeTab !== 3) {
+        Navigation()
+          .mode(NavigationMode.Stack)
+          .titleMode(NavigationTitleMode.Mini)
+          .hideBackButton(true)
+          .hideToolBar(true)
+          .title({ builder: this.header, height: this.headerBarHeight() }, { backgroundColor: Color.Transparent })
+          .width('100%')
+          .height(this.headerBarHeight())
+          .backgroundColor(Color.Transparent)
+          .clip(false)
+          .hitTestBehavior(HitTestMode.Transparent)
+      }
     }.width('100%').height('100%').layoutWeight(1)
       .backgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
   }

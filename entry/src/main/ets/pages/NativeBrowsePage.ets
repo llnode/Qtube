@@ -40,6 +40,7 @@ export struct NativeBrowsePage {
   @Prop @Watch('onPathChanged') path: string;
   @Prop @Watch('onReloadNonceChanged') reloadNonce: number = 0;
   @Prop section: string;
+  @Prop topPadding: number = 13;
   @Prop bottomPadding: number = 16;
   @Prop viewportWidth: number = 0;
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
@@ -875,21 +876,6 @@ export struct NativeBrowsePage {
       Text(this.snapshot?.description).fontSize(13).fontColor(MUTED).width('100%').maxLines(4)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
-    if (this.section === 'subscriptions' && this.snapshot?.signedIn) {
-      Row({ space: 8 }) {
-        this.linkButton({ title: '全部频道', path: '/feed/channels', avatar: '' }, true)
-        Button(tr('隐藏 Shorts', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-          .height(37).padding({ left: 12, right: 12 }).fontSize(13)
-          .fontColor(this.hideSubShorts ? Color.White : TEXT)
-          .backgroundColor(this.hideSubShorts ? this.accent : $r('app.color.page_raised'))
-          .accessibilityText(tr('在订阅页隐藏 Shorts', this.uiLocale))
-          .onClick(() => {
-            const next = !this.hideSubShorts;
-            this.hideSubShorts = next;
-            this.onToggleHideSubShorts(next);
-          })
-      }.width('100%')
-    }
     if (this.channelTabs.length) {
       Scroll() {
         Row({ space: 7 }) {
@@ -1053,7 +1039,7 @@ export struct NativeBrowsePage {
         }.width('100%').height('100%')
           .columnsTemplate('1fr '.repeat(this.gridColumns()).trim())
           .columnsGap(CARD_GAP).rowsGap(this.section === 'subscriptions' ? 19 : 13).cachedCount(6)
-          .padding({ top: 13, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding })
+          .padding({ top: this.topPadding, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding })
           .scrollBar(BarState.Off)
           .onReachEnd(() => this.more())
           .onSizeChange((_previous: SizeOptions, current: SizeOptions) => {

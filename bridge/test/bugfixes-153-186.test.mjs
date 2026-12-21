@@ -285,7 +285,8 @@ test('Client-side regression invariants across audio, UI, search, regions, and w
 
   const browseSrc = readRepo('entry/src/main/ets/pages/NativeBrowsePage.ets');
   assert.ok(browseSrc.includes('this.hideSubShorts'));
-  assert.ok(browseSrc.includes("tr('隐藏 Shorts', this.uiLocale)"));
+  assert.ok(indexSrc.includes('subscriptionsHeaderPillGroup()'));
+  assert.ok(indexSrc.includes("tr('仅视频', this.uiLocale)"));
 
   const watchSrc = readRepo('entry/src/main/ets/pages/Watch.ets');
   assert.ok(watchSrc.includes('private detailsWebReady: boolean = false;'));

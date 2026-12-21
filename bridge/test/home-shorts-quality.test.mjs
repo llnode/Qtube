@@ -470,7 +470,13 @@ test('Static invariants: spam Shorts search removed & Home/Watch/Card/i18n featu
     '不感兴趣 / 隐藏',
     '不再推荐此频道',
     '已隐藏该视频',
-    '已减少推荐该频道'
+    '已减少推荐该频道',
+    '分类',
+    '仅视频',
+    '历史',
+    '稍后',
+    '赞过',
+    '赞过的视频'
   ];
   const localeDir = path.join(REPO_ROOT, 'entry/src/main/resources/rawfile/ui-locales');
   const localeFiles = fs.readdirSync(localeDir).filter(f => f.endsWith('.json')).sort();
@@ -482,4 +488,21 @@ test('Static invariants: spam Shorts search removed & Home/Watch/Card/i18n featu
       assert.ok(parsed[key].trim().length > 0, `${file} has empty translation for: ${key}`);
     }
   }
+
+  // Tiktoq-style floating transparent Navigation().title(...) header + top-left button groups (Home/Shorts/Subscriptions; Mine omits duplicate header; car/big-screen toggle removed)
+  assert.ok(index.includes('this.shortsHeaderPillGroup()'));
+  assert.ok(index.includes('this.subscriptionsHeaderPillGroup()'));
+  assert.equal(index.includes('mineHeaderPillGroup'), false, 'Mine page must not duplicate quick-action buttons in top header');
+  assert.equal(index.includes('toggleBigScreenLandscape'), false, 'Big-screen/car mode toggle button must be removed from UI');
+  assert.ok(index.includes('if (this.activeTab !== 3)'));
+  assert.ok(index.includes('Flex({ wrap: FlexWrap.Wrap'));
+  assert.ok(index.includes("popupColor: $r('app.color.settings_group_surface')"));
+  assert.ok(index.includes('.title({ builder: this.header, height: this.headerBarHeight() }, { backgroundColor: Color.Transparent })'));
+  const homePillStart = index.indexOf('homeCategoryPillGroup()');
+  const headerEnd = index.indexOf('private openBrowse(', homePillStart);
+  assert.ok(homePillStart > 0 && headerEnd > homePillStart);
+  const headerBlock = index.slice(homePillStart, headerEnd);
+  assert.equal(headerBlock.includes('.backgroundColor(this.accent)'), false, 'top header button groups must not use solid accent fill backgrounds');
+  assert.equal(headerBlock.includes('this.selectedChip === label ? this.accent : Color.Transparent'), false, 'selected top chips must stay transparent with accent text');
+  assert.ok(browse.includes('@Prop topPadding: number = 13;'));
 });
