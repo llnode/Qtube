@@ -1604,7 +1604,7 @@ export class YouTubeEngine {
       if (!filtered.includes(s)) filtered.push(s);
     }
     // Always keep All / 全部 first so Home defaults to All instead of custom feed.
-    const allIdx = filtered.findIndex(l => /^(all|全部)$/i.test(l));
+    const allIdx = filtered.findIndex(l => /^(all|全部|すべて|전체|alle|todo|todos|tous|tutti|alles|wszystkie|tudo|все|tümü|الكل)$/i.test(l));
     if (allIdx > 0) {
       const [allItem] = filtered.splice(allIdx, 1);
       filtered.unshift(allItem);
@@ -1625,7 +1625,7 @@ export class YouTubeEngine {
   }
 
   async getHomeFeed({ hl = 'en', gl = 'US', chip = '', refresh = false, more = false } = {}) {
-    const normChip = /^(all|全部)$/i.test(String(chip || '').trim()) ? '' : String(chip || '').trim();
+    const normChip = /^(all|全部|すべて|전체|alle|todo|todos|tous|tutti|alles|wszystkie|tudo|все|tümü|الكل)$/i.test(String(chip || '').trim()) ? '' : String(chip || '').trim();
     const localeKey = `${hl}|${gl}`;
     const cacheKey = `home|${hl}|${gl}|${normChip}`;
     const cached = this.feedCache.get(cacheKey);

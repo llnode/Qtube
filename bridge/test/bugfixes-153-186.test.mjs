@@ -222,10 +222,10 @@ test('LocalApiHelpers scoreAudioCandidate ranks stereo AAC-LC above opus and ec-
   assert.ok(opus > ec3, `expected Opus (${opus}) > E-AC-3 (${ec3})`);
 });
 
-test('All 13 UI locale JSON files parse cleanly and include new keys for BUG-000183/170/155', () => {
+test('All 15 UI locale JSON files parse cleanly and include new keys for BUG-000183/170/155', () => {
   const dir = path.join(REPO_ROOT, 'entry/src/main/resources/rawfile/ui-locales');
   const files = fs.readdirSync(dir).filter(f => f.endsWith('.json')).sort();
-  assert.equal(files.length, 13);
+  assert.equal(files.length, 15);
   const required = [
     '韩国',
     'WLAN 默认清晰度',

@@ -480,7 +480,7 @@ test('Static invariants: spam Shorts search removed & Home/Watch/Card/i18n featu
   ];
   const localeDir = path.join(REPO_ROOT, 'entry/src/main/resources/rawfile/ui-locales');
   const localeFiles = fs.readdirSync(localeDir).filter(f => f.endsWith('.json')).sort();
-  assert.equal(localeFiles.length, 13, `expected 13 locale files, found ${localeFiles.length}`);
+  assert.equal(localeFiles.length, 15, `expected 15 locale files, found ${localeFiles.length}`);
   for (const file of localeFiles) {
     const parsed = JSON.parse(fs.readFileSync(path.join(localeDir, file), 'utf8'));
     for (const key of requiredKeys) {

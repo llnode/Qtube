@@ -482,7 +482,10 @@ export function computeEffectiveAudioDelayMs(
 
 export function isAllChipLabel(label: string): boolean {
   const low = (label || '').trim().toLowerCase();
-  return low === 'all' || low === '全部' || low === 'すべて' || low === '전체' || low === 'todos' || low === 'tous';
+  return low === 'all' || low === '全部' || low === 'すべて' || low === '전체' ||
+    low === 'alle' || low === 'todo' || low === 'todos' || low === 'tous' ||
+    low === 'tutti' || low === 'alles' || low === 'wszystkie' || low === 'tudo' ||
+    low === 'все' || low === 'tümü' || low === 'الكل';
 }
 
 /**
@@ -501,7 +504,7 @@ export function cleanHomeLabels(rawLabels: string[]): string[] {
   }
   let allIdx = -1;
   for (let i = 0; i < filtered.length; i++) {
-    if (/^(all|全部)$/i.test(filtered[i])) {
+    if (isAllChipLabel(filtered[i])) {
       allIdx = i;
       break;
     }

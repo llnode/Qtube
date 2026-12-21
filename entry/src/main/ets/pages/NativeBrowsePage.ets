@@ -43,6 +43,7 @@ export struct NativeBrowsePage {
   @Prop topPadding: number = 13;
   @Prop bottomPadding: number = 16;
   @Prop viewportWidth: number = 0;
+  @Prop activeMineRoute: string = '';
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
   @StorageProp('qtubeHistoryRevision') @Watch('reloadLocalHistory') historyRevision: number = 0;
   @State @Watch('syncCardDataSource') snapshot: BrowseSnapshot | undefined = undefined;
@@ -750,17 +751,23 @@ export struct NativeBrowsePage {
   }
 
   @Builder
-  mineQuickTile(icon: Resource, label: string, onTap: () => void) {
+  mineQuickTile(icon: Resource, label: string, onTap: () => void, selected: boolean = false) {
     Column({ space: 6 }) {
       Column() {
-        SymbolGlyph(icon).fontSize(21).fontColor([TEXT])
+        SymbolGlyph(icon).fontSize(21).fontColor([selected ? this.accent : TEXT])
       }.width(32).height(32)
         .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-      Text(label).fontSize(12).fontWeight(FontWeight.Medium).fontColor(TEXT)
+      Text(label).fontSize(12).fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(selected ? this.accent : TEXT)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
     }.layoutWeight(1).padding({ top: 10, bottom: 10 }).alignItems(HorizontalAlign.Center)
       .borderRadius(12)
+      .backgroundColor(selected ? ('#1A' + this.accent.slice(1)) : Color.Transparent)
       .onClick(() => onTap())
+  }
+
+  private isCompactMineSidebar(): boolean {
+    return this.section === 'mine' && this.viewportWidth > 0 && this.viewportWidth < 380;
   }
 
   @Builder
@@ -768,14 +775,20 @@ export struct NativeBrowsePage {
     if (this.section === 'mine') {
       Column({ space: 0 }) {
         // Unified Qmart-style YouTube Account Row
-        Row({ space: 12 }) {
+        Row({ space: this.isCompactMineSidebar() ? 10 : 12 }) {
           if (this.snapshot?.avatar) {
-            Image(this.snapshot.avatar).width(52).height(52).borderRadius(26).objectFit(ImageFit.Cover)
+            Image(this.snapshot.avatar)
+              .width(this.isCompactMineSidebar() ? 44 : 52)
+              .height(this.isCompactMineSidebar() ? 44 : 52)
+              .borderRadius(this.isCompactMineSidebar() ? 22 : 26)
+              .objectFit(ImageFit.Cover)
               .draggable(false).sourceSize({ width: 156, height: 156 })
           } else {
             Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph($r('sys.symbol.person')).fontSize(22).fontColor([TEXT])
-            }.width(52).height(52).borderRadius(26)
+              SymbolGlyph($r('sys.symbol.person')).fontSize(this.isCompactMineSidebar() ? 20 : 22).fontColor([TEXT])
+            }.width(this.isCompactMineSidebar() ? 44 : 52)
+              .height(this.isCompactMineSidebar() ? 44 : 52)
+              .borderRadius(this.isCompactMineSidebar() ? 22 : 26)
               .backgroundColor($r('app.color.page_raised'))
               .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
           }
@@ -784,26 +797,28 @@ export struct NativeBrowsePage {
               Text(this.snapshot?.signedIn && this.snapshot.title
                 ? this.snapshot.title
                 : tr('YouTube 账号', this.uiLocale))
-                .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TEXT)
-                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .fontSize(this.isCompactMineSidebar() ? 16 : 18).fontWeight(FontWeight.Bold).fontColor(TEXT)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
               if (this.snapshot?.signedIn) {
                 Text('YT')
                   .fontSize(10).fontWeight(FontWeight.Bold).fontColor('#EF4444')
                   .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                   .backgroundColor('#1AEF4444').borderRadius(8)
               }
-            }
+            }.width('100%')
             Text(this.snapshot?.signedIn
               ? (this.snapshot.subtitle || tr('已登录 YouTube', this.uiLocale))
               : tr('登录后同步播放记录、订阅与互动', this.uiLocale))
-              .fontSize(12.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .fontSize(12).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           if (this.snapshot?.signedIn) {
             Row({ space: 6 }) {
-              Button(tr('频道', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                .height(32).fontSize(12).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
-                .padding({ left: 10, right: 10 })
-                .onClick(() => this.openProfile())
+              if (!this.isCompactMineSidebar()) {
+                Button(tr('频道', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .height(32).fontSize(12).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => this.openProfile())
+              }
               Button(tr('退出登录', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
                 .height(32).fontSize(12).fontColor('#D93025').backgroundColor($r('app.color.page_raised'))
                 .padding({ left: 10, right: 10 })
@@ -812,11 +827,16 @@ export struct NativeBrowsePage {
             }
           } else {
             Button(tr('登录', this.uiLocale), { type: ButtonType.Capsule })
-              .height(34).fontSize(12.5).fontColor(Color.White).backgroundColor(this.accent)
-              .padding({ left: 14, right: 14 })
+              .height(32).fontSize(12.5).fontColor(Color.White).backgroundColor(this.accent)
+              .padding({ left: 12, right: 12 })
               .onClick(() => this.onSignIn())
           }
-        }.width('100%').padding({ left: 16, right: 16, top: 16, bottom: 14 })
+        }.width('100%').padding({
+          left: this.isCompactMineSidebar() ? 12 : 16,
+          right: this.isCompactMineSidebar() ? 12 : 16,
+          top: 14,
+          bottom: 14
+        })
           .onClick(() => {
             if (this.snapshot?.signedIn) {
               this.openProfile();
@@ -831,16 +851,16 @@ export struct NativeBrowsePage {
         Row({ space: 4 }) {
           this.mineQuickTile($r('sys.symbol.clock'), tr('历史记录', this.uiLocale), () => {
             this.onBrowse('/feed/history', tr('历史记录', this.uiLocale));
-          })
+          }, this.activeMineRoute === 'browse:/feed/history')
           this.mineQuickTile($r('sys.symbol.star'), tr('稍后观看', this.uiLocale), () => {
             this.onBrowse('/playlist?list=WL', tr('稍后观看', this.uiLocale));
-          })
+          }, this.activeMineRoute === 'browse:/playlist?list=WL')
           this.mineQuickTile($r('sys.symbol.hand_thumbsup'), tr('赞过的', this.uiLocale), () => {
             this.onBrowse('/playlist?list=LL', tr('赞过的视频', this.uiLocale));
-          })
+          }, this.activeMineRoute === 'browse:/playlist?list=LL')
           this.mineQuickTile($r('sys.symbol.arrow_down_to_line'), tr('下载', this.uiLocale), () => {
             this.onDownloads();
-          })
+          }, this.activeMineRoute === 'downloads')
         }.width('100%').padding({ left: 8, right: 8, top: 6, bottom: 8 })
 
         // Custom playlists strip (only when user actually has custom playlists beyond WL/LL/History)

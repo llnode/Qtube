@@ -69,12 +69,14 @@ export const CONTENT_LANGUAGES: SettingChoice[] = [
   { value: 'zh-CN', label: '简体中文' },
   { value: 'zh-TW', label: '繁體中文' },
   { value: 'en', label: 'English' },
+  { value: 'en-GB', label: 'English (UK)' },
   { value: 'ja', label: '日本語' },
   { value: 'ko', label: '한국어' },
   { value: 'fr', label: 'Français' }, { value: 'de', label: 'Deutsch' },
   { value: 'it', label: 'Italiano' }, { value: 'nl', label: 'Nederlands' },
   { value: 'es', label: 'Español' }, { value: 'pt', label: 'Português' },
-  { value: 'ru', label: 'Русский' }, { value: 'pl', label: 'Polski' }
+  { value: 'ru', label: 'Русский' }, { value: 'pl', label: 'Polski' },
+  { value: 'tr', label: 'Türkçe' }, { value: 'ar', label: 'العربية' }
 ];
 export const CONTENT_REGIONS: SettingChoice[] = [
   { value: '', label: '默认' },
@@ -137,9 +139,57 @@ export function resolvePreferredPlaybackHeight(fallbackHeight: number = 1080): n
   return baseHeight;
 }
 
+export function uiLocaleToYouTubeHl(uiLocale: string): string {
+  const raw = (uiLocale || '').trim().replace(/_/g, '-');
+  if (!raw) {
+    return 'en';
+  }
+  const low = raw.toLowerCase();
+  if (low === 'zh-hant' || low === 'zh-tw' || low === 'zh-hk' || low === 'zh-mo' ||
+    low.startsWith('zh-hant-')) {
+    return 'zh-TW';
+  }
+  if (low.startsWith('zh')) {
+    return 'zh-CN';
+  }
+  if (low === 'en-gb') {
+    return 'en-GB';
+  }
+  if (low === 'en' || low.startsWith('en-')) {
+    return 'en';
+  }
+  if (low === 'pt-pt') {
+    return 'pt-PT';
+  }
+  const primary = low.split('-')[0];
+  if (primary === 'de' || primary === 'es' || primary === 'fr' || primary === 'it' ||
+    primary === 'ja' || primary === 'ko' || primary === 'nl' || primary === 'pl' ||
+    primary === 'pt' || primary === 'ru' || primary === 'tr' || primary === 'ar') {
+    return primary;
+  }
+  return 'en';
+}
+
+function readAppStorageString(key: string): string {
+  try {
+    return AppStorage.get<string>(key) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+export function effectiveYouTubeLanguage(): string {
+  const explicit = readAppStorageString('qtubeContentLanguage');
+  if (explicit) {
+    return explicit;
+  }
+  const uiLocale = readAppStorageString('qtubeUiLocale');
+  return uiLocaleToYouTubeHl(uiLocale);
+}
+
 export function youtubeLocaleParams(): string {
-  const language = AppStorage.get<string>('qtubeContentLanguage') || '';
-  const region = AppStorage.get<string>('qtubeContentRegion') || '';
+  const language = effectiveYouTubeLanguage();
+  const region = readAppStorageString('qtubeContentRegion');
   const query: string[] = [];
   if (language) {
     query.push('hl=' + encodeURIComponent(language));
@@ -151,8 +201,8 @@ export function youtubeLocaleParams(): string {
 }
 
 export function youtubeLocalizedUrl(rawUrl: string): string {
-  const language = AppStorage.get<string>('qtubeContentLanguage') || '';
-  const region = AppStorage.get<string>('qtubeContentRegion') || '';
+  const language = effectiveYouTubeLanguage();
+  const region = readAppStorageString('qtubeContentRegion');
   if (!language && !region) {
     return rawUrl;
   }

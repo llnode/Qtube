@@ -209,11 +209,18 @@ test('LocalApiHelpers extracts modern engagementToolbarSurfaceEntityPayload comm
   assert.equal(acts.undislikeAction, 'ACT_UNDISLIKE_1');
   assert.equal(acts.replyParams, 'REPLY_PARAM_XYZ');
 
-  // Home labels: remove Custom Feed, keep 全部 first, preserve 新发现/音乐
+  // Home labels: remove Custom Feed, keep 全部/All/localized-All first across all 16 locales, preserve 新发现/音乐
   assert.deepEqual(
     local.cleanHomeLabels(['音乐', '自定义信息流', '全部', '新发现', 'Custom Feed', '音乐']),
     ['全部', '音乐', '新发现']
   );
+  for (const allWord of ['All', '全部', 'すべて', '전체', 'Alle', 'Todo', 'Todos', 'Tous', 'Tutti', 'Alles', 'Wszystkie', 'Tudo', 'Все', 'Tümü', 'الكل']) {
+    assert.equal(local.isAllChipLabel(allWord), true, `expected isAllChipLabel(${allWord}) === true`);
+    assert.deepEqual(local.cleanHomeLabels(['Music', allWord, 'Gaming']), [allWord, 'Music', 'Gaming']);
+  }
+  const prefsSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'PlaybackPreferences.ets'), 'utf8');
+  assert.ok(prefsSrc.includes('export function uiLocaleToYouTubeHl('), 'PlaybackPreferences must map UI locale to YouTube hl');
+  assert.ok(prefsSrc.includes('export function effectiveYouTubeLanguage('), 'PlaybackPreferences must resolve effective YouTube hl from UI locale when contentLanguage is default');
 
   // Caption URL allowlist & VTT parity with captions.mjs
   assert.equal(local.isAllowedTimedTextUrl('https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ'), true);

@@ -46,7 +46,8 @@ import { HiddenFilterState, PlaybackProgress } from '../player/PlaybackProgress'
 import { AUTOPLAY_NEXT_KEY, SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
   NETWORK_QUALITY_CHOICES, QUALITY_WIFI_KEY, QUALITY_CELLULAR_KEY, HIDE_SUB_SHORTS_KEY,
   HOME_HIDE_WATCHED_KEY, SYNC_YT_HISTORY_KEY,
-  youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+  effectiveYouTubeLanguage, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { isAllChipLabel } from '../player/LocalApiHelpers';
 import {
   BRIDGE_API_UPDATE_AVAILABLE_KEY,
   BRIDGE_OTA_CAPABLE_KEY,
@@ -94,6 +95,14 @@ import {
   VPS_UPGRADE_DOMAIN_ROUTE
 } from '../player/VpsDeployService';
 import { VpsInstallerWizard } from '../components/VpsInstallerWizard';
+import {
+  clampMineSidebarWidth,
+  DEFAULT_MINE_SIDEBAR_WIDTH,
+  MINE_SIDEBAR_WIDTH_MAX,
+  MINE_SIDEBAR_WIDTH_MIN,
+  MINE_SIDEBAR_WIDTH_MIN_COMPACT,
+  QtubeResizableWorkspace
+} from '../components/QtubeResizableWorkspace';
 import { LegalDocumentDialog } from '../components/LegalDocumentDialog';
 import { WelcomeOnboardingPage } from '../components/WelcomeOnboardingPage';
 import { WelcomePrivacyDialog } from '../components/WelcomePrivacyDialog';
@@ -226,6 +235,9 @@ struct SettingsNavRow {
   @Prop detailHexColor: string = '';
   @Prop symbol: Resource;
   @Prop showChevron: boolean = true;
+  @Prop selected: boolean = false;
+  @StorageProp('videoLinkAccent') accent: string = ACCENTS[0].value;
+  @StorageProp('qtubeUiLocale') locale: string = 'zh-Hans';
   onPress: () => void = () => {};
 
   build() {
@@ -233,7 +245,7 @@ struct SettingsNavRow {
       Column() {
         SymbolGlyph(this.symbol)
           .fontSize(21)
-          .fontColor([INK])
+          .fontColor([this.selected ? this.accent : INK])
       }
       .width(24)
       .height(24)
@@ -244,8 +256,8 @@ struct SettingsNavRow {
       Column({ space: 2 }) {
         Text(this.title)
           .fontSize(15.5)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(INK)
+          .fontWeight(this.selected ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.selected ? this.accent : INK)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         if (this.subtitle) {
@@ -260,15 +272,15 @@ struct SettingsNavRow {
       if (this.detail) {
         Text(this.detail)
           .fontSize(13)
-          .fontColor(this.detailHexColor ? this.detailHexColor : MUTED)
+          .fontColor(this.detailHexColor ? this.detailHexColor : (this.selected ? this.accent : MUTED))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .constraintSize({ maxWidth: '42%' })
       }
       if (this.showChevron) {
-        SymbolGlyph($r('sys.symbol.chevron_right'))
+        SymbolGlyph(isRtlLocale(this.locale) ? $r('sys.symbol.chevron_left') : $r('sys.symbol.chevron_right'))
           .fontSize(13)
-          .fontColor([$r('app.color.settings_chevron')])
+          .fontColor([this.selected ? this.accent : $r('app.color.settings_chevron')])
       }
     }
     .width('100%')
@@ -279,6 +291,7 @@ struct SettingsNavRow {
       top: this.subtitle ? 13 : 12,
       bottom: this.subtitle ? 13 : 12
     })
+    .backgroundColor(this.selected ? ('#1A' + this.accent.slice(1)) : Color.Transparent)
     .accessibilityText(this.title)
     .onClick(() => this.onPress())
   }
@@ -331,7 +344,8 @@ struct Index {
   @State settingsMessage: string = '';
   @StorageLink('qtubeContentLanguage') contentLanguage: string = '';
   @StorageProp('qtubeUiLanguage') interfaceLanguage: string = 'system';
-  @StorageProp('qtubeUiLocale') uiLocale: string = 'zh-Hans';
+  @StorageProp('qtubeUiLocale') @Watch('onUiLocaleChanged') uiLocale: string = 'zh-Hans';
+  private lastEffectiveYouTubeLocale: string = '';
   @StorageProp('qtubeInBackground') @Watch('onBackgroundStateChanged') inBackground: boolean = false;
   @StorageProp('qtubePendingContinueSeq') @Watch('onPendingContinueChanged') pendingContinueSeq: number = 0;
   @StorageProp('qtubeAvoidRevision') @Watch('onAvoidRevisionChanged') avoidRevision: number = 0;
@@ -406,6 +420,15 @@ struct Index {
   private shortsSessionSeq: number = 0;
   @State navDepth: number = 0;
   @State activeRouteName: string = '';
+  @State mineSplitRoot: string = '';
+  @State mineSplitDepth: number = 0;
+  @State mineSplitActiveRoute: string = '';
+  @State mineSidebarWidth: number = DEFAULT_MINE_SIDEBAR_WIDTH;
+  @State mineSidebarCustomWidthSet: boolean = false;
+  @State mineDetailEnterOffsetX: number = 0;
+  @State mineDetailEnterOpacity: number = 1;
+  private mineDetailAnimToken: number = 0;
+  private lastMineSplitLayout: boolean = false;
   @State shortsWebRevision: number = 0;
   @State shortsRefreshWebRevision: number = 0;
   @State loginWebRevision: number = 0;
@@ -583,6 +606,7 @@ struct Index {
   });
   private appearance?: preferences.Preferences;
   private appearanceRoutes: NavPathStack = new NavPathStack();
+  private mineSplitRoutes: NavPathStack = new NavPathStack();
   private chipTimer: number = -1;
   // Lazily construct Qwitter (Qyx) HarmonyOS 6 floating liquid-glass capsule material once UI is mounted.
   private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
@@ -1110,6 +1134,11 @@ struct Index {
       if (typeof height === 'number' && TAB_HEIGHTS.includes(height)) {
         this.tabHeight = height;
       }
+      const storedMineSidebarWidth = await store.get('mineSidebarWidth', 0);
+      if (typeof storedMineSidebarWidth === 'number' && Number.isFinite(storedMineSidebarWidth) && storedMineSidebarWidth >= MINE_SIDEBAR_WIDTH_MIN_COMPACT) {
+        this.mineSidebarWidth = clampMineSidebarWidth(storedMineSidebarWidth, MINE_SIDEBAR_WIDTH_MIN_COMPACT, MINE_SIDEBAR_WIDTH_MAX);
+        this.mineSidebarCustomWidthSet = true;
+      }
       const storedShortProgress = await store.get('shortsProgressV1', '');
       if (typeof storedShortProgress === 'string' && storedShortProgress.length > 0) {
         this.shortProgressCache.restore(storedShortProgress);
@@ -1208,16 +1237,8 @@ struct Index {
     this.storeSetting('audioDelayMs', 0);
   }
 
-  private chooseLocale(language: boolean, value: string): void {
-    if (language) {
-      if (this.contentLanguage === value) return;
-      this.contentLanguage = value;
-      this.storeSetting('contentLanguage', value);
-    } else {
-      if (this.contentRegion === value) return;
-      this.contentRegion = value;
-      this.storeSetting('contentRegion', value);
-    }
+  private resetFeedsForLocaleChange(): void {
+    this.lastEffectiveYouTubeLocale = youtubeLocaleParams();
     this.homeGeneration++;
     this.stopChipTimer();
     this.resetHomeSource();
@@ -1246,6 +1267,30 @@ struct Index {
         this.loadShorts();
       }
     }
+  }
+
+  private onUiLocaleChanged(): void {
+    if (!this.initialFeedBootstrapped || this.contentLanguage) {
+      return;
+    }
+    const nextLocale = youtubeLocaleParams();
+    if (nextLocale === this.lastEffectiveYouTubeLocale) {
+      return;
+    }
+    this.resetFeedsForLocaleChange();
+  }
+
+  private chooseLocale(language: boolean, value: string): void {
+    if (language) {
+      if (this.contentLanguage === value) return;
+      this.contentLanguage = value;
+      this.storeSetting('contentLanguage', value);
+    } else {
+      if (this.contentRegion === value) return;
+      this.contentRegion = value;
+      this.storeSetting('contentRegion', value);
+    }
+    this.resetFeedsForLocaleChange();
   }
 
   private localizedCacheKey(category: string): string {
@@ -2454,6 +2499,7 @@ struct Index {
   }
 
   private async loadCachedHome(): Promise<void> {
+    this.lastEffectiveYouTubeLocale = youtubeLocaleParams();
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const generation = this.homeGeneration;
     if (!this.homeCache) {
@@ -2523,7 +2569,7 @@ struct Index {
       const visibleLabels = snapshot.labels.filter((label: string) => !/custom\s*feed|自定义信息流|自訂動態消息/i.test(label));
       if (visibleLabels.length > 0) {
         this.chips = visibleLabels.map((label: string): FeedChip => ({ label: label, selected: false }));
-        const allLabel = visibleLabels.find((l: string) => /^(all|全部)$/i.test(l.trim())) ?? visibleLabels[0];
+        const allLabel = visibleLabels.find((l: string) => isAllChipLabel(l)) ?? visibleLabels[0];
         this.selectedChip = (this.requestedChip && visibleLabels.includes(this.requestedChip)) ? this.requestedChip : allLabel;
       }
     }
@@ -2543,7 +2589,7 @@ struct Index {
     this.stopChipTimer();
     this.resetHomeSource();
     this.selectedChip = label;
-    const isAllChip = /^(all|全部)$/i.test(label.trim()) || label === this.chips[0]?.label;
+    const isAllChip = isAllChipLabel(label) || label === this.chips[0]?.label;
     this.requestedChip = isAllChip ? '' : label;
     this.homeKey = this.requestedChip ? 'topic:' + this.requestedChip : HOME_DEFAULT;
     this.chipAppliedAt = 0;
@@ -2861,7 +2907,7 @@ struct Index {
         if (snapshot.labels.length > 0) {
           const visibleLabels = snapshot.labels.filter((label: string) => !/custom\s*feed|自定义信息流|自訂動態消息/i.test(label));
           if (visibleLabels.length > 0) {
-            const allLabel = visibleLabels.find((l: string) => /^(all|全部)$/i.test(l.trim())) ?? visibleLabels[0];
+            const allLabel = visibleLabels.find((l: string) => isAllChipLabel(l)) ?? visibleLabels[0];
             this.selectedChip = (requestedChip && visibleLabels.includes(requestedChip)) ? requestedChip : allLabel;
             this.chips = visibleLabels.map((label: string): FeedChip => ({ label: label, selected: label === this.selectedChip }));
           }
@@ -3468,8 +3514,277 @@ struct Index {
     return true;
   }
 
+  private usesMineSplitLayout(): boolean {
+    if (TELEVISION) {
+      return false;
+    }
+    if (IS_PC_DEVICE) {
+      return this.viewportWidth === 0 || this.viewportWidth >= 600;
+    }
+    return this.usesSideRail() && this.viewportWidth >= 640;
+  }
+
+  private isMineSplitTabActive(): boolean {
+    return this.usesMineSplitLayout() && this.activeTab === 3 && this.navDepth === 0;
+  }
+
+  private mineSidebarMinWidth(): number {
+    const avail = this.contentViewportWidth();
+    if (avail > 0 && avail < 720) {
+      return MINE_SIDEBAR_WIDTH_MIN_COMPACT;
+    }
+    return MINE_SIDEBAR_WIDTH_MIN;
+  }
+
+  private mineSidebarDefaultWidth(): number {
+    const avail = this.contentViewportWidth();
+    if (avail > 0 && avail < 760) {
+      return Math.max(this.mineSidebarMinWidth(), Math.min(316, Math.round(avail * 0.44)));
+    }
+    return DEFAULT_MINE_SIDEBAR_WIDTH;
+  }
+
+  private resolvedMineSidebarWidth(): number {
+    const base = this.mineSidebarCustomWidthSet ? this.mineSidebarWidth : this.mineSidebarDefaultWidth();
+    return clampMineSidebarWidth(base, this.mineSidebarMinWidth(), MINE_SIDEBAR_WIDTH_MAX);
+  }
+
+  private mineDetailViewportWidth(): number {
+    return Math.max(280, this.contentViewportWidth() - this.resolvedMineSidebarWidth());
+  }
+
+  private saveMineSidebarWidth(width: number): void {
+    const clamped = clampMineSidebarWidth(width, this.mineSidebarMinWidth(), MINE_SIDEBAR_WIDTH_MAX);
+    this.mineSidebarWidth = clamped;
+    this.mineSidebarCustomWidthSet = true;
+    this.ensureAppearance().then(async store => {
+      await store.put('mineSidebarWidth', clamped);
+      await store.flush();
+    }).catch(() => {});
+  }
+
+  private isMineSplitRoute(route: string): boolean {
+    return this.isSettingsBgRoute(route) ||
+      route === DOWNLOADS_ROUTE ||
+      route === LOGIN_ROUTE ||
+      route === BROWSER_ROUTE ||
+      route.startsWith(BROWSE_PREFIX);
+  }
+
+  private currentVisibleRouteName(): string {
+    if (this.navDepth > 0) {
+      return this.activeRouteName;
+    }
+    if (this.isMineSplitTabActive()) {
+      return this.mineSplitActiveRoute || this.mineSplitRoot;
+    }
+    return '';
+  }
+
+  private syncMineSplitDepth(): void {
+    const names = this.mineSplitRoutes.getAllPathName();
+    this.mineSplitDepth = names.length;
+    this.mineSplitActiveRoute = names.length > 0 ? names[names.length - 1] : this.mineSplitRoot;
+  }
+
+  private playMineDetailEnterAnimation(): void {
+    const token = ++this.mineDetailAnimToken;
+    if (IS_PC_DEVICE) {
+      this.mineDetailEnterOffsetX = 0;
+      this.mineDetailEnterOpacity = 1;
+      return;
+    }
+    const dir = isRtlLocale(this.uiLocale) ? -1 : 1;
+    this.mineDetailEnterOffsetX = 16 * dir;
+    this.mineDetailEnterOpacity = 0.35;
+    try {
+      this.getUIContext().animateTo({
+        duration: 180,
+        curve: Curve.FastOutSlowIn,
+        onFinish: () => {
+          if (this.mineDetailAnimToken === token) {
+            this.mineDetailEnterOffsetX = 0;
+            this.mineDetailEnterOpacity = 1;
+          }
+        }
+      }, () => {
+        this.mineDetailEnterOffsetX = 0;
+        this.mineDetailEnterOpacity = 1;
+      });
+    } catch (_) {
+      this.mineDetailEnterOffsetX = 0;
+      this.mineDetailEnterOpacity = 1;
+    }
+  }
+
+  private applyMineRouteEnterEffects(name: string): void {
+    if (name === DOWNLOADS_ROUTE) {
+      this.readDownloads();
+    } else if (name === BRIDGE_ROUTE) {
+      this.syncBridgeDraftsFromStorage();
+      if (this.qidSignedIn) {
+        this.refreshQidCloudServerSummary(false).catch(() => {});
+      }
+    } else if (name === BRIDGE_CONNECTION_ROUTE || name === BRIDGE_MEDIA_ROUTE || name === BRIDGE_OTA_ROUTE) {
+      this.syncBridgeDraftsFromStorage();
+    } else if (name === BRIDGE_TOKENS_ROUTE) {
+      this.syncBridgeDraftsFromStorage();
+      if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16 &&
+        !isClientTerminalToken(this.bridgeToken) && this.bridgeTokenRole !== 'client') {
+        this.loadBridgeClientTokens(true);
+      }
+    } else if (name === LOGIN_ROUTE) {
+      this.loginVisible = true;
+      if (!this.inBackground) {
+        if (this.loginAttached) {
+          WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+        } else {
+          WebPowerCoordinator.acquire('login-web');
+        }
+      }
+    } else if (name === BROWSER_ROUTE) {
+      this.browserVisible = true;
+      if (!this.inBackground) {
+        if (this.browserAttached) {
+          WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
+        } else {
+          WebPowerCoordinator.acquire('browser-web');
+        }
+      }
+    }
+  }
+
+  private onMineRouteDisappear(name: string): void {
+    if (name === APP_ICON_ROUTE) {
+      this.appIconNoticeKey = '';
+    } else if (name.startsWith(BROWSE_PREFIX)) {
+      const stillInStack = this.appearanceRoutes.getAllPathName().includes(name) ||
+        this.mineSplitRoot === name ||
+        this.mineSplitRoutes.getAllPathName().includes(name);
+      if (!stillInStack) {
+        this.browseTitles.delete(name);
+      }
+    } else if (name === LOGIN_ROUTE) {
+      this.loginVisible = false;
+      this.signingInFinish = false;
+      this.loginAttached = false;
+      WebPowerCoordinator.releaseOnly('login-web');
+    } else if (name === BROWSER_ROUTE) {
+      this.browserVisible = false;
+      this.browserAttached = false;
+      WebPowerCoordinator.releaseOnly('browser-web');
+      if (!this.browserSyncFinished) {
+        this.finishBrowserSession(false);
+      }
+    }
+  }
+
+  private openMineSplitRoot(route: string): void {
+    QmartBugSdk.addBreadcrumb('nav', 'SplitRoot ' + route.split('?')[0]);
+    const prevRoot = this.mineSplitRoot;
+    const hadOpen = prevRoot.length > 0;
+    if (prevRoot === route) {
+      if (this.mineSplitRoutes.size() > 0) {
+        this.mineSplitRoutes.clear(!IS_PC_DEVICE);
+        this.syncMineSplitDepth();
+      }
+      this.applyMineRouteEnterEffects(route);
+      return;
+    }
+    this.mineSplitRoutes.clear(false);
+    this.mineSplitRoot = route;
+    this.syncMineSplitDepth();
+    if (!hadOpen) {
+      this.playMineDetailEnterAnimation();
+    } else {
+      this.mineDetailAnimToken++;
+      this.mineDetailEnterOffsetX = 0;
+      this.mineDetailEnterOpacity = 1;
+    }
+    this.applyMineRouteEnterEffects(route);
+  }
+
+  private openMineL1Route(route: string): void {
+    if (this.isMineSplitTabActive()) {
+      this.openMineSplitRoot(route);
+      return;
+    }
+    this.pushRoute(route);
+  }
+
+  private openMineL1Browse(path: string, title: string): void {
+    if (!isNativeBrowsePath(path)) {
+      return;
+    }
+    const route = BROWSE_PREFIX + path;
+    this.browseTitles.set(route, title);
+    this.openMineL1Route(route);
+  }
+
+  private closeMineSplitDetail(): void {
+    if (this.mineSplitRoutes.size() > 0) {
+      this.mineSplitRoutes.clear(false);
+    }
+    if (this.mineSplitRoot.length > 0) {
+      const prev = this.mineSplitRoot;
+      this.mineSplitRoot = '';
+      this.onMineRouteDisappear(prev);
+    }
+    this.syncMineSplitDepth();
+  }
+
+  private syncMineSplitForViewportChange(): void {
+    const nowSplit = this.usesMineSplitLayout();
+    if (nowSplit === this.lastMineSplitLayout) {
+      return;
+    }
+    this.lastMineSplitLayout = nowSplit;
+    if (!nowSplit) {
+      // Wide -> Narrow: migrate active Mine split routes into main Navigation stack so fold keeps context.
+      if (this.activeTab === 3 && this.mineSplitRoot.length > 0 && this.appearanceRoutes.size() === 0) {
+        const root = this.mineSplitRoot;
+        const nested = this.mineSplitRoutes.getAllPathName();
+        this.mineSplitRoutes.clear(false);
+        this.mineSplitRoot = '';
+        this.syncMineSplitDepth();
+        this.appearanceRoutes.pushPathByName(root, undefined, false);
+        for (let i = 0; i < nested.length; i++) {
+          this.appearanceRoutes.pushPathByName(nested[i], undefined, false);
+        }
+        this.syncNavDepth();
+      }
+    } else {
+      // Narrow -> Wide: migrate Mine/Settings stack routes into right split detail pane on unfold.
+      if (this.activeTab === 3 && this.appearanceRoutes.size() > 0 && this.mineSplitRoot.length === 0) {
+        const names = this.appearanceRoutes.getAllPathName();
+        const allMine = names.length > 0 && names.every((r: string): boolean => this.isMineSplitRoute(r));
+        if (allMine) {
+          this.appearanceRoutes.clear(false);
+          this.syncNavDepth();
+          this.mineSplitRoot = names[0];
+          for (let i = 1; i < names.length; i++) {
+            this.mineSplitRoutes.pushPathByName(names[i], undefined, false);
+          }
+          this.syncMineSplitDepth();
+        }
+      }
+    }
+  }
+
   private pushRoute(route: string): void {
     QmartBugSdk.addBreadcrumb('nav', 'Push ' + route.split('?')[0]);
+    if (this.isMineSplitTabActive() && this.isMineSplitRoute(route)) {
+      if (this.mineSplitRoot.length === 0) {
+        this.openMineSplitRoot(route);
+        return;
+      }
+      if (this.mineSplitActiveRoute === route) {
+        return;
+      }
+      this.mineSplitRoutes.pushPathByName(route, undefined, !IS_PC_DEVICE);
+      this.syncMineSplitDepth();
+      return;
+    }
     this.appearanceRoutes.pushPathByName(route, undefined, !IS_PC_DEVICE);
     this.syncNavDepth();
   }
@@ -3478,11 +3793,36 @@ struct Index {
     if (this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.pop(!IS_PC_DEVICE);
       this.syncNavDepth();
+      return;
+    }
+    if (this.isMineSplitTabActive()) {
+      if (this.mineSplitRoutes.size() > 0) {
+        this.mineSplitRoutes.pop(!IS_PC_DEVICE);
+        this.syncMineSplitDepth();
+        return;
+      }
+      if (this.mineSplitRoot.length > 0) {
+        this.closeMineSplitDetail();
+      }
     }
   }
 
+  private replaceCurrentRoute(route: string): void {
+    if (this.isMineSplitTabActive() && this.isMineSplitRoute(route)) {
+      if (this.mineSplitRoutes.size() > 0) {
+        this.mineSplitRoutes.replacePathByName(route, undefined, !IS_PC_DEVICE);
+        this.syncMineSplitDepth();
+      } else {
+        this.openMineSplitRoot(route);
+      }
+      return;
+    }
+    this.appearanceRoutes.replacePathByName(route, undefined, !IS_PC_DEVICE);
+    this.syncNavDepth();
+  }
+
   private clearRoutesForSideRail(): void {
-    if (IS_PC_DEVICE && this.appearanceRoutes.size() > 0) {
+    if (this.usesSideRail() && this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.clear(false);
       this.syncNavDepth();
     }
@@ -3513,6 +3853,9 @@ struct Index {
     if (this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.clear(!IS_PC_DEVICE);
       this.syncNavDepth();
+    }
+    if (this.usesMineSplitLayout()) {
+      this.closeMineSplitDetail();
     }
   }
 
@@ -3561,6 +3904,13 @@ struct Index {
     if (this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.pop(!IS_PC_DEVICE);
       this.syncNavDepth();
+      return true;
+    }
+    if (this.isMineSplitTabActive() && (this.mineSplitRoutes.size() > 0 || this.mineSplitRoot.length > 0)) {
+      if (this.currentVisibleRouteName() === BROWSER_ROUTE && this.handleBrowserBack()) {
+        return true;
+      }
+      this.popRoute();
       return true;
     }
     if (this.activeTab !== 0) {
@@ -3898,9 +4248,8 @@ struct Index {
     this.pushRoute(route);
   }
 
-  private openNativeSignIn(): void {
-    const paths = this.appearanceRoutes.getAllPathName();
-    if (paths[paths.length - 1] === LOGIN_ROUTE) {
+  private openNativeSignIn(asMineL1Root: boolean = false): void {
+    if (this.currentVisibleRouteName() === LOGIN_ROUTE) {
       return;
     }
     this.signingInFinish = false;
@@ -3911,11 +4260,15 @@ struct Index {
       WebPowerCoordinator.release('login-web');
     }
     this.loginWeb = new webview.WebviewController();
-    this.pushRoute(LOGIN_ROUTE);
+    if (asMineL1Root) {
+      this.openMineL1Route(LOGIN_ROUTE);
+    } else {
+      this.pushRoute(LOGIN_ROUTE);
+    }
   }
 
   private openYouTubeBrowser(rawUrl: string = DEFAULT_BROWSER_URL, returnVideoId: string = '',
-    retryOnReturn: boolean = false): void {
+    retryOnReturn: boolean = false, asMineL1Root: boolean = false): void {
     const targetUrl = resolveSafeBrowserUrl(rawUrl);
     if (this.watchParams && !this.watchMinimized && !this.watchSystemPip) {
       if (this.watchParams.shorts) {
@@ -3938,8 +4291,7 @@ struct Index {
     this.browserReturnVideoId = returnVideoId;
     this.browserRetryOnReturn = retryOnReturn && returnVideoId.length > 0;
     this.browserSyncFinished = false;
-    const paths = this.appearanceRoutes.getAllPathName();
-    if (paths[paths.length - 1] === BROWSER_ROUTE) {
+    if (this.currentVisibleRouteName() === BROWSER_ROUTE) {
       if (this.browserAttached) {
         try {
           this.browserWeb.loadUrl(targetUrl);
@@ -3957,7 +4309,11 @@ struct Index {
       WebPowerCoordinator.release('browser-web');
     }
     this.browserWeb = new webview.WebviewController();
-    this.pushRoute(BROWSER_ROUTE);
+    if (asMineL1Root) {
+      this.openMineL1Route(BROWSER_ROUTE);
+    } else {
+      this.pushRoute(BROWSER_ROUTE);
+    }
   }
 
   private updateBrowserNavState(urlHint?: string, titleHint?: string): void {
@@ -4018,10 +4374,8 @@ struct Index {
         QtubeQidService.readLocalYouTubeCookies()) {
         this.uploadLocalCredentialsToBridge(true).catch(() => {});
       }
-      const paths = this.appearanceRoutes.getAllPathName();
-      if (paths[paths.length - 1] === BROWSER_ROUTE) {
-        this.appearanceRoutes.pop(!IS_PC_DEVICE);
-        this.syncNavDepth();
+      if (this.currentVisibleRouteName() === BROWSER_ROUTE) {
+        this.popRoute();
       }
       try {
         this.getUIContext().getPromptAction().showToast({ message: tr('已同步网页会话', this.uiLocale) });
@@ -4200,8 +4554,7 @@ struct Index {
     try {
       const result = await WebPowerCoordinator.runJs(this.loginWeb,
         '["www.youtube.com", "m.youtube.com"].includes(location.hostname) && window.ytcfg?.get?.("LOGGED_IN") === true', 3000);
-      const paths = this.appearanceRoutes.getAllPathName();
-      if (result === 'true' && paths[paths.length - 1] === LOGIN_ROUTE && !this.signingInFinish) {
+      if (result === 'true' && this.currentVisibleRouteName() === LOGIN_ROUTE && !this.signingInFinish) {
         this.signingInFinish = true;
         await webview.WebCookieManager.saveCookieAsync().catch(() => {});
         RemoteBridgeClient.clearStreamManifestCache();
@@ -4209,12 +4562,10 @@ struct Index {
         LocalStreamSolver.prewarmInBackground();
         await this.homeCache?.clearAll().catch(() => {});
         this.loginRevision++;
-        this.appearanceRoutes.pop(!IS_PC_DEVICE);
-        const remaining = this.appearanceRoutes.getAllPathName();
-        if (remaining[remaining.length - 1] === PROFILE_ROUTE) {
-          this.appearanceRoutes.pop(!IS_PC_DEVICE);
+        this.popRoute();
+        if (this.currentVisibleRouteName() === PROFILE_ROUTE) {
+          this.popRoute();
         }
-        this.syncNavDepth();
         this.homeFallback = false;
         this.publicFallback = false;
         this.refreshNativeHome();
@@ -4313,10 +4664,8 @@ struct Index {
       this.signingInFinish = false;
       this.loginWebRevision++;
       this.loginRevision++;
-      const paths = this.appearanceRoutes.getAllPathName();
-      if (paths[paths.length - 1] === PROFILE_ROUTE) {
-        this.appearanceRoutes.pop(!IS_PC_DEVICE);
-        this.syncNavDepth();
+      if (this.currentVisibleRouteName() === PROFILE_ROUTE) {
+        this.popRoute();
       }
       this.homeFallback = false;
       this.publicFallback = false;
@@ -4365,245 +4714,210 @@ struct Index {
       .backgroundColor(useSettingsBg ? SETTINGS_BG : $r('app.color.page_surface'))
   }
 
+  private mineRouteTitle(name: string): string {
+    if (name === DOWNLOADS_ROUTE) {
+      return tr('下载', this.uiLocale);
+    }
+    if (name.startsWith(BROWSE_PREFIX)) {
+      return this.browseTitles.get(name) ?? tr('频道', this.uiLocale);
+    }
+    if (name === LOGIN_ROUTE) {
+      return tr('登录 YouTube', this.uiLocale);
+    }
+    if (name === BROWSER_ROUTE) {
+      return tr('网页版 / 浏览器验证', this.uiLocale);
+    }
+    if (name === PROFILE_ROUTE) {
+      return tr('个人详情', this.uiLocale);
+    }
+    if (name === LOCALE_ROUTE) {
+      return tr('语言与地区', this.uiLocale);
+    }
+    if (name === PLAYBACK_ROUTE) {
+      return tr('播放设置', this.uiLocale);
+    }
+    if (name === APPEARANCE_ROUTE) {
+      return tr('外观', this.uiLocale);
+    }
+    if (name === APP_ICON_ROUTE) {
+      return tr('应用图标', this.uiLocale);
+    }
+    if (name === BRIDGE_ROUTE) {
+      return 'qCloud';
+    }
+    if (name === BRIDGE_CONNECTION_ROUTE) {
+      return this.l10n('连接与凭据同步', 'Connection & Credential Sync');
+    }
+    if (name === BRIDGE_TOKENS_ROUTE) {
+      return this.l10n('多终端访问令牌', 'Multi-Device Access Tokens');
+    }
+    if (name === BRIDGE_MEDIA_ROUTE) {
+      return this.l10n('媒体传输与画质上限', 'Media Relay & Max Quality');
+    }
+    if (name === BRIDGE_OTA_ROUTE) {
+      return this.l10n('服务端热更新（OTA）', 'Server Hot Update (OTA)');
+    }
+    if (name === VPS_UPGRADE_DOMAIN_ROUTE) {
+      return this.l10n('为 qCloud 补绑域名与自动 HTTPS', 'Upgrade qCloud to Domain + HTTPS');
+    }
+    if (name === VPS_INSTALLER_ROUTE) {
+      return this.l10n('一键部署 qCloud', 'Guided qCloud Deployment');
+    }
+    return '';
+  }
+
   @Builder
-  appearanceDestination(name: string) {
-    if (name === SEARCH_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('搜索', this.uiLocale))
-          }
-          SearchPage({
-            viewportWidth: IS_PC_DEVICE ? this.contentViewportWidth() : this.viewportWidth,
-            bottomPadding: this.pushedRouteBottomPadding(),
-            routeActive: this.activeRouteName === SEARCH_ROUTE,
-            onVideo: card => this.openHomeCard(card),
-            onBrowse: (path, title) => this.openBrowse(path, title)
-          }).layoutWeight(1)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('搜索', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === DOWNLOADS_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('下载', this.uiLocale))
-          }
-          Column() {
-            this.downloadList()
-          }.width('100%').layoutWeight(1)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('下载', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
-        .onShown(() => { this.syncNavDepth(); this.readDownloads(); })
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
+  mineSplitHeader(title: string, useSettingsBg: boolean = true) {
+    Row({ space: 10 }) {
+      Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
+        SymbolGlyph(isRtlLocale(this.uiLocale) ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_left'))
+          .fontSize(20).fontColor([INK])
+      }.width(40).height(40).backgroundColor(Color.Transparent)
+        .accessibilityText(tr('返回', this.uiLocale))
+        .onClick(() => this.popRoute())
+      Text(title)
+        .fontSize(20)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(INK)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .height(IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 54)
+    .padding({
+      left: 12,
+      right: 12 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0),
+      top: IS_PC_DEVICE ? 0 : 4,
+      bottom: IS_PC_DEVICE ? 0 : 4
+    })
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor(useSettingsBg ? SETTINGS_BG : $r('app.color.page_surface'))
+  }
+
+  @Builder
+  mineRouteBody(name: string, inSplitPane: boolean) {
+    if (name === DOWNLOADS_ROUTE) {
+      Column() {
+        this.downloadList()
+      }.width('100%').layoutWeight(1)
     } else if (name.startsWith(BROWSE_PREFIX)) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(this.browseTitles.get(name) ?? tr('频道', this.uiLocale))
-          }
-          NativeBrowsePage({
-            path: name.slice(BROWSE_PREFIX.length),
-            section: 'detail',
-            viewportWidth: IS_PC_DEVICE ? this.contentViewportWidth() : this.viewportWidth,
-            bottomPadding: this.pushedRouteBottomPadding(),
-            onVideo: card => this.openHomeCard(card),
-            onBrowse: (path, title) => this.openBrowse(path, title),
-            onSignIn: () => this.openNativeSignIn()
-          }).layoutWeight(1)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : (this.browseTitles.get(name) ?? tr('频道', this.uiLocale))).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => {
-          this.syncNavDepth();
-          if (!this.appearanceRoutes.getAllPathName().includes(name)) {
-            this.browseTitles.delete(name);
-          }
-        })
-        .onBackPressed(() => this.closeWatchOnBack())
+      NativeBrowsePage({
+        path: name.slice(BROWSE_PREFIX.length),
+        section: 'detail',
+        viewportWidth: inSplitPane ? this.mineDetailViewportWidth() : (IS_PC_DEVICE ? this.contentViewportWidth() : this.viewportWidth),
+        bottomPadding: this.pushedRouteBottomPadding(),
+        onVideo: card => this.openHomeCard(card),
+        onBrowse: (path, title) => this.openBrowse(path, title),
+        onSignIn: () => this.openNativeSignIn()
+      }).layoutWeight(1)
     } else if (name === LOGIN_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('登录 YouTube', this.uiLocale))
-          }
-          Stack() {
-            ForEach([this.loginWebRevision], (rev: number) => {
-              Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
-                controller: this.loginWeb })
-                .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-                .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
-                .enableWebAVSession(false)
-                .onControllerAttached(() => {
-                  if (rev !== this.loginWebRevision) {
-                    return;
-                  }
-                  this.loginAttached = true;
-                  WebPowerCoordinator.markWebReady();
-                  this.preconnectWebOnce();
-                  if (this.loginVisible && !this.inBackground) {
-                    WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
-                  }
-                })
-                .onRenderExited(event => {
-                  if (rev !== this.loginWebRevision) {
-                    return;
-                  }
-                  this.loginAttached = false;
-                  WebPowerCoordinator.noteRendererExited('login-web', event?.renderExitReason);
-                  WebPowerCoordinator.releaseOnly('login-web');
-                  if (this.loginVisible && !this.inBackground) {
-                    this.loginWeb = new webview.WebviewController();
-                    this.loginWebRevision++;
-                  }
-                })
-                .onRenderProcessNotResponding(data => {
-                  if (rev === this.loginWebRevision) {
-                    WebPowerCoordinator.noteRendererNotResponding(this.loginWeb, 'login-web', data);
-                  }
-                })
-                .onPageEnd(() => {
-                  if (rev === this.loginWebRevision) {
-                    this.checkNativeSignIn();
-                  }
-                })
-                .width('100%').height('100%')
-            }, (rev: number) => rev.toString())
-          }.width('100%').layoutWeight(1)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('登录 YouTube', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor($r('app.color.page_surface'))
-        .onShown(() => {
-          this.syncNavDepth();
-          this.loginVisible = true;
-          if (!this.inBackground) {
-            if (this.loginAttached) {
-              WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
-            } else {
-              WebPowerCoordinator.acquire('login-web');
-            }
-          }
-        })
-        .onHidden(() => {
-          this.loginVisible = false;
-          if (this.loginAttached) {
-            WebPowerCoordinator.sleepController(this.loginWeb, 'login-web', false);
-          } else {
-            WebPowerCoordinator.release('login-web');
-          }
-        })
-        .onDisAppear(() => {
-          this.syncNavDepth();
-          this.loginVisible = false;
-          this.signingInFinish = false;
-          this.loginAttached = false;
-          WebPowerCoordinator.releaseOnly('login-web');
-        })
-        .onBackPressed(() => this.closeWatchOnBack())
+      Stack() {
+        ForEach([this.loginWebRevision], (rev: number) => {
+          Web({ src: 'https://www.youtube.com/signin?next=%2Ffeed%2Flibrary',
+            controller: this.loginWeb })
+            .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+            .javaScriptAccess(true).domStorageAccess(true).fileAccess(false)
+            .enableWebAVSession(false)
+            .onControllerAttached(() => {
+              if (rev !== this.loginWebRevision) {
+                return;
+              }
+              this.loginAttached = true;
+              WebPowerCoordinator.markWebReady();
+              this.preconnectWebOnce();
+              if (this.loginVisible && !this.inBackground) {
+                WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
+              }
+            })
+            .onRenderExited(event => {
+              if (rev !== this.loginWebRevision) {
+                return;
+              }
+              this.loginAttached = false;
+              WebPowerCoordinator.noteRendererExited('login-web', event?.renderExitReason);
+              WebPowerCoordinator.releaseOnly('login-web');
+              if (this.loginVisible && !this.inBackground) {
+                this.loginWeb = new webview.WebviewController();
+                this.loginWebRevision++;
+              }
+            })
+            .onRenderProcessNotResponding(data => {
+              if (rev === this.loginWebRevision) {
+                WebPowerCoordinator.noteRendererNotResponding(this.loginWeb, 'login-web', data);
+              }
+            })
+            .onPageEnd(() => {
+              if (rev === this.loginWebRevision) {
+                this.checkNativeSignIn();
+              }
+            })
+            .width('100%').height('100%')
+        }, (rev: number) => rev.toString())
+      }.width('100%').layoutWeight(1)
     } else if (name === BROWSER_ROUTE) {
-      NavDestination() {
-        Column() {
-          this.browserToolbar()
-          Stack() {
-            ForEach([this.browserWebRevision], (rev: number) => {
-              Web({ src: this.browserUrl, controller: this.browserWeb })
-                .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-                .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
-                .enableWebAVSession(false)
-                .onControllerAttached(() => {
-                  if (rev !== this.browserWebRevision) {
-                    return;
-                  }
-                  this.browserAttached = true;
-                  WebPowerCoordinator.markWebReady();
-                  this.preconnectWebOnce();
-                  if (this.browserVisible && !this.inBackground) {
-                    WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
-                  }
-                })
-                .onPageBegin(event => {
-                  if (rev !== this.browserWebRevision) {
-                    return;
-                  }
-                  this.browserLoading = true;
-                  this.updateBrowserNavState(event?.url);
-                })
-                .onPageEnd(event => {
-                  if (rev !== this.browserWebRevision) {
-                    return;
-                  }
-                  this.browserLoading = false;
-                  this.updateBrowserNavState(event?.url);
-                })
-                .onTitleReceive(event => {
-                  if (rev === this.browserWebRevision && event?.title) {
-                    this.browserTitle = event.title;
-                  }
-                })
-                .onRenderExited(event => {
-                  if (rev !== this.browserWebRevision) {
-                    return;
-                  }
-                  this.browserAttached = false;
-                  WebPowerCoordinator.noteRendererExited('browser-web', event?.renderExitReason);
-                  WebPowerCoordinator.releaseOnly('browser-web');
-                  if (this.browserVisible && !this.inBackground) {
-                    this.browserWeb = new webview.WebviewController();
-                    this.browserWebRevision++;
-                  }
-                })
-                .onRenderProcessNotResponding(data => {
-                  if (rev === this.browserWebRevision) {
-                    WebPowerCoordinator.noteRendererNotResponding(this.browserWeb, 'browser-web', data);
-                  }
-                })
-                .width('100%').height('100%')
-            }, (rev: number) => rev.toString())
-          }.width('100%').layoutWeight(1)
-        }.width('100%').height('100%')
-      }.hideTitleBar(true)
-        .backgroundColor($r('app.color.page_surface'))
-        .onShown(() => {
-          this.syncNavDepth();
-          this.browserVisible = true;
-          if (!this.inBackground) {
-            if (this.browserAttached) {
-              WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
-            } else {
-              WebPowerCoordinator.acquire('browser-web');
-            }
-          }
-        })
-        .onHidden(() => {
-          this.browserVisible = false;
-          if (this.browserAttached) {
-            WebPowerCoordinator.sleepController(this.browserWeb, 'browser-web', false);
-          } else {
-            WebPowerCoordinator.release('browser-web');
-          }
-        })
-        .onDisAppear(() => {
-          this.syncNavDepth();
-          this.browserVisible = false;
-          this.browserAttached = false;
-          WebPowerCoordinator.releaseOnly('browser-web');
-          if (!this.browserSyncFinished) {
-            this.finishBrowserSession(false);
-          }
-        })
-        .onBackPressed(() => this.handleBrowserBack())
+      Column() {
+        this.browserToolbar()
+        Stack() {
+          ForEach([this.browserWebRevision], (rev: number) => {
+            Web({ src: this.browserUrl, controller: this.browserWeb })
+              .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
+              .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+              .enableWebAVSession(false)
+              .onControllerAttached(() => {
+                if (rev !== this.browserWebRevision) {
+                  return;
+                }
+                this.browserAttached = true;
+                WebPowerCoordinator.markWebReady();
+                this.preconnectWebOnce();
+                if (this.browserVisible && !this.inBackground) {
+                  WebPowerCoordinator.wakeController(this.browserWeb, 'browser-web');
+                }
+              })
+              .onPageBegin(event => {
+                if (rev !== this.browserWebRevision) {
+                  return;
+                }
+                this.browserLoading = true;
+                this.updateBrowserNavState(event?.url);
+              })
+              .onPageEnd(event => {
+                if (rev !== this.browserWebRevision) {
+                  return;
+                }
+                this.browserLoading = false;
+                this.updateBrowserNavState(event?.url);
+              })
+              .onTitleReceive(event => {
+                if (rev === this.browserWebRevision && event?.title) {
+                  this.browserTitle = event.title;
+                }
+              })
+              .onRenderExited(event => {
+                if (rev !== this.browserWebRevision) {
+                  return;
+                }
+                this.browserAttached = false;
+                WebPowerCoordinator.noteRendererExited('browser-web', event?.renderExitReason);
+                WebPowerCoordinator.releaseOnly('browser-web');
+                if (this.browserVisible && !this.inBackground) {
+                  this.browserWeb = new webview.WebviewController();
+                  this.browserWebRevision++;
+                }
+              })
+              .onRenderProcessNotResponding(data => {
+                if (rev === this.browserWebRevision) {
+                  WebPowerCoordinator.noteRendererNotResponding(this.browserWeb, 'browser-web', data);
+                }
+              })
+              .width('100%').height('100%')
+          }, (rev: number) => rev.toString())
+        }.width('100%').layoutWeight(1)
+      }.width('100%').layoutWeight(1)
     } else if (name === PROFILE_ROUTE) {
-      NavDestination() {
+      Scroll() {
         Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('个人详情', this.uiLocale))
-          }
           Column({ space: 12 }) {
             if (this.profileDetails?.avatar) {
               Image(this.profileDetails.avatar).width(72).height(72).borderRadius(36).objectFit(ImageFit.Cover)
@@ -4631,502 +4945,587 @@ struct Index {
               .height(38).fontSize(13.5).fontColor(this.accent).backgroundColor(LIGHT)
               .padding({ left: 16, right: 16 })
               .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
-          }.width('100%').layoutWeight(1).padding(20).alignItems(HorizontalAlign.Start)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('个人详情', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
+          }.width('100%').constraintSize({ maxWidth: 580 }).padding(20).alignItems(HorizontalAlign.Start)
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
     } else if (name === LOCALE_ROUTE) {
-      NavDestination() {
+      Scroll() {
         Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('语言与地区', this.uiLocale), true)
-          }
-          Scroll() {
-            Column({ space: 10 }) {
-              Text(tr('界面语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-              ForEach(UI_LANGUAGES, (option: SettingChoice) => {
-                SettingChoiceButton({
-                  label: option.label, selected: this.interfaceLanguage === option.value,
-                  onSelect: () => this.chooseInterfaceLanguage(option.value)
-                })
-              }, (option: SettingChoice) => option.value)
-              Text(tr('YouTube 内容语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
-              ForEach(CONTENT_LANGUAGES, (choice: SettingChoice) => {
-                SettingChoiceButton({
-                  label: choice.label, selected: this.contentLanguage === choice.value,
-                  onSelect: () => this.chooseLocale(true, choice.value)
-                })
-              }, (choice: SettingChoice) => choice.value)
-              Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
-              ForEach(CONTENT_REGIONS, (choice: SettingChoice) => {
-                SettingChoiceButton({
-                  label: choice.label, selected: this.contentRegion === choice.value,
-                  onSelect: () => this.chooseLocale(false, choice.value)
-                })
-              }, (choice: SettingChoice) => choice.value)
-              if (this.settingsMessage) {
-                Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
-              }
-            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('语言与地区', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
+          Column({ space: 10 }) {
+            Text(tr('界面语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            ForEach(UI_LANGUAGES, (option: SettingChoice) => {
+              SettingChoiceButton({
+                label: option.label, selected: this.interfaceLanguage === option.value,
+                onSelect: () => this.chooseInterfaceLanguage(option.value)
+              })
+            }, (option: SettingChoice) => option.value)
+            Text(tr('YouTube 内容语言', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
+            ForEach(CONTENT_LANGUAGES, (choice: SettingChoice) => {
+              SettingChoiceButton({
+                label: choice.label, selected: this.contentLanguage === choice.value,
+                onSelect: () => this.chooseLocale(true, choice.value)
+              })
+            }, (choice: SettingChoice) => choice.value)
+            Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
+            ForEach(CONTENT_REGIONS, (choice: SettingChoice) => {
+              SettingChoiceButton({
+                label: choice.label, selected: this.contentRegion === choice.value,
+                onSelect: () => this.chooseLocale(false, choice.value)
+              })
+            }, (choice: SettingChoice) => choice.value)
+            if (this.settingsMessage) {
+              Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
+            }
+          }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 18, right: 18, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
     } else if (name === PLAYBACK_ROUTE) {
-      NavDestination() {
+      Scroll() {
         Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('播放设置', this.uiLocale), true)
-          }
-          Scroll() {
-            Column({ space: 10 }) {
-              Text(tr('默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-              ForEach(QUALITY_CHOICES, (choice: SettingChoice) => {
-                SettingChoiceButton({
-                  label: choice.label, selected: this.quality === choice.value,
-                  onSelect: () => {
-                    this.quality = choice.value;
-                    this.storeSetting('quality', choice.value);
-                  }
-                })
-              }, (choice: SettingChoice) => choice.value)
-              Text(tr('WLAN 默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 10 })
-              ForEach(NETWORK_QUALITY_CHOICES, (choice: SettingChoice) => {
-                SettingChoiceButton({
-                  label: choice.label, selected: this.qualityWifi === choice.value,
-                  onSelect: () => {
-                    this.qualityWifi = choice.value;
-                    this.storeSetting('qualityWifi', choice.value);
-                  }
-                })
-              }, (choice: SettingChoice) => 'wifi:' + choice.value)
-              Text(tr('移动数据默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 10 })
-              ForEach(NETWORK_QUALITY_CHOICES, (choice: SettingChoice) => {
-                SettingChoiceButton({
-                  label: choice.label, selected: this.qualityCellular === choice.value,
-                  onSelect: () => {
-                    this.qualityCellular = choice.value;
-                    this.storeSetting('qualityCellular', choice.value);
-                  }
-                })
-              }, (choice: SettingChoice) => 'cell:' + choice.value)
-              Text(tr('按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-              Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-              Column({ space: 0 }) {
-                Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.arrow_clockwise'))
-                  Column({ space: 4 }) {
-                    Text(tr('首页隐藏已看视频', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(tr('刷新首页时自动过滤已看与近期刷过的视频，并自动补拉新内容。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.homeHideWatched }).selectedColor(this.accent)
-                    .accessibilityText(tr('首页隐藏已看视频', this.uiLocale)).onChange((enabled: boolean) => {
-                      this.homeHideWatched = enabled;
-                      this.storeSetting('homeHideWatched', enabled);
-                    })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.clock'))
-                  Column({ space: 4 }) {
-                    Text(tr('同步 YouTube 观看历史', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(tr('登录态播放时向 YouTube 上报观看进度，帮助推荐算法持续更新。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.syncYtHistory }).selectedColor(this.accent)
-                    .accessibilityText(tr('同步 YouTube 观看历史', this.uiLocale)).onChange((enabled: boolean) => {
-                      this.syncYtHistory = enabled;
-                      this.storeSetting('syncYtHistory', enabled);
-                    })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.play_circle'))
-                  Column({ space: 4 }) {
-                    Text(tr('在订阅页隐藏 Shorts', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(tr('开启后订阅页将过滤 Shorts 短视频。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.hideSubShorts }).selectedColor(this.accent)
-                    .accessibilityText(tr('在订阅页隐藏 Shorts', this.uiLocale)).onChange((enabled: boolean) => {
-                      this.hideSubShorts = enabled;
-                      this.storeSetting('hideSubShorts', enabled);
-                    })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.clock'))
-                  Column({ space: 4 }) {
-                    Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
-                    .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
-                      this.resumeEnabled = enabled;
-                      this.storeSetting('resumeEnabled', enabled);
-                    })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.forward_end_fill'))
-                  Column({ space: 4 }) {
-                    Text(tr('自动连播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(tr('视频播放结束时自动播放下一条（含后台播放）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.autoplayNext }).selectedColor(this.accent)
-                    .accessibilityText(tr('自动连播', this.uiLocale)).onChange((enabled: boolean) => {
-                      this.autoplayNext = enabled;
-                      this.storeSetting('autoplayNext', enabled);
-                    })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
-                  Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                  Row({ space: 12 }) {
-                    this.qmartRowIconBadge($r('sys.symbol.display'))
-                    Column({ space: 4 }) {
-                      Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                      Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                    Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
-                      .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
-                        this.hardwareDecode = enabled;
-                        this.storeSetting('hardwareDecodeV2', enabled);
-                      })
-                  }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                }
-                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                Row({ space: 12 }) {
-                  this.qmartRowIconBadge($r('sys.symbol.bluetooth'))
-                  Column({ space: 4 }) {
-                    Text(tr('蓝牙音画自动同步', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(
-                      tr('自动补偿蓝牙与星闪耳机延迟', this.uiLocale) + ' · ' +
-                      tr('当前输出', this.uiLocale) + '：' + this.audioOutputRouteLabel() +
-                      (this.audioAutoDelayMs !== 0 ? (' (' + this.formatAudioDelayMs(this.audioAutoDelayMs) + ')') : '')
-                    ).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.bluetoothAutoSync }).selectedColor(this.accent)
-                    .accessibilityText(tr('蓝牙音画自动同步', this.uiLocale)).onChange((enabled: boolean) => {
-                      this.bluetoothAutoSync = enabled;
-                      AudioSyncManager.refreshSettings(enabled, this.audioDelayMs);
-                      this.storeSetting('bluetoothAutoSync', enabled);
-                    })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-                Column({ space: 10 }) {
-                  Row({ space: 12 }) {
-                    this.qmartRowIconBadge($r('sys.symbol.waveform'))
-                    Column({ space: 4 }) {
-                      Text(tr('音画同步微调', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                      Text(
-                        tr('声音慢往负值调，声音快往正值调', this.uiLocale) + ' · ' +
-                        tr('当前生效', this.uiLocale) + ' ' + this.formatAudioDelayMs(this.audioEffectiveDelayMs)
-                      ).fontSize(13).fontColor(MUTED)
-                    }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                    if (this.audioDelayMs !== 0) {
-                      Button(tr('重置', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
-                        .fontSize(12)
-                        .fontColor(this.accent)
-                        .backgroundColor(SURFACE)
-                        .height(28)
-                        .padding({ left: 10, right: 10 })
-                        .onClick(() => this.resetAudioDelayMs())
-                    }
-                  }.width('100%')
-                  Row({ space: 10 }) {
-                    Button({ type: ButtonType.Circle, stateEffect: true }) {
-                      SymbolGlyph($r('sys.symbol.minus')).fontSize(15).fontColor([INK])
-                    }
-                      .width(34)
-                      .height(34)
-                      .backgroundColor(SURFACE)
-                      .enabled(this.audioDelayMs > MIN_MANUAL_AUDIO_DELAY_MS)
-                      .opacity(this.audioDelayMs > MIN_MANUAL_AUDIO_DELAY_MS ? 1 : 0.4)
-                      .accessibilityText('-25 ms')
-                      .onClick(() => this.adjustAudioDelayMs(-25))
-                    Text(this.formatAudioDelayMs(this.audioDelayMs))
-                      .fontSize(14)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor(INK)
-                      .layoutWeight(1)
-                      .textAlign(TextAlign.Center)
-                    Button({ type: ButtonType.Circle, stateEffect: true }) {
-                      SymbolGlyph($r('sys.symbol.plus')).fontSize(15).fontColor([INK])
-                    }
-                      .width(34)
-                      .height(34)
-                      .backgroundColor(SURFACE)
-                      .enabled(this.audioDelayMs < MAX_MANUAL_AUDIO_DELAY_MS)
-                      .opacity(this.audioDelayMs < MAX_MANUAL_AUDIO_DELAY_MS ? 1 : 0.4)
-                      .accessibilityText('+25 ms')
-                      .onClick(() => this.adjustAudioDelayMs(25))
-                  }.width('100%').padding({ left: 36 })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-              }.width('100%').backgroundColor(SETTINGS_CARD).borderRadius(22).clip(true)
-                .border({ width: 0.5, color: $r('app.color.settings_group_edge') }).margin({ top: 10 })
-              if (this.settingsMessage) {
-                Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
-              }
-            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start).padding(18)
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('播放设置', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === APPEARANCE_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('外观', this.uiLocale), true)
-          }
-          Scroll() {
-            Column({ space: 13 }) {
-              Text(tr('外观模式', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-              ForEach(COLOR_MODES, (option: SettingChoice) => {
-                SettingChoiceButton({
-                  label: option.label, selected: this.colorMode === option.value,
-                  onSelect: () => this.chooseColorMode(option.value)
-                })
-              }, (option: SettingChoice) => option.value)
-              Text(tr('主题色', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
-              ForEach([0, 2, 4, 6, 8, 10, 12], (offset: number) => {
-                Row({ space: 10 }) {
-                  this.accentButton(ACCENTS[offset])
-                  this.accentButton(ACCENTS[offset + 1])
-                }.width('100%')
-              }, (offset: number) => offset.toString())
-
-              Text(tr('沉浸光感强度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
-              ForEach(GLASS_INTENSITY_CHOICES, (option: SettingChoice) => {
-                SettingChoiceButton({
-                  label: option.label,
-                  selected: this.glassIntensity === option.value,
-                  onSelect: () => this.chooseGlassIntensity(option.value as GlassIntensity)
-                })
-              }, (option: SettingChoice) => option.value)
-              Text(tr('调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。', this.uiLocale))
-                .fontSize(13).fontColor(MUTED)
-
-              Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
-              Row({ space: 9 }) {
-                ForEach(TAB_HEIGHTS, (height: number) => {
-                  Button(height.toString() + ' vp', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                    .height(44).layoutWeight(1).fontSize(14)
-                    .fontWeight(this.tabHeight === height ? FontWeight.Bold : FontWeight.Medium)
-                    .fontColor(this.tabHeight === height ? SURFACE : INK)
-                    .backgroundColor(this.tabHeight === height ? this.accent : SETTINGS_CARD)
-                    .border({ width: 0.5, color: this.tabHeight === height ? Color.Transparent : $r('app.color.settings_group_edge') })
-                    .accessibilityText(height.toString() + ' vp' + (this.tabHeight === height ? tr('，已选中', this.uiLocale) : ''))
-                    .onClick(() => this.chooseTabHeight(height))
-                }, (height: number) => height.toString())
-              }.width('100%')
-              if (this.appearanceMessage) {
-                Text(this.appearanceMessage).fontColor(MUTED).fontSize(12)
-              }
-            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
-              .padding({ left: 18, right: 18, top: 14, bottom: 28 })
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('外观', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === APP_ICON_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(tr('应用图标', this.uiLocale), true)
-          }
-          Scroll() {
-            Column({ space: 16 }) {
-              this.appIconPreviewCard()
-              ForEach(APP_ICON_GROUPS, (group: AppIconGroupMeta) => {
-                Column({ space: 10 }) {
-                  Text(tr(group.titleKey, this.uiLocale))
-                    .fontSize(15).fontWeight(FontWeight.Bold).fontColor(INK).padding({ left: 4 })
-                  Column({ space: 10 }) {
-                    ForEach(getAppIconRows(group.id), (rowItems: AppIconOption[], rowIdx: number) => {
-                      Row({ space: 8 }) {
-                        ForEach(rowItems, (opt: AppIconOption) => {
-                          this.appIconCell(opt)
-                        }, (opt: AppIconOption) => opt.id)
-                      }.width('100%')
-                    }, (_rowItems: AppIconOption[], rowIdx: number) => group.id + '_' + rowIdx.toString())
-                  }.width('100%').padding({ left: 10, right: 10, top: 12, bottom: 12 })
-                    .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
-                    .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-                }.width('100%').alignItems(HorizontalAlign.Start)
-              }, (group: AppIconGroupMeta) => group.id)
-              if (this.appIconNoticeKey) {
-                Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
-                  .padding({ left: 4, right: 4 })
-              }
-              Text(tr('选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
-                .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
-            }.width('100%').constraintSize({ maxWidth: 560 }).alignItems(HorizontalAlign.Start)
-              .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : tr('应用图标', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => this.syncNavDepth())
-        .onDisAppear(() => {
-          this.appIconNoticeKey = '';
-          this.syncNavDepth();
-        })
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === BRIDGE_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader('qCloud', true)
-          }
-          Scroll() {
-            this.qCloudOverviewContent()
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : 'qCloud').hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => {
-          this.syncNavDepth();
-          this.syncBridgeDraftsFromStorage();
-          if (this.qidSignedIn) {
-            this.refreshQidCloudServerSummary(false).catch(() => {});
-          }
-        })
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === BRIDGE_CONNECTION_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(this.l10n('连接与凭据同步', 'Connection & Credential Sync'), true)
-          }
-          Scroll() {
-            this.qCloudConnectionContent()
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : this.l10n('连接与凭据同步', 'Connection & Credential Sync')).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => {
-          this.syncNavDepth();
-          this.syncBridgeDraftsFromStorage();
-        })
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === BRIDGE_TOKENS_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(this.l10n('多终端访问令牌', 'Multi-Device Access Tokens'), true)
-          }
-          Scroll() {
-            this.qCloudTokensContent()
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : this.l10n('多终端访问令牌', 'Multi-Device Access Tokens')).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => {
-          this.syncNavDepth();
-          this.syncBridgeDraftsFromStorage();
-          if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16 &&
-            !isClientTerminalToken(this.bridgeToken) && this.bridgeTokenRole !== 'client') {
-            this.loadBridgeClientTokens(true);
-          }
-        })
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === BRIDGE_MEDIA_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(this.l10n('媒体传输与画质上限', 'Media Relay & Max Quality'), true)
-          }
-          Scroll() {
-            this.qCloudMediaContent()
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : this.l10n('媒体传输与画质上限', 'Media Relay & Max Quality')).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => {
-          this.syncNavDepth();
-          this.syncBridgeDraftsFromStorage();
-        })
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === BRIDGE_OTA_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(this.l10n('服务端热更新（OTA）', 'Server Hot Update (OTA)'), true)
-          }
-          Scroll() {
-            this.qCloudOtaContent()
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
-        }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : this.l10n('服务端热更新（OTA）', 'Server Hot Update (OTA)')).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
-        .onShown(() => {
-          this.syncNavDepth();
-          this.syncBridgeDraftsFromStorage();
-        })
-        .onDisAppear(() => this.syncNavDepth())
-        .onBackPressed(() => this.closeWatchOnBack())
-    } else if (name === VPS_INSTALLER_ROUTE || name === VPS_UPGRADE_DOMAIN_ROUTE) {
-      NavDestination() {
-        Column() {
-          if (IS_PC_DEVICE) {
-            this.pcSubpageHeader(name === VPS_UPGRADE_DOMAIN_ROUTE
-              ? this.l10n('为 qCloud 补绑域名与自动 HTTPS', 'Upgrade qCloud to Domain + HTTPS')
-              : this.l10n('一键部署 qCloud', 'Guided qCloud Deployment'), true)
-          }
-          Scroll() {
-            Column() {
-              VpsInstallerWizard({
-                upgradeDomainOnly: name === VPS_UPGRADE_DOMAIN_ROUTE,
-                onOpenLocalLogin: () => this.openNativeSignIn(),
-                onRequestQidLogin: () => { this.navigateToL1Qid(); },
-                onCompleted: (newUrl: string, newToken: string, newVer: string, otaCapable?: boolean) => {
-                  const normalizedUrl = normalizeBridgeUrl(newUrl);
-                  const cleanToken = (newToken || '').trim();
-                  if (normalizedUrl) {
-                    this.bridgeUrl = normalizedUrl;
-                  }
-                  if (cleanToken) {
-                    this.bridgeToken = cleanToken;
-                  }
-                  this.bridgeEnabled = true;
-                  if (newVer) {
-                    this.evaluateBridgeApiVersion(newVer, Boolean(otaCapable), false);
-                  }
-                  this.draftSshHost = this.savedSshHost || extractHostFromBridgeUrl(normalizedUrl || newUrl);
-                  this.draftSshUser = this.savedSshUser || 'root';
-                  this.draftSshPassword = this.savedSshPassword || '';
-                  this.saveBridgeSettings(false).then(() => {
-                    this.saveAndTestBridge().catch(() => {});
-                  }).catch(() => {
-                    this.resetFeedsForCloudSync();
-                  });
-                  this.popRoute();
+          Column({ space: 10 }) {
+            Text(tr('默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            ForEach(QUALITY_CHOICES, (choice: SettingChoice) => {
+              SettingChoiceButton({
+                label: choice.label, selected: this.quality === choice.value,
+                onSelect: () => {
+                  this.quality = choice.value;
+                  this.storeSetting('quality', choice.value);
                 }
               })
-            }.width('100%').constraintSize({ maxWidth: 580 }).padding({ bottom: this.pushedRouteBottomPadding() })
-          }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+            }, (choice: SettingChoice) => choice.value)
+            Text(tr('WLAN 默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 10 })
+            ForEach(NETWORK_QUALITY_CHOICES, (choice: SettingChoice) => {
+              SettingChoiceButton({
+                label: choice.label, selected: this.qualityWifi === choice.value,
+                onSelect: () => {
+                  this.qualityWifi = choice.value;
+                  this.storeSetting('qualityWifi', choice.value);
+                }
+              })
+            }, (choice: SettingChoice) => 'wifi:' + choice.value)
+            Text(tr('移动数据默认清晰度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 10 })
+            ForEach(NETWORK_QUALITY_CHOICES, (choice: SettingChoice) => {
+              SettingChoiceButton({
+                label: choice.label, selected: this.qualityCellular === choice.value,
+                onSelect: () => {
+                  this.qualityCellular = choice.value;
+                  this.storeSetting('qualityCellular', choice.value);
+                }
+              })
+            }, (choice: SettingChoice) => 'cell:' + choice.value)
+            Text(tr('按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+            Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+            Column({ space: 0 }) {
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.arrow_clockwise'))
+                Column({ space: 4 }) {
+                  Text(tr('首页隐藏已看视频', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('刷新首页时自动过滤已看与近期刷过的视频，并自动补拉新内容。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.homeHideWatched }).selectedColor(this.accent)
+                  .accessibilityText(tr('首页隐藏已看视频', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.homeHideWatched = enabled;
+                    this.storeSetting('homeHideWatched', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.clock'))
+                Column({ space: 4 }) {
+                  Text(tr('同步 YouTube 观看历史', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('登录态播放时向 YouTube 上报观看进度，帮助推荐算法持续更新。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.syncYtHistory }).selectedColor(this.accent)
+                  .accessibilityText(tr('同步 YouTube 观看历史', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.syncYtHistory = enabled;
+                    this.storeSetting('syncYtHistory', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.play_circle'))
+                Column({ space: 4 }) {
+                  Text(tr('在订阅页隐藏 Shorts', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('开启后订阅页将过滤 Shorts 短视频。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.hideSubShorts }).selectedColor(this.accent)
+                  .accessibilityText(tr('在订阅页隐藏 Shorts', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.hideSubShorts = enabled;
+                    this.storeSetting('hideSubShorts', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.clock'))
+                Column({ space: 4 }) {
+                  Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
+                  .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.resumeEnabled = enabled;
+                    this.storeSetting('resumeEnabled', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.forward_end_fill'))
+                Column({ space: 4 }) {
+                  Text(tr('自动连播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('视频播放结束时自动播放下一条（含后台播放）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.autoplayNext }).selectedColor(this.accent)
+                  .accessibilityText(tr('自动连播', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.autoplayNext = enabled;
+                    this.storeSetting('autoplayNext', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
+                Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.display'))
+                  Column({ space: 4 }) {
+                    Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
+                    .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
+                      this.hardwareDecode = enabled;
+                      this.storeSetting('hardwareDecodeV2', enabled);
+                    })
+                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.bluetooth'))
+                Column({ space: 4 }) {
+                  Text(tr('蓝牙音画自动同步', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(
+                    tr('自动补偿蓝牙与星闪耳机延迟', this.uiLocale) + ' · ' +
+                    tr('当前输出', this.uiLocale) + '：' + this.audioOutputRouteLabel() +
+                    (this.audioAutoDelayMs !== 0 ? (' (' + this.formatAudioDelayMs(this.audioAutoDelayMs) + ')') : '')
+                  ).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.bluetoothAutoSync }).selectedColor(this.accent)
+                  .accessibilityText(tr('蓝牙音画自动同步', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.bluetoothAutoSync = enabled;
+                    AudioSyncManager.refreshSettings(enabled, this.audioDelayMs);
+                    this.storeSetting('bluetoothAutoSync', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Column({ space: 10 }) {
+                Row({ space: 12 }) {
+                  this.qmartRowIconBadge($r('sys.symbol.waveform'))
+                  Column({ space: 4 }) {
+                    Text(tr('音画同步微调', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                    Text(
+                      tr('声音慢往负值调，声音快往正值调', this.uiLocale) + ' · ' +
+                      tr('当前生效', this.uiLocale) + ' ' + this.formatAudioDelayMs(this.audioEffectiveDelayMs)
+                    ).fontSize(13).fontColor(MUTED)
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  if (this.audioDelayMs !== 0) {
+                    Button(tr('重置', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
+                      .fontSize(12)
+                      .fontColor(this.accent)
+                      .backgroundColor(SURFACE)
+                      .height(28)
+                      .padding({ left: 10, right: 10 })
+                      .onClick(() => this.resetAudioDelayMs())
+                  }
+                }.width('100%')
+                Row({ space: 10 }) {
+                  Button({ type: ButtonType.Circle, stateEffect: true }) {
+                    SymbolGlyph($r('sys.symbol.minus')).fontSize(15).fontColor([INK])
+                  }
+                    .width(34)
+                    .height(34)
+                    .backgroundColor(SURFACE)
+                    .enabled(this.audioDelayMs > MIN_MANUAL_AUDIO_DELAY_MS)
+                    .opacity(this.audioDelayMs > MIN_MANUAL_AUDIO_DELAY_MS ? 1 : 0.4)
+                    .accessibilityText('-25 ms')
+                    .onClick(() => this.adjustAudioDelayMs(-25))
+                  Text(this.formatAudioDelayMs(this.audioDelayMs))
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(INK)
+                    .layoutWeight(1)
+                    .textAlign(TextAlign.Center)
+                  Button({ type: ButtonType.Circle, stateEffect: true }) {
+                    SymbolGlyph($r('sys.symbol.plus')).fontSize(15).fontColor([INK])
+                  }
+                    .width(34)
+                    .height(34)
+                    .backgroundColor(SURFACE)
+                    .enabled(this.audioDelayMs < MAX_MANUAL_AUDIO_DELAY_MS)
+                    .opacity(this.audioDelayMs < MAX_MANUAL_AUDIO_DELAY_MS ? 1 : 0.4)
+                    .accessibilityText('+25 ms')
+                    .onClick(() => this.adjustAudioDelayMs(25))
+                }.width('100%').padding({ left: 36 })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+            }.width('100%').backgroundColor(SETTINGS_CARD).borderRadius(22).clip(true)
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') }).margin({ top: 10 })
+            if (this.settingsMessage) {
+              Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
+            }
+          }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 18, right: 18, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === APPEARANCE_ROUTE) {
+      Scroll() {
+        Column() {
+          Column({ space: 13 }) {
+            Text(tr('外观模式', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            ForEach(COLOR_MODES, (option: SettingChoice) => {
+              SettingChoiceButton({
+                label: option.label, selected: this.colorMode === option.value,
+                onSelect: () => this.chooseColorMode(option.value)
+              })
+            }, (option: SettingChoice) => option.value)
+            Text(tr('主题色', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK)
+            ForEach([0, 2, 4, 6, 8, 10, 12], (offset: number) => {
+              Row({ space: 10 }) {
+                this.accentButton(ACCENTS[offset])
+                this.accentButton(ACCENTS[offset + 1])
+              }.width('100%')
+            }, (offset: number) => offset.toString())
+
+            Text(tr('沉浸光感强度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
+            ForEach(GLASS_INTENSITY_CHOICES, (option: SettingChoice) => {
+              SettingChoiceButton({
+                label: option.label,
+                selected: this.glassIntensity === option.value,
+                onSelect: () => this.chooseGlassIntensity(option.value as GlassIntensity)
+              })
+            }, (option: SettingChoice) => option.value)
+            Text(tr('调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。', this.uiLocale))
+              .fontSize(13).fontColor(MUTED)
+
+            Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
+            Row({ space: 9 }) {
+              ForEach(TAB_HEIGHTS, (height: number) => {
+                Button(height.toString() + ' vp', { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                  .height(44).layoutWeight(1).fontSize(14)
+                  .fontWeight(this.tabHeight === height ? FontWeight.Bold : FontWeight.Medium)
+                  .fontColor(this.tabHeight === height ? SURFACE : INK)
+                  .backgroundColor(this.tabHeight === height ? this.accent : SETTINGS_CARD)
+                  .border({ width: 0.5, color: this.tabHeight === height ? Color.Transparent : $r('app.color.settings_group_edge') })
+                  .accessibilityText(height.toString() + ' vp' + (this.tabHeight === height ? tr('，已选中', this.uiLocale) : ''))
+                  .onClick(() => this.chooseTabHeight(height))
+              }, (height: number) => height.toString())
+            }.width('100%')
+            if (this.appearanceMessage) {
+              Text(this.appearanceMessage).fontColor(MUTED).fontSize(12)
+            }
+          }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 18, right: 18, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === APP_ICON_ROUTE) {
+      Scroll() {
+        Column() {
+          Column({ space: 16 }) {
+            this.appIconPreviewCard()
+            ForEach(APP_ICON_GROUPS, (group: AppIconGroupMeta) => {
+              Column({ space: 10 }) {
+                Text(tr(group.titleKey, this.uiLocale))
+                  .fontSize(15).fontWeight(FontWeight.Bold).fontColor(INK).padding({ left: 4 })
+                Column({ space: 10 }) {
+                  ForEach(getAppIconRows(group.id), (rowItems: AppIconOption[], rowIdx: number) => {
+                    Row({ space: 8 }) {
+                      ForEach(rowItems, (opt: AppIconOption) => {
+                        this.appIconCell(opt)
+                      }, (opt: AppIconOption) => opt.id)
+                    }.width('100%')
+                  }, (_rowItems: AppIconOption[], rowIdx: number) => group.id + '_' + rowIdx.toString())
+                }.width('100%').padding({ left: 10, right: 10, top: 12, bottom: 12 })
+                  .borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }, (group: AppIconGroupMeta) => group.id)
+            if (this.appIconNoticeKey) {
+              Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
+                .padding({ left: 4, right: 4 })
+            }
+            Text(tr('选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
+              .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
+          }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === BRIDGE_ROUTE) {
+      Scroll() {
+        Column() {
+          this.qCloudOverviewContent()
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === BRIDGE_CONNECTION_ROUTE) {
+      Scroll() {
+        Column() {
+          this.qCloudConnectionContent()
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === BRIDGE_TOKENS_ROUTE) {
+      Scroll() {
+        Column() {
+          this.qCloudTokensContent()
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === BRIDGE_MEDIA_ROUTE) {
+      Scroll() {
+        Column() {
+          this.qCloudMediaContent()
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === BRIDGE_OTA_ROUTE) {
+      Scroll() {
+        Column() {
+          this.qCloudOtaContent()
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === VPS_INSTALLER_ROUTE || name === VPS_UPGRADE_DOMAIN_ROUTE) {
+      Scroll() {
+        Column() {
+          Column() {
+            VpsInstallerWizard({
+              upgradeDomainOnly: name === VPS_UPGRADE_DOMAIN_ROUTE,
+              onOpenLocalLogin: () => this.openNativeSignIn(),
+              onRequestQidLogin: () => { this.navigateToL1Qid(); },
+              onCompleted: (newUrl: string, newToken: string, newVer: string, otaCapable?: boolean) => {
+                const normalizedUrl = normalizeBridgeUrl(newUrl);
+                const cleanToken = (newToken || '').trim();
+                if (normalizedUrl) {
+                  this.bridgeUrl = normalizedUrl;
+                }
+                if (cleanToken) {
+                  this.bridgeToken = cleanToken;
+                }
+                this.bridgeEnabled = true;
+                if (newVer) {
+                  this.evaluateBridgeApiVersion(newVer, Boolean(otaCapable), false);
+                }
+                this.draftSshHost = this.savedSshHost || extractHostFromBridgeUrl(normalizedUrl || newUrl);
+                this.draftSshUser = this.savedSshUser || 'root';
+                this.draftSshPassword = this.savedSshPassword || '';
+                this.saveBridgeSettings(false).then(() => {
+                  this.saveAndTestBridge().catch(() => {});
+                }).catch(() => {
+                  this.resetFeedsForCloudSync();
+                });
+                this.popRoute();
+              }
+            })
+          }.width('100%').constraintSize({ maxWidth: 580 }).padding({ bottom: this.pushedRouteBottomPadding() })
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    }
+  }
+
+  @Builder
+  mineSplitNavDestination(name: string) {
+    NavDestination() {
+      Column() {
+        if (name !== BROWSER_ROUTE) {
+          this.mineSplitHeader(this.mineRouteTitle(name), this.isSettingsBgRoute(name))
+        }
+        this.mineRouteBody(name, true)
+      }.width('100%').height('100%')
+        .backgroundColor(this.isSettingsBgRoute(name) ? SETTINGS_BG : $r('app.color.page_surface'))
+    }
+    .hideTitleBar(true)
+    .backgroundColor(this.isSettingsBgRoute(name) ? SETTINGS_BG : $r('app.color.page_surface'))
+    .onShown(() => {
+      this.syncMineSplitDepth();
+      this.applyMineRouteEnterEffects(name);
+    })
+    .onHidden(() => {
+      if (name === LOGIN_ROUTE) {
+        this.loginVisible = false;
+        if (this.loginAttached) {
+          WebPowerCoordinator.sleepController(this.loginWeb, 'login-web', false);
+        } else {
+          WebPowerCoordinator.release('login-web');
+        }
+      } else if (name === BROWSER_ROUTE) {
+        this.browserVisible = false;
+        if (this.browserAttached) {
+          WebPowerCoordinator.sleepController(this.browserWeb, 'browser-web', false);
+        } else {
+          WebPowerCoordinator.release('browser-web');
+        }
+      }
+    })
+    .onDisAppear(() => {
+      this.onMineRouteDisappear(name);
+      this.syncMineSplitDepth();
+    })
+    .onBackPressed(() => {
+      if (name === BROWSER_ROUTE) {
+        return this.handleBrowserBack();
+      }
+      if (this.closeWatchOnBack()) {
+        return true;
+      }
+      this.popRoute();
+      return true;
+    })
+  }
+
+  @Builder
+  mineSplitEmptyDetail() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column({ space: 12 }) {
+        Image(appIconResource(this.appIconId))
+          .width(64).height(64).borderRadius(16).objectFit(ImageFit.Cover).clip(true).draggable(false)
+        Text('Qtube')
+          .fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK)
+        Text(tr('选择左侧设置项查看详情', this.uiLocale))
+          .fontSize(14).fontColor(MUTED).textAlign(TextAlign.Center)
+        if (this.appVersion) {
+          Text('v' + this.appVersion)
+            .fontSize(12).fontColor(MUTED)
+        }
+      }
+      .padding({ left: 28, right: 28, top: 24, bottom: 24 })
+      .borderRadius(22)
+      .backgroundColor($r('app.color.settings_group_surface'))
+      .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      .alignItems(HorizontalAlign.Center)
+    }.width('100%').height('100%').backgroundColor(SETTINGS_BG)
+  }
+
+  @Builder
+  mineLeftSidebarPane() {
+    ForEach(['mine:' + this.loginRevision.toString() + ':' + this.contentLanguage + ':' + this.contentRegion],
+      (_route: string) => {
+        NativeBrowsePage({
+          path: '/feed/you',
+          section: 'mine',
+          viewportWidth: this.resolvedMineSidebarWidth(),
+          activeMineRoute: this.mineSplitRoot,
+          topPadding: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 12,
+          bottomPadding: this.feedBottomReserve(20),
+          onVideo: card => this.openHomeCard(card),
+          onBrowse: (path, title) => this.openMineL1Browse(path, title),
+          onSignIn: () => this.openNativeSignIn(true),
+          onSignOut: () => this.confirmSignOutYouTube(),
+          onDownloads: () => this.openMineL1Route(DOWNLOADS_ROUTE),
+          onProfile: (profile?: BrowseSnapshot) => {
+            this.profileDetails = profile;
+            this.openMineL1Route(PROFILE_ROUTE);
+          },
+          onToggleHideSubShorts: (hide: boolean) => {
+            this.hideSubShorts = hide;
+            this.storeSetting('hideSubShorts', hide);
+          },
+          mineSettings: () => { this.mineSettings(); }
+        })
+      }, (route: string) => route)
+  }
+
+  @Builder
+  mineRightDetailPane() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      if (this.mineSplitRoot.length > 0) {
+        Navigation(this.mineSplitRoutes) {
+          Column() {
+            ForEach([this.mineSplitRoot], (rootRoute: string) => {
+              Column() {
+                if (rootRoute !== BROWSER_ROUTE) {
+                  this.mineSplitHeader(this.mineRouteTitle(rootRoute), this.isSettingsBgRoute(rootRoute))
+                }
+                this.mineRouteBody(rootRoute, true)
+              }
+              .width('100%')
+              .height('100%')
+              .backgroundColor(this.isSettingsBgRoute(rootRoute) ? SETTINGS_BG : $r('app.color.page_surface'))
+              .onAppear(() => {
+                this.applyMineRouteEnterEffects(rootRoute);
+              })
+              .onDisAppear(() => {
+                this.onMineRouteDisappear(rootRoute);
+              })
+            }, (rootRoute: string) => 'mine-root:' + rootRoute)
+          }.width('100%').height('100%')
+            .backgroundColor(this.isSettingsBgRoute(this.mineSplitActiveRoute || this.mineSplitRoot) ? SETTINGS_BG : $r('app.color.page_surface'))
+        }
+        .mode(NavigationMode.Stack)
+        .hideTitleBar(true)
+        .hideToolBar(true)
+        .hideBackButton(true)
+        .navDestination(this.mineSplitNavDestination)
+        .backgroundColor(this.isSettingsBgRoute(this.mineSplitActiveRoute || this.mineSplitRoot) ? SETTINGS_BG : $r('app.color.page_surface'))
+        .width('100%')
+        .height('100%')
+        .translate({ x: this.mineDetailEnterOffsetX })
+        .opacity(this.mineDetailEnterOpacity)
+      } else {
+        this.mineSplitEmptyDetail()
+      }
+    }.width('100%').height('100%').backgroundColor(SETTINGS_BG)
+  }
+
+  @Builder
+  appearanceDestination(name: string) {
+    if (name === SEARCH_ROUTE) {
+      NavDestination() {
+        Column() {
+          if (IS_PC_DEVICE) {
+            this.pcSubpageHeader(tr('搜索', this.uiLocale))
+          }
+          SearchPage({
+            viewportWidth: IS_PC_DEVICE ? this.contentViewportWidth() : this.viewportWidth,
+            bottomPadding: this.pushedRouteBottomPadding(),
+            routeActive: this.activeRouteName === SEARCH_ROUTE,
+            onVideo: card => this.openHomeCard(card),
+            onBrowse: (path, title) => this.openBrowse(path, title)
+          }).layoutWeight(1)
         }.width('100%').height('100%')
-      }.title(IS_PC_DEVICE ? '' : (name === VPS_UPGRADE_DOMAIN_ROUTE
-        ? this.l10n('为 qCloud 补绑域名与自动 HTTPS', 'Upgrade qCloud to Domain + HTTPS')
-        : this.l10n('一键部署 qCloud', 'Guided qCloud Deployment'))).hideTitleBar(IS_PC_DEVICE)
-        .backgroundColor(SETTINGS_BG)
+      }.title(IS_PC_DEVICE ? '' : tr('搜索', this.uiLocale)).hideTitleBar(IS_PC_DEVICE)
+        .backgroundColor($r('app.color.page_surface'))
         .onShown(() => this.syncNavDepth())
         .onDisAppear(() => this.syncNavDepth())
         .onBackPressed(() => this.closeWatchOnBack())
+    } else if (this.isMineSplitRoute(name)) {
+      NavDestination() {
+        Column() {
+          if (IS_PC_DEVICE && name !== BROWSER_ROUTE) {
+            this.pcSubpageHeader(this.mineRouteTitle(name), this.isSettingsBgRoute(name))
+          }
+          this.mineRouteBody(name, false)
+        }.width('100%').height('100%')
+      }
+      .title((IS_PC_DEVICE || name === BROWSER_ROUTE) ? '' : this.mineRouteTitle(name))
+      .hideTitleBar(IS_PC_DEVICE || name === BROWSER_ROUTE)
+      .backgroundColor(this.isSettingsBgRoute(name) ? SETTINGS_BG : $r('app.color.page_surface'))
+      .onShown(() => {
+        this.syncNavDepth();
+        this.applyMineRouteEnterEffects(name);
+      })
+      .onHidden(() => {
+        if (name === LOGIN_ROUTE) {
+          this.loginVisible = false;
+          if (this.loginAttached) {
+            WebPowerCoordinator.sleepController(this.loginWeb, 'login-web', false);
+          } else {
+            WebPowerCoordinator.release('login-web');
+          }
+        } else if (name === BROWSER_ROUTE) {
+          this.browserVisible = false;
+          if (this.browserAttached) {
+            WebPowerCoordinator.sleepController(this.browserWeb, 'browser-web', false);
+          } else {
+            WebPowerCoordinator.release('browser-web');
+          }
+        }
+      })
+      .onDisAppear(() => {
+        this.syncNavDepth();
+        this.onMineRouteDisappear(name);
+      })
+      .onBackPressed(() => name === BROWSER_ROUTE ? this.handleBrowserBack() : this.closeWatchOnBack())
     }
   }
 
@@ -5575,7 +5974,7 @@ struct Index {
       const msg = this.l10n('请先填写 qCloud 节点地址。', 'Enter your qCloud node URL first.');
       this.bridgeStatusText = msg;
       this.qidSyncNotice = msg;
-      if (!silent && this.activeRouteName !== BRIDGE_CONNECTION_ROUTE) {
+      if (!silent && this.currentVisibleRouteName() !== BRIDGE_CONNECTION_ROUTE) {
         this.pushRoute(BRIDGE_CONNECTION_ROUTE);
       }
       return;
@@ -5761,7 +6160,7 @@ struct Index {
       if (this.bridgeEnabled) {
         await this.resetFeedsForCloudSync();
       }
-      if (this.activeRouteName === BRIDGE_TOKENS_ROUTE && this.bridgeTokenRole === 'admin') {
+      if (this.currentVisibleRouteName() === BRIDGE_TOKENS_ROUTE && this.bridgeTokenRole === 'admin') {
         this.loadBridgeClientTokens(true);
       }
       QmartBugSdk.addBreadcrumb('qcloud', 'Tested qCloud connection');
@@ -6301,7 +6700,21 @@ struct Index {
                   this.startBridgeApiAutoUpgrade().catch(() => {});
                 } else {
                   this.dismissBridgeUpgradeBanner();
-                  if (this.activeRouteName !== BRIDGE_OTA_ROUTE) {
+                  if (this.usesMineSplitLayout()) {
+                    if (this.appearanceRoutes.size() > 0) {
+                      this.appearanceRoutes.clear(false);
+                      this.syncNavDepth();
+                    }
+                    if (this.activeTab !== 3) {
+                      this.switchTab(3);
+                    }
+                    if (this.currentVisibleRouteName() !== BRIDGE_OTA_ROUTE) {
+                      if (this.mineSplitRoot !== BRIDGE_ROUTE) {
+                        this.openMineSplitRoot(BRIDGE_ROUTE);
+                      }
+                      this.pushRoute(BRIDGE_OTA_ROUTE);
+                    }
+                  } else if (this.activeRouteName !== BRIDGE_OTA_ROUTE) {
                     if (this.activeRouteName !== BRIDGE_ROUTE) {
                       this.pushRoute(BRIDGE_ROUTE);
                     }
@@ -6880,8 +7293,7 @@ struct Index {
             title: this.l10n('请先配置 qCloud 地址与主访问令牌', 'Configure qCloud URL & Admin Token First'),
             subtitle: this.l10n('前往「连接与凭据同步」完成节点连接', 'Open Connection & Credential Sync to configure'),
             onPress: () => {
-              this.appearanceRoutes.replacePathByName(BRIDGE_CONNECTION_ROUTE, undefined, !IS_PC_DEVICE);
-              this.syncNavDepth();
+              this.replaceCurrentRoute(BRIDGE_CONNECTION_ROUTE);
             }
           })
         } else if (isClientTerminalToken(this.bridgeToken) || this.bridgeTokenRole === 'client') {
@@ -7228,7 +7640,8 @@ struct Index {
             detailHexColor: this.hasBridgeApiUpdate()
               ? '#D97706'
               : (this.bridgeEnabled && isBridgeActiveNow() ? '#10B981' : ''),
-            onPress: () => this.pushRoute(BRIDGE_ROUTE)
+            selected: this.isMineSplitTabActive() && this.mineSplitRoot === BRIDGE_ROUTE,
+            onPress: () => this.openMineL1Route(BRIDGE_ROUTE)
           })
         }.width('100%').borderRadius(22).clip(true)
           .backgroundColor($r('app.color.settings_group_surface'))
@@ -7243,7 +7656,8 @@ struct Index {
             symbol: $r('sys.symbol.square_grid_2x2'),
             title: tr('应用图标', this.uiLocale),
             detail: appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale),
-            onPress: () => this.pushRoute(APP_ICON_ROUTE)
+            selected: this.isMineSplitTabActive() && this.mineSplitRoot === APP_ICON_ROUTE,
+            onPress: () => this.openMineL1Route(APP_ICON_ROUTE)
           })
 
           Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
@@ -7252,7 +7666,8 @@ struct Index {
             symbol: $r('sys.symbol.paintpalette'),
             title: tr('外观', this.uiLocale),
             detail: tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale),
-            onPress: () => this.pushRoute(APPEARANCE_ROUTE)
+            selected: this.isMineSplitTabActive() && this.mineSplitRoot === APPEARANCE_ROUTE,
+            onPress: () => this.openMineL1Route(APPEARANCE_ROUTE)
           })
 
           Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
@@ -7260,7 +7675,8 @@ struct Index {
           SettingsNavRow({
             symbol: $r('sys.symbol.translate'),
             title: tr('语言与地区', this.uiLocale),
-            onPress: () => this.pushRoute(LOCALE_ROUTE)
+            selected: this.isMineSplitTabActive() && this.mineSplitRoot === LOCALE_ROUTE,
+            onPress: () => this.openMineL1Route(LOCALE_ROUTE)
           })
         }.width('100%').borderRadius(22).clip(true)
           .backgroundColor($r('app.color.settings_group_surface'))
@@ -7275,7 +7691,8 @@ struct Index {
             symbol: $r('sys.symbol.play_circle'),
             title: tr('播放设置', this.uiLocale),
             detail: tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale),
-            onPress: () => this.pushRoute(PLAYBACK_ROUTE)
+            selected: this.isMineSplitTabActive() && this.mineSplitRoot === PLAYBACK_ROUTE,
+            onPress: () => this.openMineL1Route(PLAYBACK_ROUTE)
           })
 
           Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
@@ -7284,7 +7701,8 @@ struct Index {
             symbol: $r('sys.symbol.website'),
             title: tr('网页版 / 浏览器验证', this.uiLocale),
             subtitle: tr('在内置浏览器中打开 YouTube，手动登录或完成人机验证', this.uiLocale),
-            onPress: () => this.openYouTubeBrowser(DEFAULT_BROWSER_URL)
+            selected: this.isMineSplitTabActive() && this.mineSplitRoot === BROWSER_ROUTE,
+            onPress: () => this.openYouTubeBrowser(DEFAULT_BROWSER_URL, '', false, true)
           })
 
           Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
@@ -7728,9 +8146,23 @@ struct Index {
         Stack() {
           this.homeFeed()
         }.width('100%').height('100%').visibility(this.activeTab === 0 ? Visibility.Visible : Visibility.Hidden)
-        if (this.activeTab === 2 || this.activeTab === 3) {
+        if (this.activeTab === 3 && this.usesMineSplitLayout()) {
+          QtubeResizableWorkspace({
+            showSideBar: true,
+            rightSide: isRtlLocale(this.uiLocale),
+            initialWidth: this.resolvedMineSidebarWidth(),
+            minWidth: this.mineSidebarMinWidth(),
+            maxWidth: MINE_SIDEBAR_WIDTH_MAX,
+            defaultWidth: this.mineSidebarDefaultWidth(),
+            accentColor: this.accent,
+            dividerLabel: tr('拖动调整侧栏宽度', this.uiLocale),
+            onWidthSettled: (width: number) => this.saveMineSidebarWidth(width),
+            sidebarContent: () => { this.mineLeftSidebarPane(); },
+            content: () => { this.mineRightDetailPane(); }
+          }).width('100%').height('100%')
+        } else if (this.activeTab === 2 || this.activeTab === 3) {
           ForEach([this.activeTab.toString() + ':' + this.loginRevision.toString() + ':' +
-            this.contentLanguage + ':' + this.contentRegion],
+            (this.activeTab === 2 ? effectiveYouTubeLanguage() : this.contentLanguage) + ':' + this.contentRegion],
             (_route: string) => {
               NativeBrowsePage({
                 path: this.activeTab === 2 ? '/feed/subscriptions' : '/feed/you',
@@ -8017,6 +8449,7 @@ struct Index {
         if (nextH > 0 && Math.abs(nextH - this.viewportHeight) >= 1) {
           this.viewportHeight = nextH;
         }
+        this.syncMineSplitForViewportChange();
         this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
         this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
       })

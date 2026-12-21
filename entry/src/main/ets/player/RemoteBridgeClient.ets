@@ -15,6 +15,7 @@ import {
 import { LocalInnerTubeClient } from './LocalInnerTubeClient';
 import { LocalStreamSolver } from './LocalStreamSolver';
 import { LocalCaptionClient } from './LocalCaptionClient';
+import { effectiveYouTubeLanguage } from './PlaybackPreferences';
 import { QtubeQidService } from '../qid/QtubeQidService';
 
 type JsonObj = Record<string, Object | null | undefined>;
@@ -25,7 +26,7 @@ export interface BridgeLocale {
 }
 
 export function parseBridgeLocale(query: string): BridgeLocale {
-  let hl = 'en';
+  let hl = effectiveYouTubeLanguage();
   let gl = 'US';
   const parts = (query || '').split('&');
   for (let i = 0; i < parts.length; i++) {
