@@ -27,6 +27,7 @@ const RESOLVE_BUDGET_MS = 9_000;                // Cap total cascade wall time b
 const MAX_ALT_AUDIO_PROBES = 2;                 // Probe at most 2 alternate audio tracks in parallel
 const LATE_CUTOFF_MIN_DURATION_SEC = 70;        // Probe past YouTube's ~60-65s GVS PO-token cutoff
 const LATE_CUTOFF_TARGET_SEC = 95;
+const LIVE_PROBE_TIMEOUT_MS = 4_500;
 
 export function buildFullSapisidAuth(cookieHeader) {
   const raw = String(cookieHeader || '');
@@ -432,9 +433,37 @@ export class FastTvSolver {
     const vdInfo = data.videoDetails || {};
     const isLiveNow = data?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails?.isLiveNow === true;
     const isLive = Boolean(vdInfo.isLive || isLiveNow || (vdInfo.isLiveContent && Number(vdInfo.lengthSeconds || 0) === 0));
-    const hlsUrl = isLive ? this._decipherHlsUrl(String(sd.hlsManifestUrl || ''), state?.preprocessedPlayer || '') : '';
+    const rawHls = String(sd.hlsManifestUrl || '').trim();
+    const hasHttpsHls = rawHls.startsWith('https://');
+    const hlsUrl = isLive && hasHttpsHls ? this._decipherHlsUrl(rawHls, state?.preprocessedPlayer || '') : '';
     if (isLive && !hlsUrl) {
       return null;
+    }
+    if (isLive && hlsUrl) {
+      const tracking = data?.playbackTracking || {};
+      return {
+        result: {
+          id: videoId,
+          title: String(vdInfo.title || ''),
+          channel: String(vdInfo.author || ''),
+          durationSec: 0,
+          isLive: true,
+          hlsUrl,
+          videoUrl: '',
+          audioUrl: '',
+          videoIsHls: false,
+          hlsAudioUrl: '',
+          muxedUrl: '',
+          height: 1080,
+          aspect: 16 / 9,
+          formats: [],
+          playbackTrackingUrl: safeStatsTrackingUrl(tracking?.videostatsPlaybackUrl?.baseUrl),
+          watchtimeTrackingUrl: safeStatsTrackingUrl(tracking?.videostatsWatchtimeUrl?.baseUrl),
+          resolvedBy,
+          resolvedAt: Date.now()
+        },
+        audioCandidates: []
+      };
     }
 
     const adaptive = this._decipherFormats(Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [], state?.preprocessedPlayer || '');
@@ -495,6 +524,33 @@ export class FastTvSolver {
 
     const chosen = qualityList.find(q => q.height <= cappedHeight) || qualityList[qualityList.length - 1] || null;
     if (!hlsUrl && !chosen?.videoUrl && !bestMuxed?.url) {
+      if (hasHttpsHls) {
+        const solvedHls = this._decipherHlsUrl(rawHls, state?.preprocessedPlayer || '');
+        const tracking = data?.playbackTracking || {};
+        return {
+          result: {
+            id: videoId,
+            title: String(vdInfo.title || ''),
+            channel: String(vdInfo.author || ''),
+            durationSec: 0,
+            isLive: true,
+            hlsUrl: solvedHls,
+            videoUrl: '',
+            audioUrl: '',
+            videoIsHls: false,
+            hlsAudioUrl: '',
+            muxedUrl: '',
+            height: 1080,
+            aspect: 16 / 9,
+            formats: [],
+            playbackTrackingUrl: safeStatsTrackingUrl(tracking?.videostatsPlaybackUrl?.baseUrl),
+            watchtimeTrackingUrl: safeStatsTrackingUrl(tracking?.videostatsWatchtimeUrl?.baseUrl),
+            resolvedBy,
+            resolvedAt: Date.now()
+          },
+          audioCandidates: []
+        };
+      }
       return null;
     }
 
@@ -630,6 +686,67 @@ export class FastTvSolver {
     return true;
   }
 
+  async _verifyLiveHlsManifest(hlsUrl, clientCfg, cookieHeader) {
+    if (!hlsUrl || !String(hlsUrl).startsWith('https://')) {
+      return false;
+    }
+    const headers = this._probeHeadersForClient(clientCfg, cookieHeader);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), LIVE_PROBE_TIMEOUT_MS);
+    try {
+      const resp = await fetch(hlsUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'follow',
+        signal: ctrl.signal
+      });
+      const status = resp.status;
+      if (status === 400 || status === 401 || status === 403 || status === 404 || status === 410 || status >= 500) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        console.warn(`[FAST_SOLVER] ${clientCfg.key} live HLS probe rejected HTTP ${status}`);
+        return false;
+      }
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let got = 0;
+        try {
+          while (got < 4096) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            const take = Math.min(value.byteLength, 4096 - got);
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, take));
+            got += take;
+            if (got >= 512) break;
+          }
+        } finally {
+          try { await reader.cancel(); } catch (_) {}
+          try { reader.releaseLock(); } catch (_) {}
+        }
+        if (got === 0) {
+          console.warn(`[FAST_SOLVER] ${clientCfg.key} live HLS probe rejected empty manifest`);
+          return false;
+        }
+        const head = Buffer.concat(chunks).toString('utf8').trimStart();
+        if (!head.startsWith('#EXTM3U')) {
+          console.warn(`[FAST_SOLVER] ${clientCfg.key} live HLS probe rejected non-EXTM3U body`);
+          return false;
+        }
+        if (/#EXT-X-(?:SESSION-)?KEY:(?!METHOD=NONE(?:,|\r?$))/m.test(head)) {
+          console.warn(`[FAST_SOLVER] ${clientCfg.key} live HLS probe rejected encrypted manifest`);
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      // Transient network error / timeout shouldn't falsely reject a valid client.
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async _tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, visitorData, state, retried = false) {
     if (this._isClientCooledDown(clientCfg.key)) {
       return null;
@@ -720,12 +837,19 @@ export class FastTvSolver {
       return null;
     }
 
-    const passedLateCheck = await this._verifyVodPastCutoff(built, clientCfg, cookieHeader);
-    if (!passedLateCheck) {
-      if (clientCfg.cooldownOnLate403) {
-        this._coolDownClient(clientCfg.key, 'GVS 403 past 60s cutoff');
+    if (built.result.isLive) {
+      const liveOk = await this._verifyLiveHlsManifest(built.result.hlsUrl, clientCfg, cookieHeader);
+      if (!liveOk) {
+        return null;
       }
-      return null;
+    } else {
+      const passedLateCheck = await this._verifyVodPastCutoff(built, clientCfg, cookieHeader);
+      if (!passedLateCheck) {
+        if (clientCfg.cooldownOnLate403) {
+          this._coolDownClient(clientCfg.key, 'GVS 403 past 60s cutoff');
+        }
+        return null;
+      }
     }
 
     return built.result;
@@ -836,24 +960,56 @@ export class FastTvSolver {
       resolvedBy: 'innertube-ios'
     });
 
+    // 6. Authenticated WEB_SAFARI (rescues live HLS when TVHTML5/WEB_CREATOR omit hlsManifestUrl and guest clients hit bot-check)
+    if (cookieHeader) {
+      candidates.push({
+        key: 'WEB_SAFARI',
+        name: 'WEB',
+        cid: '1',
+        ver: WEB_CLIENT_VERSION,
+        ua: VISIONOS_UA,
+        useCookie: true,
+        sendWebOrigin: true,
+        useSts: true,
+        needsEjs: true,
+        playerVariant: 'tv',
+        cooldownOnLate403: true,
+        resolvedBy: 'innertube-web-safari-ejs'
+      });
+    }
+
     const deadline = Date.now() + RESOLVE_BUDGET_MS;
+    const ejsFailedVariants = new Set();
+    let triedCookieless = false;
     for (const cfg of candidates) {
       if (this._isClientCooledDown(cfg.key)) {
         continue;
       }
       if (Date.now() >= deadline) {
-        console.warn(`[FAST_SOLVER] Budget (${RESOLVE_BUDGET_MS}ms) exhausted before ${cfg.key} for ${videoId}`);
-        break;
+        if (!cfg.useCookie && !cfg.needsEjs && !triedCookieless) {
+          // Allow one fast non-EJS cookieless attempt even if EJS init exhausted the budget.
+        } else {
+          console.warn(`[FAST_SOLVER] Budget (${RESOLVE_BUDGET_MS}ms) exhausted before ${cfg.key} for ${videoId}`);
+          break;
+        }
       }
       try {
         let state = null;
         if (cfg.needsEjs) {
+          const variant = cfg.playerVariant || 'tv';
+          if (ejsFailedVariants.has(variant)) {
+            continue;
+          }
           try {
-            state = await this._ensureReady(cfg.playerVariant || 'tv', false);
+            state = await this._ensureReady(variant, false);
           } catch (err) {
+            ejsFailedVariants.add(variant);
             console.error(`[FAST_SOLVER_INIT_${cfg.key}_ERR]`, err?.message || err);
             continue;
           }
+        }
+        if (!cfg.useCookie) {
+          triedCookieless = true;
         }
         if (cfg.key === 'VISIONOS' && meta && typeof meta === 'object') {
           meta.visionOsTried = true;

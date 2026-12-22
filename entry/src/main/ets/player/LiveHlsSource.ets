@@ -2,6 +2,9 @@ import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { url, util } from '@kit.ArkTS';
 import * as solver from 'libqtube_live_solver.so';
+import { buildUpstreamMediaHeaders } from './LocalApiHelpers';
+
+const MAX_LIVE_DOWNLOAD_BYTES = 24 * 1024 * 1024;
 
 interface SolverReply {
   type: string;
@@ -294,24 +297,60 @@ export class LiveHlsSource {
   }
 
   private async download(remote: string): Promise<Uint8Array | undefined> {
-    if (this.closed) {
-      return undefined;
-    }
-    const request = http.createHttp();
-    this.activeRequests.add(request);
-    try {
-      const response = await request.request(remote, {
-        expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 4000, readTimeout: 6500,
-        header: { 'Referer': 'https://www.youtube.com/' }
-      });
-      if (!this.closed && response.responseCode === 200 && response.result instanceof ArrayBuffer) {
-        return new Uint8Array(response.result);
+    for (let attempt = 0; attempt < 2 && !this.closed; attempt++) {
+      const request = http.createHttp();
+      this.activeRequests.add(request);
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      let status = 0;
+      let threw = false;
+      try {
+        request.on('dataReceive', (data: ArrayBuffer) => {
+          if (this.closed || tooLarge || !data || data.byteLength === 0) {
+            return;
+          }
+          if (totalBytes + data.byteLength > MAX_LIVE_DOWNLOAD_BYTES) {
+            tooLarge = true;
+            try {
+              request.destroy();
+            } catch (_) {}
+            return;
+          }
+          chunks.push(new Uint8Array(data.slice(0)));
+          totalBytes += data.byteLength;
+        });
+        status = await request.requestInStream(remote, {
+          method: http.RequestMethod.GET,
+          connectTimeout: 6000,
+          readTimeout: 14000,
+          header: buildUpstreamMediaHeaders(remote, '', '', true)
+        });
+      } catch (_) {
+        threw = true;
+      } finally {
+        this.activeRequests.delete(request);
+        try {
+          request.off('dataReceive');
+          request.destroy();
+        } catch (_) {}
       }
-    } catch (_) {
-      // A failed speculative request can be retried on demand.
-    } finally {
-      this.activeRequests.delete(request);
-      request.destroy();
+      if (this.closed || tooLarge) {
+        return undefined;
+      }
+      if (!threw && status === 200 && totalBytes > 0) {
+        const merged = new Uint8Array(totalBytes);
+        let off = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          merged.set(chunks[i], off);
+          off += chunks[i].byteLength;
+        }
+        return merged;
+      }
+      const nonRetryable = status === 400 || status === 401 || status === 403 || status === 404 || status === 410;
+      if (nonRetryable || attempt >= 1) {
+        return undefined;
+      }
     }
     return undefined;
   }
@@ -385,9 +424,10 @@ export class LiveHlsSource {
     const request = http.createHttp();
     this.activeRequests.add(request);
     try {
-      const response = await request.request(this.segmentUrl(sequence), {
+      const targetUrl = this.segmentUrl(sequence);
+      const response = await request.request(targetUrl, {
         expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 4000, readTimeout: 6500,
-        header: { 'Referer': 'https://www.youtube.com/', 'Range': 'bytes=0-375' }
+        header: buildUpstreamMediaHeaders(targetUrl, '', '', true, 'bytes=0-375')
       });
       if (!this.closed && (response.responseCode === 200 || response.responseCode === 206) &&
         response.result instanceof ArrayBuffer) {

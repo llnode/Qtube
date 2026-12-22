@@ -308,7 +308,118 @@ test('FastTvSolver.resolve records visionOsTried and cools down TV_DOWNGRADED on
     await solver.resolve('dQw4w9WgXcQ', 1080, 'SAPISID=abc', meta2);
     assert.equal(triedKeys[0], 'VISIONOS');
     assert.equal(meta2.visionOsTried, true);
+    assert.ok(triedKeys.includes('WEB_SAFARI'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('FastTvSolver live HLS skips unused adaptiveFormat decipher, validates manifest, and rescues via WEB_SAFARI', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qtube-live-hls-test-'));
+  const origFetch = globalThis.fetch;
+  try {
+    const solver = new FastTvSolver(dir);
+    solver._decipherFormats = (rawFormats) => {
+      if (Array.isArray(rawFormats) && rawFormats.length > 0) {
+        throw new Error('Should not decipher adaptiveFormats for live HLS');
+      }
+      return [];
+    };
+    const liveUrl = 'https://manifest.googlevideo.com/api/manifest/hls_variant/id/live123/c/WEB/file/index.m3u8';
+    const built = solver._buildStreamResult(
+      'live1234567',
+      {
+        videoDetails: { title: 'Live Talk', author: 'Chan', isLive: true, lengthSeconds: '0' },
+        streamingData: {
+          hlsManifestUrl: liveUrl,
+          adaptiveFormats: [{ signatureCipher: 's=abc&url=https://rr1.googlevideo.com/videoplayback' }]
+        }
+      },
+      1080,
+      'test',
+      null
+    );
+    assert.equal(built?.result?.isLive, true);
+    assert.equal(built?.result?.hlsUrl, liveUrl);
+
+    // Promote HTTPS hlsManifestUrl when adaptive/muxed formats are empty even if isLive flag is omitted
+    const promoted = solver._buildStreamResult(
+      'live1234567',
+      {
+        videoDetails: { title: 'Edge Live', author: 'Chan', isLive: false, lengthSeconds: '10' },
+        streamingData: { hlsManifestUrl: liveUrl, adaptiveFormats: [], formats: [] }
+      },
+      1080,
+      'test',
+      null
+    );
+    assert.equal(promoted?.result?.isLive, true);
+    assert.equal(promoted?.result?.hlsUrl, liveUrl);
+
+    // _verifyLiveHlsManifest rejects HTTP 403, HTML body, encrypted manifest, accepts valid #EXTM3U
+    globalThis.fetch = async () => new Response('Forbidden', { status: 403 });
+    assert.equal(await solver._verifyLiveHlsManifest(liveUrl, { key: 'IOS', ua: IOS_UA }, ''), false);
+
+    globalThis.fetch = async () => new Response('<html>bot check</html>', { status: 200 });
+    assert.equal(await solver._verifyLiveHlsManifest(liveUrl, { key: 'IOS', ua: IOS_UA }, ''), false);
+
+    globalThis.fetch = async () => new Response('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://example.com/k"\n', { status: 200 });
+    assert.equal(await solver._verifyLiveHlsManifest(liveUrl, { key: 'IOS', ua: IOS_UA }, ''), false);
+
+    globalThis.fetch = async () => new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhttps://manifest.googlevideo.com/api/manifest/hls_playlist/x/index.m3u8\n', { status: 200 });
+    assert.equal(await solver._verifyLiveHlsManifest(liveUrl, { key: 'WEB_SAFARI', ua: VISIONOS_UA, sendWebOrigin: true, useCookie: true }, 'SID=1'), true);
+  } finally {
+    globalThis.fetch = origFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleMediaProxy retries transient live HLS playlist/segment errors and rejects non-EXTM3U 200', async () => {
+  const segBody = Buffer.from([0x47, 0x00, 0x11, 0x22, 0x33]);
+  let playlistCalls = 0;
+  let segCalls = 0;
+  const mockFetch = async (url) => {
+    if (String(url).includes('bad.m3u8')) {
+      return new Response('<html>oops</html>', {
+        status: 200,
+        headers: { 'Content-Type': 'application/vnd.apple.mpegurl' }
+      });
+    }
+    if (String(url).includes('index.m3u8')) {
+      playlistCalls++;
+      if (playlistCalls === 1) return new Response('err', { status: 503 });
+      if (playlistCalls === 2) throw new TypeError('simulated reset');
+      return new Response(
+        '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhttps://rr1---sn.googlevideo.com/videoplayback/id/a/file/seg.ts\n',
+        { status: 200, headers: { 'Content-Type': 'application/vnd.apple.mpegurl' } }
+      );
+    }
+    segCalls++;
+    if (segCalls === 1) return new Response('busy', { status: 429 });
+    return new Response(segBody, { status: 200, headers: { 'Content-Type': 'video/mp2t' } });
+  };
+
+  const srv = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url, 'http://127.0.0.1');
+    await handleMediaProxy(req, res, reqUrl.searchParams.get('url'), 'tok', 'http://127.0.0.1', '', { fetchImpl: mockFetch });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const port = srv.address().port;
+    const plResp = await fetch(`http://127.0.0.1:${port}/api/v1/media/proxy?url=${encodeURIComponent('https://manifest.googlevideo.com/api/manifest/hls_playlist/id/a/file/index.m3u8')}`);
+    assert.equal(plResp.status, 200);
+    const plText = await plResp.text();
+    assert.ok(plText.startsWith('#EXTM3U'));
+    assert.equal(playlistCalls, 3);
+
+    const segResp = await fetch(`http://127.0.0.1:${port}/api/v1/media/proxy?url=${encodeURIComponent('https://rr1---sn.googlevideo.com/videoplayback/id/a/file/seg.ts')}`);
+    assert.equal(segResp.status, 200);
+    assert.equal(Buffer.compare(Buffer.from(await segResp.arrayBuffer()), segBody), 0);
+    assert.equal(segCalls, 2);
+
+    const badResp = await fetch(`http://127.0.0.1:${port}/api/v1/media/proxy?url=${encodeURIComponent('https://manifest.googlevideo.com/api/manifest/hls_playlist/id/a/file/bad.m3u8')}`);
+    assert.equal(badResp.status, 502);
+  } finally {
+    await new Promise((r) => srv.close(r));
   }
 });

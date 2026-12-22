@@ -28,6 +28,7 @@ const execFileAsync = promisify(execFile);
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const FEED_CACHE_TTL_MS = 90_000;
 const STREAM_CACHE_TTL_MS = 25 * 60_000;
+const LIVE_STREAM_CACHE_TTL_MS = 2 * 60_000;
 const WATCH_CACHE_TTL_MS = 5 * 60_000;
 const COMMENTS_CACHE_TTL_MS = 3 * 60_000;
 const CAPTION_CATALOG_TTL_MS = 15 * 60_000;
@@ -2901,7 +2902,8 @@ export class YouTubeEngine {
       this.streamCache.delete(cacheKey);
     } else {
       const cached = this.streamCache.get(cacheKey);
-      if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS) {
+      const ttl = cached?.data?.isLive ? LIVE_STREAM_CACHE_TTL_MS : STREAM_CACHE_TTL_MS;
+      if (cached && Date.now() - cached.at < ttl) {
         return { ...this._projectStreamForHeight(cached.data, cappedHeight), fromCache: true };
       }
     }

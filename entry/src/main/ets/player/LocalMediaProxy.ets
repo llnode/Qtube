@@ -3,16 +3,20 @@ import { url as arkUrl, util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   buildUpstreamMediaHeaders,
+  isHlsMediaContentType,
+  isLiveHlsPlaylistUrl,
   parseClenFromUrl,
   selectLocalChunkSize
 } from './LocalApiHelpers';
 
 const TAG = 'QtubeLocalProxy';
 const MAX_ENTRIES = 1024;
-const MAX_LIVE_SEGMENT_ENTRIES = 128;
+const MAX_LIVE_SEGMENT_ENTRIES = 512;
 const ENTRY_TTL_MS = 35 * 60 * 1000;
 const MAX_CONNECTIONS = 32;
 const MAX_CHUNK_RETRIES = 3;
+const MAX_LIVE_RETRIES = 2;
+const MAX_HLS_BYTES = 24 * 1024 * 1024;
 const MAX_CONCURRENT_WARMS = 4;
 const MAX_HEAD_CACHE_PER_ENTRY = 1024 * 1024;
 const MAX_TOTAL_HEAD_CACHE_BYTES = 20 * 1024 * 1024;
@@ -37,6 +41,7 @@ interface ParsedRange {
   hasRange: boolean;
   start: number;
   end: number; // -1 means open-ended
+  rawRange: string;
 }
 
 interface ParsedHttpReq {
@@ -62,17 +67,18 @@ function decodeAscii(bytes: Uint8Array): string {
 function parseRangeHeader(raw: string): ParsedRange {
   const m = /bytes=(\d*)-(\d*)/i.exec(raw || '');
   if (!m) {
-    return { hasRange: false, start: 0, end: -1 };
+    return { hasRange: false, start: 0, end: -1, rawRange: '' };
   }
   const s = m[1] ? Number.parseInt(m[1], 10) : 0;
   const e = m[2] ? Number.parseInt(m[2], 10) : -1;
   if (!Number.isFinite(s) || s < 0) {
-    return { hasRange: false, start: 0, end: -1 };
+    return { hasRange: false, start: 0, end: -1, rawRange: '' };
   }
   return {
     hasRange: true,
     start: s,
-    end: Number.isFinite(e) && e >= s ? e : -1
+    end: Number.isFinite(e) && e >= s ? e : -1,
+    rawRange: (raw || '').trim()
   };
 }
 
@@ -141,6 +147,45 @@ function parseTotalFromHeaders(headers: Object | undefined): number {
     if (Number.isFinite(n) && n > 0) return n;
   }
   return 0;
+}
+
+function getHeaderValue(headers: Object | undefined, targetName: string): string {
+  if (!headers || typeof headers !== 'object') return '';
+  const rec = headers as Record<string, Object | null | undefined>;
+  const keys = Object.keys(rec);
+  const want = targetName.toLowerCase();
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === want) {
+      const val = rec[keys[i]];
+      return typeof val === 'string' ? val : (Array.isArray(val) && val.length > 0 ? String(val[0]) : '');
+    }
+  }
+  return '';
+}
+
+function cleanLiveSegmentContentType(raw: string, upstreamUrl: string): string {
+  const semi = (raw || '').indexOf(';');
+  const base = (semi >= 0 ? raw.slice(0, semi) : raw || '').trim().toLowerCase();
+  if (base.startsWith('video/') || base.startsWith('audio/') || base === 'application/mp4' ||
+    base === 'application/octet-stream') {
+    return base;
+  }
+  const lowUrl = (upstreamUrl || '').toLowerCase();
+  if (lowUrl.includes('.m4s') || lowUrl.includes('.mp4') || lowUrl.includes('mime=video%2fmp4') ||
+    lowUrl.includes('mime=audio%2fmp4')) {
+    return 'video/mp4';
+  }
+  return 'video/mp2t';
+}
+
+function concatByteChunks(chunks: Uint8Array[], totalLen: number): Uint8Array {
+  const merged = new Uint8Array(totalLen);
+  let off = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    merged.set(chunks[i], off);
+    off += chunks[i].byteLength;
+  }
+  return merged;
 }
 
 function cleanMimeType(raw: string): string {
@@ -263,6 +308,7 @@ export class LocalMediaProxy {
   private static port: number = 0;
   private static listenPromise?: Promise<number>;
   private static encoder: util.TextEncoder = new util.TextEncoder();
+  private static decoder: util.TextDecoder = new util.TextDecoder();
   private static entries: Map<string, LocalProxyEntry> = new Map();
   private static segmentEntries: Map<string, LocalProxyEntry> = new Map();
   private static urlToToken: Map<string, string> = new Map();
@@ -748,79 +794,131 @@ export class LocalMediaProxy {
     isAborted: () => boolean,
     setActiveHttp: (req: http.HttpRequest | undefined) => void
   ): Promise<void> {
-    const client = http.createHttp();
-    setActiveHttp(client);
-    try {
-      const headers = buildEntryHeaders(entry);
-      const resp = await client.request(entry.upstreamUrl, {
-        method: http.RequestMethod.GET,
-        header: headers,
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: 8000,
-        readTimeout: 12000
-      });
+    let lastStatus = 0;
+    for (let attempt = 0; attempt <= MAX_LIVE_RETRIES && !isAborted(); attempt++) {
+      const client = http.createHttp();
+      setActiveHttp(client);
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      let tooLarge = false;
+      let threwErr = false;
+      let httpStatus = 0;
+      try {
+        client.on('dataReceive', (data: ArrayBuffer) => {
+          if (isAborted() || tooLarge || !data || data.byteLength === 0) {
+            return;
+          }
+          if (totalBytes + data.byteLength > MAX_HLS_BYTES) {
+            tooLarge = true;
+            try {
+              client.destroy();
+            } catch (_) {}
+            return;
+          }
+          chunks.push(new Uint8Array(data.slice(0)));
+          totalBytes += data.byteLength;
+        });
+        const headers = buildEntryHeaders(entry);
+        httpStatus = await client.requestInStream(entry.upstreamUrl, {
+          method: http.RequestMethod.GET,
+          header: headers,
+          connectTimeout: 8000,
+          readTimeout: 18000
+        });
+      } catch (err) {
+        threwErr = true;
+        if (!isAborted() && !tooLarge) {
+          hilog.warn(0x0, TAG, 'HLS playlist err token=%{public}s attempt=%{public}d: %{public}s',
+            entry.token, attempt + 1, String((err as Error)?.message || err));
+        }
+      } finally {
+        setActiveHttp(undefined);
+        try {
+          client.off('dataReceive');
+          client.destroy();
+        } catch (_) {}
+      }
       if (isAborted()) return;
-      if (resp.responseCode < 200 || resp.responseCode >= 300 || typeof resp.result !== 'string') {
-        hilog.warn(0x0, TAG, 'HLS playlist HTTP %{public}d token=%{public}s', resp.responseCode, entry.token);
+      lastStatus = httpStatus;
+      if (tooLarge) {
+        hilog.warn(0x0, TAG, 'HLS playlist exceeded %{public}d bytes token=%{public}s', MAX_HLS_BYTES, entry.token);
         await LocalMediaProxy.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
         return;
       }
-      const port = LocalMediaProxy.port;
-      const wrapRef = (rawRef: string): string => {
-        let resolved = rawRef.trim();
-        try {
-          resolved = arkUrl.URL.parseURL(resolved, entry.upstreamUrl).href;
-        } catch (_) {
-          return rawRef;
-        }
-        if (!isAllowedGoogleVideoHost(resolved)) {
-          return rawRef;
-        }
-        const childIsHls = resolved.includes('.m3u8') || resolved.includes('/hls_playlist/') || resolved.includes('/hls_variant/');
-        return LocalMediaProxy.registerInternal(
-          port,
-          resolved,
-          entry.userAgent,
-          0,
-          childIsHls ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
-          entry.cookieHeader,
-          entry.sendWebOrigin,
-          childIsHls,
-          !childIsHls
-        );
-      };
 
-      const rawLines = resp.result.split(/\r?\n/);
-      const trimmedLines = trimLiveDvrLines(rawLines);
-      const outLines: string[] = [];
-      for (let i = 0; i < trimmedLines.length; i++) {
-        const line = trimmedLines[i];
-        const t = line.trim();
-        if (!t) {
-          outLines.push(line);
-        } else if (t.startsWith('#')) {
-          outLines.push(line.replace(/URI="([^"]+)"/g, (_m: string, uri: string): string => 'URI="' + wrapRef(uri) + '"'));
-        } else {
-          outLines.push(wrapRef(t));
+      if (!threwErr && httpStatus >= 200 && httpStatus < 300 && totalBytes > 0) {
+        const text = LocalMediaProxy.decoder.decodeToString(concatByteChunks(chunks, totalBytes));
+        if (!text.trimStart().startsWith('#EXTM3U')) {
+          hilog.warn(0x0, TAG, 'HLS playlist non-EXTM3U body token=%{public}s', entry.token);
+          await LocalMediaProxy.sendText(conn, 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
+          return;
         }
+        const port = LocalMediaProxy.port;
+        const wrapRef = (rawRef: string): string => {
+          let resolved = rawRef.trim();
+          try {
+            resolved = arkUrl.URL.parseURL(resolved, entry.upstreamUrl).href;
+          } catch (_) {
+            return rawRef;
+          }
+          if (!isAllowedGoogleVideoHost(resolved)) {
+            return rawRef;
+          }
+          const childIsHls = isLiveHlsPlaylistUrl(resolved);
+          return LocalMediaProxy.registerInternal(
+            port,
+            resolved,
+            entry.userAgent,
+            0,
+            childIsHls ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
+            entry.cookieHeader,
+            entry.sendWebOrigin,
+            childIsHls,
+            !childIsHls
+          );
+        };
+
+        const rawLines = text.split(/\r?\n/);
+        const trimmedLines = trimLiveDvrLines(rawLines);
+        const outLines: string[] = [];
+        for (let i = 0; i < trimmedLines.length; i++) {
+          const line = trimmedLines[i];
+          const t = line.trim();
+          if (!t) {
+            outLines.push(line);
+          } else if (t.startsWith('#')) {
+            outLines.push(line.replace(/URI="([^"]+)"/g, (_m: string, uri: string): string => 'URI="' + wrapRef(uri) + '"'));
+          } else {
+            outLines.push(wrapRef(t));
+          }
+        }
+        const bodyStr = outLines.join('\n') + '\n';
+        const bodyBytes = LocalMediaProxy.encoder.encodeInto(bodyStr);
+        const headStr = 'HTTP/1.1 200 OK\r\n' +
+          'Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n' +
+          'Content-Length: ' + bodyBytes.byteLength.toString() + '\r\n' +
+          'Cache-Control: no-cache\r\n' +
+          'Connection: close\r\n\r\n';
+        await LocalMediaProxy.sendText(conn, headStr);
+        if (reqInfo.method !== 'HEAD' && !isAborted()) {
+          await conn.send({ data: bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength) });
+        }
+        return;
       }
-      const bodyStr = outLines.join('\n') + '\n';
-      const bodyBytes = LocalMediaProxy.encoder.encodeInto(bodyStr);
-      const headStr = 'HTTP/1.1 200 OK\r\n' +
-        'Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n' +
-        'Content-Length: ' + bodyBytes.byteLength.toString() + '\r\n' +
-        'Cache-Control: no-cache\r\n' +
-        'Connection: close\r\n\r\n';
-      await LocalMediaProxy.sendText(conn, headStr);
-      if (reqInfo.method !== 'HEAD' && !isAborted()) {
-        await conn.send({ data: bodyBytes.buffer.slice(bodyBytes.byteOffset, bodyBytes.byteOffset + bodyBytes.byteLength) });
+
+      const nonRetryable = httpStatus === 400 || httpStatus === 401 || httpStatus === 403 ||
+        httpStatus === 404 || httpStatus === 410;
+      if (nonRetryable || attempt >= MAX_LIVE_RETRIES) {
+        break;
       }
-    } finally {
-      setActiveHttp(undefined);
-      try {
-        client.destroy();
-      } catch (_) {}
+      await delayMs(250 * (attempt + 1));
+    }
+    if (!isAborted()) {
+      hilog.warn(0x0, TAG, 'HLS playlist failed HTTP %{public}d token=%{public}s', lastStatus, entry.token);
+      const errStatus = (lastStatus === 403 || lastStatus === 404 || lastStatus === 410)
+        ? lastStatus.toString() + ' Error'
+        : '502 Bad Gateway';
+      await LocalMediaProxy.sendText(conn, 'HTTP/1.1 ' + errStatus + '\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
     }
   }
 
@@ -831,38 +929,150 @@ export class LocalMediaProxy {
     isAborted: () => boolean,
     setActiveHttp: (req: http.HttpRequest | undefined) => void
   ): Promise<void> {
-    const client = http.createHttp();
-    setActiveHttp(client);
-    try {
-      const headers = buildEntryHeaders(entry);
-      const resp = await client.request(entry.upstreamUrl, {
-        method: reqInfo.method === 'HEAD' ? http.RequestMethod.HEAD : http.RequestMethod.GET,
-        header: headers,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        usingCache: false,
-        connectTimeout: 8000,
-        readTimeout: 15000
-      });
-      if (isAborted()) return;
-      if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        hilog.warn(0x0, TAG, 'Live seg HTTP %{public}d token=%{public}s', resp.responseCode, entry.token);
-        await LocalMediaProxy.sendText(conn, 'HTTP/1.1 ' + resp.responseCode.toString() + ' Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
+    let lastStatus = 0;
+    for (let attempt = 0; attempt <= MAX_LIVE_RETRIES && !isAborted(); attempt++) {
+      const client = http.createHttp();
+      setActiveHttp(client);
+      let responseHeadSent = false;
+      let sendFailed = false;
+      let badContent = false;
+      let isRedirectOrPlaylist = false;
+      let upstreamContentType = '';
+      let upstreamContentLength = '';
+      let upstreamContentRange = '';
+      let writeChain: Promise<void> = Promise.resolve();
+      let sentBytes = 0;
+      let threwErr = false;
+      let httpStatus = 0;
+
+      const buildRespHead = (): string => {
+        const use206 = reqInfo.range.hasRange && upstreamContentRange.length > 0;
+        const statusLine = use206 ? 'HTTP/1.1 206 Partial Content' : 'HTTP/1.1 200 OK';
+        const mime = cleanLiveSegmentContentType(upstreamContentType, entry.upstreamUrl);
+        let head = statusLine + '\r\n' +
+          'Content-Type: ' + mime + '\r\n';
+        if (upstreamContentRange) {
+          head += 'Content-Range: ' + upstreamContentRange + '\r\n';
+        }
+        const lenNum = Number.parseInt(upstreamContentLength, 10);
+        if (Number.isFinite(lenNum) && lenNum >= 0) {
+          head += 'Content-Length: ' + lenNum.toString() + '\r\n';
+        }
+        head += 'Connection: close\r\n\r\n';
+        return head;
+      };
+
+      try {
+        client.on('headersReceive', (hdrs: Object) => {
+          upstreamContentType = getHeaderValue(hdrs, 'content-type');
+          upstreamContentLength = getHeaderValue(hdrs, 'content-length');
+          upstreamContentRange = getHeaderValue(hdrs, 'content-range');
+          const lowCt = upstreamContentType.toLowerCase();
+          if (isHlsMediaContentType(lowCt)) {
+            isRedirectOrPlaylist = true;
+            badContent = true;
+            try {
+              client.destroy();
+            } catch (_) {}
+          } else if (lowCt.startsWith('text/') || lowCt.startsWith('application/json') || lowCt.startsWith('application/xml')) {
+            badContent = true;
+            try {
+              client.destroy();
+            } catch (_) {}
+          }
+        });
+        client.on('dataReceive', (data: ArrayBuffer) => {
+          if (isAborted() || sendFailed || badContent || reqInfo.method === 'HEAD' || !data || data.byteLength === 0) {
+            return;
+          }
+          const copy = data.slice(0);
+          sentBytes += copy.byteLength;
+          const needHead = !responseHeadSent;
+          if (needHead) {
+            responseHeadSent = true;
+          }
+          const headSnap = needHead ? buildRespHead() : '';
+          writeChain = writeChain.then((): Promise<void> => {
+            if (isAborted() || sendFailed || badContent) {
+              return Promise.resolve();
+            }
+            const sendPayload = (): Promise<void> => conn.send({ data: copy }).catch(() => {
+              sendFailed = true;
+            });
+            if (needHead) {
+              return LocalMediaProxy.sendText(conn, headSnap).then(sendPayload).catch(() => {
+                sendFailed = true;
+              });
+            }
+            return sendPayload();
+          });
+        });
+
+        const headers = buildEntryHeaders(entry, reqInfo.range.hasRange ? reqInfo.range.rawRange : '');
+        httpStatus = await client.requestInStream(entry.upstreamUrl, {
+          method: reqInfo.method === 'HEAD' ? http.RequestMethod.HEAD : http.RequestMethod.GET,
+          header: headers,
+          connectTimeout: 8000,
+          readTimeout: 15000
+        });
+      } catch (err) {
+        threwErr = true;
+        if (!isAborted() && !badContent) {
+          hilog.warn(0x0, TAG, 'Live seg err token=%{public}s attempt=%{public}d: %{public}s',
+            entry.token, attempt + 1, String((err as Error)?.message || err));
+        }
+      } finally {
+        setActiveHttp(undefined);
+        try {
+          client.off('headersReceive');
+          client.off('dataReceive');
+          client.destroy();
+        } catch (_) {}
+      }
+
+      await writeChain;
+      if (isAborted() || sendFailed) {
         return;
       }
-      const dataBuf = resp.result instanceof ArrayBuffer ? resp.result : new ArrayBuffer(0);
-      const headStr = 'HTTP/1.1 200 OK\r\n' +
-        'Content-Type: video/mp2t\r\n' +
-        'Content-Length: ' + dataBuf.byteLength.toString() + '\r\n' +
-        'Connection: close\r\n\r\n';
-      await LocalMediaProxy.sendText(conn, headStr);
-      if (reqInfo.method !== 'HEAD' && dataBuf.byteLength > 0 && !isAborted()) {
-        await conn.send({ data: dataBuf });
+      if (isRedirectOrPlaylist) {
+        if (entry.isSegment) {
+          LocalMediaProxy.segmentEntries.delete(entry.token);
+          if (LocalMediaProxy.segmentUrlToToken.get(entry.upstreamUrl) === entry.token) {
+            LocalMediaProxy.segmentUrlToToken.delete(entry.upstreamUrl);
+          }
+          entry.isHls = true;
+          entry.isSegment = false;
+          entry.mimeType = 'application/vnd.apple.mpegurl';
+          LocalMediaProxy.entries.set(entry.token, entry);
+          LocalMediaProxy.urlToToken.set(entry.upstreamUrl, entry.token);
+          LocalMediaProxy.evictEntriesIfNeeded();
+        }
+        await LocalMediaProxy.serveHlsPlaylist(conn, entry, reqInfo, isAborted, setActiveHttp);
+        return;
       }
-    } finally {
-      setActiveHttp(undefined);
-      try {
-        client.destroy();
-      } catch (_) {}
+      lastStatus = httpStatus;
+      if (!threwErr && !badContent && httpStatus >= 200 && httpStatus < 300) {
+        if (!responseHeadSent) {
+          await LocalMediaProxy.sendText(conn, buildRespHead()).catch(() => {});
+        }
+        return;
+      }
+      if (responseHeadSent || sentBytes > 0) {
+        return;
+      }
+      const nonRetryable = badContent || httpStatus === 400 || httpStatus === 401 || httpStatus === 403 ||
+        httpStatus === 404 || httpStatus === 410;
+      if (nonRetryable || attempt >= MAX_LIVE_RETRIES) {
+        break;
+      }
+      await delayMs(250 * (attempt + 1));
+    }
+    if (!isAborted()) {
+      hilog.warn(0x0, TAG, 'Live seg HTTP %{public}d token=%{public}s', lastStatus, entry.token);
+      const errStatus = (lastStatus === 403 || lastStatus === 404 || lastStatus === 410)
+        ? lastStatus.toString() + ' Error'
+        : '502 Bad Gateway';
+      await LocalMediaProxy.sendText(conn, 'HTTP/1.1 ' + errStatus + '\r\nContent-Length: 0\r\nConnection: close\r\n\r\n').catch(() => {});
     }
   }
 

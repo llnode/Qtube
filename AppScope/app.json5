@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.cex.qtube",
     "vendor": "CEX LIMITED",
-    "versionCode": 254,
-    "versionName": "1.2.32",
+    "versionCode": 255,
+    "versionName": "1.2.33",
     "icon": "$media:qtube_icon",
     "label": "$string:app_name",
     "alternateIcons": [

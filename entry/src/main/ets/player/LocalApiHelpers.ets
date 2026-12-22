@@ -272,7 +272,42 @@ export function buildLocalSolverClients(signedIn: boolean): LocalSolverClientDef
     resolvedBy: 'local-innertube-android-vr'
   });
 
+  if (signedIn) {
+    out.push({
+      key: 'WEB_SAFARI',
+      name: 'WEB',
+      clientId: '1',
+      clientVersion: WEB_CLIENT_VERSION,
+      userAgent: VISIONOS_UA,
+      useCookie: true,
+      sendWebOrigin: true,
+      useSts: true,
+      needsEjs: true,
+      playerVariant: 'tv',
+      cooldownOnLate403: true,
+      deviceMake: '',
+      deviceModel: '',
+      osName: '',
+      osVersion: '',
+      androidSdkVersion: 0,
+      resolvedBy: 'local-innertube-web-safari-ejs'
+    });
+  }
+
   return out;
+}
+
+export function isLiveHlsPlaylistUrl(rawUrl: string): boolean {
+  const low = (rawUrl || '').toLowerCase();
+  return low.includes('.m3u8') ||
+    low.includes('/hls_playlist/') ||
+    low.includes('/hls_variant/') ||
+    low.includes('/playlist/index.m3u8');
+}
+
+export function isHlsMediaContentType(rawType: string): boolean {
+  const low = (rawType || '').toLowerCase();
+  return low.includes('mpegurl') || low.includes('x-mpegurl');
 }
 
 export function parseClenFromUrl(rawUrl: string): number {

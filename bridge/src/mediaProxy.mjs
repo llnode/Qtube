@@ -817,14 +817,15 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
 
   // Use transparent bounded chunked-range streaming ONLY for VOD googlevideo.com /videoplayback? URLs
   // (NOT live HLS .ts/.m3u8 segments whose path is /videoplayback/id/.../file/seg.ts or manifest.googlevideo.com).
-  const isLiveHlsAsset = targetUrl.includes('/file/seg.') ||
-    targetUrl.includes('/playlist/index.m3u8') ||
-    targetUrl.includes('/hls_playlist/') ||
-    targetUrl.includes('/hls_variant/') ||
-    targetUrl.includes('/source/yt_live_broadcast/') ||
-    targetUrl.includes('manifest.googlevideo.com') ||
-    targetUrl.includes('.m3u8');
-  if (targetUrl.includes('googlevideo.com/videoplayback?') && !isLiveHlsAsset) {
+  const lowerTarget = targetUrl.toLowerCase();
+  const isLiveHlsAsset = lowerTarget.includes('/file/seg.') ||
+    lowerTarget.includes('/playlist/index.m3u8') ||
+    lowerTarget.includes('/hls_playlist/') ||
+    lowerTarget.includes('/hls_variant/') ||
+    lowerTarget.includes('/source/yt_live_broadcast/') ||
+    lowerTarget.includes('manifest.googlevideo.com') ||
+    lowerTarget.includes('.m3u8');
+  if (lowerTarget.includes('googlevideo.com/videoplayback?') && !isLiveHlsAsset) {
     return await handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetchImpl);
   }
 
@@ -833,7 +834,8 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
     headers['Range'] = String(req.headers.range);
   }
 
-  const controller = new AbortController();
+  let clientClosed = false;
+  let controller = new AbortController();
   let nodeStream = null;
   let streamWatchdog = null;
   const clearWatchdog = () => {
@@ -843,6 +845,7 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
     }
   };
   const onClose = () => {
+    clientClosed = true;
     clearWatchdog();
     if (!res.writableEnded) {
       try { controller.abort(); } catch {}
@@ -852,38 +855,60 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
   res.on('close', onClose);
   req.on('aborted', onClose);
 
-  const connectTimer = setTimeout(() => controller.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
-  let upstream;
-  try {
-    upstream = await fetchImpl(targetUrl, {
-      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-      headers,
-      redirect: 'follow',
-      signal: controller.signal
-    });
-    clearTimeout(connectTimer);
-  } catch (err) {
-    clearTimeout(connectTimer);
+  const maxFetchAttempts = isLiveHlsAsset ? 3 : 1;
+  let upstream = null;
+  let lastFetchErr = null;
+  for (let attempt = 0; attempt < maxFetchAttempts && !clientClosed; attempt++) {
+    controller = new AbortController();
+    const connectTimer = setTimeout(() => controller.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
+    try {
+      upstream = await fetchImpl(targetUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers,
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      clearTimeout(connectTimer);
+      lastFetchErr = null;
+      const retryableStatus = isLiveHlsAsset && (upstream.status === 429 || upstream.status >= 500);
+      if (retryableStatus && attempt + 1 < maxFetchAttempts && !clientClosed) {
+        try { await upstream.body?.cancel(); } catch (_) {}
+        upstream = null;
+        await delayMs(250 * (attempt + 1));
+        continue;
+      }
+      break;
+    } catch (err) {
+      clearTimeout(connectTimer);
+      lastFetchErr = err;
+      if (clientClosed || attempt + 1 >= maxFetchAttempts) {
+        break;
+      }
+      await delayMs(250 * (attempt + 1));
+    }
+  }
+  if (!upstream) {
     res.off('close', onClose);
     req.off('aborted', onClose);
-    if (!res.headersSent) {
+    if (!clientClosed && !res.headersSent) {
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: false, error: `Upstream fetch failed: ${err?.message || 'unknown'}` }));
+      res.end(JSON.stringify({ ok: false, error: `Upstream fetch failed: ${lastFetchErr?.message || 'unknown'}` }));
     }
     return;
   }
 
   const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
-  const isHls = contentType.includes('mpegurl') ||
-    targetUrl.includes('.m3u8') ||
-    targetUrl.includes('/playlist/index.m3u8') ||
-    targetUrl.includes('/hls_playlist/') ||
-    targetUrl.includes('/hls_variant/');
+  const lowCt = contentType.toLowerCase();
+  const isHls = lowCt.includes('mpegurl') ||
+    lowerTarget.includes('.m3u8') ||
+    lowerTarget.includes('/playlist/index.m3u8') ||
+    lowerTarget.includes('/hls_playlist/') ||
+    lowerTarget.includes('/hls_variant/');
 
   if (isHls && upstream.ok && req.method !== 'HEAD') {
-    const hlsTimer = setTimeout(() => controller.abort(), 15_000);
+    const hlsTimer = setTimeout(() => controller.abort(), 18_000);
     try {
-      const MAX_HLS_BYTES = 8 * 1024 * 1024;
+      const MAX_HLS_BYTES = 24 * 1024 * 1024;
       let text;
       if (upstream.body && typeof upstream.body.getReader === 'function') {
         const reader = upstream.body.getReader();
@@ -908,6 +933,9 @@ export async function handleMediaProxy(req, res, targetUrl, token, proxyOrigin, 
       } else {
         text = await upstream.text();
         if (text.length > MAX_HLS_BYTES) throw new Error('hls_playlist_too_large');
+      }
+      if (!text.trimStart().startsWith('#EXTM3U')) {
+        throw new Error('hls_playlist_invalid');
       }
       const rewritten = rewriteHlsPlaylist(text, upstream.url || targetUrl, proxyOrigin, token);
       const buf = Buffer.from(rewritten, 'utf8');

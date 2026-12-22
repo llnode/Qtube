@@ -54,12 +54,13 @@ test('LocalApiHelpers client cascade, versions, and UAs match Cloud fastTvSolver
   const authed = local.buildLocalSolverClients(true);
   assert.deepEqual(
     authed.map(c => c.key),
-    ['TV_DOWNGRADED', 'VISIONOS', 'TV_SAMSUNG', 'WEB_CREATOR', 'IOS', 'ANDROID_VR']
+    ['TV_DOWNGRADED', 'VISIONOS', 'TV_SAMSUNG', 'WEB_CREATOR', 'IOS', 'ANDROID_VR', 'WEB_SAFARI']
   );
-  // TVHTML5 MUST NOT send Web Origin/Referer; WEB_CREATOR MUST send Web Origin & cool down on late 403
+  // TVHTML5 MUST NOT send Web Origin/Referer; WEB_CREATOR & WEB_SAFARI MUST send Web Origin & cool down on late 403
   const tvDowngraded = authed.find(c => c.key === 'TV_DOWNGRADED');
   const tvSamsung = authed.find(c => c.key === 'TV_SAMSUNG');
   const webCreator = authed.find(c => c.key === 'WEB_CREATOR');
+  const webSafari = authed.find(c => c.key === 'WEB_SAFARI');
   assert.equal(tvDowngraded.sendWebOrigin, false);
   assert.equal(tvDowngraded.playerVariant, 'tcl');
   assert.equal(tvDowngraded.useSts, true);
@@ -68,6 +69,14 @@ test('LocalApiHelpers client cascade, versions, and UAs match Cloud fastTvSolver
   assert.equal(tvSamsung.osName, 'Tizen');
   assert.equal(webCreator.sendWebOrigin, true);
   assert.equal(webCreator.cooldownOnLate403, true);
+  assert.equal(webSafari.sendWebOrigin, true);
+  assert.equal(webSafari.useCookie, true);
+  assert.equal(webSafari.userAgent, VISIONOS_UA);
+  assert.equal(webSafari.cooldownOnLate403, true);
+  assert.equal(local.isLiveHlsPlaylistUrl('https://manifest.googlevideo.com/api/manifest/HLS_VARIANT/id/x'), true);
+  assert.equal(local.isLiveHlsPlaylistUrl('https://rr1.googlevideo.com/videoplayback/id/x/file/seg.ts'), false);
+  assert.equal(local.isHlsMediaContentType('application/vnd.apple.mpegurl; charset=utf-8'), true);
+  assert.equal(local.isHlsMediaContentType('video/mp2t'), false);
 
   const guest = local.buildLocalSolverClients(false);
   assert.deepEqual(

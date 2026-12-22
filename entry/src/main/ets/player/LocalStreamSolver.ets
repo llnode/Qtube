@@ -1,5 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
+import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import * as liveSolver from 'libqtube_live_solver.so';
 import { QtubeQidService } from '../qid/QtubeQidService';
@@ -32,11 +33,13 @@ type JsonObj = Record<string, Object | null | undefined>;
 const TAG = 'QtubeLocalStream';
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const STREAM_CACHE_TTL_MS = 25 * 60 * 1000;
+const LIVE_STREAM_CACHE_TTL_MS = 2 * 60 * 1000;
 const STREAM_CACHE_MAX = 64;
 const CLIENT_COOLDOWN_STEPS_MS: number[] = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000];
 const PLAYER_CONNECT_TIMEOUT_MS = 3500;
 const PLAYER_READ_TIMEOUT_MS = 4500;
 const LATE_PROBE_TIMEOUT_MS = 2500;
+const LIVE_PROBE_TIMEOUT_MS = 4500;
 const RESOLVE_BUDGET_MS = 14000;
 const MAX_ALT_AUDIO_PROBES = 2;
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -395,10 +398,14 @@ export class LocalStreamSolver {
     return true;
   }
 
+  private static streamCacheTtlMs(entry: CachedBaseManifest): number {
+    return entry.manifest.isLive ? LIVE_STREAM_CACHE_TTL_MS : STREAM_CACHE_TTL_MS;
+  }
+
   static getCachedManifest(videoId: string, maxHeight: number = 1080): BridgeStreamManifest | undefined {
     const hit = LocalStreamSolver.cache.get(videoId);
     if (!hit) return undefined;
-    if (Date.now() - hit.at >= STREAM_CACHE_TTL_MS || !LocalStreamSolver.hasLiveProxyTokens(hit)) {
+    if (Date.now() - hit.at >= LocalStreamSolver.streamCacheTtlMs(hit) || !LocalStreamSolver.hasLiveProxyTokens(hit)) {
       LocalStreamSolver.cache.delete(videoId);
       return undefined;
     }
@@ -671,15 +678,24 @@ export class LocalStreamSolver {
     const sd = asObj(data['streamingData']);
     if (!sd) return;
 
+    const vd = asObj(data['videoDetails']);
+    const durationSec = asNum(vd?.['lengthSeconds']);
+    const microformat = asObj(data['microformat']);
+    const playerMicroformat = asObj(microformat?.['playerMicroformatRenderer']);
+    const liveDetails = asObj(playerMicroformat?.['liveBroadcastDetails']);
+    const isLiveNow = asBool(liveDetails?.['isLiveNow']);
+    const isLive = asBool(vd?.['isLive']) || isLiveNow || (asBool(vd?.['isLiveContent']) && durationSec === 0);
+
     const sigSet = new Set<string>();
     const nSet = new Set<string>();
     const rawHls = asStr(sd['hlsManifestUrl']).trim();
+    const liveWithHls = isLive && isDirectPlayableUrl(rawHls);
     if (rawHls) {
       const hn = extractNChallenge(rawHls);
       if (hn) nSet.add(hn);
     }
 
-    const lists: Object[][] = [asArr(sd['adaptiveFormats']), asArr(sd['formats'])];
+    const lists: Object[][] = liveWithHls ? [] : [asArr(sd['adaptiveFormats']), asArr(sd['formats'])];
     for (let li = 0; li < lists.length; li++) {
       const arr = lists[li];
       for (let i = 0; i < arr.length; i++) {
@@ -921,6 +937,29 @@ export class LocalStreamSolver {
           audioUrl: '',
           muxedUrl: '',
           playUrl: hlsUrl,
+          height: 1080,
+          aspect: 16 / 9,
+          formats: [],
+          fromCache: false
+        },
+        formatWidths: new Map<number, number>(),
+        audioCandidates: []
+      };
+    }
+
+    if (!isLive && videoTracks.length === 0 && muxedTracks.length === 0 && isDirectPlayableUrl(rawHls)) {
+      return {
+        manifest: {
+          id: videoId,
+          title,
+          channel,
+          durationSec: 0,
+          isLive: true,
+          hlsUrl: rawHls,
+          videoUrl: '',
+          audioUrl: '',
+          muxedUrl: '',
+          playUrl: rawHls,
           height: 1080,
           aspect: 16 / 9,
           formats: [],
@@ -1284,6 +1323,80 @@ export class LocalStreamSolver {
     };
   }
 
+  private static async verifyLiveHlsManifest(
+    hlsUrl: string,
+    def: LocalSolverClientDef,
+    cookieHeader: string
+  ): Promise<boolean> {
+    if (!hlsUrl || !isDirectPlayableUrl(hlsUrl)) {
+      return false;
+    }
+    const client = http.createHttp();
+    const decoder = new util.TextDecoder();
+    const chunks: Uint8Array[] = [];
+    let gotBytes = 0;
+    let abortedByProbe = false;
+    let httpStatus = 0;
+    try {
+      client.on('dataReceive', (data: ArrayBuffer) => {
+        if (abortedByProbe || !data || data.byteLength === 0) {
+          return;
+        }
+        const take = Math.min(data.byteLength, Math.max(0, 4096 - gotBytes));
+        if (take > 0) {
+          chunks.push(new Uint8Array(data.slice(0, take)));
+          gotBytes += take;
+        }
+        if (gotBytes >= 512) {
+          abortedByProbe = true;
+          try {
+            client.destroy();
+          } catch (_) {}
+        }
+      });
+      const headers = buildUpstreamMediaHeaders(hlsUrl, def.userAgent, cookieHeader, def.sendWebOrigin);
+      httpStatus = await client.requestInStream(hlsUrl, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        connectTimeout: 3500,
+        readTimeout: LIVE_PROBE_TIMEOUT_MS
+      });
+    } catch (_) {
+      // Transient network errors / timeouts should not falsely reject a valid client.
+    } finally {
+      try {
+        client.off('dataReceive');
+        client.destroy();
+      } catch (_) {}
+    }
+    if (!abortedByProbe && (httpStatus === 400 || httpStatus === 401 || httpStatus === 403 ||
+      httpStatus === 404 || httpStatus === 410 || httpStatus >= 500)) {
+      hilog.warn(0, TAG, '%{public}s live HLS probe rejected HTTP %{public}d', def.key, httpStatus);
+      return false;
+    }
+    if (gotBytes > 0) {
+      const merged = new Uint8Array(gotBytes);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], off);
+        off += chunks[i].byteLength;
+      }
+      const head = decoder.decodeToString(merged).trimStart();
+      if (!head.startsWith('#EXTM3U')) {
+        hilog.warn(0, TAG, '%{public}s live HLS probe rejected non-EXTM3U body (http=%{public}d)', def.key, httpStatus);
+        return false;
+      }
+      if (/#EXT-X-(?:SESSION-)?KEY:(?!METHOD=NONE(?:,|\r?$))/m.test(head)) {
+        hilog.warn(0, TAG, '%{public}s live HLS probe rejected encrypted manifest', def.key);
+        return false;
+      }
+    } else if (!abortedByProbe && httpStatus >= 200 && httpStatus < 300) {
+      hilog.warn(0, TAG, '%{public}s live HLS probe rejected empty manifest', def.key);
+      return false;
+    }
+    return true;
+  }
+
   private static async tryClientOnce(
     def: LocalSolverClientDef,
     videoId: string,
@@ -1333,7 +1446,17 @@ export class LocalStreamSolver {
             return await LocalStreamSolver.tryClientOnce(def, videoId, cappedHeight, cookie, visitorData, freshState, true);
           }
         }
-        throw decErr instanceof Error ? decErr : new Error(String(decErr));
+        const sdCheck = asObj(data['streamingData']);
+        const vdCheck = asObj(data['videoDetails']);
+        const rawHlsCheck = asStr(sdCheck?.['hlsManifestUrl']).trim();
+        const mfLiveNow = asBool(asObj(asObj(asObj(data['microformat'])?.['playerMicroformatRenderer'])?.['liveBroadcastDetails'])?.['isLiveNow']);
+        const isLiveCheck = asBool(vdCheck?.['isLive']) || mfLiveNow || (asBool(vdCheck?.['isLiveContent']) && asNum(vdCheck?.['lengthSeconds']) === 0);
+        if (isLiveCheck && isDirectPlayableUrl(rawHlsCheck)) {
+          hilog.warn(0, TAG, '%{public}s live HLS decipher failed; trying raw manifest probe: %{public}s',
+            def.key, String((decErr as Error)?.message || decErr));
+        } else {
+          throw decErr instanceof Error ? decErr : new Error(String(decErr));
+        }
       }
     }
 
@@ -1342,12 +1465,19 @@ export class LocalStreamSolver {
       return undefined;
     }
 
-    const passedLateCheck = await LocalStreamSolver.verifyVodPastCutoff(built, def, cookie);
-    if (!passedLateCheck) {
-      if (def.cooldownOnLate403) {
-        LocalStreamSolver.coolDownClient(def.key, 'GVS 403 past 60s cutoff');
+    if (built.manifest.isLive) {
+      const liveOk = await LocalStreamSolver.verifyLiveHlsManifest(built.manifest.hlsUrl, def, cookie);
+      if (!liveOk) {
+        return undefined;
       }
-      return undefined;
+    } else {
+      const passedLateCheck = await LocalStreamSolver.verifyVodPastCutoff(built, def, cookie);
+      if (!passedLateCheck) {
+        if (def.cooldownOnLate403) {
+          LocalStreamSolver.coolDownClient(def.key, 'GVS 403 past 60s cutoff');
+        }
+        return undefined;
+      }
     }
 
     const metaMap = LocalStreamSolver.collectUrlMeta(data);
@@ -1368,7 +1498,7 @@ export class LocalStreamSolver {
       LocalStreamSolver.cache.delete(videoId);
     } else {
       const cached = LocalStreamSolver.cache.get(videoId);
-      if (cached && Date.now() - cached.at < STREAM_CACHE_TTL_MS && LocalStreamSolver.hasLiveProxyTokens(cached)) {
+      if (cached && Date.now() - cached.at < LocalStreamSolver.streamCacheTtlMs(cached) && LocalStreamSolver.hasLiveProxyTokens(cached)) {
         return cached;
       }
       if (cached) {
@@ -1389,23 +1519,38 @@ export class LocalStreamSolver {
       let lastErr = 'No direct stream available';
       const t0 = Date.now();
       const deadline = t0 + RESOLVE_BUDGET_MS;
+      const ejsFailedVariants = new Set<string>();
+      let triedCookieless = false;
       for (let i = 0; i < candidates.length; i++) {
         const def = candidates[i];
         if (LocalStreamSolver.isClientCooledDown(def.key)) {
           continue;
         }
         if (Date.now() >= deadline) {
-          lastErr = 'resolve budget exhausted (' + RESOLVE_BUDGET_MS.toString() + 'ms)';
-          break;
+          if (!def.useCookie && !def.needsEjs && !triedCookieless) {
+            // Allow one fast non-EJS cookieless fallback even if earlier EJS init ate the budget.
+          } else {
+            lastErr = 'resolve budget exhausted (' + RESOLVE_BUDGET_MS.toString() + 'ms)';
+            break;
+          }
         }
         try {
           let ejsState: EjsPlayerState | undefined = undefined;
           if (def.needsEjs) {
-            ejsState = await LocalStreamSolver.ensureEjsReady(def.playerVariant || 'tv', false);
-            if (!ejsState) {
+            const variant = def.playerVariant || 'tv';
+            if (ejsFailedVariants.has(variant)) {
               lastErr = def.key + ': EJS solver unavailable';
               continue;
             }
+            ejsState = await LocalStreamSolver.ensureEjsReady(variant, false);
+            if (!ejsState) {
+              ejsFailedVariants.add(variant);
+              lastErr = def.key + ': EJS solver unavailable';
+              continue;
+            }
+          }
+          if (!def.useCookie) {
+            triedCookieless = true;
           }
           const resolved = await LocalStreamSolver.tryClientOnce(
             def,

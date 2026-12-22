@@ -478,8 +478,8 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "demuxer-readahead-secs", "10");
         mpv.option(handle, "demuxer-max-bytes", "48MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "12MiB");
-        mpv.option(handle, "demuxer-lavf-probesize", isProxyLiveHls ? "524288" : "262144");
-        mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyLiveHls ? "1.0" : "0.5");
+        mpv.option(handle, "demuxer-lavf-probesize", isProxyLiveHls ? "1048576" : "262144");
+        mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyLiveHls ? "1.5" : "0.5");
         if (isProxyLiveHls) {
             // Proxy HLS rewrites variant/segment URLs to extensionless paths (/api/v1/media/proxy?url=..., /yt?k=...).
             // FFmpeg 7.1+/8.0 hls.c rejects them unless allowed_extensions/allowed_segment_extensions/extension_picky are relaxed.

@@ -2618,9 +2618,13 @@ export struct WatchPage {
     const bridgeCfg = useBridge ? readBridgeConfigFromStorage() : undefined;
     const preferredHeight = bridgeCfg ? resolvePreferredPlaybackHeight(bridgeCfg.maxHeight) : 1080;
     // Start stream fetch immediately in parallel with local resume-progress lookup to shave startup latency.
+    let prefetchFailed = false;
+    let prefetchError: Error | undefined = undefined;
     const bridgeManifestPromise: Promise<BridgeStreamManifest | undefined> | undefined =
       (useBridge && id && bridgeCfg)
         ? RemoteBridgeClient.fetchStreamManifest(id, preferredHeight).catch((err: Error) => {
+            prefetchFailed = true;
+            prefetchError = err instanceof Error ? err : new Error(String(err));
             hilog.warn(0x0, 'QtubeBridge', 'Prefetch manifest error for %{public}s: %{public}s', id, String(err?.message || err));
             return undefined;
           })
@@ -2650,7 +2654,8 @@ export struct WatchPage {
       if (useBridge) {
         this.bridgeFallbackWeb = false;
         this.bridgeInitialStartedGen = generation;
-        this.openBridgePlayback(generation, id, start, bridgeManifestPromise, reuseMpv).then((ok: boolean) => {
+        this.openBridgePlayback(generation, id, start, bridgeManifestPromise, reuseMpv, false,
+          () => prefetchFailed ? (prefetchError ?? new Error('Prefetch stream manifest failed')) : undefined).then((ok: boolean) => {
           if (!ok && generation === this.generation && (!this.nativeControl?.isActive() || this.nativeControl === reuseMpv)) {
             if (this.initialVideo.shorts && (this.inBackground || this.systemPip) && this.backgroundSkipFailures < 2) {
               this.backgroundSkipFailures++;
@@ -2674,7 +2679,7 @@ export struct WatchPage {
 
   private async openBridgePlayback(generation: number, id: string, start: number,
     prefetchedManifest?: Promise<BridgeStreamManifest | undefined>, reuseMpv?: MpvControlPlayer,
-    forceRefresh: boolean = false): Promise<boolean> {
+    forceRefresh: boolean = false, getPrefetchError?: () => Error | undefined): Promise<boolean> {
     if (!id) {
       return false;
     }
@@ -2689,9 +2694,20 @@ export struct WatchPage {
       let streamSource = bridgeActive ? (cfg.proxyMedia ? 'qcloud-proxy' : 'hybrid-local') : 'local-solver';
       let manifest: BridgeStreamManifest;
       try {
-        manifest = !forceRefresh && prefetchedManifest
-          ? (await prefetchedManifest) ?? (await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, false))
-          : await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, forceRefresh);
+        if (!forceRefresh && prefetchedManifest) {
+          const prefetched = await prefetchedManifest;
+          if (prefetched) {
+            manifest = prefetched;
+          } else {
+            const pErr = getPrefetchError ? getPrefetchError() : undefined;
+            if (pErr) {
+              throw pErr;
+            }
+            manifest = await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, false);
+          }
+        } else {
+          manifest = await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, forceRefresh);
+        }
       } catch (bridgeErr) {
         if (bridgeActive && cfg.proxyMedia) {
           // If VPS datacenter IP hits 403/timeout, try on-device LocalStreamSolver before dropping to slow WebView.
@@ -3938,7 +3954,8 @@ export struct WatchPage {
       this.syncSourceWebPower(true);
       return true;
     }
-    if (!this.nativeVisible && native.shouldPlay() && now - this.nativeStartAt >= 16000) {
+    const startupGraceMs = this.isLiveStream ? 22000 : 16000;
+    if (!this.nativeVisible && native.shouldPlay() && now - this.nativeStartAt >= startupGraceMs) {
       this.resumeStalledNativePlayback(Math.max(this.requestedStart, time));
       return true;
     }
