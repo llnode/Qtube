@@ -221,3 +221,94 @@ test('FastTvSolver._verifyVodPastCutoff rejects 60s-cutoff 403 clients and swaps
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('handleMediaProxy serves HEAD from headCache and pipelines next chunk on GET headCache hit', async () => {
+  const totalLen = 700 * 1024;
+  const payload = Buffer.alloc(totalLen);
+  for (let i = 0; i < totalLen; i++) payload[i] = (i * 17 + 3) & 0xff;
+  const targetUrl = `https://rr2---sn-test.googlevideo.com/videoplayback?id=headpipet1&itag=299&mime=video%2Fmp4&clen=${totalLen}&c=VISIONOS`;
+
+  const ranges = [];
+  const mockFetch = async (_url, opts) => {
+    const rangeHdr = String(opts?.headers?.Range || opts?.headers?.range || '');
+    ranges.push(rangeHdr);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHdr);
+    assert.ok(m, `Expected bounded Range, got: ${rangeHdr}`);
+    const start = Number(m[1]);
+    const end = Math.min(totalLen - 1, Number(m[2]));
+    const slice = payload.subarray(start, end + 1);
+    return new Response(slice, {
+      status: 206,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Length': String(slice.length),
+        'Content-Range': `bytes ${start}-${end}/${totalLen}`
+      }
+    });
+  };
+
+  const srv = http.createServer(async (req, res) => {
+    await handleMediaProxy(req, res, targetUrl, 'qtb_tok', 'http://127.0.0.1', '', { fetchImpl: mockFetch });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const port = srv.address().port;
+    // 1. Cold GET populates 512 KiB headCache and streams full 700 KiB payload.
+    const r1 = await fetch(`http://127.0.0.1:${port}/api/v1/media/proxy`, { headers: { Range: 'bytes=0-' } });
+    assert.equal(r1.status, 206);
+    const b1 = Buffer.from(await r1.arrayBuffer());
+    assert.equal(Buffer.compare(b1, payload), 0);
+
+    // 2. Warm HEAD must hit headCache with ZERO additional upstream fetches.
+    const beforeHead = ranges.length;
+    const rh = await fetch(`http://127.0.0.1:${port}/api/v1/media/proxy`, { method: 'HEAD' });
+    assert.equal(rh.status, 200);
+    assert.equal(Number(rh.headers.get('content-length')), totalLen);
+    assert.equal(ranges.length, beforeHead, 'HEAD should be served directly from headCache');
+
+    // 3. Warm GET must skip 0..256KiB (small-stream first chunk) upstream and fetch only bytes=262144-(totalLen-1).
+    const beforeWarmGet = ranges.length;
+    const r2 = await fetch(`http://127.0.0.1:${port}/api/v1/media/proxy`, { headers: { Range: 'bytes=0-' } });
+    assert.equal(r2.status, 206);
+    const b2 = Buffer.from(await r2.arrayBuffer());
+    assert.equal(Buffer.compare(b2, payload), 0);
+    assert.deepEqual(ranges.slice(beforeWarmGet), [`bytes=${256 * 1024}-${totalLen - 1}`]);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+test('FastTvSolver.resolve records visionOsTried and cools down TV_DOWNGRADED on late-byte 403', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qtube-solver-cd-'));
+  try {
+    const solver = new FastTvSolver(dir);
+    solver._ensureVisitorData = async () => 'CgTestVisitorData1234567890';
+    solver._ensureReady = async () => ({ sts: 20000, preprocessedPlayer: 'ok' });
+
+    const triedKeys = [];
+    solver._tryInnerTubeClient = async (cfg) => {
+      triedKeys.push(cfg.key);
+      if (cfg.key === 'TV_DOWNGRADED' && cfg.cooldownOnLate403) {
+        solver._coolDownClient(cfg.key, 'GVS 403 past 60s cutoff');
+        return null;
+      }
+      return null;
+    };
+
+    const meta = { visionOsTried: false };
+    await solver.resolve('dQw4w9WgXcQ', 1080, 'SAPISID=abc', meta);
+    assert.equal(meta.visionOsTried, true);
+    assert.equal(solver._isClientCooledDown('TV_DOWNGRADED'), true);
+    assert.equal(triedKeys[0], 'TV_DOWNGRADED');
+    assert.ok(triedKeys.includes('VISIONOS'));
+
+    // Next resolve skips cooled-down TV_DOWNGRADED and goes straight to VISIONOS.
+    triedKeys.length = 0;
+    const meta2 = { visionOsTried: false };
+    await solver.resolve('dQw4w9WgXcQ', 1080, 'SAPISID=abc', meta2);
+    assert.equal(triedKeys[0], 'VISIONOS');
+    assert.equal(meta2.visionOsTried, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1638,6 +1638,10 @@ export struct WatchPage {
     return this.commentsOpen || this.hasDockedComments();
   }
 
+  private commentsOverlayPlayer(): boolean {
+    return this.commentsOpen && this.initialVideo.shorts === true && !this.hasDockedShortsComments();
+  }
+
   private shortsDesktopLayoutChanged(): void {
     if (this.hasDockedComments() && this.commentsOpen) {
       this.commentsOpen = false;
@@ -5989,7 +5993,7 @@ export struct WatchPage {
 
   private canUseLongPressSpeed(): boolean {
     return !this.minimized && !this.standby && !this.inBackground && !this.officialControls &&
-      !this.usingDirectPlayer && !this.menu && !this.commentsOpen && !this.isLiveStream &&
+      !this.usingDirectPlayer && !this.menu && !this.commentsOverlayPlayer() && !this.isLiveStream &&
       !this.dragging && !this.horizontalSeekActive && !this.verticalGestureActive && !this.followingShortDrag &&
       !this.followingMiniDrag && !this.controlSurfaceTouch &&
       this.pinchStartZoom === undefined && this.playerReady && !this.isPaused && !this.nativeCompleted;
@@ -6050,7 +6054,7 @@ export struct WatchPage {
   private startHorizontalSeek(event: GestureEvent): void {
     const limit = this.activeSeekLimit();
     if (!this.playerReady || limit <= 0 || this.minimized || this.standby || this.inBackground ||
-      this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen ||
+      this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOverlayPlayer() ||
       this.followingShortDrag || this.followingMiniDrag || this.longPressSpeedActive ||
       this.verticalGestureActive || Date.now() - this.verticalGestureEndedAt <= 150 ||
       this.pinchStartZoom !== undefined || Date.now() - this.pinchEndedAt <= 250 ||
@@ -6944,7 +6948,7 @@ export struct WatchPage {
 
   private startVerticalPlayerGesture(event: GestureEvent): void {
     if (TELEVISION || this.initialVideo.shorts || this.minimized || this.standby || this.inBackground ||
-      this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen ||
+      this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOverlayPlayer() ||
       this.dragging || this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt <= 150 ||
       this.longPressSpeedActive || this.pinchStartZoom !== undefined ||
       Date.now() - this.pinchEndedAt <= 250 || this.controlSurfaceTouch) {
@@ -7890,7 +7894,7 @@ export struct WatchPage {
           .onActionEnd(() => this.endLongPressSpeed())
           .onActionCancel(() => this.endLongPressSpeed()),
         PanGesture({
-          direction: (this.minimized || this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen)
+          direction: (this.minimized || this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOverlayPlayer())
             ? PanDirection.None
             : PanDirection.Horizontal,
           distance: 12
@@ -7912,14 +7916,14 @@ export struct WatchPage {
             this.finishHorizontalSeek(false);
           }),
         PanGesture({
-          direction: (this.minimized || this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOpen || this.standby)
+          direction: (this.minimized || this.officialControls || this.usingDirectPlayer || this.menu || this.commentsOverlayPlayer() || this.standby)
             ? PanDirection.None
             : PanDirection.Vertical,
           distance: this.initialVideo.shorts ? 6 : 10
         })
         .onActionStart(event => {
           if (event && this.pinchStartZoom === undefined && this.initialVideo.shorts && !this.standby && !this.minimized &&
-            !this.commentsOpen && !this.menu && !this.dragging && !this.horizontalSeekActive &&
+            !this.commentsOverlayPlayer() && !this.menu && !this.dragging && !this.horizontalSeekActive &&
             !this.longPressSpeedActive) {
             this.followingShortDrag = this.onShortDragStart();
             if (this.followingShortDrag) {
@@ -9586,7 +9590,7 @@ export struct WatchPage {
           .onGestureRecognizerJudgeBegin((_event: BaseGestureEvent, current: GestureRecognizer) => {
             if (current.isBuiltIn() && current.getType() === GestureControl.GestureType.PAN_GESTURE &&
               this.playbackTouchActive && !this.fullscreen && !this.minimized && !this.initialVideo.shorts &&
-              !this.officialControls && !this.usingDirectPlayer && !this.menu && !this.commentsOpen) {
+              !this.officialControls && !this.usingDirectPlayer && !this.menu && !this.commentsOverlayPlayer()) {
               return GestureJudgeResult.REJECT;
             }
             return GestureJudgeResult.CONTINUE;

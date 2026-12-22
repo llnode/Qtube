@@ -22,8 +22,8 @@ const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const VISITOR_DATA_TTL_MS = 25 * 60 * 1000;     // 25 minutes
 const CLIENT_COOLDOWN_STEPS_MS = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000]; // Progressive per-client backoff (1m -> 2m -> 5m)
 const PLAYER_FETCH_TIMEOUT_MS = 3_500;          // Fast failover per InnerTube client
-const LATE_PROBE_TIMEOUT_MS = 2_500;            // Short late-byte PO-token probe
-const RESOLVE_BUDGET_MS = 12_000;               // Cap total cascade wall time below client timeout
+const LATE_PROBE_TIMEOUT_MS = 2_000;            // Short late-byte PO-token probe
+const RESOLVE_BUDGET_MS = 9_000;                // Cap total cascade wall time below client 14s timeout
 const MAX_ALT_AUDIO_PROBES = 2;                 // Probe at most 2 alternate audio tracks in parallel
 const LATE_CUTOFF_MIN_DURATION_SEC = 70;        // Probe past YouTube's ~60-65s GVS PO-token cutoff
 const LATE_CUTOFF_TARGET_SEC = 95;
@@ -731,12 +731,12 @@ export class FastTvSolver {
     return built.result;
   }
 
-  async resolve(videoId, cappedHeight = 1080, cookieHeader = '') {
+  async resolve(videoId, cappedHeight = 1080, cookieHeader = '', meta = null) {
     const visitorData = await this._ensureVisitorData(false).catch(() => '');
 
     const candidates = [];
 
-    // 1. Authenticated TV_DOWNGRADED (yt-dlp 2026 _DEFAULT_AUTHED_CLIENTS: works for BOTH Premium & non-Premium without PO Token!)
+    // 1. Authenticated TV_DOWNGRADED (yt-dlp 2026 _DEFAULT_AUTHED_CLIENTS; cools down progressively on late-403 so flagged nodes jump straight to VISIONOS!)
     if (cookieHeader) {
       candidates.push({
         key: 'TV_DOWNGRADED',
@@ -749,7 +749,7 @@ export class FastTvSolver {
         useSts: true,
         needsEjs: true,
         playerVariant: 'tcl',
-        cooldownOnLate403: false,
+        cooldownOnLate403: true,
         resolvedBy: 'innertube-tv-downgraded-ejs'
       });
     }
@@ -787,7 +787,7 @@ export class FastTvSolver {
       useSts: true,
       needsEjs: true,
       playerVariant: 'tv',
-      cooldownOnLate403: false,
+      cooldownOnLate403: true,
       extraClient: {
         deviceMake: 'Samsung',
         deviceModel: 'UKS9800',
@@ -854,6 +854,9 @@ export class FastTvSolver {
             console.error(`[FAST_SOLVER_INIT_${cfg.key}_ERR]`, err?.message || err);
             continue;
           }
+        }
+        if (cfg.key === 'VISIONOS' && meta && typeof meta === 'object') {
+          meta.visionOsTried = true;
         }
         const res = await this._tryInnerTubeClient(cfg, videoId, cappedHeight, cookieHeader, visitorData, state);
         if (res && (res.hlsUrl || (res.videoUrl && res.audioUrl) || res.muxedUrl)) {

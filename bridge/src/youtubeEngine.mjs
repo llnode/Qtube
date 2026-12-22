@@ -2458,7 +2458,16 @@ export class YouTubeEngine {
     // Kick off 1-shot fast initial comments in parallel with yt.getInfo(id) instead of serially after it.
     const commentsPromise = this.getCommentsPage({ videoId: id, continuation: '', hl, gl }).catch(() => null);
     const yt = await this._getClient(hl, gl);
-    const info = await yt.getInfo(id);
+    let infoTimer = null;
+    const info = await Promise.race([
+      yt.getInfo(id).finally(() => {
+        if (infoTimer) clearTimeout(infoTimer);
+      }),
+      new Promise((_, reject) => {
+        infoTimer = setTimeout(() => reject(new Error('watch_info_timeout')), 12_000);
+        if (infoTimer.unref) infoTimer.unref();
+      })
+    ]);
     const basic = info.basic_info || {};
     const primary = info.primary_info || {};
     const secondary = info.secondary_info || {};
@@ -2909,10 +2918,11 @@ export class YouTubeEngine {
 
     const resolveTask = (async () => {
       const isUsableStream = (r) => Boolean(r && (r.isLive ? r.hlsUrl : (r.hlsUrl || (r.videoUrl && r.audioUrl) || r.muxedUrl)));
+      const solverMeta = { visionOsTried: false };
       // 1. Primary ultra-fast path (~60-180ms): in-process multi-client cascade
-      //    (authenticated WEB_CREATOR + EJS -> cookieless IOS -> TVHTML5 + EJS)
+      //    (authenticated TV_DOWNGRADED -> cookieless VISIONOS -> TV_SAMSUNG -> WEB_CREATOR -> IOS)
       try {
-        const fastRes = await this.fastTvSolver.resolve(id, cappedHeight, this.cookieHeader);
+        const fastRes = await this.fastTvSolver.resolve(id, cappedHeight, this.cookieHeader, solverMeta);
         if (isUsableStream(fastRes)) {
           this.streamCache.set(cacheKey, { at: Date.now(), data: fastRes });
           this._trimCache(this.streamCache);
@@ -2922,10 +2932,10 @@ export class YouTubeEngine {
         console.error('[FAST_TV_ERR]', id, err?.message || err);
       }
 
-      // 2. Secondary fast path (~180ms): cookieless VISIONOS only when FastTvSolver did not already cool it down.
+      // 2. Secondary fast path (~180ms): cookieless VISIONOS only when FastTvSolver did not already try or cool it down.
       //    Uses short progressive backoff (30s -> 60s -> 120s) instead of a 15-minute unconditional block.
       const visionCooledInSolver = this.fastTvSolver?._isClientCooledDown?.('VISIONOS') === true;
-      if (!visionCooledInSolver && Date.now() >= this.visionOsBlockedUntil) {
+      if (!solverMeta.visionOsTried && !visionCooledInSolver && Date.now() >= this.visionOsBlockedUntil) {
         try {
           const fastData = await this._resolveViaVisionOs(id, cappedHeight);
           if (isUsableStream(fastData)) {
@@ -2969,7 +2979,7 @@ export class YouTubeEngine {
           args.push('--proxy', process.env.UPSTREAM_PROXY);
         }
         args.push(`https://www.youtube.com/watch?v=${id}`);
-        return await this._spawnYtDlpJson(args, 25_000, 16 * 1024 * 1024);
+        return await this._spawnYtDlpJson(args, 14_000, 16 * 1024 * 1024);
       });
 
       let info;
@@ -2983,6 +2993,9 @@ export class YouTubeEngine {
           info = await runYtDlp(!firstUseCookies);
         }
       } catch (err) {
+        if (String(err?.message || '').includes('yt_dlp_timeout')) {
+          throw err;
+        }
         info = await runYtDlp(!firstUseCookies);
       }
       const formats = Array.isArray(info?.formats) ? info.formats : [];
@@ -3084,7 +3097,19 @@ export class YouTubeEngine {
     if (!resolved) {
       return null;
     }
-    return { ...this._projectStreamForHeight(resolved, cappedHeight), fromCache: false };
+    const projected = this._projectStreamForHeight(resolved, cappedHeight);
+    // Warm initial VOD video/audio head bytes into RAM in background while manifest returns to client.
+    if (!fastOnly && !projected.isLive && !projected.videoIsHls) {
+      const vTarget = projected.videoUrl || projected.muxedUrl || '';
+      const aTarget = projected.videoUrl ? (projected.audioUrl || '') : '';
+      if (vTarget) {
+        void warmMediaHead(vTarget, this.cookieHeader, 512 * 1024).catch(() => {});
+      }
+      if (aTarget) {
+        void warmMediaHead(aTarget, this.cookieHeader, 256 * 1024).catch(() => {});
+      }
+    }
+    return { ...projected, fromCache: false };
   }
 
   getStatus() {

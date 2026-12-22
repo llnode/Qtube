@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { dirname, resolve } from 'node:path';
@@ -17,8 +18,12 @@ import {
   buildStreamPlayUrl,
 } from './publicUrl.mjs';
 
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {}
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.18';
+export const BRIDGE_VERSION = '1.3.19';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';

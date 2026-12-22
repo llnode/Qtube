@@ -12,7 +12,7 @@ RUN apk add --no-cache \
 WORKDIR /app
 
 ENV NODE_ENV=production \
-    NODE_OPTIONS=--max-old-space-size=320 \
+    NODE_OPTIONS="--max-old-space-size=320 --dns-result-order=ipv4first" \
     HEAD_CACHE_MAX_MB=64 \
     PORT=8788 \
     BIND_HOST=0.0.0.0 \

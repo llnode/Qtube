@@ -30,8 +30,8 @@ const AUDIO_FIRST_CHUNK_BYTES = 256 * 1024;       // 256 KiB first audio chunk (
 const AUDIO_STREAM_CHUNK_BYTES = 512 * 1024;      // 512 KiB steady-state audio chunk (~32s, prevents multi-minute upstream stall)
 const SMALL_STREAM_THRESHOLD_BYTES = 16 * 1024 * 1024;
 const MAX_CHUNK_RETRIES = 3;
-const UPSTREAM_CONNECT_TIMEOUT_MS = 15_000;
-const UPSTREAM_READ_STALL_TIMEOUT_MS = 20_000;
+const UPSTREAM_CONNECT_TIMEOUT_MS = 8_000;
+const UPSTREAM_READ_STALL_TIMEOUT_MS = 12_000;
 const WARM_HEAD_BYTES = 512 * 1024;         // Default 512 KiB pre-warmed RAM head
 const WARM_HEAD_MAX_BYTES = 2 * 1024 * 1024; // Up to 2 MiB per Short for instant zero-stall swipe playback
 const HEAD_CACHE_MAX_MB = Math.max(8, Math.min(256, Number(process.env.HEAD_CACHE_MAX_MB) || 64));
@@ -244,6 +244,7 @@ export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WAR
     const endByte = clen > 0 ? Math.min(clen - 1, desiredBytes - 1) : (desiredBytes - 1);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
+    if (timer.unref) timer.unref();
     try {
       const resp = await fetch(targetUrl, {
         method: 'GET',
@@ -460,8 +461,24 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
   res.on('close', onDisconnect);
   req.on('aborted', onDisconnect);
 
-  // HEAD probe: get exact totalSize & Content-Type with a 1-byte bounded fetch
+  const cacheKey = headCacheKeyFor(targetUrl);
+  const cachedHead = cacheKey ? headCache.get(cacheKey) : null;
+  const headValid = cachedHead && (Date.now() - cachedHead.at < HEAD_CACHE_TTL_MS);
+
+  // HEAD probe: serve instantly from RAM head cache when valid; otherwise do a 1-byte bounded fetch.
   if (req.method === 'HEAD') {
+    if (headValid && cachedHead.totalSize > 0) {
+      res.writeHead(200, {
+        'Content-Type': cachedHead.contentType || 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=300',
+        'Content-Length': String(cachedHead.totalSize)
+      });
+      res.end();
+      res.off('close', onDisconnect);
+      req.off('aborted', onDisconnect);
+      return;
+    }
     const ctrl = new AbortController();
     activeUpstreamCtrl = ctrl;
     const timer = setTimeout(() => ctrl.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
@@ -497,13 +514,11 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
     } finally {
       clearTimeout(timer);
       activeUpstreamCtrl = null;
+      res.off('close', onDisconnect);
+      req.off('aborted', onDisconnect);
     }
     return;
   }
-
-  const cacheKey = headCacheKeyFor(targetUrl);
-  const cachedHead = cacheKey ? headCache.get(cacheKey) : null;
-  const headValid = cachedHead && (Date.now() - cachedHead.at < HEAD_CACHE_TTL_MS);
 
   let pos = start;
   let reqEnd = clientRange && clientRange.end !== null
@@ -511,41 +526,78 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
     : (totalSize > 0 ? totalSize - 1 : -1);
   let headersWritten = false;
   let isFirstChunk = true;
-
-  // Serve initial bytes instantly from RAM head cache if available (cuts ffmpeg re-probe to <1ms!)
-  if (headValid && start < cachedHead.data.length) {
-    if (cachedHead.totalSize > 0) {
-      totalSize = cachedHead.totalSize;
-      if (reqEnd < 0 || reqEnd >= totalSize) reqEnd = totalSize - 1;
-    }
-    const sliceEnd = Math.min(cachedHead.data.length - 1, reqEnd >= 0 ? reqEnd : cachedHead.data.length - 1);
-    const outHeaders = {
-      'Content-Type': cachedHead.contentType || 'video/mp4',
-      'Accept-Ranges': 'bytes',
-      'Cache-Control': 'private, max-age=300'
-    };
-    if (totalSize > 0) {
-      const length = reqEnd - start + 1;
-      outHeaders['Content-Length'] = String(length);
-      if (clientRange) {
-        outHeaders['Content-Range'] = `bytes ${start}-${reqEnd}/${totalSize}`;
-      }
-    }
-    res.writeHead(clientRange ? 206 : 200, outHeaders);
-    headersWritten = true;
-    isFirstChunk = false;
-    const ok = await writeChunkWithBackpressure(res, cachedHead.data.subarray(start, sliceEnd + 1));
-    if (!ok) return;
-    pos = sliceEnd + 1;
-    if (reqEnd >= 0 && pos > reqEnd) {
-      res.end();
-      return;
-    }
-  }
-
   let consecutiveFailures = 0;
+  let prefetchedNext = null;
 
   try {
+    // Serve initial bytes instantly from RAM head cache if available (cuts ffmpeg re-probe to <1ms!)
+    // and pipeline the next upstream Range request in parallel to hide the first RTT.
+    if (headValid && start < cachedHead.data.length) {
+      if (cachedHead.totalSize > 0) {
+        totalSize = cachedHead.totalSize;
+        if (reqEnd < 0 || reqEnd >= totalSize) reqEnd = totalSize - 1;
+      }
+      const sliceEnd = Math.min(cachedHead.data.length - 1, reqEnd >= 0 ? reqEnd : cachedHead.data.length - 1);
+      const outHeaders = {
+        'Content-Type': cachedHead.contentType || 'video/mp4',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, max-age=300'
+      };
+      if (totalSize > 0) {
+        const length = reqEnd - start + 1;
+        outHeaders['Content-Length'] = String(length);
+        if (clientRange) {
+          outHeaders['Content-Range'] = `bytes ${start}-${reqEnd}/${totalSize}`;
+        }
+      }
+      res.writeHead(clientRange ? 206 : 200, outHeaders);
+      headersWritten = true;
+      isFirstChunk = false;
+      const nextPos = sliceEnd + 1;
+      const moreNeeded = (reqEnd < 0 || nextPos <= reqEnd) && !(totalSize > 0 && nextPos >= totalSize);
+      if (moreNeeded && !clientClosed && !res.destroyed) {
+        const nextChunkSize = selectChunkSize(targetUrl, totalSize, false);
+        let nextChunkEnd = nextPos + nextChunkSize - 1;
+        if (reqEnd >= 0 && nextChunkEnd > reqEnd) {
+          nextChunkEnd = reqEnd;
+        } else if (totalSize > 0 && nextChunkEnd >= totalSize) {
+          nextChunkEnd = totalSize - 1;
+        }
+        const nextCtrl = new AbortController();
+        const nextTimer = setTimeout(() => nextCtrl.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
+        if (nextTimer.unref) nextTimer.unref();
+        activeUpstreamCtrl = nextCtrl;
+        const nextPromise = Promise.resolve().then(() => fetchImpl(targetUrl, {
+          method: 'GET',
+          headers: { ...baseHeaders, Range: `bytes=${nextPos}-${nextChunkEnd}` },
+          redirect: 'follow',
+          signal: nextCtrl.signal
+        })).then(
+          (resp) => {
+            if (clientClosed || res.destroyed) {
+              try { resp?.body?.cancel?.(); } catch (_) {}
+            }
+            return { ok: true, resp };
+          },
+          (err) => ({ ok: false, err })
+        ).finally(() => clearTimeout(nextTimer));
+        prefetchedNext = { chunkStartPos: nextPos, chunkEnd: nextChunkEnd, ctrl: nextCtrl, promise: nextPromise };
+      }
+      const ok = await writeChunkWithBackpressure(res, cachedHead.data.subarray(start, sliceEnd + 1));
+      if (!ok) {
+        try { prefetchedNext?.ctrl.abort(); } catch (_) {}
+        prefetchedNext = null;
+        return;
+      }
+      pos = nextPos;
+      if (reqEnd >= 0 && pos > reqEnd) {
+        try { prefetchedNext?.ctrl.abort(); } catch (_) {}
+        prefetchedNext = null;
+        res.end();
+        return;
+      }
+    }
+
     while (!clientClosed && !res.destroyed) {
       if (reqEnd >= 0 && pos > reqEnd) {
         break;
@@ -559,30 +611,54 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
       }
 
       const chunkStartPos = pos;
-      const chunkCtrl = new AbortController();
-      activeUpstreamCtrl = chunkCtrl;
-      const connectTimer = setTimeout(() => chunkCtrl.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
-
+      let chunkCtrl;
       let upstream;
-      try {
-        upstream = await fetchImpl(targetUrl, {
-          method: 'GET',
-          headers: { ...baseHeaders, Range: `bytes=${chunkStartPos}-${chunkEnd}` },
-          redirect: 'follow',
-          signal: chunkCtrl.signal
-        });
-      } catch (fetchErr) {
-        clearTimeout(connectTimer);
-        activeUpstreamCtrl = null;
-        if (clientClosed || res.destroyed) return;
-        consecutiveFailures++;
-        if (consecutiveFailures <= MAX_CHUNK_RETRIES) {
-          await delayMs(250 * consecutiveFailures);
-          continue;
+      if (prefetchedNext && prefetchedNext.chunkStartPos === chunkStartPos && prefetchedNext.chunkEnd === chunkEnd) {
+        const p = prefetchedNext;
+        prefetchedNext = null;
+        chunkCtrl = p.ctrl;
+        activeUpstreamCtrl = chunkCtrl;
+        const settled = await p.promise;
+        if (!settled.ok) {
+          activeUpstreamCtrl = null;
+          if (clientClosed || res.destroyed) return;
+          consecutiveFailures++;
+          if (consecutiveFailures <= MAX_CHUNK_RETRIES) {
+            await delayMs(250 * consecutiveFailures);
+            continue;
+          }
+          throw settled.err;
         }
-        throw fetchErr;
+        upstream = settled.resp;
+      } else {
+        if (prefetchedNext) {
+          try { prefetchedNext.ctrl.abort(); } catch (_) {}
+          prefetchedNext = null;
+        }
+        chunkCtrl = new AbortController();
+        activeUpstreamCtrl = chunkCtrl;
+        const connectTimer = setTimeout(() => chunkCtrl.abort(), UPSTREAM_CONNECT_TIMEOUT_MS);
+
+        try {
+          upstream = await fetchImpl(targetUrl, {
+            method: 'GET',
+            headers: { ...baseHeaders, Range: `bytes=${chunkStartPos}-${chunkEnd}` },
+            redirect: 'follow',
+            signal: chunkCtrl.signal
+          });
+        } catch (fetchErr) {
+          clearTimeout(connectTimer);
+          activeUpstreamCtrl = null;
+          if (clientClosed || res.destroyed) return;
+          consecutiveFailures++;
+          if (consecutiveFailures <= MAX_CHUNK_RETRIES) {
+            await delayMs(250 * consecutiveFailures);
+            continue;
+          }
+          throw fetchErr;
+        }
+        clearTimeout(connectTimer);
       }
-      clearTimeout(connectTimer);
 
       if (!upstream.ok && upstream.status !== 206) {
         try { await upstream.body?.cancel(); } catch (_) {}
@@ -720,6 +796,10 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
       res.destroy();
     }
   } finally {
+    if (prefetchedNext) {
+      try { prefetchedNext.ctrl.abort(); } catch (_) {}
+      prefetchedNext = null;
+    }
     res.off('close', onDisconnect);
     req.off('aborted', onDisconnect);
   }

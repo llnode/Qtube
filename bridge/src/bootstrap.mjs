@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import { spawn } from 'node:child_process';
 import { existsSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -7,6 +8,10 @@ import {
   resolveActiveAppDir,
   rollbackLiveApp,
 } from './otaUpdater.mjs';
+
+try {
+  dns.setDefaultResultOrder('ipv4first');
+} catch {}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BAKED_DIR = resolve(__dirname, '..');

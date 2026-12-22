@@ -91,7 +91,7 @@ test('HarmonyOS App removes standalone terminal install/upgrade flows and passes
   const wizard = readFileSync(join(REPO_ROOT, 'entry/src/main/ets/components/VpsInstallerWizard.ets'), 'utf8');
   const indexPage = readFileSync(join(REPO_ROOT, 'entry/src/main/ets/pages/Index.ets'), 'utf8');
 
-  assert.match(deploySvc, /BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'1\.3\.18'/);
+  assert.match(deploySvc, /BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'1\.3\.19'/);
   assert.match(deploySvc, /'--app-managed'/);
   for (const text of [deploySvc, wizard, indexPage]) {
     assert.doesNotMatch(text, /raw\.githubusercontent\.com\/llnode\/Qtube/i);
@@ -139,7 +139,7 @@ test('packed obfuscated qtube-bridge.tar.gz boots via obfuscated bootstrap.mjs, 
     assert.equal(obfuscatedServer.includes('WEB_CREATOR'), false);
     assert.equal(obfuscatedServer.includes('downloadGithubBridgeArchive'), false);
     const verMatch = obfuscatedServer.match(/BRIDGE_VERSION\s*=\s*['"]([0-9]+\.[0-9]+\.[0-9]+)['"]/);
-    assert.equal(verMatch?.[1], '1.3.18');
+    assert.equal(verMatch?.[1], '1.3.19');
 
     // Confirm legacy OTA staging compatibility
     const bundleBuffer = readFileSync(TAR_PATH);
@@ -147,7 +147,7 @@ test('packed obfuscated qtube-bridge.tar.gz boots via obfuscated bootstrap.mjs, 
     try {
       const staged = stageAndApplyOtaBundle({ bundleBuffer, dataDir: legacyStageData, bakedDir });
       assert.equal(staged.ok, true, staged.error || 'Legacy OTA stage failed');
-      assert.equal(staged.toVersion, '1.3.18');
+      assert.equal(staged.toVersion, '1.3.19');
     } finally {
       rmSync(legacyStageData, { recursive: true, force: true });
     }
@@ -206,7 +206,7 @@ registerHooks({
       throw new Error(`Health predicate timeout:\n${logs}`);
     }
 
-    const h1 = await waitForHealth((j) => j.ok === true && j.version === '1.3.18');
+    const h1 = await waitForHealth((j) => j.ok === true && j.version === '1.3.19');
     assert.equal(h1.otaCapable, true);
     assert.equal(h1.otaActive, false);
 
@@ -216,7 +216,7 @@ registerHooks({
     });
     assert.equal(vRes.status, 200);
     const vJson = await vRes.json();
-    assert.equal(vJson.version, '1.3.18');
+    assert.equal(vJson.version, '1.3.19');
     assert.equal(vJson.appManagedOnly, true);
     assert.equal('upgradeCommand' in vJson, false);
 
@@ -262,12 +262,12 @@ registerHooks({
     const otaJson = await otaRes.json();
     assert.equal(otaJson.ok, true);
     assert.equal(otaJson.mode, 'ota');
-    assert.equal(otaJson.toVersion, '1.3.18');
+    assert.equal(otaJson.toVersion, '1.3.19');
     assert.equal(otaJson.restarting, true);
 
     // Verify bootstrap.mjs catches exit code 75 and reloads from /data/live-app
     const h2 = await waitForHealth((j) => j.ok === true && j.otaActive === true, 12_000);
-    assert.equal(h2.version, '1.3.18');
+    assert.equal(h2.version, '1.3.19');
     assert.equal(h2.otaCapable, true);
     assert.equal(h2.otaActive, true);
   } finally {
