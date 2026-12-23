@@ -8937,18 +8937,6 @@ export struct WatchPage {
             spoken: tr('下载视频', this.uiLocale),
             onPress: () => this.requestVideoDownload()
           })
-          WatchActionButton({
-            symbol: $r('sys.symbol.website'),
-            label: '',
-            spoken: tr('网页版 / 浏览器验证', this.uiLocale),
-            onPress: () => this.openInAppBrowser(false)
-          })
-          WatchActionButton({
-            symbol: $r('sys.symbol.arrowshape_turn_up_right'),
-            label: '',
-            spoken: tr('在 YouTube 打开', this.uiLocale),
-            onPress: () => this.openOfficialVideo()
-          })
         }.height(42).borderRadius(21).backgroundColor(PALE)
       }.height(42).borderRadius(21).border({ width: 1, color: DETAIL_GLASS_BORDER }).flexShrink(0)
     }.width('100%').height(46)

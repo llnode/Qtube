@@ -291,6 +291,10 @@ test('BUG-000147 & BUG-000150: Watch.ets and LocalInnerTubeClient invariants', (
   assert.ok(actionBlock.includes('.layoutWeight(1).constraintSize({ minWidth: 0 }).justifyContent(FlexAlign.Start)'));
   assert.ok(actionBlock.includes('.flexShrink(0)'));
   assert.ok(actionBlock.includes('TextOverflow.Ellipsis'));
+  // Watch actionGroup keeps a single share button and removes the www / duplicate external-arrow buttons
+  assert.ok(actionBlock.includes("sys.symbol.share"));
+  assert.equal(actionBlock.includes("sys.symbol.website"), false);
+  assert.equal(actionBlock.includes("sys.symbol.arrowshape_turn_up_right"), false);
 
   // BUG-000150: commentForEachKey tracks avatar updates & fallback initial strips leading @
   assert.ok(watchSrc.includes("return comment.id + '|' + comment.avatar + '|' + comment.repliesLabel"));
