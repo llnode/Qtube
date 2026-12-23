@@ -39,8 +39,38 @@ export class HomeCardDataSource implements IDataSource {
       listener.onDataReloaded();
     }
   }
+
+  append(extra: HomeCard[]): void {
+    if (!extra.length) {
+      return;
+    }
+    const startIdx = this.items.length;
+    for (let i = 0; i < extra.length; i++) {
+      this.items.push(extra[i]);
+    }
+    for (let i = 0; i < extra.length; i++) {
+      for (const listener of this.listeners) {
+        listener.onDataAdd(startIdx + i);
+      }
+    }
+  }
+
+  removeWhere(predicate: (card: HomeCard) => boolean): boolean {
+    let removedAny = false;
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      if (predicate(this.items[i])) {
+        this.items.splice(i, 1);
+        removedAny = true;
+        for (const listener of this.listeners) {
+          listener.onDataDelete(i);
+        }
+      }
+    }
+    return removedAny;
+  }
 }
 
+@Reusable
 @Component
 export struct VideoCardView {
   @Prop card: HomeCard = { id: '', title: '', author: '', avatar: '', stats: '', image: '', duration: '', shorts: false };
@@ -54,6 +84,36 @@ export struct VideoCardView {
   onOpen: () => void = () => {};
   onDismiss: () => void = () => {};
   onMuteChannel: () => void = () => {};
+
+  aboutToReuse(params: Record<string, Object>): void {
+    if (params['card'] !== undefined) {
+      this.card = params['card'] as HomeCard;
+    }
+    if (typeof params['aspect'] === 'number') {
+      this.aspect = params['aspect'] as number;
+    }
+    if (typeof params['firstTvCard'] === 'boolean') {
+      this.firstTvCard = params['firstTvCard'] as boolean;
+    }
+    if (typeof params['compactShort'] === 'boolean') {
+      this.compactShort = params['compactShort'] as boolean;
+    }
+    if (typeof params['watchProgress'] === 'number') {
+      this.watchProgress = params['watchProgress'] as number;
+    }
+    if (typeof params['canDismiss'] === 'boolean') {
+      this.canDismiss = params['canDismiss'] as boolean;
+    }
+    if (typeof params['onOpen'] === 'function') {
+      this.onOpen = params['onOpen'] as () => void;
+    }
+    if (typeof params['onDismiss'] === 'function') {
+      this.onDismiss = params['onDismiss'] as () => void;
+    }
+    if (typeof params['onMuteChannel'] === 'function') {
+      this.onMuteChannel = params['onMuteChannel'] as () => void;
+    }
+  }
 
   @Builder
   cardContextMenu() {
@@ -71,6 +131,7 @@ export struct VideoCardView {
     if (this.compactShort) {
       Stack({ alignContent: Alignment.BottomStart }) {
         Image(this.card.image).width('100%').height('100%').objectFit(ImageFit.Cover)
+          .sourceSize({ width: 320, height: 540 })
           .draggable(false)
         Column()
           .width('100%')

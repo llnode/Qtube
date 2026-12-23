@@ -89,49 +89,50 @@ export class ShortsPreloader {
       const isCellular = bearers.includes(connection.NetBearType.BEARER_CELLULAR);
 
       if (isWifiOrEth || (isNotMetered && !isCellular)) {
-        // Wi-Fi / Ethernet: sliding window of 10 Shorts (1 MiB RAM head per Short balances instant start & VPS RAM/traffic)
+        // Wi-Fi / Ethernet: lean 4-Short RAM-warm window (512 KiB head) keeps swipe startup ~150-200ms
+        // without evicting Home VOD heads or spiking ArkTS/GPU memory during rapid Shorts browsing.
         return {
           tier: 'wifi',
-          manifestWindow: 10,
-          diskWindow: 10,
-          warmBytes: 1024 * 1024,
-          maxDiskFileBytes: 10 * 1024 * 1024,
-          concurrency: 2,
-          diskCacheCapBytes: 96 * 1024 * 1024
+          manifestWindow: 4,
+          diskWindow: 2,
+          warmBytes: 512 * 1024,
+          maxDiskFileBytes: 6 * 1024 * 1024,
+          concurrency: 1,
+          diskCacheCapBytes: 40 * 1024 * 1024
         };
       }
       if (isCellular && downKbps > 0 && downKbps < 20000) {
-        // Weak / slow cellular: sliding window of 5 Shorts ahead with lean 384 KiB RAM head
+        // Weak / slow cellular: 3 Shorts ahead with lean 384 KiB RAM head
         return {
           tier: 'cellular-slow',
-          manifestWindow: 5,
-          diskWindow: 5,
+          manifestWindow: 3,
+          diskWindow: 2,
           warmBytes: 384 * 1024,
           maxDiskFileBytes: 4 * 1024 * 1024,
           concurrency: 1,
-          diskCacheCapBytes: 32 * 1024 * 1024
+          diskCacheCapBytes: 24 * 1024 * 1024
         };
       }
-      // Fast 5G/4G cellular: sliding window of 7 Shorts ahead with 512 KiB RAM head (cuts skipped-Short VPS egress by 50%)
+      // Fast 5G/4G cellular: conservative 2-Short disk window (~12 MiB) to avoid burning metered cellular data
       return {
         tier: 'cellular-fast',
-        manifestWindow: 7,
-        diskWindow: 7,
-        warmBytes: 512 * 1024,
-        maxDiskFileBytes: 6 * 1024 * 1024,
-        concurrency: 2,
-        diskCacheCapBytes: 56 * 1024 * 1024
+        manifestWindow: 3,
+        diskWindow: 2,
+        warmBytes: 384 * 1024,
+        maxDiskFileBytes: 5 * 1024 * 1024,
+        concurrency: 1,
+        diskCacheCapBytes: 24 * 1024 * 1024
       };
     } catch (_) {
       // Conservative fallback when network capability probe is unavailable
       return {
         tier: 'default',
-        manifestWindow: 6,
-        diskWindow: 6,
+        manifestWindow: 4,
+        diskWindow: 2,
         warmBytes: 512 * 1024,
         maxDiskFileBytes: 6 * 1024 * 1024,
         concurrency: 1,
-        diskCacheCapBytes: 48 * 1024 * 1024
+        diskCacheCapBytes: 32 * 1024 * 1024
       };
     }
   }
@@ -302,9 +303,14 @@ export class ShortsPreloader {
     const cfg = readBridgeConfigFromStorage();
 
     // Update sliding window: keep in-flight downloads that are STILL in the new window,
-    // cancel only stale downloads that fell behind the active playback position!
+    // cancel only stale downloads that fell behind the active playback position, and prune manifest map!
     const nextWindow = new Set<string>(targets);
     ShortsPreloader.currentWindowIds = nextWindow;
+    ShortsPreloader.pendingManifestMap.forEach((_: BridgeStreamManifest, vid: string) => {
+      if (!nextWindow.has(vid) && vid !== ShortsPreloader.activeVideoId && !ShortsPreloader.activeById.has(vid)) {
+        ShortsPreloader.pendingManifestMap.delete(vid);
+      }
+    });
     ShortsPreloader.activeById.forEach((dl: ActiveDownload, vid: string) => {
       if (!nextWindow.has(vid) || vid === skipActiveId) {
         dl.aborted = true;
@@ -343,7 +349,10 @@ export class ShortsPreloader {
             continue;
           }
           const primary = manifest.videoUrl || manifest.muxedUrl;
-          if (!primary || primary.includes('.m3u8')) {
+          // Skip disk duplication for native C++ ytlocal:// streams (already RAM-warmed for ~150ms zero-copy playback)
+          // and non-HTTP URLs that http.createHttp() cannot fetch.
+          if (!primary || primary.includes('.m3u8') || primary.startsWith('ytlocal://') ||
+            (!primary.startsWith('http://') && !primary.startsWith('https://'))) {
             continue;
           }
           const needsAudio = Boolean(manifest.videoUrl && manifest.audioUrl);
@@ -404,7 +413,8 @@ export class ShortsPreloader {
         .catch(() => {})
         .finally(() => {
           ShortsPreloader.runningDiskWorkers = Math.max(0, ShortsPreloader.runningDiskWorkers - 1);
-          ShortsPreloader.pumpDiskWorkers(gen, profile);
+          // Re-pump using the CURRENT generation so a generation bump while slots were full never strands pendingDiskIds!
+          ShortsPreloader.pumpDiskWorkers(ShortsPreloader.generation, ShortsPreloader.getProfile());
         });
     }
   }
@@ -432,6 +442,8 @@ export class ShortsPreloader {
       if (audioUrl) {
         const aOk = await ShortsPreloader.streamUrlToFile(audioUrl, aPath, 3 * 1024 * 1024, dl, gen);
         if (!aOk) {
+          // Remove orphaned video-only file so getReadyLocalFiles(id, false) never treats incomplete Short as ready.
+          try { await fs.unlink(vPath); } catch (_) {}
           return;
         }
       }
@@ -465,11 +477,13 @@ export class ShortsPreloader {
     let expectedLength = -1;
     let writtenBytes = 0;
     let failed = false;
+    let writeChain: Promise<void> = Promise.resolve();
     try {
       try {
-        fs.mkdirSync(ShortsPreloader.cacheDir, true);
+        await fs.mkdir(ShortsPreloader.cacheDir, true);
       } catch (_) {}
-      fd = fs.openSync(partPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+      fd = await fs.open(partPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+      const activeFd = fd.fd;
       client.on('headersReceive', (rawHeaders: Object) => {
         if (!rawHeaders || typeof rawHeaders !== 'object') {
           return;
@@ -507,15 +521,20 @@ export class ShortsPreloader {
           } catch (_) {}
           return;
         }
-        try {
-          fs.writeSync(fd.fd, chunk);
-          writtenBytes += chunk.byteLength;
-        } catch (_) {
-          failed = true;
+        const copy = chunk.slice(0);
+        writtenBytes += copy.byteLength;
+        // Async chained file write keeps flash I/O completely off the ArkTS UI main thread.
+        writeChain = writeChain.then(async () => {
+          if (failed || dl.aborted) return;
           try {
-            client.destroy();
-          } catch (_) {}
-        }
+            await fs.write(activeFd, copy);
+          } catch (_) {
+            failed = true;
+            try {
+              client.destroy();
+            } catch (_) {}
+          }
+        });
       });
 
       const reqHeaders: Record<string, string> = {};
@@ -528,9 +547,10 @@ export class ShortsPreloader {
         connectTimeout: 8000,
         readTimeout: 20000
       });
+      await writeChain;
       if (fd) {
         try {
-          fs.closeSync(fd);
+          await fs.close(fd);
         } catch (_) {}
         fd = undefined;
       }
@@ -538,25 +558,24 @@ export class ShortsPreloader {
         writtenBytes >= 1024 && (expectedLength <= 0 || writtenBytes === expectedLength);
       if (complete) {
         try {
-          if (fs.accessSync(destPath)) {
-            fs.unlinkSync(destPath);
-          }
+          await fs.unlink(destPath);
         } catch (_) {}
-        fs.renameSync(partPath, destPath);
+        await fs.rename(partPath, destPath);
         return true;
       }
       try {
-        fs.unlinkSync(partPath);
+        await fs.unlink(partPath);
       } catch (_) {}
       return false;
     } catch (_) {
+      await writeChain.catch(() => {});
       if (fd) {
         try {
-          fs.closeSync(fd);
+          await fs.close(fd);
         } catch (_) {}
       }
       try {
-        fs.unlinkSync(partPath);
+        await fs.unlink(partPath);
       } catch (_) {}
       return false;
     } finally {

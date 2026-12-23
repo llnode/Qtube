@@ -4,7 +4,7 @@ import { tr, trf } from '../i18n/UiLanguage';
 import qtubeSsh, { SshExecResult, SshTestResult } from 'libqtube_ssh.so';
 
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.20';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.21';
 
 export const QTUBE_APP_SLUG: string = 'qtube';
 export const QTUBE_PATH_PREFIX: string = '/qtube';
@@ -402,6 +402,8 @@ export async function verifyDomainDns(rawDomain: string, expectedVpsIp: string =
   };
 }
 
+const pinnedSshHostKeys = new Map<string, string>();
+
 export async function testVpsSshConnection(
   rawHost: string,
   username: string,
@@ -411,12 +413,19 @@ export async function testVpsSshConnection(
   if (!parsed.host) {
     return { ok: false, banner: '', error: tr('请输入 qCloud 服务器 IP 地址') };
   }
-  return await qtubeSsh.testConnection(
+  const key = `${parsed.host}:${parsed.port}`;
+  const expectedPin = pinnedSshHostKeys.get(key) || '';
+  const res = await qtubeSsh.testConnection(
     parsed.host,
     parsed.port,
     (username || 'root').trim(),
-    password || ''
+    password || '',
+    expectedPin
   );
+  if (res.ok && res.hostKeySha256) {
+    pinnedSshHostKeys.set(key, res.hostKeySha256);
+  }
+  return res;
 }
 
 export async function deployBridgeViaSsh(
@@ -456,6 +465,7 @@ export async function deployBridgeViaSsh(
 
   const remoteBundle = `/tmp/qtube-bridge-${Date.now()}.tar.gz`;
   const cmd = buildRemoteDeployCommand(cleanDomain, upgradeDomain, remoteBundle, false, gatewayOpts);
+  const hostKeyPin = pinnedSshHostKeys.get(`${parsed.host}:${parsed.port}`) || '';
   const execRes: SshExecResult = await qtubeSsh.uploadAndExec(
     parsed.host,
     parsed.port,
@@ -464,8 +474,12 @@ export async function deployBridgeViaSsh(
     remoteBundle,
     bundleBytes,
     cmd,
-    onLog
+    onLog,
+    hostKeyPin
   );
+  if (execRes.ok && execRes.hostKeySha256) {
+    pinnedSshHostKeys.set(`${parsed.host}:${parsed.port}`, execRes.hostKeySha256);
+  }
 
   const parsedOut = parseInstallerResultLine(execRes.stdout);
   if (parsedOut && parsedOut.ok && parsedOut.token) {
@@ -527,6 +541,7 @@ export async function upgradeBridgeServiceViaSsh(
 
   const remoteBundle = `/tmp/qtube-bridge-upg-${Date.now()}.tar.gz`;
   const cmd = buildRemoteDeployCommand('', false, remoteBundle, true);
+  const hostKeyPin = pinnedSshHostKeys.get(`${parsed.host}:${parsed.port}`) || '';
   const execRes: SshExecResult = await qtubeSsh.uploadAndExec(
     parsed.host,
     parsed.port,
@@ -535,8 +550,12 @@ export async function upgradeBridgeServiceViaSsh(
     remoteBundle,
     bundleBytes,
     cmd,
-    onLog
+    onLog,
+    hostKeyPin
   );
+  if (execRes.ok && execRes.hostKeySha256) {
+    pinnedSshHostKeys.set(`${parsed.host}:${parsed.port}`, execRes.hostKeySha256);
+  }
 
   const parsedOut = parseInstallerResultLine(execRes.stdout);
   if (parsedOut && parsedOut.ok) {

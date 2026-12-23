@@ -4,8 +4,30 @@ import vm from 'node:vm';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
+import { atomicWriteFileSync } from './atomicFile.mjs';
 
 const execFileAsync = promisify(execFile);
+
+const EJS_PREPROCESS_WORKER_CODE = `
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { parentPort, workerData } = require('node:worker_threads');
+try {
+  const libCode = fs.readFileSync(workerData.libPath, 'utf8');
+  const coreCode = fs.readFileSync(workerData.corePath, 'utf8');
+  const ctx = vm.createContext({ console, URL, URLSearchParams, TextEncoder, TextDecoder, structuredClone, Buffer, setTimeout, clearTimeout });
+  vm.runInContext(
+    libCode + "\\nfunction require(n){ const r=(lib&&lib.lib?lib.lib:lib)[n]; if(!r) throw new Error('Missing EJS lib: '+n); return r; }\\n" + coreCode + "\\nglobalThis.__jsc = jsc.default;",
+    ctx
+  );
+  if (typeof ctx.__jsc !== 'function') throw new Error('EJS solver export missing');
+  const pre = ctx.__jsc({ type: 'player', player: workerData.playerJs, requests: [], output_preprocessed: true });
+  parentPort.postMessage({ ok: true, preprocessedPlayer: pre && pre.preprocessed_player ? pre.preprocessed_player : '' });
+} catch (err) {
+  parentPort.postMessage({ ok: false, error: String(err && err.message ? err.message : err) });
+}
+`;
 
 export const TV_COBALT_UA = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version';
 export const TV_SAMSUNG_UA = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1';
@@ -86,8 +108,12 @@ export class FastTvSolver {
     this.playerCachePath = path.join(dataDir, 'tv_player_cache.json');
     this.tclPlayerCachePath = path.join(dataDir, 'tcl_player_cache.json');
     this.jsc = null;
+    this.resolvedEjsPaths = null;
     this.playerStates = { tv: null, tcl: null };
     this.initPromises = { tv: null, tcl: null };
+    this._playerIdPromise = null;
+    this._preprocessQueue = Promise.resolve();
+    this.onPlayerData = null;
     this.visitorData = '';
     this.visitorDataAt = 0;
     this.visitorPromise = null;
@@ -186,21 +212,47 @@ export class FastTvSolver {
     if (this.jsc) return this.jsc;
     if (this._ejsPromise) return await this._ejsPromise;
     this._ejsPromise = (async () => {
-      if (!fs.existsSync(this.ejsLibPath) || !fs.existsSync(this.ejsCorePath)) {
+      const bakedDir = process.env.QTUBE_EJS_DIR || '/app/ejs';
+      const bakedLib = path.join(bakedDir, 'ejs_lib.js');
+      const bakedCore = path.join(bakedDir, 'ejs_core.js');
+      let libPath = this.ejsLibPath;
+      let corePath = this.ejsCorePath;
+      if (fs.existsSync(bakedLib) && fs.existsSync(bakedCore)) {
+        libPath = bakedLib;
+        corePath = bakedCore;
+      } else if (!fs.existsSync(this.ejsLibPath) || !fs.existsSync(this.ejsCorePath)) {
+        let ytDlpPath = process.env.QTUBE_YTDLP_BIN || '/usr/local/bin/yt-dlp';
+        if (!fs.existsSync(ytDlpPath)) {
+          try {
+            const { stdout } = await execFileAsync('which', ['yt-dlp'], { timeout: 3_000 });
+            const resolved = String(stdout || '').trim();
+            if (resolved && fs.existsSync(resolved)) ytDlpPath = resolved;
+          } catch (_) {}
+        }
+        if (!fs.existsSync(ytDlpPath)) {
+          throw new Error('yt-dlp binary unavailable for EJS solver extraction');
+        }
         const tmpLib = `${this.ejsLibPath}.${process.pid}.${Date.now()}.tmp`;
         const tmpCore = `${this.ejsCorePath}.${process.pid}.${Date.now()}.tmp`;
         const py = [
           'import zipfile, sys',
-          'with zipfile.ZipFile("/usr/local/bin/yt-dlp") as z:',
-          '  open(sys.argv[1], "wb").write(z.read("yt_dlp_ejs/yt/solver/lib.min.js"))',
-          '  open(sys.argv[2], "wb").write(z.read("yt_dlp_ejs/yt/solver/core.min.js"))'
+          'with zipfile.ZipFile(sys.argv[1]) as z:',
+          '  open(sys.argv[2], "wb").write(z.read("yt_dlp_ejs/yt/solver/lib.min.js"))',
+          '  open(sys.argv[3], "wb").write(z.read("yt_dlp_ejs/yt/solver/core.min.js"))'
         ].join('\n');
-        await execFileAsync('python3', ['-c', py, tmpLib, tmpCore], { timeout: 15_000 });
-        fs.renameSync(tmpLib, this.ejsLibPath);
-        fs.renameSync(tmpCore, this.ejsCorePath);
+        try {
+          await execFileAsync('python3', ['-c', py, ytDlpPath, tmpLib, tmpCore], { timeout: 15_000 });
+          fs.renameSync(tmpLib, this.ejsLibPath);
+          fs.renameSync(tmpCore, this.ejsCorePath);
+        } catch (err) {
+          try { fs.unlinkSync(tmpLib); } catch (_) {}
+          try { fs.unlinkSync(tmpCore); } catch (_) {}
+          throw err;
+        }
       }
-      const libCode = fs.readFileSync(this.ejsLibPath, 'utf8');
-      const coreCode = fs.readFileSync(this.ejsCorePath, 'utf8');
+      const libCode = fs.readFileSync(libPath, 'utf8');
+      const coreCode = fs.readFileSync(corePath, 'utf8');
+      this.resolvedEjsPaths = { libPath, corePath };
       const ctx = vm.createContext({
         console,
         URL,
@@ -228,26 +280,85 @@ export class FastTvSolver {
   }
 
   async _discoverPlayerId() {
-    try {
-      const iframeResp = await fetch('https://www.youtube.com/iframe_api', { signal: AbortSignal.timeout(8_000) });
-      if (iframeResp.ok) {
-        const txt = await iframeResp.text();
-        const m = /\/s\/player\/([0-9a-f]{8})\//.exec(txt) || /([0-9a-f]{8})\/www-widgetapi/.exec(txt);
-        if (m && m[1]) return m[1];
+    if (this._playerIdPromise) {
+      return await this._playerIdPromise;
+    }
+    const task = (async () => {
+      try {
+        const iframeResp = await fetch('https://www.youtube.com/iframe_api', { signal: AbortSignal.timeout(8_000) });
+        if (iframeResp.ok) {
+          const txt = await iframeResp.text();
+          const m = /\/s\/player\/([0-9a-f]{8})\//.exec(txt) || /([0-9a-f]{8})\/www-widgetapi/.exec(txt);
+          if (m && m[1]) return m[1];
+        } else {
+          try { await iframeResp.body?.cancel(); } catch (_) {}
+        }
+      } catch (_) {}
+      try {
+        const resp = await fetch('https://www.youtube.com/tv', {
+          headers: { 'User-Agent': TV_COBALT_UA },
+          signal: AbortSignal.timeout(PLAYER_FETCH_TIMEOUT_MS)
+        });
+        if (resp.ok) {
+          const html = await resp.text();
+          const m = /\/s\/player\/([0-9a-f]{8})\//.exec(html);
+          if (m && m[1]) return m[1];
+        } else {
+          try { await resp.body?.cancel(); } catch (_) {}
+        }
+      } catch (_) {}
+      return 'b6fad11a';
+    })().finally(() => {
+      if (this._playerIdPromise === task) {
+        this._playerIdPromise = null;
       }
-    } catch (_) {}
-    try {
-      const resp = await fetch('https://www.youtube.com/tv', {
-        headers: { 'User-Agent': TV_COBALT_UA },
-        signal: AbortSignal.timeout(PLAYER_FETCH_TIMEOUT_MS)
+    });
+    this._playerIdPromise = task;
+    return await task;
+  }
+
+  _preprocessPlayerOffThread(playerJs, solveFallback) {
+    const paths = this.resolvedEjsPaths;
+    if (!paths || !fs.existsSync(paths.libPath) || !fs.existsSync(paths.corePath)) {
+      const pre = solveFallback({ type: 'player', player: playerJs, requests: [], output_preprocessed: true });
+      return Promise.resolve(pre?.preprocessed_player || '');
+    }
+    return new Promise((resolveWorker, rejectWorker) => {
+      let settled = false;
+      const worker = new Worker(EJS_PREPROCESS_WORKER_CODE, {
+        eval: true,
+        workerData: { libPath: paths.libPath, corePath: paths.corePath, playerJs },
+        resourceLimits: { maxOldGenerationSizeMb: 192 }
       });
-      if (resp.ok) {
-        const html = await resp.text();
-        const m = /\/s\/player\/([0-9a-f]{8})\//.exec(html);
-        if (m && m[1]) return m[1];
-      }
-    } catch (_) {}
-    return 'b6fad11a';
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        worker.terminate().catch(() => {});
+        if (err) rejectWorker(err);
+        else resolveWorker(val);
+      };
+      const timer = setTimeout(() => finish(new Error('EJS worker preprocess timeout')), 30_000);
+      if (timer.unref) timer.unref();
+      worker.once('message', (msg) => {
+        if (msg?.ok && msg.preprocessedPlayer) {
+          finish(null, msg.preprocessedPlayer);
+        } else {
+          finish(new Error(msg?.error || 'EJS worker returned empty preprocessed_player'));
+        }
+      });
+      worker.once('error', (err) => finish(err));
+      worker.once('exit', (code) => {
+        if (!settled) finish(new Error(`EJS worker exited unexpectedly (${code})`));
+      });
+    });
+  }
+
+  _enqueuePreprocess(fn) {
+    const prev = this._preprocessQueue;
+    let release;
+    this._preprocessQueue = new Promise((r) => { release = r; });
+    return prev.then(fn, fn).finally(() => release());
   }
 
   async _ensureReady(variant = 'tv', forceRefresh = false) {
@@ -306,25 +417,22 @@ export class FastTvSolver {
       }
       const stsMatch = /signatureTimestamp:(\d+)/.exec(playerJs);
       const sts = stsMatch ? Number(stsMatch[1]) : 0;
-      const pre = solve({
-        type: 'player',
-        player: playerJs,
-        requests: [],
-        output_preprocessed: true
-      });
-      if (!pre?.preprocessed_player) {
+      const preprocessedPlayer = await this._enqueuePreprocess(() =>
+        this._preprocessPlayerOffThread(playerJs, solve)
+      );
+      if (!preprocessedPlayer) {
         throw new Error(`EJS player preprocessing returned empty output (${key})`);
       }
       const state = {
         variant: key,
         playerPath,
         sts,
-        preprocessedPlayer: pre.preprocessed_player,
+        preprocessedPlayer,
         savedAt: Date.now()
       };
       this.playerStates[key] = state;
       try {
-        fs.writeFileSync(cacheFile, JSON.stringify(state), 'utf8');
+        atomicWriteFileSync(cacheFile, JSON.stringify(state), 0o600);
       } catch (_) {}
       console.log(`[FAST_SOLVER] Preprocessed ${key} ${playerPath} sts=${sts} in ${Date.now() - t0}ms`);
       return state;
@@ -466,8 +574,28 @@ export class FastTvSolver {
       };
     }
 
-    const adaptive = this._decipherFormats(Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [], state?.preprocessedPlayer || '');
-    const muxed = this._decipherFormats(Array.isArray(sd.formats) ? sd.formats : [], state?.preprocessedPlayer || '');
+    const rawAdaptive = Array.isArray(sd.adaptiveFormats) ? sd.adaptiveFormats : [];
+    const rawMuxed = Array.isArray(sd.formats) ? sd.formats : [];
+    const pp = state?.preprocessedPlayer || '';
+    let adaptive;
+    let muxed;
+    if (rawAdaptive.length > 0 && rawMuxed.length > 0) {
+      // Single batched _decipherFormats call deduplicates `n` across adaptive + muxed in one VM round-trip.
+      const tagged = [
+        ...rawAdaptive.map(f => (f ? { ...f, __qtubeIsMuxed: false } : f)),
+        ...rawMuxed.map(f => (f ? { ...f, __qtubeIsMuxed: true } : f))
+      ];
+      const allResolved = this._decipherFormats(tagged, pp);
+      adaptive = [];
+      muxed = [];
+      for (const f of allResolved) {
+        if (f?.__qtubeIsMuxed) muxed.push(f);
+        else adaptive.push(f);
+      }
+    } else {
+      adaptive = rawAdaptive.length > 0 ? this._decipherFormats(rawAdaptive, pp) : [];
+      muxed = rawMuxed.length > 0 ? this._decipherFormats(rawMuxed, pp) : [];
+    }
 
     // Prefer original audio track (not auto-dubbed) & stereo AAC-LC (mp4a.40.*) over ec-3/ac-3 for HarmonyOS compatibility
     const audioList = adaptive
@@ -716,7 +844,7 @@ export class FastTvSolver {
             if (done) break;
             if (!value || value.byteLength === 0) continue;
             const take = Math.min(value.byteLength, 4096 - got);
-            chunks.push(Buffer.from(value.buffer, value.byteOffset, take));
+            chunks.push(Buffer.from(value.subarray(0, take)));
             got += take;
             if (got >= 512) break;
           }
@@ -747,7 +875,7 @@ export class FastTvSolver {
     }
   }
 
-  async _tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, visitorData, state, retried = false) {
+  async _tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, visitorData, state, retried = false, timeoutMs = PLAYER_FETCH_TIMEOUT_MS) {
     if (this._isClientCooledDown(clientCfg.key)) {
       return null;
     }
@@ -793,17 +921,19 @@ export class FastTvSolver {
       };
     }
 
+    const reqTimeout = Math.max(1200, Math.min(PLAYER_FETCH_TIMEOUT_MS, Number(timeoutMs) || PLAYER_FETCH_TIMEOUT_MS));
     const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(PLAYER_FETCH_TIMEOUT_MS)
+      signal: AbortSignal.timeout(reqTimeout)
     });
     if (!resp.ok) {
+      try { await resp.body?.cancel(); } catch (_) {}
       if (!retried && !clientCfg.useCookie && resp.status === 400) {
         const freshVd = await this._ensureVisitorData(true);
         if (freshVd && freshVd !== visitorData) {
-          return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshVd, state, true);
+          return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshVd, state, true, reqTimeout);
         }
       }
       return null;
@@ -815,13 +945,16 @@ export class FastTvSolver {
       if (!retried && !clientCfg.useCookie && status === 'LOGIN_REQUIRED') {
         const freshVd = await this._ensureVisitorData(true);
         if (freshVd && freshVd !== visitorData) {
-          return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshVd, state, true);
+          return await this._tryInnerTubeClient(clientCfg, videoId, cappedHeight, cookieHeader, freshVd, state, true, reqTimeout);
         }
       }
       if (/not a bot|page needs to be reloaded/i.test(reason)) {
         this._coolDownClient(clientCfg.key, reason.slice(0, 60));
       }
       return null;
+    }
+    if (typeof this.onPlayerData === 'function') {
+      try { this.onPlayerData(videoId, data); } catch (_) {}
     }
     let built;
     try {
@@ -856,7 +989,9 @@ export class FastTvSolver {
   }
 
   async resolve(videoId, cappedHeight = 1080, cookieHeader = '', meta = null) {
-    const visitorData = await this._ensureVisitorData(false).catch(() => '');
+    // Defer visitorData fetch until a cookieless client actually needs it (saves 200-400ms on signed-in TV_DOWNGRADED fast path).
+    let visitorData = this.visitorData || '';
+    let visitorLoaded = Boolean(visitorData && (Date.now() - this.visitorDataAt < VISITOR_DATA_TTL_MS));
 
     const candidates = [];
 
@@ -1010,11 +1145,16 @@ export class FastTvSolver {
         }
         if (!cfg.useCookie) {
           triedCookieless = true;
+          if (!visitorLoaded) {
+            visitorData = await this._ensureVisitorData(false).catch(() => '');
+            visitorLoaded = true;
+          }
         }
         if (cfg.key === 'VISIONOS' && meta && typeof meta === 'object') {
           meta.visionOsTried = true;
         }
-        const res = await this._tryInnerTubeClient(cfg, videoId, cappedHeight, cookieHeader, visitorData, state);
+        const remainingMs = Math.max(1200, deadline - Date.now());
+        const res = await this._tryInnerTubeClient(cfg, videoId, cappedHeight, cookieHeader, visitorData, state, false, remainingMs);
         if (res && (res.hlsUrl || (res.videoUrl && res.audioUrl) || res.muxedUrl)) {
           this._clearClientCooldown(cfg.key);
           return res;

@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { HttpPool } from './HttpPool';
 import { tr, trf } from '../i18n/UiLanguage';
 import { HomeCard, HomeSnapshot } from '../feed/HomeSnapshot';
 import { BrowseLink, BrowseSnapshot } from '../feed/NativeBrowseData';
@@ -345,10 +346,26 @@ interface CachedCommentsPageEntry {
   data: BridgeCommentsPageResult;
 }
 
+interface CachedWatchDetailsEntry {
+  at: number;
+  data: BridgeWatchDetailsResult;
+}
+
+interface CachedBrowseEntry {
+  at: number;
+  data: BrowseSnapshot;
+}
+
 const CAPTION_CLIENT_CACHE_TTL_MS = 10 * 60 * 1000;
 const CAPTION_CLIENT_CACHE_MAX = 32;
 const COMMENTS_CLIENT_CACHE_TTL_MS = 3 * 60 * 1000;
 const COMMENTS_CLIENT_CACHE_MAX = 80;
+const WATCH_CLIENT_CACHE_TTL_MS = 90 * 1000;
+const WATCH_CLIENT_CACHE_MAX = 24;
+const BROWSE_CLIENT_CACHE_TTL_MS = 60 * 1000;
+const BROWSE_CLIENT_CACHE_MAX = 16;
+const VPS_CIRCUIT_FAIL_THRESHOLD = 2;
+const VPS_CIRCUIT_OPEN_MS = 30 * 1000;
 
 function asStr(v: Object | null | undefined): string {
   return typeof v === 'string' ? v : '';
@@ -539,6 +556,7 @@ interface CachedStreamEntry {
 }
 
 const STREAM_CLIENT_CACHE_TTL_MS = 12 * 60 * 1000;
+const LIVE_STREAM_CLIENT_CACHE_TTL_MS = 2 * 60 * 1000;
 const STREAM_CLIENT_CACHE_MAX = 80;
 
 function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig): BridgeStreamManifest {
@@ -571,7 +589,7 @@ function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig):
     videoUrl: wrapMedia(asStr(data['videoUrl']), cfg),
     audioUrl: wrapMedia(asStr(data['audioUrl']), cfg),
     muxedUrl: wrapMedia(asStr(data['muxedUrl']), cfg),
-    playUrl: asStr(data['playUrl']),
+    playUrl: wrapMedia(asStr(data['playUrl']), cfg),
     height: asNum(data['height']),
     aspect: asNum(data['aspect'], 16 / 9),
     formats,
@@ -582,12 +600,55 @@ function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig):
 }
 
 export class RemoteBridgeClient {
+  private static cacheGeneration: number = 0;
   private static streamManifestCache: Map<string, CachedStreamEntry> = new Map();
   private static streamManifestInFlight: Map<string, Promise<BridgeStreamManifest>> = new Map();
   private static captionCatalogCache: Map<string, CachedCaptionCatalogEntry> = new Map();
   private static captionCuesCache: Map<string, CachedCaptionCuesEntry> = new Map();
   private static commentsPageCache: Map<string, CachedCommentsPageEntry> = new Map();
   private static commentsPageInFlight: Map<string, Promise<BridgeCommentsPageResult>> = new Map();
+  private static watchDetailsCache: Map<string, CachedWatchDetailsEntry> = new Map();
+  private static watchDetailsInFlight: Map<string, Promise<BridgeWatchDetailsResult>> = new Map();
+  private static browseCache: Map<string, CachedBrowseEntry> = new Map();
+  private static browseInFlight: Map<string, Promise<BrowseSnapshot>> = new Map();
+  private static vpsConsecutiveFailures: number = 0;
+  private static vpsCircuitOpenUntil: number = 0;
+
+  private static isBridgeCircuitClosed(): boolean {
+    return Date.now() >= RemoteBridgeClient.vpsCircuitOpenUntil;
+  }
+
+  private static recordVpsSuccess(): void {
+    RemoteBridgeClient.vpsConsecutiveFailures = 0;
+    RemoteBridgeClient.vpsCircuitOpenUntil = 0;
+  }
+
+  private static recordVpsTransportFailure(): void {
+    RemoteBridgeClient.vpsConsecutiveFailures++;
+    if (RemoteBridgeClient.vpsConsecutiveFailures >= VPS_CIRCUIT_FAIL_THRESHOLD) {
+      RemoteBridgeClient.vpsCircuitOpenUntil = Date.now() + VPS_CIRCUIT_OPEN_MS;
+    }
+  }
+
+  private static putWatchDetailsCache(key: string, data: BridgeWatchDetailsResult): void {
+    RemoteBridgeClient.watchDetailsCache.delete(key);
+    RemoteBridgeClient.watchDetailsCache.set(key, { at: Date.now(), data });
+    while (RemoteBridgeClient.watchDetailsCache.size > WATCH_CLIENT_CACHE_MAX) {
+      const first = RemoteBridgeClient.watchDetailsCache.keys().next();
+      if (first.done) break;
+      RemoteBridgeClient.watchDetailsCache.delete(first.value);
+    }
+  }
+
+  private static putBrowseCache(key: string, data: BrowseSnapshot): void {
+    RemoteBridgeClient.browseCache.delete(key);
+    RemoteBridgeClient.browseCache.set(key, { at: Date.now(), data });
+    while (RemoteBridgeClient.browseCache.size > BROWSE_CLIENT_CACHE_MAX) {
+      const first = RemoteBridgeClient.browseCache.keys().next();
+      if (first.done) break;
+      RemoteBridgeClient.browseCache.delete(first.value);
+    }
+  }
 
   private static commentsCacheKey(cfg: BridgeConfig, videoId: string, hl: string, gl: string): string {
     return cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + videoId + '|' + (hl || 'en') + '|' + (gl || 'US');
@@ -636,11 +697,19 @@ export class RemoteBridgeClient {
   }
 
   static clearStreamManifestCache(): void {
+    RemoteBridgeClient.cacheGeneration++;
     RemoteBridgeClient.streamManifestCache.clear();
+    RemoteBridgeClient.streamManifestInFlight.clear();
     RemoteBridgeClient.captionCatalogCache.clear();
     RemoteBridgeClient.captionCuesCache.clear();
     RemoteBridgeClient.commentsPageCache.clear();
     RemoteBridgeClient.commentsPageInFlight.clear();
+    RemoteBridgeClient.watchDetailsCache.clear();
+    RemoteBridgeClient.watchDetailsInFlight.clear();
+    RemoteBridgeClient.browseCache.clear();
+    RemoteBridgeClient.browseInFlight.clear();
+    RemoteBridgeClient.vpsConsecutiveFailures = 0;
+    RemoteBridgeClient.vpsCircuitOpenUntil = 0;
     LocalStreamSolver.clearCaches();
     LocalInnerTubeClient.clearCaches();
     LocalCaptionClient.clearCaches();
@@ -693,7 +762,8 @@ export class RemoteBridgeClient {
     if (!entry) {
       return undefined;
     }
-    if (Date.now() - entry.at >= STREAM_CLIENT_CACHE_TTL_MS) {
+    const ttl = entry.manifest.isLive ? LIVE_STREAM_CLIENT_CACHE_TTL_MS : STREAM_CLIENT_CACHE_TTL_MS;
+    if (Date.now() - entry.at >= ttl) {
       RemoteBridgeClient.streamManifestCache.delete(key);
       return undefined;
     }
@@ -731,74 +801,83 @@ export class RemoteBridgeClient {
     if (!base) {
       throw new Error('Bridge URL not configured');
     }
-    const client = http.createHttp();
-    try {
-      const headers: Record<string, string> = {
-        'Accept': 'application/json'
-      };
-      const cleanTok = (token || '').trim();
-      if (cleanTok) {
-        headers['Authorization'] = 'Bearer ' + cleanTok;
-      }
-      if (body !== undefined) {
-        headers['Content-Type'] = 'application/json';
-      }
-      if (extraHeaders) {
-        const keys = Object.keys(extraHeaders);
-        for (let i = 0; i < keys.length; i++) {
-          headers[keys[i]] = extraHeaders[keys[i]];
-        }
-      }
-      const hasExplicitQid = Boolean(
-        headers['X-QID-Token'] || headers['X-QID-Id-Token'] || headers['X-QID-Access-Token']
-      );
-      if (cleanTok && isClientTerminalToken(cleanTok) && !hasExplicitQid) {
-        try {
-          const qid = await QtubeQidService.getValidTokens();
-          if (qid) {
-            RemoteBridgeClient.applyQidHeaders(headers, qid.idToken, qid.accessToken);
-          }
-        } catch (_) {}
-      }
-      const resp = await client.request(base + path, {
-        method,
-        header: headers,
-        extraData: body,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: Math.min(8000, timeoutMs),
-        readTimeout: timeoutMs
-      });
-      const text = typeof resp.result === 'string' ? resp.result : '';
-      let parsed: JsonObj = {};
-      if (text) {
-        parsed = JSON.parse(text) as JsonObj;
-      }
-      if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        const code = asStr(parsed['code']);
-        const msg = asStr(parsed['message']);
-        const errCode = asStr(parsed['error']) || ('HTTP ' + resp.responseCode.toString());
-        let detail = msg || errCode;
-        if (errCode === 'qid_not_bound_on_vps') {
-          detail = tr('qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据');
-        } else if (errCode === 'qid_sub_mismatch') {
-          detail = tr('当前登录的 QID 与该 qCloud 节点绑定的所有者不一致');
-        } else if (errCode === 'admin_token_required') {
-          detail = tr('仅已配置主令牌的 Qtube 终端可执行此操作。');
-        } else if (errCode === 'invalid_token' || errCode === 'Unauthorized') {
-          detail = tr('访问令牌无效或已撤销。');
-        } else if (errCode === 'token_not_found') {
-          detail = tr('未找到该令牌或已被撤销。');
-        } else if (errCode === 'missing_token_id') {
-          detail = tr('缺少要撤销的令牌 ID。');
-        } else if (resp.responseCode === 401 && !msg) {
-          detail = tr('QID 登录令牌已失效，请重新登录 QID');
-        }
-        throw new Error(code ? (code + ':' + detail) : detail);
-      }
-      return parsed;
-    } finally {
-      client.destroy();
+    const headers: Record<string, string> = {
+      'Accept': 'application/json'
+    };
+    const cleanTok = (token || '').trim();
+    if (cleanTok) {
+      headers['Authorization'] = 'Bearer ' + cleanTok;
     }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (extraHeaders) {
+      const keys = Object.keys(extraHeaders);
+      for (let i = 0; i < keys.length; i++) {
+        headers[keys[i]] = extraHeaders[keys[i]];
+      }
+    }
+    const hasExplicitQid = Boolean(
+      headers['X-QID-Token'] || headers['X-QID-Id-Token'] || headers['X-QID-Access-Token']
+    );
+    if (cleanTok && isClientTerminalToken(cleanTok) && !hasExplicitQid) {
+      try {
+        const qid = await QtubeQidService.getValidTokens();
+        if (qid) {
+          RemoteBridgeClient.applyQidHeaders(headers, qid.idToken, qid.accessToken);
+        }
+      } catch (_) {}
+    }
+    let respStatus = 0;
+    let text = '';
+    try {
+      const resp = await HttpPool.requestText(
+        'bridge',
+        base + path,
+        method,
+        headers,
+        body,
+        Math.min(8000, timeoutMs),
+        timeoutMs
+      );
+      respStatus = resp.status;
+      text = resp.body;
+    } catch (netErr) {
+      RemoteBridgeClient.recordVpsTransportFailure();
+      throw netErr instanceof Error ? netErr : new Error(String(netErr));
+    }
+    if (respStatus >= 500) {
+      RemoteBridgeClient.recordVpsTransportFailure();
+    } else if (respStatus > 0) {
+      RemoteBridgeClient.recordVpsSuccess();
+    }
+    let parsed: JsonObj = {};
+    if (text) {
+      parsed = JSON.parse(text) as JsonObj;
+    }
+    if (respStatus < 200 || respStatus >= 300) {
+      const code = asStr(parsed['code']);
+      const msg = asStr(parsed['message']);
+      const errCode = asStr(parsed['error']) || ('HTTP ' + respStatus.toString());
+      let detail = msg || errCode;
+      if (errCode === 'qid_not_bound_on_vps') {
+        detail = tr('qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据');
+      } else if (errCode === 'qid_sub_mismatch') {
+        detail = tr('当前登录的 QID 与该 qCloud 节点绑定的所有者不一致');
+      } else if (errCode === 'admin_token_required') {
+        detail = tr('仅已配置主令牌的 Qtube 终端可执行此操作。');
+      } else if (errCode === 'invalid_token' || errCode === 'Unauthorized') {
+        detail = tr('访问令牌无效或已撤销。');
+      } else if (errCode === 'token_not_found') {
+        detail = tr('未找到该令牌或已被撤销。');
+      } else if (errCode === 'missing_token_id') {
+        detail = tr('缺少要撤销的令牌 ID。');
+      } else if (respStatus === 401 && !msg) {
+        detail = tr('QID 登录令牌已失效，请重新登录 QID');
+      }
+      throw new Error(code ? (code + ':' + detail) : detail);
+    }
+    return parsed;
   }
 
   static async checkPublicHealth(serverUrl: string): Promise<boolean> {
@@ -806,19 +885,23 @@ export class RemoteBridgeClient {
     if (!base) {
       return false;
     }
-    const client = http.createHttp();
     try {
-      const resp = await client.request(base + '/api/v1/health', {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 6000,
-        readTimeout: 6000
-      });
-      return resp.responseCode >= 200 && resp.responseCode < 300;
+      const resp = await HttpPool.requestText(
+        'bridge',
+        base + '/api/v1/health',
+        http.RequestMethod.GET,
+        undefined,
+        undefined,
+        6000,
+        6000
+      );
+      const ok = resp.status >= 200 && resp.status < 300;
+      if (ok) {
+        RemoteBridgeClient.recordVpsSuccess();
+      }
+      return ok;
     } catch (_) {
       return false;
-    } finally {
-      client.destroy();
     }
   }
 
@@ -1023,22 +1106,21 @@ export class RemoteBridgeClient {
     const cfg = readBridgeConfigFromStorage();
     const base = normalizeBridgeUrl(overrideUrl !== undefined ? overrideUrl : cfg.serverUrl);
     if (!base) return '';
-    const client = http.createHttp();
     try {
-      const resp = await client.request(base + '/api/v1/health', {
-        method: http.RequestMethod.GET,
-        header: { 'Accept': 'application/json' },
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 5000,
-        readTimeout: 5000
-      });
-      if (resp.responseCode !== 200 || typeof resp.result !== 'string') return '';
-      const parsed = JSON.parse(resp.result) as JsonObj;
+      const resp = await HttpPool.requestText(
+        'bridge',
+        base + '/api/v1/health',
+        http.RequestMethod.GET,
+        { 'Accept': 'application/json' },
+        undefined,
+        5000,
+        5000
+      );
+      if (resp.status !== 200 || !resp.body) return '';
+      const parsed = JSON.parse(resp.body) as JsonObj;
       return parsed && asBool(parsed['ok']) ? asStr(parsed['version']) : '';
     } catch (_) {
       return '';
-    } finally {
-      client.destroy();
     }
   }
 
@@ -1188,7 +1270,6 @@ export class RemoteBridgeClient {
         }
       } catch (_) {}
     }
-    const client = http.createHttp();
     try {
       const headers: Record<string, string> = { 'Accept': 'application/json' };
       if (brTok.length >= 16) {
@@ -1197,26 +1278,28 @@ export class RemoteBridgeClient {
         headers['Authorization'] = 'Bearer ' + (accTok || idTok);
       }
       RemoteBridgeClient.applyQidHeaders(headers, idTok, accTok);
-      const resp = await client.request(base + '/api/v1/qid/accounts', {
-        method: http.RequestMethod.GET,
-        header: headers,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 10000,
-        readTimeout: 12000
-      });
-      const rawText = typeof resp.result === 'string' ? resp.result : '';
+      const resp = await HttpPool.requestText(
+        'bridge',
+        base + '/api/v1/qid/accounts',
+        http.RequestMethod.GET,
+        headers,
+        undefined,
+        10000,
+        12000
+      );
+      const rawText = resp.body;
       let parsed: JsonObj | null = null;
       if (rawText) {
         try {
           parsed = JSON.parse(rawText) as JsonObj;
         } catch (_) {}
       }
-      if (resp.responseCode < 200 || resp.responseCode >= 300 || !parsed) {
+      if (resp.status < 200 || resp.status >= 300 || !parsed) {
         const errCode = parsed ? asStr(parsed['error']) : '';
-        let msg = (parsed ? asStr(parsed['message']) : '') || errCode || ('HTTP ' + resp.responseCode.toString());
+        let msg = (parsed ? asStr(parsed['message']) : '') || errCode || ('HTTP ' + resp.status.toString());
         if (errCode === 'qid_not_bound_on_vps') msg = tr('qCloud 节点尚未绑定当前 QID，请先在已登录设备上传一次凭据');
         else if (errCode === 'qid_sub_mismatch') msg = tr('当前登录的 QID 与该 qCloud 节点绑定的所有者不一致');
-        else if (resp.responseCode === 401) msg = tr('QID 登录令牌已失效，请重新登录 QID');
+        else if (resp.status === 401) msg = tr('QID 登录令牌已失效，请重新登录 QID');
         return {
           ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
           signedIn: false, accounts: [], error: msg
@@ -1255,8 +1338,6 @@ export class RemoteBridgeClient {
         ok: false, authMethod: 'qid', qidSub: '', qidEmail: '', qidName: '', defaultAccountId: '',
         signedIn: false, accounts: [], error: (err as Error)?.message || tr('读取云端账号失败')
       };
-    } finally {
-      client.destroy();
     }
   }
 
@@ -1379,7 +1460,7 @@ export class RemoteBridgeClient {
 
   static async fetchHomeFeed(hl: string, gl: string, chip: string = '', refresh: boolean = false, more: boolean = false): Promise<HomeSnapshot> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchHomeFeed(hl, gl, chip, refresh, more);
     }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') +
@@ -1402,7 +1483,7 @@ export class RemoteBridgeClient {
 
   static async fetchShortsFeedPage(hl: string, gl: string, refresh: boolean = false, more: boolean = false): Promise<BridgeShortsPageResult> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchShortsFeedPage(hl, gl, refresh, more);
     }
     const qs = '?hl=' + encodeURIComponent(hl || 'en') +
@@ -1424,7 +1505,7 @@ export class RemoteBridgeClient {
 
   static async fetchSearchSuggestions(query: string, hl: string, gl: string): Promise<string[]> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchSearchSuggestions(query, hl, gl);
     }
     const qs = '?q=' + encodeURIComponent(query) +
@@ -1440,7 +1521,7 @@ export class RemoteBridgeClient {
 
   static async fetchSearch(query: string, sp: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchSearch(query, sp, hl, gl, more);
     }
     const qs = '?q=' + encodeURIComponent(query) +
@@ -1466,27 +1547,57 @@ export class RemoteBridgeClient {
 
   static async fetchBrowse(browsePath: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchBrowse(browsePath, hl, gl, more);
     }
-    const qs = '?path=' + encodeURIComponent(browsePath) +
-      '&hl=' + encodeURIComponent(hl || 'en') +
-      '&gl=' + encodeURIComponent(gl || 'US') +
-      (more ? '&more=1' : '');
-    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/browse' + qs, http.RequestMethod.GET, undefined, 18000);
-    const tabs = parseLinks(data['tabs'], cfg);
-    return {
-      title: asStr(data['title']),
-      subtitle: asStr(data['subtitle']),
-      description: asStr(data['description']),
-      avatar: wrapMedia(asStr(data['avatar']), cfg),
-      signedIn: asBool(data['signedIn']),
-      ready: true,
-      cards: parseCards(data['cards'], cfg),
-      links: parseLinks(data['links'], cfg),
-      tabs: tabs.length > 0 ? tabs : undefined,
-      hasMore: asBool(data['hasMore'])
-    };
+    const safeHl = hl || 'en';
+    const safeGl = gl || 'US';
+    const bKey = cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + browsePath + '|' + safeHl + '|' + safeGl;
+    if (!more) {
+      const cached = RemoteBridgeClient.browseCache.get(bKey);
+      if (cached && Date.now() - cached.at < BROWSE_CLIENT_CACHE_TTL_MS) {
+        return cached.data;
+      }
+      const pending = RemoteBridgeClient.browseInFlight.get(bKey);
+      if (pending) {
+        return await pending;
+      }
+    }
+    const reqGen = RemoteBridgeClient.cacheGeneration;
+    const task = (async (): Promise<BrowseSnapshot> => {
+      const qs = '?path=' + encodeURIComponent(browsePath) +
+        '&hl=' + encodeURIComponent(safeHl) +
+        '&gl=' + encodeURIComponent(safeGl) +
+        (more ? '&more=1' : '');
+      const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/browse' + qs, http.RequestMethod.GET, undefined, 18000);
+      const tabs = parseLinks(data['tabs'], cfg);
+      const snap: BrowseSnapshot = {
+        title: asStr(data['title']),
+        subtitle: asStr(data['subtitle']),
+        description: asStr(data['description']),
+        avatar: wrapMedia(asStr(data['avatar']), cfg),
+        signedIn: asBool(data['signedIn']),
+        ready: true,
+        cards: parseCards(data['cards'], cfg),
+        links: parseLinks(data['links'], cfg),
+        tabs: tabs.length > 0 ? tabs : undefined,
+        hasMore: asBool(data['hasMore'])
+      };
+      if (!more && reqGen === RemoteBridgeClient.cacheGeneration) {
+        RemoteBridgeClient.putBrowseCache(bKey, snap);
+      }
+      return snap;
+    })();
+    if (!more) {
+      RemoteBridgeClient.browseInFlight.set(bKey, task);
+    }
+    try {
+      return await task;
+    } finally {
+      if (RemoteBridgeClient.browseInFlight.get(bKey) === task) {
+        RemoteBridgeClient.browseInFlight.delete(bKey);
+      }
+    }
   }
 
   static async fetchWatchDetails(videoId: string, hl: string, gl: string): Promise<WatchDetails> {
@@ -1496,42 +1607,68 @@ export class RemoteBridgeClient {
 
   static async fetchWatchDetailsExtended(videoId: string, hl: string, gl: string): Promise<BridgeWatchDetailsResult> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchWatchDetailsExtended(videoId, hl, gl);
     }
-    const qs = '?hl=' + encodeURIComponent(hl || 'en') + '&gl=' + encodeURIComponent(gl || 'US');
-    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + qs, http.RequestMethod.GET, undefined, 16000);
-    const details: WatchDetails = {
-      title: asStr(data['title']),
-      channel: asStr(data['channel']),
-      channelAvatar: wrapMedia(asStr(data['channelAvatar']), cfg),
-      channelPath: asStr(data['channelPath']),
-      description: asStr(data['description']),
-      subscribed: asBool(data['subscribed']),
-      disliked: asBool(data['disliked']),
-      liveChat: asBool(data['liveChat']),
-      related: parseCards(data['related'], cfg),
-      views: asStr(data['views']),
-      likes: asStr(data['likes']),
-      liked: asBool(data['liked']),
-      videoAspect: asNum(data['videoAspect'], 16 / 9),
-      commentCount: asStr(data['commentCount']),
-      commentNotice: asStr(data['commentNotice']),
-      comments: parseCommentList(data['comments'], cfg)
-    };
-    return {
-      details,
-      channelId: asStr(data['channelId']),
-      commentsContinuation: asStr(data['commentsContinuation']),
-      commentsHasMore: asBool(data['commentsHasMore']),
-      canComment: asBool(data['canComment']),
-      signedIn: asBool(data['signedIn'])
-    };
+    const safeHl = hl || 'en';
+    const safeGl = gl || 'US';
+    const wKey = cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + videoId + '|' + safeHl + '|' + safeGl;
+    const cached = RemoteBridgeClient.watchDetailsCache.get(wKey);
+    if (cached && Date.now() - cached.at < WATCH_CLIENT_CACHE_TTL_MS) {
+      return cached.data;
+    }
+    const pending = RemoteBridgeClient.watchDetailsInFlight.get(wKey);
+    if (pending) {
+      return await pending;
+    }
+    const reqGen = RemoteBridgeClient.cacheGeneration;
+    const task = (async (): Promise<BridgeWatchDetailsResult> => {
+      const qs = '?hl=' + encodeURIComponent(safeHl) + '&gl=' + encodeURIComponent(safeGl);
+      const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/watch/' + encodeURIComponent(videoId) + qs, http.RequestMethod.GET, undefined, 16000);
+      const details: WatchDetails = {
+        title: asStr(data['title']),
+        channel: asStr(data['channel']),
+        channelAvatar: wrapMedia(asStr(data['channelAvatar']), cfg),
+        channelPath: asStr(data['channelPath']),
+        description: asStr(data['description']),
+        subscribed: asBool(data['subscribed']),
+        disliked: asBool(data['disliked']),
+        liveChat: asBool(data['liveChat']),
+        related: parseCards(data['related'], cfg),
+        views: asStr(data['views']),
+        likes: asStr(data['likes']),
+        liked: asBool(data['liked']),
+        videoAspect: asNum(data['videoAspect'], 16 / 9),
+        commentCount: asStr(data['commentCount']),
+        commentNotice: asStr(data['commentNotice']),
+        comments: parseCommentList(data['comments'], cfg)
+      };
+      const res: BridgeWatchDetailsResult = {
+        details,
+        channelId: asStr(data['channelId']),
+        commentsContinuation: asStr(data['commentsContinuation']),
+        commentsHasMore: asBool(data['commentsHasMore']),
+        canComment: asBool(data['canComment']),
+        signedIn: asBool(data['signedIn'])
+      };
+      if (reqGen === RemoteBridgeClient.cacheGeneration) {
+        RemoteBridgeClient.putWatchDetailsCache(wKey, res);
+      }
+      return res;
+    })();
+    RemoteBridgeClient.watchDetailsInFlight.set(wKey, task);
+    try {
+      return await task;
+    } finally {
+      if (RemoteBridgeClient.watchDetailsInFlight.get(wKey) === task) {
+        RemoteBridgeClient.watchDetailsInFlight.delete(wKey);
+      }
+    }
   }
 
   static async fetchCommentsPage(videoId: string, continuation: string, hl: string, gl: string): Promise<BridgeCommentsPageResult> {
     const cfg = readBridgeConfigFromStorage();
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchCommentsPage(videoId, continuation, hl, gl);
     }
     const safeHl = hl || 'en';
@@ -1766,11 +1903,16 @@ export class RemoteBridgeClient {
     }
   }
 
-  static invalidateStreamManifest(videoId: string, maxHeight?: number): void {
-    const cfg = readBridgeConfigFromStorage();
-    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
-    const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
-    RemoteBridgeClient.streamManifestCache.delete(cacheKey);
+  static invalidateStreamManifest(videoId: string, _maxHeight?: number): void {
+    if (videoId) {
+      const suffix = '|' + videoId;
+      const keys = Array.from(RemoteBridgeClient.streamManifestCache.keys());
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i].endsWith(suffix)) {
+          RemoteBridgeClient.streamManifestCache.delete(keys[i]);
+        }
+      }
+    }
     LocalStreamSolver.invalidate(videoId);
   }
 
@@ -1782,7 +1924,7 @@ export class RemoteBridgeClient {
   ): Promise<BridgeStreamManifest> {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalStreamSolver.resolveStream(videoId, targetHeight, forceRefresh, autoWarmHead);
     }
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
@@ -1815,6 +1957,7 @@ export class RemoteBridgeClient {
         return await existingFlight;
       }
     }
+    const reqGen = RemoteBridgeClient.cacheGeneration;
     const qs = '?maxHeight=' + encodeURIComponent(String(targetHeight)) + (forceRefresh ? '&refresh=1' : '');
     const reqPromise: Promise<BridgeStreamManifest> = RemoteBridgeClient.requestJson(
       cfg.serverUrl,
@@ -1825,7 +1968,9 @@ export class RemoteBridgeClient {
       14000
     ).then((data: JsonObj): BridgeStreamManifest => {
       const manifest = parseStreamManifest(data, videoId, cfg);
-      RemoteBridgeClient.putStreamManifestCache(cacheKey, manifest);
+      if (reqGen === RemoteBridgeClient.cacheGeneration) {
+        RemoteBridgeClient.putStreamManifestCache(cacheKey, manifest);
+      }
       return manifest;
     }).finally(() => {
       if (RemoteBridgeClient.streamManifestInFlight.get(cacheKey) === reqPromise) {
@@ -1943,7 +2088,7 @@ export class RemoteBridgeClient {
     const cfg = readBridgeConfigFromStorage();
     const cleanHl = (hl || 'zh-CN').trim() || 'zh-CN';
     const cleanGl = (gl || 'US').trim() || 'US';
-    const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token);
+    const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) && RemoteBridgeClient.isBridgeCircuitClosed();
     const cacheKey = (useCloud ? cfg.serverUrl : 'local') + '|' + videoId + '|' + cleanHl + '|' + cleanGl;
     if (forceRefresh) {
       RemoteBridgeClient.captionCatalogCache.delete(cacheKey);
@@ -2036,7 +2181,7 @@ export class RemoteBridgeClient {
     const cleanVss = (vssId || '').trim();
     const cleanLang = (lang || '').trim();
     const cleanTlang = (tlang || '').trim();
-    const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token);
+    const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) && RemoteBridgeClient.isBridgeCircuitClosed();
     const cacheKey = (useCloud ? cfg.serverUrl : 'local') + '|' + videoId + '|' + cleanVss + '|' + cleanLang + '|' + cleanTlang;
     const cached = RemoteBridgeClient.captionCuesCache.get(cacheKey);
     if (cached && Date.now() - cached.at < CAPTION_CLIENT_CACHE_TTL_MS) {

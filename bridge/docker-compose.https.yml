@@ -11,11 +11,12 @@ services:
       - "443:443/udp"
     environment:
       - BRIDGE_DOMAIN=${BRIDGE_DOMAIN:?Set BRIDGE_DOMAIN in .env}
+      - GOMEMLIMIT=96MiB
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - qtube_caddy_data:/data
       - qtube_caddy_config:/config
-    mem_limit: 192m
+    mem_limit: ${CADDY_MEM_LIMIT:-128m}
     pids_limit: 256
     logging:
       driver: json-file

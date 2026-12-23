@@ -1,11 +1,23 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { WatchCommentsPage } from './WatchDetails';
+import { QID_SUB_KEY } from '../qid/QtubeQidService';
+import { BRIDGE_ENABLED_KEY, BRIDGE_URL_KEY } from './BridgePreferences';
 
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_CACHED_PAGES = 200;
 const MAX_CACHED_TRANSLATIONS = 600;
+
+function currentCommentCacheScope(): string {
+  const locale = AppStorage.get<string>('qtubeUiLocale') ?? 'zh-Hans';
+  const qidSub = AppStorage.get<string>(QID_SUB_KEY) ?? '';
+  const bridgeMode = AppStorage.get<boolean>(BRIDGE_ENABLED_KEY) === true
+    ? (AppStorage.get<string>(BRIDGE_URL_KEY) ?? 'cloud')
+    : 'local';
+  const signedIn = AppStorage.get<boolean>('qtubeYouTubeSignedIn') === true ? '1' : '0';
+  return `${locale}|${signedIn}|${qidSub.slice(0, 16)}|${bridgeMode.slice(0, 48)}`;
+}
 
 export interface CachedCommentTranslation {
   translatedText: string;
@@ -64,8 +76,9 @@ export class CommentCache {
 
   async read(videoId: string, threadId: string): Promise<WatchCommentsPage | undefined> {
     const db = await this.getDb();
+    const scopedThread = currentCommentCacheScope() + '::' + threadId;
     const rows = await db.querySql('SELECT page FROM comment_pages WHERE video_id = ? AND thread_id = ? AND saved_at >= ?',
-      [videoId, threadId, Date.now() - RETENTION_MS]);
+      [videoId, scopedThread, Date.now() - RETENTION_MS]);
     try {
       if (!rows.goToFirstRow()) {
         return undefined;
@@ -82,8 +95,9 @@ export class CommentCache {
 
   async write(videoId: string, threadId: string, page: WatchCommentsPage): Promise<void> {
     const db = await this.getDb();
+    const scopedThread = currentCommentCacheScope() + '::' + threadId;
     await db.executeSql('INSERT OR REPLACE INTO comment_pages (video_id, thread_id, saved_at, page) VALUES (?, ?, ?, ?)',
-      [videoId, threadId, Date.now(), JSON.stringify(page)]);
+      [videoId, scopedThread, Date.now(), JSON.stringify(page)]);
     await this.maybePrune(db).catch(() => {});
   }
 

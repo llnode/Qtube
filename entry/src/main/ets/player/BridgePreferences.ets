@@ -199,6 +199,8 @@ function publishConfigToStorage(cfg: BridgeConfig): void {
 
 export class BridgePreferences {
   private static store?: preferences.Preferences;
+  private static loadedConfig?: BridgeConfig;
+  private static loadPromise?: Promise<BridgeConfig>;
 
   private static async ensureStore(context: common.Context): Promise<preferences.Preferences> {
     if (!BridgePreferences.store) {
@@ -208,31 +210,49 @@ export class BridgePreferences {
   }
 
   static async load(context: common.Context): Promise<BridgeConfig> {
+    if (BridgePreferences.loadedConfig) {
+      return BridgePreferences.loadedConfig;
+    }
+    if (BridgePreferences.loadPromise) {
+      return await BridgePreferences.loadPromise;
+    }
+    const task = (async (): Promise<BridgeConfig> => {
+      try {
+        const store = await BridgePreferences.ensureStore(context);
+        const all = (await store.getAll()) as Record<string, Object | null | undefined>;
+        const enabled = all['enabled'] === true;
+        const serverUrl = normalizeBridgeUrl(typeof all['serverUrl'] === 'string' ? all['serverUrl'] as string : '');
+        const token = (typeof all['token'] === 'string' ? all['token'] as string : '').trim();
+        const proxyMedia = all['proxyMedia'] !== false;
+        const rawHeight = Number(all['maxHeight'] !== undefined ? all['maxHeight'] : 1080);
+        const maxHeight = Number.isFinite(rawHeight) && rawHeight >= 360 && rawHeight <= 2160 ? rawHeight : 1080;
+        const sshHost = (typeof all['sshHost'] === 'string' ? all['sshHost'] as string : '').trim();
+        const rawUser = (typeof all['sshUser'] === 'string' ? all['sshUser'] as string : 'root').trim();
+        const sshUser = rawUser || 'root';
+        const sshPassword = typeof all['sshPassword'] === 'string' ? all['sshPassword'] as string : '';
+        const sshSaveCreds = all['sshSaveCreds'] !== false;
+        const cfg: BridgeConfig = {
+          enabled, serverUrl, token, proxyMedia, maxHeight, sshHost, sshUser, sshPassword, sshSaveCreds
+        };
+        BridgePreferences.loadedConfig = cfg;
+        publishConfigToStorage(cfg);
+        return cfg;
+      } catch (_) {
+        const fallback: BridgeConfig = {
+          enabled: false, serverUrl: '', token: '', proxyMedia: true, maxHeight: 1080,
+          sshHost: '', sshUser: 'root', sshPassword: '', sshSaveCreds: true
+        };
+        publishConfigToStorage(fallback);
+        return fallback;
+      }
+    })();
+    BridgePreferences.loadPromise = task;
     try {
-      const store = await BridgePreferences.ensureStore(context);
-      const enabled = (await store.get('enabled', false)) === true;
-      const serverUrl = normalizeBridgeUrl(String(await store.get('serverUrl', '')));
-      const token = String(await store.get('token', '')).trim();
-      const proxyMedia = (await store.get('proxyMedia', true)) !== false;
-      const rawHeight = Number(await store.get('maxHeight', 1080));
-      const maxHeight = Number.isFinite(rawHeight) && rawHeight >= 360 && rawHeight <= 2160 ? rawHeight : 1080;
-      const sshHost = String(await store.get('sshHost', '')).trim();
-      const rawUser = String(await store.get('sshUser', 'root')).trim();
-      const sshUser = rawUser || 'root';
-      const sshPassword = String(await store.get('sshPassword', ''));
-      const sshSaveCreds = (await store.get('sshSaveCreds', true)) !== false;
-      const cfg: BridgeConfig = {
-        enabled, serverUrl, token, proxyMedia, maxHeight, sshHost, sshUser, sshPassword, sshSaveCreds
-      };
-      publishConfigToStorage(cfg);
-      return cfg;
-    } catch (_) {
-      const fallback: BridgeConfig = {
-        enabled: false, serverUrl: '', token: '', proxyMedia: true, maxHeight: 1080,
-        sshHost: '', sshUser: 'root', sshPassword: '', sshSaveCreds: true
-      };
-      publishConfigToStorage(fallback);
-      return fallback;
+      return await task;
+    } finally {
+      if (BridgePreferences.loadPromise === task) {
+        BridgePreferences.loadPromise = undefined;
+      }
     }
   }
 
@@ -249,6 +269,7 @@ export class BridgePreferences {
       sshPassword: patch.sshPassword !== undefined ? patch.sshPassword : (current.sshPassword ?? ''),
       sshSaveCreds: patch.sshSaveCreds !== undefined ? patch.sshSaveCreds : (current.sshSaveCreds !== false)
     };
+    BridgePreferences.loadedConfig = next;
     publishConfigToStorage(next);
     try {
       const store = await BridgePreferences.ensureStore(context);

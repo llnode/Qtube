@@ -114,9 +114,26 @@ function validateAllTarEntriesSafe(entries) {
   }
 }
 
+function validateTarVerboseTypesSafe(verboseLines) {
+  for (const raw of verboseLines) {
+    const line = String(raw || '');
+    if (!line.trim()) continue;
+    const modeChar = line[0];
+    // Only allow regular files ('-') and directories ('d'). Reject symlinks ('l'),
+    // hardlinks ('h'), block/char devices ('b'/'c'), and FIFOs ('p') to prevent tar-slip.
+    if (modeChar !== '-' && modeChar !== 'd') {
+      throw new Error(`unsafe_tar_entry_type:${modeChar}`);
+    }
+    if (line.includes(' -> ')) {
+      throw new Error('unsafe_tar_symlink');
+    }
+  }
+}
+
 function copyFilteredTree(srcPath, dstPath) {
   cpSync(srcPath, dstPath, {
     recursive: true,
+    verbatimSymlinks: true,
     filter: (p) => {
       const name = p.split('/').pop() || '';
       return name !== '.DS_Store' && !name.startsWith('._');
@@ -193,6 +210,12 @@ export function stageAndApplyOtaBundle({ bundleBuffer, dataDir, bakedDir }) {
     });
     const rawEntries = listOut.split(/\r?\n/).filter(Boolean);
     validateAllTarEntriesSafe(rawEntries);
+    const verboseOut = execFileSync('tar', ['-tvzf', tmpTar], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    validateTarVerboseTypesSafe(verboseOut.split(/\r?\n/).filter(Boolean));
 
     // Support both flat `qtube-bridge.tar.gz` (`src/...` or `./src/...`) and GitHub archive (`Qtube-main/bridge/src/...`)
     const hasFlatSrc = rawEntries.some((e) => e.replace(/^\.\//, '') === 'src/server.mjs');

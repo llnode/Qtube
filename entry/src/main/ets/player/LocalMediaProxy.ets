@@ -277,6 +277,11 @@ function trimLiveDvrLines(lines: string[]): string[] {
     else if (t.startsWith('#EXT-X-KEY:')) lastKey = lines[i];
   }
 
+  for (let i = 0; i < firstSegLine; i++) {
+    if (lines[i].trim() === '#EXT-X-DISCONTINUITY') {
+      droppedDisc++;
+    }
+  }
   const headerLines: string[] = [];
   let hasDiscSeq = false;
   for (let i = 0; i < firstSegLine; i++) {
@@ -290,7 +295,7 @@ function trimLiveDvrLines(lines: string[]): string[] {
       const baseDisc = Number.parseInt(t.slice('#EXT-X-DISCONTINUITY-SEQUENCE:'.length), 10) || 0;
       headerLines.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + (baseDisc + droppedDisc).toString());
     } else if (t.startsWith('#EXT-X-PROGRAM-DATE-TIME:') || t === '#EXT-X-DISCONTINUITY') {
-      if (t === '#EXT-X-DISCONTINUITY') droppedDisc++;
+      // Already counted before header emission.
     } else {
       headerLines.push(line);
     }
@@ -331,6 +336,8 @@ export class LocalMediaProxy {
   private static activeWarmCount: number = 0;
   private static warmWaitQueue: Array<() => void> = [];
   private static warmingTokens: Set<string> = new Set();
+  private static warmingPromises: Map<string, Promise<void>> = new Map();
+  private static lastEvictSweepAt: number = 0;
 
   static clearCache(): void {
     LocalMediaProxy.entries.clear();
@@ -338,6 +345,7 @@ export class LocalMediaProxy {
     LocalMediaProxy.urlToToken.clear();
     LocalMediaProxy.segmentUrlToToken.clear();
     LocalMediaProxy.warmingTokens.clear();
+    LocalMediaProxy.warmingPromises.clear();
     LocalMediaProxy.totalHeadBytes = 0;
   }
 
@@ -539,38 +547,53 @@ export class LocalMediaProxy {
         return;
       }
     }
+    const existingWarm = LocalMediaProxy.warmingPromises.get(token);
+    if (existingWarm) {
+      await existingWarm;
+      return;
+    }
     if (LocalMediaProxy.warmingTokens.has(token)) {
       return;
     }
     LocalMediaProxy.warmingTokens.add(token);
-    await LocalMediaProxy.acquireWarmSlot();
-    const req = http.createHttp();
-    try {
-      const endByte = entry.contentLength > 0 ? Math.min(entry.contentLength - 1, desiredBytes - 1) : (desiredBytes - 1);
-      const headers = buildEntryHeaders(entry, 'bytes=0-' + endByte.toString());
-      const resp = await req.request(entry.upstreamUrl, {
-        method: http.RequestMethod.GET,
-        header: headers,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        usingCache: false,
-        connectTimeout: 6000,
-        readTimeout: 10000
-      });
-      if ((resp.responseCode === 206 || resp.responseCode === 200) && resp.result instanceof ArrayBuffer && resp.result.byteLength > 0) {
-        if (entry.contentLength <= 0) {
-          const total = parseTotalFromHeaders(resp.header);
-          if (total > 0) entry.contentLength = total;
+    const task = (async (): Promise<void> => {
+      await LocalMediaProxy.acquireWarmSlot();
+      const req = http.createHttp();
+      try {
+        const endByte = entry.contentLength > 0 ? Math.min(entry.contentLength - 1, desiredBytes - 1) : (desiredBytes - 1);
+        const headers = buildEntryHeaders(entry, 'bytes=0-' + endByte.toString());
+        const resp = await req.request(entry.upstreamUrl, {
+          method: http.RequestMethod.GET,
+          header: headers,
+          expectDataType: http.HttpDataType.ARRAY_BUFFER,
+          usingCache: false,
+          connectTimeout: 6000,
+          readTimeout: 10000
+        });
+        if ((resp.responseCode === 206 || resp.responseCode === 200) && resp.result instanceof ArrayBuffer && resp.result.byteLength > 0) {
+          if (entry.contentLength <= 0) {
+            const total = parseTotalFromHeaders(resp.header);
+            if (total > 0) entry.contentLength = total;
+          }
+          const capped = resp.result.byteLength > desiredBytes
+            ? new Uint8Array(resp.result.slice(0, desiredBytes))
+            : new Uint8Array(resp.result.slice(0));
+          LocalMediaProxy.storeHeadBytes(entry, capped);
         }
-        const capped = resp.result.byteLength > desiredBytes
-          ? new Uint8Array(resp.result.slice(0, desiredBytes))
-          : new Uint8Array(resp.result.slice(0));
-        LocalMediaProxy.storeHeadBytes(entry, capped);
+      } catch (_) {
+      } finally {
+        req.destroy();
+        LocalMediaProxy.releaseWarmSlot();
+        LocalMediaProxy.warmingTokens.delete(token);
       }
-    } catch (_) {
+    })();
+    LocalMediaProxy.warmingPromises.set(token, task);
+    try {
+      await task;
     } finally {
-      req.destroy();
-      LocalMediaProxy.releaseWarmSlot();
-      LocalMediaProxy.warmingTokens.delete(token);
+      if (LocalMediaProxy.warmingPromises.get(token) === task) {
+        LocalMediaProxy.warmingPromises.delete(token);
+      }
     }
   }
 
@@ -598,6 +621,12 @@ export class LocalMediaProxy {
 
   private static evictEntriesIfNeeded(): void {
     const now = Date.now();
+    const overCapacity = LocalMediaProxy.entries.size > MAX_ENTRIES ||
+      LocalMediaProxy.segmentEntries.size > MAX_LIVE_SEGMENT_ENTRIES;
+    if (!overCapacity && now - LocalMediaProxy.lastEvictSweepAt < 15000) {
+      return;
+    }
+    LocalMediaProxy.lastEvictSweepAt = now;
     const expired: string[] = [];
     LocalMediaProxy.entries.forEach((e: LocalProxyEntry, tok: string) => {
       if (now - e.createdAt >= ENTRY_TTL_MS) {
@@ -628,6 +657,10 @@ export class LocalMediaProxy {
     if (data.byteLength <= 0 || data.byteLength > MAX_HEAD_CACHE_PER_ENTRY) {
       return;
     }
+    // Guard against clearCache()/eviction races: never account bytes for an orphaned entry.
+    if (LocalMediaProxy.entries.get(entry.token) !== entry) {
+      return;
+    }
     if (entry.headBytes) {
       if (entry.headBytes.byteLength >= data.byteLength) {
         return;
@@ -649,7 +682,11 @@ export class LocalMediaProxy {
     LocalMediaProxy.totalHeadBytes += data.byteLength;
   }
 
-  private static async probeEntryLength(entry: LocalProxyEntry, headOnly: boolean = false): Promise<number> {
+  private static async probeEntryLength(
+    entry: LocalProxyEntry,
+    headOnly: boolean = false,
+    setActiveHttp?: (req: http.HttpRequest | undefined) => void
+  ): Promise<number> {
     if (entry.contentLength > 0) {
       return entry.contentLength;
     }
@@ -659,6 +696,7 @@ export class LocalMediaProxy {
       return urlClen;
     }
     const req = http.createHttp();
+    setActiveHttp?.(req);
     try {
       const headers = buildEntryHeaders(entry, headOnly ? 'bytes=0-0' : 'bytes=0-65535');
       const resp = await req.request(entry.upstreamUrl, {
@@ -688,6 +726,7 @@ export class LocalMediaProxy {
       hilog.warn(0x0, TAG, 'Probe error token=%{public}s: %{public}s', entry.token, String((err as Error)?.message || err));
       return 0;
     } finally {
+      setActiveHttp?.(undefined);
       req.destroy();
     }
   }
@@ -718,7 +757,7 @@ export class LocalMediaProxy {
       }
     };
 
-    const abortAndClose = (): void => {
+    const abortAndClose = (peerClosed: boolean = false): void => {
       aborted = true;
       if (activeHttp) {
         try {
@@ -733,23 +772,19 @@ export class LocalMediaProxy {
         clearHeaderTimer();
         LocalMediaProxy.activeConnections = Math.max(0, LocalMediaProxy.activeConnections - 1);
         // Do NOT call conn.off(...) before or after close: NetStack destroys the client event manager.
-        conn.close().catch(() => {});
+        if (!peerClosed) {
+          conn.close().catch(() => {});
+        }
       }
     };
 
     headerTimer = setTimeout(() => {
       if (!dispatched) {
-        abortAndClose();
+        abortAndClose(false);
       }
     }, HEADER_IDLE_TIMEOUT_MS);
 
-    conn.on('close', () => {
-      abortAndClose();
-    });
-    conn.on('error', () => {
-      abortAndClose();
-    });
-
+    // Attach 'message' BEFORE 'close'/'error' so fast loopback GET frames are never missed.
     conn.on('message', (value: socket.SocketMessageInfo) => {
       if (dispatched || aborted) {
         return;
@@ -794,8 +829,15 @@ export class LocalMediaProxy {
           hilog.warn(0x0, TAG, 'Serve error token=%{public}s: %{public}s', entry.token, String(err?.message || err));
         }
       }).finally(() => {
-        abortAndClose();
+        abortAndClose(false);
       });
+    });
+
+    conn.on('close', () => {
+      abortAndClose(true);
+    });
+    conn.on('error', () => {
+      abortAndClose(false);
     });
   }
 
@@ -986,7 +1028,8 @@ export class LocalMediaProxy {
             try {
               client.destroy();
             } catch (_) {}
-          } else if (lowCt.startsWith('text/') || lowCt.startsWith('application/json') || lowCt.startsWith('application/xml')) {
+          } else if (lowCt.startsWith('text/html') || lowCt.startsWith('application/json') || lowCt.startsWith('application/xml') ||
+            (lowCt.startsWith('text/') && Number.parseInt(upstreamContentLength, 10) > 0 && Number.parseInt(upstreamContentLength, 10) < 4096)) {
             badContent = true;
             try {
               client.destroy();
@@ -1097,7 +1140,7 @@ export class LocalMediaProxy {
   ): Promise<void> {
     let totalSize = entry.contentLength;
     if (totalSize <= 0) {
-      totalSize = await LocalMediaProxy.probeEntryLength(entry, reqInfo.method === 'HEAD');
+      totalSize = await LocalMediaProxy.probeEntryLength(entry, reqInfo.method === 'HEAD', setActiveHttp);
     }
     if (isAborted()) return;
 
@@ -1137,12 +1180,12 @@ export class LocalMediaProxy {
 
     let responseHeadSent = false;
     let cursor = reqStart;
-    let prefetchedNext: PrefetchedLocalChunk | undefined = undefined;
+    const prefetchSlot: Array<PrefetchedLocalChunk | undefined> = [undefined];
 
     const cleanupPrefetched = (): void => {
-      if (prefetchedNext) {
-        const p = prefetchedNext;
-        prefetchedNext = undefined;
+      const p = prefetchSlot[0];
+      if (p) {
+        prefetchSlot[0] = undefined;
         p.onData = undefined;
         p.buffers.length = 0;
         try {
@@ -1153,79 +1196,102 @@ export class LocalMediaProxy {
       }
     };
 
+    const startPrefetchChunk = (nextPos: number, trackActiveHttp: boolean): void => {
+      if (prefetchSlot[0] || nextPos > reqEnd || isAborted()) {
+        return;
+      }
+      const nextChunkSize = selectLocalChunkSize(entry.upstreamUrl, entry.mimeType, totalSize, false);
+      const nextChunkEnd = Math.min(reqEnd, nextPos + nextChunkSize - 1);
+      const pClient = http.createHttp();
+      const pChunk: PrefetchedLocalChunk = {
+        chunkStart: nextPos,
+        chunkEnd: nextChunkEnd,
+        client: pClient,
+        buffers: [],
+        badContent: false,
+        threwErr: false,
+        httpStatus: 0,
+        onData: undefined,
+        donePromise: Promise.resolve()
+      };
+      if (trackActiveHttp) {
+        setActiveHttp(pClient);
+      }
+      pClient.on('headersReceive', (hdrs: Object) => {
+        if (!hdrs || typeof hdrs !== 'object') return;
+        const rec = hdrs as Record<string, Object | null | undefined>;
+        const keys = Object.keys(rec);
+        for (let i = 0; i < keys.length; i++) {
+          if (keys[i].toLowerCase() === 'content-type') {
+            const v = String(rec[keys[i]] || '').toLowerCase();
+            if (v.startsWith('text/html') || v.startsWith('application/json') || v.startsWith('application/xml')) {
+              pChunk.badContent = true;
+              try {
+                pClient.destroy();
+              } catch (_) {}
+            }
+            break;
+          }
+        }
+      });
+      pClient.on('dataReceive', (data: ArrayBuffer) => {
+        if (isAborted() || pChunk.badContent || !data || data.byteLength === 0) {
+          return;
+        }
+        const copy = data.slice(0);
+        if (pChunk.onData) {
+          pChunk.onData(copy);
+        } else {
+          pChunk.buffers.push(copy);
+        }
+      });
+      const pHeaders = buildEntryHeaders(entry, 'bytes=' + nextPos.toString() + '-' + nextChunkEnd.toString());
+      pChunk.donePromise = pClient.requestInStream(entry.upstreamUrl, {
+        method: http.RequestMethod.GET,
+        header: pHeaders,
+        connectTimeout: 10000,
+        readTimeout: 20000
+      }).then((status: number) => {
+        pChunk.httpStatus = status;
+      }).catch((err: Error) => {
+        pChunk.threwErr = true;
+        if (!isAborted()) {
+          hilog.warn(0x0, TAG, 'Pipelined chunk err token=%{public}s range=%{public}d-%{public}d: %{public}s',
+            entry.token, nextPos, nextChunkEnd, String(err?.message || err));
+        }
+      }).finally(() => {
+        try {
+          pClient.off('headersReceive');
+          pClient.off('dataReceive');
+          pClient.destroy();
+        } catch (_) {}
+      });
+      prefetchSlot[0] = pChunk;
+    };
+
     try {
-      if (entry.headBytes && cursor < entry.headBytes.byteLength) {
-        const availEnd = Math.min(reqEnd, entry.headBytes.byteLength - 1);
+      // Coalesce with an in-flight head warm so byte-0 playback reuses the warm fetch instead of duplicating it.
+      if (cursor === 0 && !entry.headBytes) {
+        const inFlightWarm = LocalMediaProxy.warmingPromises.get(entry.token);
+        if (inFlightWarm) {
+          await Promise.race<void>([
+            inFlightWarm.catch(() => {}),
+            delayMs(1200)
+          ]);
+          if (isAborted()) {
+            return;
+          }
+        }
+      }
+      // Snapshot headBytes into a local const BEFORE awaiting sendText so concurrent eviction/clearCache
+      // can never turn entry.headBytes into undefined mid-response and crash with TypeError.
+      const cachedHead = entry.headBytes;
+      if (cachedHead && cursor < cachedHead.byteLength) {
+        const availEnd = Math.min(reqEnd, cachedHead.byteLength - 1);
         const nextPos = availEnd + 1;
         // Pipeline next bounded upstream Range request concurrently while bursting cached headBytes
         // to loopback (matching Cloud `mediaProxy.mjs` v1.3.19 head-hit pipelining).
-        if (nextPos <= reqEnd && !isAborted()) {
-          const nextChunkSize = selectLocalChunkSize(entry.upstreamUrl, entry.mimeType, totalSize, false);
-          const nextChunkEnd = Math.min(reqEnd, nextPos + nextChunkSize - 1);
-          const pClient = http.createHttp();
-          const pChunk: PrefetchedLocalChunk = {
-            chunkStart: nextPos,
-            chunkEnd: nextChunkEnd,
-            client: pClient,
-            buffers: [],
-            badContent: false,
-            threwErr: false,
-            httpStatus: 0,
-            onData: undefined,
-            donePromise: Promise.resolve()
-          };
-          setActiveHttp(pClient);
-          pClient.on('headersReceive', (hdrs: Object) => {
-            if (!hdrs || typeof hdrs !== 'object') return;
-            const rec = hdrs as Record<string, Object | null | undefined>;
-            const keys = Object.keys(rec);
-            for (let i = 0; i < keys.length; i++) {
-              if (keys[i].toLowerCase() === 'content-type') {
-                const v = String(rec[keys[i]] || '').toLowerCase();
-                if (v.startsWith('text/') || v.startsWith('application/json')) {
-                  pChunk.badContent = true;
-                  try {
-                    pClient.destroy();
-                  } catch (_) {}
-                }
-                break;
-              }
-            }
-          });
-          pClient.on('dataReceive', (data: ArrayBuffer) => {
-            if (isAborted() || pChunk.badContent || !data || data.byteLength === 0) {
-              return;
-            }
-            const copy = data.slice(0);
-            if (pChunk.onData) {
-              pChunk.onData(copy);
-            } else {
-              pChunk.buffers.push(copy);
-            }
-          });
-          const pHeaders = buildEntryHeaders(entry, 'bytes=' + nextPos.toString() + '-' + nextChunkEnd.toString());
-          pChunk.donePromise = pClient.requestInStream(entry.upstreamUrl, {
-            method: http.RequestMethod.GET,
-            header: pHeaders,
-            connectTimeout: 10000,
-            readTimeout: 20000
-          }).then((status: number) => {
-            pChunk.httpStatus = status;
-          }).catch((err: Error) => {
-            pChunk.threwErr = true;
-            if (!isAborted()) {
-              hilog.warn(0x0, TAG, 'Pipelined chunk err token=%{public}s range=%{public}d-%{public}d: %{public}s',
-                entry.token, nextPos, nextChunkEnd, String(err?.message || err));
-            }
-          }).finally(() => {
-            try {
-              pClient.off('headersReceive');
-              pClient.off('dataReceive');
-              pClient.destroy();
-            } catch (_) {}
-          });
-          prefetchedNext = pChunk;
-        }
+        startPrefetchChunk(nextPos, true);
 
         try {
           await LocalMediaProxy.sendText(conn, respHead);
@@ -1235,9 +1301,9 @@ export class LocalMediaProxy {
           setActiveHttp(undefined);
           return;
         }
-        const slice = entry.headBytes.slice(cursor, availEnd + 1);
+        const slice = cachedHead.slice(cursor, availEnd + 1);
         try {
-          await conn.send({ data: slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) });
+          await conn.send({ data: slice.buffer });
         } catch (_) {
           cleanupPrefetched();
           setActiveHttp(undefined);
@@ -1248,6 +1314,8 @@ export class LocalMediaProxy {
 
       let isFirstChunk = !responseHeadSent;
       let consecutiveFailures = 0;
+      let totalRetries = 0;
+      const MAX_TOTAL_RETRIES = 6;
       while (cursor <= reqEnd && !isAborted()) {
         const chunkSize = selectLocalChunkSize(entry.upstreamUrl, entry.mimeType, totalSize, isFirstChunk);
         const chunkStart = cursor;
@@ -1274,6 +1342,11 @@ export class LocalMediaProxy {
           }
           const trimmed = copy.byteLength > remaining ? copy.slice(0, remaining) : copy;
           sentInChunk += trimmed.byteLength;
+          // Continuous steady-state N+1 chunk pipelining: once chunk N is flowing smoothly (>= 64 KiB),
+          // launch chunk N+1 ahead of EOF so chunk boundaries have 0ms inter-chunk TTFB stalls.
+          if (!prefetchSlot[0] && consecutiveFailures === 0 && sentInChunk >= 65536 && chunkEnd < reqEnd) {
+            startPrefetchChunk(chunkEnd + 1, false);
+          }
           if (captureHead && headLen + trimmed.byteLength <= MAX_HEAD_CACHE_PER_ENTRY) {
             headChunks.push(new Uint8Array(trimmed));
             headLen += trimmed.byteLength;
@@ -1298,9 +1371,10 @@ export class LocalMediaProxy {
           });
         };
 
-        if (prefetchedNext && prefetchedNext.chunkStart === chunkStart && prefetchedNext.chunkEnd === chunkEnd) {
-          const p = prefetchedNext;
-          prefetchedNext = undefined;
+        const readyPrefetch = prefetchSlot[0];
+        if (readyPrefetch && readyPrefetch.chunkStart === chunkStart && readyPrefetch.chunkEnd === chunkEnd) {
+          const p = readyPrefetch;
+          prefetchSlot[0] = undefined;
           setActiveHttp(p.client);
           try {
             badContent = p.badContent;
@@ -1339,7 +1413,7 @@ export class LocalMediaProxy {
               for (let i = 0; i < keys.length; i++) {
                 if (keys[i].toLowerCase() === 'content-type') {
                   const v = String(rec[keys[i]] || '').toLowerCase();
-                  if (v.startsWith('text/') || v.startsWith('application/json')) {
+                  if (v.startsWith('text/html') || v.startsWith('application/json') || v.startsWith('application/xml')) {
                     badContent = true;
                     try {
                       client.destroy();
@@ -1408,11 +1482,12 @@ export class LocalMediaProxy {
         // Recover seamlessly from mid-chunk drops, network timeouts, HTTP 429, or 5xx without tearing down libmpv!
         const nonRetryableHttp = httpStatus === 403 || httpStatus === 404 || httpStatus === 410 || badContent;
         const retryable = !nonRetryableHttp && (threwErr || httpStatus === 0 || httpStatus === 429 || httpStatus >= 500 || sentInChunk > 0);
-        if (retryable && consecutiveFailures < MAX_CHUNK_RETRIES) {
+        if (retryable && consecutiveFailures < MAX_CHUNK_RETRIES && totalRetries < MAX_TOTAL_RETRIES) {
+          totalRetries++;
           consecutiveFailures = sentInChunk > 0 ? 1 : (consecutiveFailures + 1);
           isFirstChunk = false;
-          hilog.warn(0x0, TAG, 'Recovering upstream drop at byte %{public}d/%{public}d (attempt %{public}d/%{public}d, http=%{public}d)',
-            cursor, totalSize, consecutiveFailures, MAX_CHUNK_RETRIES, httpStatus);
+          hilog.warn(0x0, TAG, 'Recovering upstream drop at byte %{public}d/%{public}d (attempt %{public}d/%{public}d, total %{public}d/%{public}d, http=%{public}d)',
+            cursor, totalSize, consecutiveFailures, MAX_CHUNK_RETRIES, totalRetries, MAX_TOTAL_RETRIES, httpStatus);
           await delayMs(250 * consecutiveFailures);
           continue;
         }

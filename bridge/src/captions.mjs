@@ -335,7 +335,10 @@ export async function fetchCaptionCatalogFromYouTube({
         }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!resp.ok) continue;
+      if (!resp.ok) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        continue;
+      }
       const data = await resp.json();
       const catalog = extractCaptionCatalogFromPlayerJson(data, hl);
       if (catalog.tracks.length > 0) {
@@ -343,6 +346,7 @@ export async function fetchCaptionCatalogFromYouTube({
       }
       if (!bestEmpty && data?.playabilityStatus?.status === 'OK') {
         bestEmpty = catalog;
+        break;
       }
     } catch (_) {
       // Try next InnerTube client
@@ -385,6 +389,7 @@ async function fetchTimedTextCuesOnce(baseUrl, { tlang = '', cookieHeader = '', 
     signal: AbortSignal.timeout(12_000),
   });
   if (!resp.ok) {
+    try { await resp.body?.cancel(); } catch (_) {}
     return { ok: false, status: resp.status, cues: [] };
   }
   const body = await resp.text();
@@ -427,6 +432,7 @@ async function translateSingleBatch(lines, sl, tl, fetchImpl, depth = 0) {
     signal: AbortSignal.timeout(12_000),
   });
   if (!resp.ok) {
+    try { await resp.body?.cancel(); } catch (_) {}
     throw new Error(`Translation upstream HTTP ${resp.status}`);
   }
   const data = await resp.json();
@@ -572,6 +578,17 @@ const MAX_TEXT_TRANSLATE_CACHE = 500;
 const TEXT_TRANSLATE_TTL_MS = 30 * 60_000;
 const textTranslateCache = new Map();
 
+export function sweepExpiredTranslateCache(now = Date.now()) {
+  let evicted = 0;
+  for (const [key, entry] of Array.from(textTranslateCache.entries())) {
+    if (!entry || now - (entry.at || 0) >= TEXT_TRANSLATE_TTL_MS) {
+      textTranslateCache.delete(key);
+      evicted++;
+    }
+  }
+  return evicted;
+}
+
 export async function translateTextViaGoogle({
   text,
   sourceLang = 'auto',
@@ -607,6 +624,7 @@ export async function translateTextViaGoogle({
     signal: AbortSignal.timeout(12_000),
   });
   if (!resp.ok) {
+    try { await resp.body?.cancel(); } catch (_) {}
     throw new Error(`Translation upstream HTTP ${resp.status}`);
   }
   const data = await resp.json();

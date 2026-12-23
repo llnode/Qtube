@@ -10,11 +10,13 @@
 #include <DeviceSecurityKit/device_security_mode.h>
 #endif
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -24,6 +26,7 @@
 namespace {
 constexpr size_t MAX_PLAYER_JS = 8 * 1024 * 1024;
 constexpr size_t MAX_CHALLENGES = 128;
+constexpr int IDLE_SHUTDOWN_SECONDS = 30;
 
 struct PreparedPlayer {
     std::string id;
@@ -31,7 +34,7 @@ struct PreparedPlayer {
 };
 
 std::mutex gMutex;
-std::map<std::string, PreparedPlayer> gPlayers;
+std::map<std::string, std::shared_ptr<const PreparedPlayer>> gPlayers;
 std::once_flag gInitFlag;
 JSVM_VMInfo gVmInfo{};
 
@@ -126,18 +129,38 @@ std::string JsvmString(JSVM_Env env, JSVM_Value value)
     return result;
 }
 
+std::string BuildWarmPayload(const PreparedPlayer& player)
+{
+    return "{\"type\":\"preprocessed\",\"player_id\":" + JsonEscape(player.id)
+        + ",\"replace_prepared\":true,\"preprocessed_player\":" + JsonEscape(player.preprocessed)
+        + ",\"requests\":[]}";
+}
+
 class CipherRuntime {
 public:
     static CipherRuntime& Instance() { static CipherRuntime runtime; return runtime; }
 
-    std::string Run(std::string source)
+    std::string Call(std::string jsonPayload, std::string warmPlayerId = {}, std::string requirePlayerId = {})
     {
         EnsureStarted();
         auto job = std::make_shared<Job>();
-        job->source = std::move(source);
+        job->payload = std::move(jsonPayload);
+        job->warmPlayerId = std::move(warmPlayerId);
+        job->requirePlayerId = std::move(requirePlayerId);
         {
             std::lock_guard lock(mutex_);
             if (!startupError_.empty()) throw std::runtime_error(startupError_);
+            if (!workerActive_) {
+                // Worker timed out between EnsureStarted and enqueue; restart cleanly.
+                if (thread_.joinable()) {
+                    thread_.join();
+                }
+                stopping_ = false;
+                ready_ = false;
+                workerActive_ = true;
+                startupError_.clear();
+                thread_ = std::thread([this] { Worker(); });
+            }
             queue_.push_back(job);
         }
         cv_.notify_one();
@@ -164,7 +187,9 @@ private:
     struct Job {
         std::mutex mutex;
         std::condition_variable cv;
-        std::string source;
+        std::string payload;
+        std::string warmPlayerId;
+        std::string requirePlayerId;
         std::string result;
         std::string error;
         bool done = false;
@@ -177,6 +202,7 @@ private:
     std::thread thread_;
     std::string startupError_;
     bool ready_ = false;
+    bool workerActive_ = false;
     bool stopping_ = false;
 
     static void Check(JSVM_Status status, const char* stage)
@@ -187,17 +213,26 @@ private:
     void EnsureStarted()
     {
         std::unique_lock lock(mutex_);
-        if (!thread_.joinable()) {
-            stopping_ = false;
-            ready_ = false;
-            startupError_.clear();
-            thread_ = std::thread([this] { Worker(); });
+        if (!workerActive_) {
+            if (thread_.joinable()) {
+                std::thread old = std::move(thread_);
+                lock.unlock();
+                old.join();
+                lock.lock();
+            }
+            if (!workerActive_) {
+                stopping_ = false;
+                ready_ = false;
+                workerActive_ = true;
+                startupError_.clear();
+                thread_ = std::thread([this] { Worker(); });
+            }
         }
         readyCv_.wait(lock, [&] { return ready_; });
         if (!startupError_.empty()) throw std::runtime_error(startupError_);
     }
 
-    std::string Execute(JSVM_Env env, const std::string& source, bool stringResult)
+    std::string ExecuteScript(JSVM_Env env, const std::string& source, bool stringResult)
     {
         JSVM_HandleScope scope = nullptr;
         Check(OH_JSVM_OpenHandleScope(env, &scope), "open handle scope");
@@ -218,26 +253,66 @@ private:
         }
     }
 
+    std::string CallEjsFunction(JSVM_Env env, JSVM_Ref fnRef, const std::string& jsonPayload)
+    {
+        JSVM_HandleScope scope = nullptr;
+        Check(OH_JSVM_OpenHandleScope(env, &scope), "open handle scope");
+        try {
+            JSVM_Value global = nullptr;
+            Check(OH_JSVM_GetGlobal(env, &global), "get global");
+            JSVM_Value fn = nullptr;
+            Check(OH_JSVM_GetReferenceValue(env, fnRef, &fn), "get ejs ref");
+            JSVM_Value arg = nullptr;
+            Check(OH_JSVM_CreateStringUtf8(env, jsonPayload.c_str(), jsonPayload.size(), &arg), "create payload");
+            JSVM_Value value = nullptr;
+            Check(OH_JSVM_CallFunction(env, global, fn, 1, &arg, &value), "call ejs");
+            std::string result = JsvmString(env, value);
+            OH_JSVM_CloseHandleScope(env, scope);
+            return result;
+        } catch (...) {
+            OH_JSVM_CloseHandleScope(env, scope);
+            throw;
+        }
+    }
+
     void Worker()
     {
         JSVM_VM vm = nullptr;
         JSVM_VMScope vmScope = nullptr;
         JSVM_Env env = nullptr;
         JSVM_EnvScope envScope = nullptr;
+        JSVM_Ref ejsFnRef = nullptr;
+        std::set<std::string> warmedInVm;
         try {
             InitJsvm();
             JSVM_CreateVMOptions options{};
-            options.maxOldGenerationSize = 96 * 1024 * 1024;
-            options.maxYoungGenerationSize = 24 * 1024 * 1024;
+            options.maxOldGenerationSize = 48 * 1024 * 1024;
+            options.maxYoungGenerationSize = 12 * 1024 * 1024;
             Check(OH_JSVM_CreateVM(&options, &vm), "create VM");
             Check(OH_JSVM_OpenVMScope(vm, &vmScope), "open VM scope");
             Check(OH_JSVM_CreateEnv(vm, 0, nullptr, &env), "create env");
             Check(OH_JSVM_OpenEnvScope(env, &envScope), "open env scope");
-            Execute(env, std::string(YOURPIPE_EJS_BUNDLE), false);
-            OH_LOG_INFO(LOG_APP, "persistent JSVM runtime ready");
+            ExecuteScript(env, std::string(YOURPIPE_EJS_BUNDLE), false);
+            {
+                JSVM_HandleScope scope = nullptr;
+                Check(OH_JSVM_OpenHandleScope(env, &scope), "open init scope");
+                try {
+                    JSVM_Value global = nullptr;
+                    Check(OH_JSVM_GetGlobal(env, &global), "get global");
+                    JSVM_Value fn = nullptr;
+                    Check(OH_JSVM_GetNamedProperty(env, global, "__yourpipeEjs", &fn), "get __yourpipeEjs");
+                    Check(OH_JSVM_CreateReference(env, fn, 1, &ejsFnRef), "ref __yourpipeEjs");
+                    OH_JSVM_CloseHandleScope(env, scope);
+                } catch (...) {
+                    OH_JSVM_CloseHandleScope(env, scope);
+                    throw;
+                }
+            }
+            OH_LOG_INFO(LOG_APP, "JSVM runtime ready (48MiB cap, 30s idle auto-shutdown)");
         } catch (const std::exception& e) {
             std::lock_guard lock(mutex_);
             startupError_ = e.what();
+            workerActive_ = false;
         }
         {
             std::lock_guard lock(mutex_);
@@ -245,23 +320,72 @@ private:
         }
         readyCv_.notify_all();
 
-        while (env) {
+        while (env && ejsFnRef) {
             std::shared_ptr<Job> job;
             {
                 std::unique_lock lock(mutex_);
-                cv_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
-                if (stopping_ && queue_.empty()) break;
+                const bool woke = cv_.wait_for(
+                    lock,
+                    std::chrono::seconds(IDLE_SHUTDOWN_SECONDS),
+                    [&] { return stopping_ || !queue_.empty(); }
+                );
+                if (!woke && queue_.empty()) {
+                    workerActive_ = false;
+                    OH_LOG_INFO(LOG_APP, "JSVM idle for %{public}ds; tearing down VM to reclaim RAM", IDLE_SHUTDOWN_SECONDS);
+                    break;
+                }
+                if (stopping_ && queue_.empty()) {
+                    workerActive_ = false;
+                    break;
+                }
                 job = queue_.front();
                 queue_.pop_front();
             }
-            try { job->result = Execute(env, job->source, true); }
-            catch (const std::exception& e) { job->error = e.what(); }
+            try {
+                if (!job->requirePlayerId.empty() && warmedInVm.find(job->requirePlayerId) == warmedInVm.end()) {
+                    std::shared_ptr<const PreparedPlayer> player;
+                    {
+                        std::lock_guard lock(gMutex);
+                        auto it = gPlayers.find(job->requirePlayerId);
+                        if (it != gPlayers.end()) {
+                            player = it->second;
+                        }
+                    }
+                    if (!player) {
+                        throw std::runtime_error("player is not prepared");
+                    }
+                    CallEjsFunction(env, ejsFnRef, BuildWarmPayload(*player));
+                    warmedInVm.insert(player->id);
+                }
+                job->result = CallEjsFunction(env, ejsFnRef, job->payload);
+                if (!job->warmPlayerId.empty()) {
+                    warmedInVm.insert(job->warmPlayerId);
+                }
+            } catch (const std::exception& e) {
+                job->error = e.what();
+            }
             {
                 std::lock_guard lock(job->mutex);
                 job->done = true;
             }
             job->cv.notify_one();
         }
+        {
+            std::lock_guard lock(mutex_);
+            workerActive_ = false;
+            // Fail any queued jobs if the VM failed to initialize or stopped unexpectedly.
+            while (!queue_.empty()) {
+                auto pending = queue_.front();
+                queue_.pop_front();
+                {
+                    std::lock_guard jlock(pending->mutex);
+                    pending->error = startupError_.empty() ? "JSVM worker stopped" : startupError_;
+                    pending->done = true;
+                }
+                pending->cv.notify_one();
+            }
+        }
+        if (ejsFnRef && env) OH_JSVM_DeleteReference(env, ejsFnRef);
         if (envScope) OH_JSVM_CloseEnvScope(env, envScope);
         if (env) OH_JSVM_DestroyEnv(env);
         if (vmScope) OH_JSVM_CloseVMScope(vm, vmScope);
@@ -271,13 +395,11 @@ private:
     ~CipherRuntime() { Shutdown(); }
 };
 
-std::string RunScript(const std::string& source) { return CipherRuntime::Instance().Run(source); }
-
-std::string BuildDecodeScript(const PreparedPlayer& player,
+std::string BuildDecodePayload(const std::string& playerId,
     const std::vector<std::string>& sigs, const std::vector<std::string>& ns)
 {
     std::ostringstream input;
-    input << "{\"type\":\"preprocessed\",\"player_id\":" << JsonEscape(player.id)
+    input << "{\"type\":\"preprocessed\",\"player_id\":" << JsonEscape(playerId)
         << ",\"requests\":[";
     bool needsComma = false;
     if (!ns.empty()) {
@@ -292,22 +414,13 @@ std::string BuildDecodeScript(const PreparedPlayer& player,
         input << "]}";
     }
     input << "]}";
-    return "__yourpipeEjs(" + JsonEscape(input.str()) + ")";
+    return input.str();
 }
 
-std::string BuildWarmScript(const PreparedPlayer& player)
+std::string BuildPreprocessPayload(const std::string& playerJs)
 {
-    std::string input = "{\"type\":\"preprocessed\",\"player_id\":" + JsonEscape(player.id)
-        + ",\"replace_prepared\":true,\"preprocessed_player\":" + JsonEscape(player.preprocessed)
-        + ",\"requests\":[]}";
-    return "__yourpipeEjs(" + JsonEscape(input) + ")";
-}
-
-std::string BuildPreprocessScript(const std::string& playerJs)
-{
-    std::string input = "{\"type\":\"player\",\"player\":" + JsonEscape(playerJs)
+    return "{\"type\":\"player\",\"player\":" + JsonEscape(playerJs)
         + ",\"requests\":[],\"output_preprocessed\":true}";
-    return "__yourpipeEjs(" + JsonEscape(input) + ")";
 }
 
 struct DecodeWork {
@@ -340,9 +453,10 @@ void ExecutePrepare(napi_env, void* data)
 {
     auto* work = static_cast<PrepareWork*>(data);
     try {
-        RunScript(BuildWarmScript(work->player));
+        auto sharedPlayer = std::make_shared<PreparedPlayer>(work->player);
+        CipherRuntime::Instance().Call(BuildWarmPayload(*sharedPlayer), sharedPlayer->id);
         std::lock_guard lock(gMutex);
-        gPlayers[work->player.id] = work->player;
+        gPlayers[sharedPlayer->id] = std::move(sharedPlayer);
     } catch (const std::exception& e) { work->error = e.what(); }
 }
 
@@ -368,7 +482,7 @@ void CompletePrepare(napi_env env, napi_status status, void* data)
 void ExecutePreprocess(napi_env, void* data)
 {
     auto* work = static_cast<PreprocessWork*>(data);
-    try { work->result = RunScript(BuildPreprocessScript(work->playerJs)); }
+    try { work->result = CipherRuntime::Instance().Call(BuildPreprocessPayload(work->playerJs)); }
     catch (const std::exception& e) { work->error = e.what(); }
 }
 
@@ -407,14 +521,17 @@ void ExecuteDecode(napi_env, void* data)
 {
     auto* work = static_cast<DecodeWork*>(data);
     try {
-        PreparedPlayer player;
         {
             std::lock_guard lock(gMutex);
-            auto it = gPlayers.find(work->playerId);
-            if (it == gPlayers.end()) throw std::runtime_error("player is not prepared");
-            player = it->second;
+            if (gPlayers.find(work->playerId) == gPlayers.end()) {
+                throw std::runtime_error("player is not prepared");
+            }
         }
-        work->result = RunScript(BuildDecodeScript(player, work->sigs, work->ns));
+        work->result = CipherRuntime::Instance().Call(
+            BuildDecodePayload(work->playerId, work->sigs, work->ns),
+            {},
+            work->playerId
+        );
     } catch (const std::exception& e) {
         work->error = e.what();
     }

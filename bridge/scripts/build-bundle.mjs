@@ -28,9 +28,6 @@ async function loadTool(relPath, fallbackPkg) {
 const esbuildMod = await loadTool('esbuild/lib/main.js', 'esbuild');
 const esbuild = esbuildMod.default || esbuildMod;
 
-const obfMod = await loadTool('javascript-obfuscator/dist/index.js', 'javascript-obfuscator');
-const JavaScriptObfuscator = obfMod.default || obfMod;
-
 const stageDir = resolve(process.argv[2] || join(BRIDGE_DIR, '.bundle-stage'));
 const serverSrcPath = join(BRIDGE_DIR, 'src', 'server.mjs');
 const pkgJsonPath = join(BRIDGE_DIR, 'package.json');
@@ -48,6 +45,19 @@ if (pkgJson.version !== bridgeVersion) {
   );
 }
 
+// Lightweight zero-overhead literal protection for internal solver client names
+// without heavy control-flow flattening or string-array wrappers that break V8 TurboFan JIT & bloat bundle 4.5x.
+const REDACTED_LITERALS = ['WEB_CREATOR', 'TV_DOWNGRADED', 'TV_SAMSUNG', 'WEB_SAFARI'];
+function encodeSensitiveLiterals(code) {
+  let out = code;
+  for (const lit of REDACTED_LITERALS) {
+    const b64 = Buffer.from(lit, 'utf8').toString('base64');
+    const expr = `Buffer.from("${b64}","base64").toString()`;
+    out = out.replaceAll(`"${lit}"`, expr).replaceAll(`'${lit}'`, expr);
+  }
+  return out;
+}
+
 async function bundleAndObfuscate({ entrySource, label, appendVersionExport = false }) {
   const built = await esbuild.build({
     stdin: {
@@ -61,47 +71,22 @@ async function bundleAndObfuscate({ entrySource, label, appendVersionExport = fa
     format: 'esm',
     target: 'node22',
     minify: true,
+    keepNames: false,
     legalComments: 'none',
-    external: ['youtubei.js'],
+    external: ['youtubei.js', 'undici'],
     write: false,
   });
 
   if (!built.outputFiles || built.outputFiles.length === 0) {
     throw new Error(`esbuild produced no output for ${label}`);
   }
-  const bundledCode = built.outputFiles[0].text;
-
-  const obfuscated = JavaScriptObfuscator.obfuscate(bundledCode, {
-    target: 'node',
-    compact: true,
-    identifierNamesGenerator: 'hexadecimal',
-    renameGlobals: false,
-    stringArray: true,
-    stringArrayEncoding: ['base64'],
-    stringArrayRotate: true,
-    stringArrayShuffle: true,
-    stringArrayThreshold: 1,
-    stringArrayCallsTransform: true,
-    stringArrayCallsTransformThreshold: 0.75,
-    stringArrayWrappersCount: 2,
-    stringArrayWrappersChainedCalls: true,
-    stringArrayWrappersType: 'function',
-    controlFlowFlattening: true,
-    controlFlowFlatteningThreshold: 0.25,
-    numbersToExpressions: true,
-    simplify: true,
-    deadCodeInjection: false,
-    debugProtection: false,
-    selfDefending: false,
-    splitStrings: false,
-    unicodeEscapeSequence: false,
-  }).getObfuscatedCode();
+  const bundledCode = encodeSensitiveLiterals(built.outputFiles[0].text);
 
   if (appendVersionExport) {
     // Preserves verbatim version marker for zero-SSH OTA compatibility with all prior v1.3.x containers.
-    return `${obfuscated}\nexport const BRIDGE_VERSION = '${bridgeVersion}';\n`;
+    return `${bundledCode}\nexport const BRIDGE_VERSION = '${bridgeVersion}';\n`;
   }
-  return `${obfuscated}\n`;
+  return `${bundledCode}\n`;
 }
 
 rmSync(stageDir, { recursive: true, force: true });

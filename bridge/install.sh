@@ -787,6 +787,7 @@ elif command -v firewall-cmd >/dev/null 2>&1 && $SUDO firewall-cmd --state >/dev
   if [ "$USE_OWN_CADDY" = "1" ] || [ "$SHARED_GATEWAY" = "1" ]; then
     $SUDO firewall-cmd --permanent --add-service=http >/dev/null 2>&1 || true
     $SUDO firewall-cmd --permanent --add-service=https >/dev/null 2>&1 || true
+    $SUDO firewall-cmd --permanent --add-port=443/udp >/dev/null 2>&1 || true
   else
     $SUDO firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 || true
   fi

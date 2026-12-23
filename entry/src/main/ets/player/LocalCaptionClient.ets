@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { HttpPool } from './HttpPool';
 import { trf } from '../i18n/UiLanguage';
 import { QtubeQidService } from '../qid/QtubeQidService';
 import {
@@ -314,6 +315,7 @@ export class LocalCaptionClient {
   static clearCaches(): void {
     LocalCaptionClient.catalogCache.clear();
     LocalCaptionClient.catalogInFlight.clear();
+    LocalCaptionClient.cuesInFlight.clear();
     LocalCaptionClient.textTranslateCache.clear();
   }
 
@@ -338,23 +340,43 @@ export class LocalCaptionClient {
     body?: string,
     timeoutMs: number = 12000
   ): Promise<HttpTextResult> {
-    const client = http.createHttp();
-    try {
-      const resp = await client.request(url, {
-        method,
-        header: headers,
-        extraData: body,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: Math.min(8000, timeoutMs),
-        readTimeout: timeoutMs
-      });
-      return {
-        status: resp.responseCode,
-        body: typeof resp.result === 'string' ? resp.result : ''
-      };
-    } finally {
-      client.destroy();
+    const resp = await HttpPool.requestText(
+      'youtube',
+      url,
+      method,
+      headers,
+      body,
+      Math.min(8000, timeoutMs),
+      timeoutMs
+    );
+    return {
+      status: resp.status,
+      body: resp.body
+    };
+  }
+
+  /**
+   * Seeds the local caption catalog directly from a `/youtubei/v1/player` JSON response already fetched
+   * by `LocalStreamSolver`, eliminating redundant caption-catalog `/player` POSTs on video start.
+   */
+  static seedCatalogFromPlayerJson(
+    videoId: string,
+    data: JsonObj,
+    hl: string = 'zh-CN',
+    gl: string = 'US'
+  ): void {
+    if (!videoId || !data) {
+      return;
     }
+    const playability = asObj(data['playabilityStatus']);
+    if (asStr(playability?.['status']) !== 'OK') {
+      return;
+    }
+    const cleanHl = (hl || 'zh-CN').trim() || 'zh-CN';
+    const cleanGl = (gl || 'US').trim() || 'US';
+    const catalog = LocalCaptionClient.parseCatalog(data, cleanHl);
+    LocalCaptionClient.putCatalog(videoId + '|' + cleanHl + '|' + cleanGl, catalog);
+    LocalCaptionClient.putCatalog(videoId + '|*|*', catalog);
   }
 
   private static putCatalog(key: string, entry: CachedLocalCatalog): void {
@@ -451,8 +473,9 @@ export class LocalCaptionClient {
     const cacheKey = videoId + '|' + cleanHl + '|' + cleanGl;
     if (forceRefresh) {
       LocalCaptionClient.catalogCache.delete(cacheKey);
+      LocalCaptionClient.catalogCache.delete(videoId + '|*|*');
     } else {
-      const cached = LocalCaptionClient.catalogCache.get(cacheKey);
+      const cached = LocalCaptionClient.catalogCache.get(cacheKey) ?? LocalCaptionClient.catalogCache.get(videoId + '|*|*');
       if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
         return cached;
       }
@@ -548,8 +571,11 @@ export class LocalCaptionClient {
               return catalog;
             }
             const playability = asObj(parsed['playabilityStatus']);
-            if (!bestEmpty && asStr(playability?.['status']) === 'OK') {
+            if (asStr(playability?.['status']) === 'OK') {
               bestEmpty = catalog;
+              // Authoritative playabilityStatus=OK with zero tracks means the video has no captions;
+              // stop immediately instead of hammering 3 more InnerTube clients.
+              break;
             }
           }
         } catch (_) {

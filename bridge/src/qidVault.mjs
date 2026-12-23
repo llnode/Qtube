@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { atomicWriteFileSync } from './atomicFile.mjs';
 
 const QID_ISSUER = (process.env.QID_ISSUER || 'https://account.qabc.net').trim().replace(/\/+$/, '');
 const ALLOWED_QID_CLIENTS = new Set(
@@ -10,7 +11,9 @@ const ALLOWED_QID_CLIENTS = new Set(
     .filter(Boolean)
 );
 const JWKS_TTL_MS = 10 * 60_000;
-const USERINFO_CACHE_TTL_MS = Math.max(0, Number(process.env.QID_USERINFO_CACHE_TTL_MS ?? 30_000) || 0);
+const USERINFO_CACHE_TTL_MS = Math.max(0, Number(process.env.QID_USERINFO_CACHE_TTL_MS ?? 300_000) || 0);
+const USERINFO_STALE_MAX_MS = 15 * 60_000;
+const VERIFIED_JWT_CACHE_MAX = 64;
 
 function base64UrlDecode(str) {
   let s = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
@@ -36,7 +39,11 @@ export class QidVault {
     this.vaultPath = path.join(dataDir, 'vault.json');
     this.encKey = crypto.createHash('sha256').update(`qtube-vault-v1:${bridgeToken}`).digest();
     this.jwksCache = { at: 0, keys: [] };
+    this.jwksInFlight = null;
+    this.jwksKeyCache = new Map(); // kid -> KeyObject
+    this.verifiedJwtCache = new Map(); // sha256(jwt) -> { user, expiresAt }
     this.userInfoCache = new Map();
+    this.userInfoInFlight = new Map();
     this.data = this._load();
   }
 
@@ -65,8 +72,7 @@ export class QidVault {
   }
 
   _persist() {
-    fs.mkdirSync(this.dataDir, { recursive: true });
-    fs.writeFileSync(this.vaultPath, JSON.stringify(this.data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    atomicWriteFileSync(this.vaultPath, JSON.stringify(this.data, null, 2), 0o600);
   }
 
   _encrypt(plaintext) {
@@ -98,17 +104,30 @@ export class QidVault {
     if (!force && this.jwksCache.keys.length > 0 && Date.now() - this.jwksCache.at < JWKS_TTL_MS) {
       return this.jwksCache.keys;
     }
-    const resp = await fetch(`${QID_ISSUER}/.well-known/jwks.json`, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(10_000)
-    });
-    if (!resp.ok) {
-      throw new Error(`QID JWKS fetch failed (${resp.status})`);
+    if (!force && this.jwksInFlight) {
+      return await this.jwksInFlight;
     }
-    const json = await resp.json();
-    const keys = Array.isArray(json?.keys) ? json.keys : [];
-    this.jwksCache = { at: Date.now(), keys };
-    return keys;
+    const task = (async () => {
+      const resp = await fetch(`${QID_ISSUER}/.well-known/jwks.json`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (!resp.ok) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        throw new Error(`QID JWKS fetch failed (${resp.status})`);
+      }
+      const json = await resp.json();
+      const keys = Array.isArray(json?.keys) ? json.keys : [];
+      this.jwksCache = { at: Date.now(), keys };
+      this.jwksKeyCache.clear();
+      return keys;
+    })().finally(() => {
+      if (this.jwksInFlight === task) {
+        this.jwksInFlight = null;
+      }
+    });
+    this.jwksInFlight = task;
+    return await task;
   }
 
   async _verifyJwtSignature(decoded) {
@@ -122,7 +141,12 @@ export class QidVault {
     }
     if (!jwk) return false;
 
-    const pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    const cacheKid = String(jwk.kid || kid || '_default');
+    let pubKey = this.jwksKeyCache.get(cacheKid);
+    if (!pubKey) {
+      pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+      this.jwksKeyCache.set(cacheKid, pubKey);
+    }
     const data = Buffer.from(decoded.signingInput, 'utf8');
     if (alg === 'RS256') {
       return crypto.verify('sha256', data, pubKey, decoded.signature);
@@ -139,54 +163,80 @@ export class QidVault {
   async _fetchUserInfo(accessToken) {
     const cleanToken = String(accessToken || '').trim();
     const tokenHash = crypto.createHash('sha256').update(cleanToken, 'utf8').digest('hex');
-    if (USERINFO_CACHE_TTL_MS > 0) {
-      const cached = this.userInfoCache.get(tokenHash);
-      if (cached && cached.expiresAt > Date.now()) {
-        return cached.user;
-      }
-      if (cached) {
-        this.userInfoCache.delete(tokenHash);
-      }
+    const now = Date.now();
+    const cached = USERINFO_CACHE_TTL_MS > 0 ? this.userInfoCache.get(tokenHash) : null;
+    if (cached && cached.expiresAt > now) {
+      return cached.user;
+    }
+    const pending = this.userInfoInFlight.get(tokenHash);
+    if (pending) {
+      return await pending;
     }
 
-    const resp = await fetch(`${QID_ISSUER}/oauth2/userinfo`, {
-      headers: {
-        Authorization: `Bearer ${cleanToken}`,
-        Accept: 'application/json'
-      },
-      signal: AbortSignal.timeout(10_000)
-    });
-    if (!resp.ok) {
-      throw new Error(`QID userinfo rejected (${resp.status})`);
-    }
-    const u = await resp.json();
-    const sub = String(u?.sub || '').trim();
-    if (!sub) {
-      throw new Error('QID userinfo missing sub');
-    }
-    const user = {
-      sub,
-      name: String(u?.name || u?.preferred_username || '').trim(),
-      email: String(u?.email || '').trim(),
-      picture: String(u?.picture || '').trim()
-    };
-    if (USERINFO_CACHE_TTL_MS > 0) {
-      let expiresAt = Date.now() + USERINFO_CACHE_TTL_MS;
-      const decoded = decodeJwtUnverified(cleanToken);
-      const expSec = Number(decoded?.payload?.exp || 0);
-      if (Number.isFinite(expSec) && expSec > 0) {
-        expiresAt = Math.min(expiresAt, expSec * 1000);
-      }
-      if (expiresAt > Date.now()) {
-        this.userInfoCache.set(tokenHash, { user, expiresAt });
-        while (this.userInfoCache.size > 64) {
-          const oldest = this.userInfoCache.keys().next().value;
-          if (oldest === undefined) break;
-          this.userInfoCache.delete(oldest);
+    const task = (async () => {
+      try {
+        const resp = await fetch(`${QID_ISSUER}/oauth2/userinfo`, {
+          headers: {
+            Authorization: `Bearer ${cleanToken}`,
+            Accept: 'application/json'
+          },
+          signal: AbortSignal.timeout(10_000)
+        });
+        if (!resp.ok) {
+          try { await resp.body?.cancel(); } catch (_) {}
+          if (resp.status >= 500 && cached && cached.staleUntil > Date.now()) {
+            return cached.user;
+          }
+          if (resp.status === 401 || resp.status === 403) {
+            this.userInfoCache.delete(tokenHash);
+          }
+          throw new Error(`QID userinfo rejected (${resp.status})`);
         }
+        const u = await resp.json();
+        const sub = String(u?.sub || '').trim();
+        if (!sub) {
+          throw new Error('QID userinfo missing sub');
+        }
+        const user = {
+          sub,
+          name: String(u?.name || u?.preferred_username || '').trim(),
+          email: String(u?.email || '').trim(),
+          picture: String(u?.picture || '').trim()
+        };
+        if (USERINFO_CACHE_TTL_MS > 0) {
+          const tNow = Date.now();
+          let expiresAt = tNow + USERINFO_CACHE_TTL_MS;
+          let staleUntil = tNow + USERINFO_STALE_MAX_MS;
+          const decoded = decodeJwtUnverified(cleanToken);
+          const expSec = Number(decoded?.payload?.exp || 0);
+          if (Number.isFinite(expSec) && expSec > 0) {
+            expiresAt = Math.min(expiresAt, expSec * 1000);
+            staleUntil = Math.min(staleUntil, expSec * 1000);
+          }
+          if (expiresAt > tNow) {
+            this.userInfoCache.delete(tokenHash);
+            this.userInfoCache.set(tokenHash, { user, expiresAt, staleUntil });
+            while (this.userInfoCache.size > 64) {
+              const oldest = this.userInfoCache.keys().next().value;
+              if (oldest === undefined) break;
+              this.userInfoCache.delete(oldest);
+            }
+          }
+        }
+        return user;
+      } catch (err) {
+        if (cached && cached.staleUntil > Date.now() && !/rejected \(4\d\d\)/.test(String(err?.message || ''))) {
+          return cached.user;
+        }
+        throw err;
       }
-    }
-    return user;
+    })().finally(() => {
+      if (this.userInfoInFlight.get(tokenHash) === task) {
+        this.userInfoInFlight.delete(tokenHash);
+      }
+    });
+    this.userInfoInFlight.set(tokenHash, task);
+    return await task;
   }
 
   /**
@@ -200,6 +250,14 @@ export class QidVault {
 
     // 1. Prefer id_token verification via JWKS (stateless, fast, checks aud against allowed QID clients)
     if (rawId) {
+      const jwtHash = crypto.createHash('sha256').update(rawId, 'utf8').digest('hex');
+      const cachedJwt = this.verifiedJwtCache.get(jwtHash);
+      if (cachedJwt) {
+        if (cachedJwt.expiresAt > Date.now()) {
+          return cachedJwt.user;
+        }
+        this.verifiedJwtCache.delete(jwtHash);
+      }
       const decoded = decodeJwtUnverified(rawId);
       if (decoded && decoded.payload) {
         const typ = String(decoded.header?.typ || '');
@@ -218,12 +276,22 @@ export class QidVault {
             }
           }
           if (sigOk) {
-            return {
+            const user = {
               sub,
               name: String(decoded.payload.name || '').trim(),
               email: String(decoded.payload.email || '').trim(),
               picture: String(decoded.payload.picture || '').trim()
             };
+            const expMs = Math.min(Date.now() + 5 * 60_000, exp * 1000);
+            if (expMs > Date.now()) {
+              this.verifiedJwtCache.set(jwtHash, { user, expiresAt: expMs });
+              while (this.verifiedJwtCache.size > VERIFIED_JWT_CACHE_MAX) {
+                const oldest = this.verifiedJwtCache.keys().next().value;
+                if (oldest === undefined) break;
+                this.verifiedJwtCache.delete(oldest);
+              }
+            }
+            return user;
           }
           rejectedAsIdToken = true;
         } else if (typ === 'JWT' || (iss === QID_ISSUER && audOk && (typ === 'JWT' || typ === ''))) {

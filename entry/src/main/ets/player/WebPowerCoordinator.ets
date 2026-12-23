@@ -82,6 +82,10 @@ export class WebPowerCoordinator {
   private static lastRenderExitAt: number = 0;
   private static lastRenderTerminateAt: number = 0;
 
+  static isWebInitialized(): boolean {
+    return WebPowerCoordinator.webReady;
+  }
+
   static markWebReady(): void {
     WebPowerCoordinator.webReady = true;
     if (WebPowerCoordinator.owners.size === 0 && !WebPowerCoordinator.timersPaused) {

@@ -1,6 +1,7 @@
 import { webview } from '@kit.ArkWeb';
+import playerBridge from 'libqtube_player.so';
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want, wantConstant } from '@kit.AbilityKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -54,6 +55,9 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate(AUTOPLAY_NEXT_KEY, true);
     AppStorage.setOrCreate(GLASS_INTENSITY_KEY, DEFAULT_GLASS_INTENSITY);
     this.syncResolvedDark();
+    try {
+      playerBridge.preloadEngine();
+    } catch (_) {}
     AudioSyncManager.init();
     BridgePreferences.load(this.context).catch(() => {});
     QtubeQidService.init(this.context).catch(() => {});
@@ -71,7 +75,7 @@ export default class EntryAbility extends UIAbility {
         'qCloudProxyMedia': AppStorage.get<boolean>(BRIDGE_PROXY_MEDIA_KEY) !== false,
         'qCloudMaxHeight': AppStorage.get<number>(BRIDGE_MAX_HEIGHT_KEY) ?? 1080,
         'qCloudRemoteVersion': AppStorage.get<string>(BRIDGE_REMOTE_API_VERSION_KEY) ?? '',
-        'playerMode': isBridgeActiveNow() ? 'qCloud-native' : (AppStorage.get<string>('qtubeMseSource') || 'local-native'),
+        'playerMode': isBridgeActiveNow() ? 'qCloud-native' : 'local-native',
         'hardwareDecode': AppStorage.get<boolean>('qtubeHardwareDecode') === true,
         'audioRoute': AppStorage.get<string>(AUDIO_OUTPUT_ROUTE_KEY) ?? 'speaker',
         'bluetoothAutoSync': AppStorage.get<boolean>(BLUETOOTH_AUTO_SYNC_KEY) !== false,
@@ -96,17 +100,6 @@ export default class EntryAbility extends UIAbility {
     } catch (_) {
       AppStorage.setOrCreate('qtubeShaderCacheDir', '');
     }
-    const source = want.parameters?.qtubeMseSource;
-    const explicitProbe = this.context.applicationInfo.debug &&
-      (source === 'youtube' || source === 'fixture' || source === 'rolling' || source === 'audio');
-    const mseProbe = explicitProbe ? source : 'rolling';
-    AppStorage.setOrCreate('qtubeDeferredRelay', explicitProbe && source === 'audio');
-    AppStorage.setOrCreate('qtubeMseSource', mseProbe);
-    const video = want.parameters?.qtubeMseVideo;
-    AppStorage.setOrCreate('qtubeMseVideo',
-      (mseProbe === 'rolling' || mseProbe === 'audio') && typeof video === 'string' && /^[A-Za-z0-9_-]{11}$/.test(video) ? video : '');
-    AppStorage.setOrCreate('qtubeNativeProbe',
-      mseProbe !== '');
     AppStorage.setOrCreate('videoLinkFixture',
       this.context.applicationInfo.debug && want.parameters?.videoLinkFixture === true);
     AppStorage.setOrCreate('videoLinkCacheOnly',
@@ -193,9 +186,11 @@ export default class EntryAbility extends UIAbility {
         WebPowerCoordinator.flushIfIdle();
       }
     }, 50);
-    webview.WebCookieManager.saveCookieAsync().catch(() => {
-      hilog.warn(0x0, 'VideoLink', 'ArkWeb session could not be flushed');
-    });
+    if (WebPowerCoordinator.isWebInitialized()) {
+      webview.WebCookieManager.saveCookieAsync().catch(() => {
+        hilog.warn(0x0, 'VideoLink', 'ArkWeb session could not be flushed');
+      });
+    }
   }
 
   onWindowStageDestroy(): void {
@@ -267,8 +262,10 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     try {
-      const topHeight = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height;
-      AppStorage.setOrCreate('statusBarInset', topHeight);
+      const topHeightPx = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height;
+      const density = display.getDefaultDisplaySync().densityPixels || 1;
+      const topHeightVp = topHeightPx > 0 ? Math.round(topHeightPx / density) : 0;
+      AppStorage.setOrCreate('statusBarInset', topHeightVp);
     } catch (_) {
       AppStorage.setOrCreate('statusBarInset', 0);
     }
@@ -286,10 +283,12 @@ export default class EntryAbility extends UIAbility {
     if (!this.windowStageLoaded) {
       this.windowStageLoaded = true;
       try {
-        await BridgePreferences.load(this.context).catch(() => {});
-        await QtubeQidService.init(this.context).catch(() => {});
-        await OnboardingPreferences.load(this.context).catch(() => {});
-        await initializeUiLanguage(this.context).catch(() => {});
+        await Promise.all([
+          BridgePreferences.load(this.context).catch(() => {}),
+          QtubeQidService.init(this.context).catch(() => {}),
+          OnboardingPreferences.load(this.context).catch(() => {}),
+          initializeUiLanguage(this.context).catch(() => {})
+        ]);
         await stage.loadContent('pages/Index');
         if (!main) {
           main = await stage.getMainWindow();

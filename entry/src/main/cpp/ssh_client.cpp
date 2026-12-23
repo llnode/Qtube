@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
@@ -70,6 +71,89 @@ void SetPropInt32(napi_env env, napi_value obj, const char* key, int32_t val) {
   napi_set_named_property(env, obj, key, v);
 }
 
+std::string SafeStrError(int errNum) {
+  char errBuf[128] = {};
+  if (strerror_r(errNum, errBuf, sizeof(errBuf)) == 0) {
+    return std::string(errBuf);
+  }
+  return "errno=" + std::to_string(errNum);
+}
+
+std::string HexEncode(const unsigned char* bytes, size_t len) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len * 2);
+  for (size_t i = 0; i < len; ++i) {
+    out.push_back(kHex[(bytes[i] >> 4) & 0x0F]);
+    out.push_back(kHex[bytes[i] & 0x0F]);
+  }
+  return out;
+}
+
+std::string NormalizeHex(const std::string& input) {
+  std::string out;
+  out.reserve(input.size());
+  for (char c : input) {
+    if (c >= '0' && c <= '9') out.push_back(c);
+    else if (c >= 'a' && c <= 'f') out.push_back(c);
+    else if (c >= 'A' && c <= 'F') out.push_back(static_cast<char>(c - 'A' + 'a'));
+  }
+  return out;
+}
+
+std::string ComputeHostKeySha256Hex(LIBSSH2_SESSION* session) {
+  const char* digest = libssh2_hostkey_hash(session, LIBSSH2_HOSTKEY_HASH_SHA256);
+  if (!digest) {
+    return "";
+  }
+  return HexEncode(reinterpret_cast<const unsigned char*>(digest), 32);
+}
+
+bool VerifyHostKeyPin(
+    LIBSSH2_SESSION* session,
+    const std::string& expectedSha256,
+    std::string& actualOut,
+    std::string& errOut) {
+  actualOut = ComputeHostKeySha256Hex(session);
+  const std::string expected = NormalizeHex(expectedSha256);
+  if (expected.empty()) {
+    return true;
+  }
+  if (actualOut.empty() || actualOut != expected) {
+    errOut = "SSH 主机指纹不匹配（可能存在中间人攻击或服务器已重装系统）";
+    OH_LOG_ERROR(LOG_APP, "SSH host key mismatch expected=%{public}s actual=%{public}s",
+                 expected.c_str(), actualOut.c_str());
+    return false;
+  }
+  return true;
+}
+
+void AppendHeadTailBuffer(std::string& head, std::string& tail, const char* data, size_t len,
+                          size_t headLimit, size_t tailLimit) {
+  if (len == 0) return;
+  if (head.size() < headLimit) {
+    const size_t take = std::min(len, headLimit - head.size());
+    head.append(data, take);
+    data += take;
+    len -= take;
+  }
+  if (len == 0) return;
+  if (len >= tailLimit) {
+    tail.assign(data + (len - tailLimit), tailLimit);
+    return;
+  }
+  if (tail.size() + len > tailLimit) {
+    const size_t drop = (tail.size() + len) - tailLimit;
+    tail.erase(0, drop);
+  }
+  tail.append(data, len);
+}
+
+std::string MergeHeadTail(const std::string& head, const std::string& tail) {
+  if (tail.empty()) return head;
+  return head + "\n...[middle output truncated]...\n" + tail;
+}
+
 int ConnectTcpWithTimeout(const std::string& host, int port, int timeoutMs, std::string& errOut) {
   struct addrinfo hints {};
   hints.ai_family = AF_UNSPEC;
@@ -82,9 +166,16 @@ int ConnectTcpWithTimeout(const std::string& host, int port, int timeoutMs, std:
     return -1;
   }
 
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
   int sock = -1;
-  int lastErr = 0;
+  int lastErr = ETIMEDOUT;
   for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remainingMs <= 0) {
+      lastErr = ETIMEDOUT;
+      break;
+    }
     sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
     if (sock < 0) {
       lastErr = errno;
@@ -99,10 +190,21 @@ int ConnectTcpWithTimeout(const std::string& host, int port, int timeoutMs, std:
       break;
     }
     if (errno == EINPROGRESS) {
-      struct pollfd pfd {};
-      pfd.fd = sock;
-      pfd.events = POLLOUT;
-      int prc = poll(&pfd, 1, timeoutMs);
+      int prc = 0;
+      for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+          prc = 0;
+          break;
+        }
+        struct pollfd pfd {};
+        pfd.fd = sock;
+        pfd.events = POLLOUT;
+        prc = poll(&pfd, 1, static_cast<int>(std::min<long long>(left, 30000)));
+        if (prc < 0 && errno == EINTR) continue;
+        break;
+      }
       if (prc > 0) {
         int soErr = 0;
         socklen_t slen = sizeof(soErr);
@@ -131,7 +233,7 @@ int ConnectTcpWithTimeout(const std::string& host, int port, int timeoutMs, std:
     } else if (lastErr == ECONNREFUSED) {
       errOut = "SSH 连接被拒绝（请确认 SSH 端口正确且 sshd 正在运行）";
     } else {
-      errOut = std::string("TCP 连接失败: ") + strerror(lastErr);
+      errOut = std::string("TCP 连接失败: ") + SafeStrError(lastErr);
     }
     return -1;
   }
@@ -213,7 +315,14 @@ int WaitSocket(int sock, LIBSSH2_SESSION* session, int timeoutMs) {
   if (dir & LIBSSH2_SESSION_BLOCK_INBOUND) pfd.events |= POLLIN;
   if (dir & LIBSSH2_SESSION_BLOCK_OUTBOUND) pfd.events |= POLLOUT;
   if (pfd.events == 0) pfd.events = POLLIN;
-  return poll(&pfd, 1, timeoutMs);
+  int rc = 0;
+  do {
+    rc = poll(&pfd, 1, timeoutMs);
+  } while (rc < 0 && errno == EINTR);
+  if (rc > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
+    return -2;
+  }
+  return rc;
 }
 
 // ── Test Connection Async Job ──────────────────────────────────────────
@@ -225,9 +334,11 @@ struct TestJob {
   int port = 22;
   std::string username;
   std::string password;
+  std::string expectedHostKeySha256;
 
   bool ok = false;
   std::string banner;
+  std::string hostKeySha256;
   std::string error;
 };
 
@@ -260,7 +371,8 @@ void ExecuteTestJob(napi_env /*env*/, void* data) {
   } else {
     const char* b = libssh2_session_banner_get(session);
     if (b) job->banner = b;
-    if (AuthenticateSession(session, job->username, job->password, job->error)) {
+    if (VerifyHostKeyPin(session, job->expectedHostKeySha256, job->hostKeySha256, job->error) &&
+        AuthenticateSession(session, job->username, job->password, job->error)) {
       job->ok = true;
     }
   }
@@ -273,10 +385,12 @@ void ExecuteTestJob(napi_env /*env*/, void* data) {
 
 void CompleteTestJob(napi_env env, napi_status /*status*/, void* data) {
   auto* job = static_cast<TestJob*>(data);
+  WipeString(job->password);
   napi_value result = nullptr;
   napi_create_object(env, &result);
   SetPropBool(env, result, "ok", job->ok);
   SetPropString(env, result, "banner", job->banner);
+  SetPropString(env, result, "hostKeySha256", job->hostKeySha256);
   SetPropString(env, result, "error", job->error);
   napi_resolve_deferred(env, job->deferred, result);
   napi_delete_async_work(env, job->work);
@@ -294,12 +408,14 @@ struct ExecJob {
   int port = 22;
   std::string username;
   std::string password;
+  std::string expectedHostKeySha256;
   std::string remoteBundlePath;
   std::vector<uint8_t> bundleBytes;
   std::string command;
 
   bool ok = false;
   int exitCode = -1;
+  std::string hostKeySha256;
   std::string stdoutBuf;
   std::string stderrBuf;
   std::string error;
@@ -359,7 +475,7 @@ bool UploadViaSftp(LIBSSH2_SESSION* session, const std::string& remotePath, cons
         handle,
         reinterpret_cast<const char*>(bytes.data() + offset),
         bytes.size() - offset);
-    if (written < 0) {
+    if (written <= 0) {
       errOut = "上传服务端部署包失败（SFTP 写入中断）";
       libssh2_sftp_close(handle);
       libssh2_sftp_shutdown(sftp);
@@ -409,9 +525,19 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
     return;
   }
 
+  if (!VerifyHostKeyPin(session, job->expectedHostKeySha256, job->hostKeySha256, job->error)) {
+    WipeString(job->password);
+    std::vector<uint8_t>().swap(job->bundleBytes);
+    libssh2_session_disconnect(session, "hostkey mismatch");
+    libssh2_session_free(session);
+    close(sock);
+    return;
+  }
+
   if (!AuthenticateSession(session, job->username, job->password, job->error)) {
     OH_LOG_ERROR(LOG_APP, "SSH exec auth failed: %{public}s", job->error.c_str());
     WipeString(job->password);
+    std::vector<uint8_t>().swap(job->bundleBytes);
     libssh2_session_disconnect(session, "auth failed");
     libssh2_session_free(session);
     close(sock);
@@ -425,13 +551,17 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
   // Upload app-managed deploy bundle tarball via SFTP (zero external repo dependency on VPS)
   if (!job->remoteBundlePath.empty() && !job->bundleBytes.empty()) {
     EmitLogLine(job, "[SSH] 正在上传 Qtube Bridge 部署包 (" + std::to_string(job->bundleBytes.size() / 1024) + " KB)...");
-    if (!UploadViaSftp(session, job->remoteBundlePath, job->bundleBytes, job->error)) {
+    const bool uploaded = UploadViaSftp(session, job->remoteBundlePath, job->bundleBytes, job->error);
+    std::vector<uint8_t>().swap(job->bundleBytes);
+    if (!uploaded) {
       libssh2_session_disconnect(session, "sftp failed");
       libssh2_session_free(session);
       close(sock);
       return;
     }
     EmitLogLine(job, "[SSH] 部署包上传完成，开始构建并启动服务...");
+  } else {
+    std::vector<uint8_t>().swap(job->bundleBytes);
   }
 
   LIBSSH2_CHANNEL* channel = libssh2_channel_open_session(session);
@@ -453,71 +583,108 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
     return;
   }
 
-  // Non-blocking read loop for real-time stdout & stderr streaming with keepalive
+  // Non-blocking read loop for real-time stdout & stderr streaming with keepalive.
+  // Preserve both head (64 KB) and tail (192 KB) so QTUBE_INSTALL_RESULT= at end is never truncated.
   libssh2_session_set_blocking(session, 0);
   std::string outPending;
   std::string errPending;
+  std::string stdoutHead;
+  std::string stdoutTail;
+  std::string stderrHead;
+  std::string stderrTail;
   char buf[4096];
-  const time_t deadline = time(nullptr) + 600; // 10 min cap for Docker & Playwright image build
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(600);
   int keepaliveTicks = 0;
+  bool ioError = false;
+  bool eofSeen = false;
+  bool timedOut = false;
 
-  while (time(nullptr) < deadline) {
+  while (true) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timedOut = true;
+      job->error = "远程部署执行超时（超过 10 分钟）";
+      break;
+    }
     bool madeProgress = false;
 
     for (;;) {
       ssize_t n = libssh2_channel_read(channel, buf, sizeof(buf));
       if (n > 0) {
         madeProgress = true;
-        if (job->stdoutBuf.size() < 256 * 1024) {
-          job->stdoutBuf.append(buf, static_cast<size_t>(n));
-        }
+        AppendHeadTailBuffer(stdoutHead, stdoutTail, buf, static_cast<size_t>(n), 64 * 1024, 192 * 1024);
         FlushLines(job, outPending, buf, static_cast<size_t>(n));
-      } else if (n == LIBSSH2_ERROR_EAGAIN) {
+      } else if (n == LIBSSH2_ERROR_EAGAIN || n == 0) {
         break;
       } else {
+        char* sshErr = nullptr;
+        libssh2_session_last_error(session, &sshErr, nullptr, 0);
+        job->error = std::string("SSH 通道读取中断: ") + (sshErr ? sshErr : std::to_string(n));
+        ioError = true;
         break;
       }
     }
+    if (ioError) break;
 
     for (;;) {
       ssize_t n = libssh2_channel_read_stderr(channel, buf, sizeof(buf));
       if (n > 0) {
         madeProgress = true;
-        if (job->stderrBuf.size() < 128 * 1024) {
-          job->stderrBuf.append(buf, static_cast<size_t>(n));
-        }
+        AppendHeadTailBuffer(stderrHead, stderrTail, buf, static_cast<size_t>(n), 32 * 1024, 96 * 1024);
         FlushLines(job, errPending, buf, static_cast<size_t>(n));
-      } else if (n == LIBSSH2_ERROR_EAGAIN) {
+      } else if (n == LIBSSH2_ERROR_EAGAIN || n == 0) {
         break;
       } else {
+        char* sshErr = nullptr;
+        libssh2_session_last_error(session, &sshErr, nullptr, 0);
+        job->error = std::string("SSH 错误流读取中断: ") + (sshErr ? sshErr : std::to_string(n));
+        ioError = true;
         break;
       }
     }
+    if (ioError) break;
 
     if (libssh2_channel_eof(channel)) {
+      eofSeen = true;
       break;
     }
 
     if (!madeProgress) {
-      WaitSocket(sock, session, 500);
+      int wrc = WaitSocket(sock, session, 500);
+      if (wrc < 0) {
+        job->error = "SSH 底层网络连接异常断开";
+        ioError = true;
+        break;
+      }
       if (++keepaliveTicks >= 30) {
         keepaliveTicks = 0;
         int secToNext = 0;
-        libssh2_keepalive_send(session, &secToNext);
+        int krc = libssh2_keepalive_send(session, &secToNext);
+        if (krc != 0 && krc != LIBSSH2_ERROR_EAGAIN) {
+          job->error = "SSH 保活心跳失败，连接已断开";
+          ioError = true;
+          break;
+        }
       }
     }
   }
 
   if (!outPending.empty()) EmitLogLine(job, outPending);
   if (!errPending.empty()) EmitLogLine(job, errPending);
+  job->stdoutBuf = MergeHeadTail(stdoutHead, stdoutTail);
+  job->stderrBuf = MergeHeadTail(stderrHead, stderrTail);
 
-  libssh2_session_set_blocking(session, 1);
-  libssh2_channel_close(channel);
-  libssh2_channel_wait_closed(channel);
-  job->exitCode = libssh2_channel_get_exit_status(channel);
-  job->ok = (job->exitCode == 0);
-  if (!job->ok && job->error.empty()) {
-    job->error = "部署脚本退出码非 0（exitCode=" + std::to_string(job->exitCode) + "）";
+  if (!ioError && !timedOut) {
+    libssh2_session_set_blocking(session, 1);
+    libssh2_channel_close(channel);
+    libssh2_channel_wait_closed(channel);
+    job->exitCode = libssh2_channel_get_exit_status(channel);
+    job->ok = (eofSeen && job->exitCode == 0);
+    if (!job->ok && job->error.empty()) {
+      job->error = "部署脚本退出码非 0（exitCode=" + std::to_string(job->exitCode) + "）";
+    }
+  } else {
+    job->exitCode = -1;
+    job->ok = false;
   }
 
   libssh2_channel_free(channel);
@@ -528,6 +695,8 @@ void ExecuteExecJob(napi_env /*env*/, void* data) {
 
 void CompleteExecJob(napi_env env, napi_status /*status*/, void* data) {
   auto* job = static_cast<ExecJob*>(data);
+  WipeString(job->password);
+  std::vector<uint8_t>().swap(job->bundleBytes);
   if (job->logTsfn) {
     napi_release_threadsafe_function(job->logTsfn, napi_tsfn_release);
     job->logTsfn = nullptr;
@@ -536,6 +705,7 @@ void CompleteExecJob(napi_env env, napi_status /*status*/, void* data) {
   napi_create_object(env, &result);
   SetPropBool(env, result, "ok", job->ok);
   SetPropInt32(env, result, "exitCode", job->exitCode);
+  SetPropString(env, result, "hostKeySha256", job->hostKeySha256);
   SetPropString(env, result, "stdout", job->stdoutBuf);
   SetPropString(env, result, "stderr", job->stderrBuf);
   SetPropString(env, result, "error", job->error);
@@ -547,8 +717,8 @@ void CompleteExecJob(napi_env env, napi_status /*status*/, void* data) {
 // ── NAPI Entrypoints ───────────────────────────────────────────────────
 
 napi_value NapiTestConnection(napi_env env, napi_callback_info info) {
-  size_t argc = 4;
-  napi_value args[4] = {};
+  size_t argc = 5;
+  napi_value args[5] = {};
   napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
   auto* job = new TestJob();
@@ -556,20 +726,32 @@ napi_value NapiTestConnection(napi_env env, napi_callback_info info) {
   if (argc >= 2) napi_get_value_int32(env, args[1], &job->port);
   if (argc >= 3) job->username = ReadNapiString(env, args[2]);
   if (argc >= 4) job->password = ReadNapiString(env, args[3]);
+  if (argc >= 5) job->expectedHostKeySha256 = ReadNapiString(env, args[4]);
   if (job->port <= 0 || job->port > 65535) job->port = 22;
 
   napi_value promise = nullptr;
   napi_create_promise(env, &job->deferred, &promise);
   napi_value resourceName = nullptr;
   napi_create_string_utf8(env, "QtubeSshTest", NAPI_AUTO_LENGTH, &resourceName);
-  napi_create_async_work(env, nullptr, resourceName, ExecuteTestJob, CompleteTestJob, job, &job->work);
-  napi_queue_async_work(env, job->work);
+  if (napi_create_async_work(env, nullptr, resourceName, ExecuteTestJob, CompleteTestJob, job, &job->work) != napi_ok ||
+      napi_queue_async_work(env, job->work) != napi_ok) {
+    WipeString(job->password);
+    if (job->work) napi_delete_async_work(env, job->work);
+    napi_value result = nullptr;
+    napi_create_object(env, &result);
+    SetPropBool(env, result, "ok", false);
+    SetPropString(env, result, "banner", "");
+    SetPropString(env, result, "hostKeySha256", "");
+    SetPropString(env, result, "error", "无法调度 SSH 异步任务");
+    napi_resolve_deferred(env, job->deferred, result);
+    delete job;
+  }
   return promise;
 }
 
 napi_value NapiUploadAndExec(napi_env env, napi_callback_info info) {
-  size_t argc = 8;
-  napi_value args[8] = {};
+  size_t argc = 9;
+  napi_value args[9] = {};
   napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
 
   auto* job = new ExecJob();
@@ -593,7 +775,8 @@ napi_value NapiUploadAndExec(napi_env env, napi_callback_info info) {
       napi_typedarray_type type;
       size_t len = 0;
       void* ptr = nullptr;
-      if (napi_get_typedarray_info(env, args[5], &type, &len, &ptr, nullptr, nullptr) == napi_ok && ptr && len > 0) {
+      if (napi_get_typedarray_info(env, args[5], &type, &len, &ptr, nullptr, nullptr) == napi_ok &&
+          ptr && len > 0 && (type == napi_uint8_array || type == napi_uint8_clamped_array || type == napi_int8_array)) {
         job->bundleBytes.assign(static_cast<uint8_t*>(ptr), static_cast<uint8_t*>(ptr) + len);
       }
     }
@@ -608,14 +791,33 @@ napi_value NapiUploadAndExec(napi_env env, napi_callback_info info) {
       napi_create_threadsafe_function(env, args[7], nullptr, tsName, 0, 1, nullptr, nullptr, nullptr, CallJsLogLine, &job->logTsfn);
     }
   }
+  if (argc >= 9) job->expectedHostKeySha256 = ReadNapiString(env, args[8]);
   if (job->port <= 0 || job->port > 65535) job->port = 22;
 
   napi_value promise = nullptr;
   napi_create_promise(env, &job->deferred, &promise);
   napi_value resourceName = nullptr;
   napi_create_string_utf8(env, "QtubeSshExec", NAPI_AUTO_LENGTH, &resourceName);
-  napi_create_async_work(env, nullptr, resourceName, ExecuteExecJob, CompleteExecJob, job, &job->work);
-  napi_queue_async_work(env, job->work);
+  if (napi_create_async_work(env, nullptr, resourceName, ExecuteExecJob, CompleteExecJob, job, &job->work) != napi_ok ||
+      napi_queue_async_work(env, job->work) != napi_ok) {
+    WipeString(job->password);
+    std::vector<uint8_t>().swap(job->bundleBytes);
+    if (job->logTsfn) {
+      napi_release_threadsafe_function(job->logTsfn, napi_tsfn_release);
+      job->logTsfn = nullptr;
+    }
+    if (job->work) napi_delete_async_work(env, job->work);
+    napi_value result = nullptr;
+    napi_create_object(env, &result);
+    SetPropBool(env, result, "ok", false);
+    SetPropInt32(env, result, "exitCode", -1);
+    SetPropString(env, result, "hostKeySha256", "");
+    SetPropString(env, result, "stdout", "");
+    SetPropString(env, result, "stderr", "");
+    SetPropString(env, result, "error", "无法调度 SSH 部署异步任务");
+    napi_resolve_deferred(env, job->deferred, result);
+    delete job;
+  }
   return promise;
 }
 

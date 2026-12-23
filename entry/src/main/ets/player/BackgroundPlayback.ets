@@ -10,7 +10,7 @@ const PAUSE_TASK_GRACE_MS = 5000;
 const PAUSE_AUDIO_SESSION_GRACE_MS = 1200;
 const CLOSE_SESSION_GRACE_MS = 4500;
 const CLOSE_TASK_GRACE_MS = 5000;
-const HANDOFF_PRESERVE_MAX_MS = 4500;
+const HANDOFF_PRESERVE_MAX_MS = 15000;
 const LIVE_DURATION_METADATA_STEP_MS = 15000;
 const AVSESSION_PIN_KEY = '__qtube_avsession_pin';
 
@@ -98,6 +98,14 @@ export class BackgroundPlayback {
   private positionMs: number = 0;
   private speed: number = 1;
   private lastTimelineUpdate: number = 0;
+  private lastPublishedPlaying?: boolean;
+  private lastPublishedStateAt: number = 0;
+  private lastPublishedStatePosMs: number = 0;
+  private lastPublishedStateSpeed: number = 1;
+  private lastPublishedStateDurationMs: number = 0;
+  private lastMetadataSignature: string = '';
+  private artworkVersion: number = 0;
+  private metadataDebounceTimer: number = -1;
   private timelineQueued: boolean = false;
   private metadataQueued: boolean = false;
   private refreshQueued: boolean = false;
@@ -504,16 +512,27 @@ export class BackgroundPlayback {
   }
 
   private queueMetadataPublish(): void {
-    if (!BackgroundPlayback.sharedSession || BackgroundPlayback.activeOwner !== this || this.metadataQueued) {
+    if (!BackgroundPlayback.sharedSession || BackgroundPlayback.activeOwner !== this) {
       return;
     }
-    this.metadataQueued = true;
-    BackgroundPlayback.enqueue(async () => {
-      this.metadataQueued = false;
-      if (BackgroundPlayback.activeOwner === this && !this.closed) {
-        await this.publishMetadata();
+    // Coalesce bursty startup metadata updates (setAsset + title/artist + duration + artwork)
+    // into a single setAVMetadata IPC so HarmonyOS avsession_service syncExecutor does not saturate.
+    if (this.metadataDebounceTimer !== -1) {
+      clearTimeout(this.metadataDebounceTimer);
+    }
+    this.metadataDebounceTimer = setTimeout(() => {
+      this.metadataDebounceTimer = -1;
+      if (!BackgroundPlayback.sharedSession || BackgroundPlayback.activeOwner !== this || this.closed || this.metadataQueued) {
+        return;
       }
-    });
+      this.metadataQueued = true;
+      BackgroundPlayback.enqueue(async () => {
+        this.metadataQueued = false;
+        if (BackgroundPlayback.activeOwner === this && !this.closed) {
+          await this.publishMetadata();
+        }
+      });
+    }, 80);
   }
 
   setAsset(assetId: string, title: string): void {
@@ -521,6 +540,9 @@ export class BackgroundPlayback {
     this.title = title;
     this.artist = '';
     this.artwork = undefined;
+    this.artworkVersion++;
+    this.lastMetadataSignature = '';
+    this.lastPublishedPlaying = undefined;
     this.durationMs = 0;
     this.publishedDurationMs = 0;
     this.positionMs = 0;
@@ -534,9 +556,12 @@ export class BackgroundPlayback {
     if (this.title === title && this.artist === artist && this.artwork === artwork) {
       return;
     }
+    if (this.artwork !== artwork) {
+      this.artwork = artwork;
+      this.artworkVersion++;
+    }
     this.title = title;
     this.artist = artist;
-    this.artwork = artwork;
     this.queueMetadataPublish();
   }
 
@@ -678,6 +703,10 @@ export class BackgroundPlayback {
     this.pausedByFocus = false;
     this.preservedOnPause = false;
     this.artwork = undefined;
+    if (this.metadataDebounceTimer !== -1) {
+      clearTimeout(this.metadataDebounceTimer);
+      this.metadataDebounceTimer = -1;
+    }
     if (BackgroundPlayback.activeOwner === this) {
       BackgroundPlayback.activeOwner = undefined;
       clearTimeout(BackgroundPlayback.handoffExpiryTimer);
@@ -695,17 +724,24 @@ export class BackgroundPlayback {
     if (!session || !BackgroundPlayback.sharedSessionActive || BackgroundPlayback.activeOwner !== this) {
       return;
     }
-    const metadata: avSession.AVMetadata = { assetId: this.assetId, title: this.title || 'Qtube' };
+    const title = this.title || 'Qtube';
+    const hasPixelMapArtwork = Boolean(this.artwork && typeof this.artwork !== 'string');
+    const sig = `${this.assetId}|${title}|${this.artist}|${this.durationMs}|${hasPixelMapArtwork ? this.artworkVersion : 'none'}`;
+    if (sig === this.lastMetadataSignature) {
+      return;
+    }
+    const metadata: avSession.AVMetadata = { assetId: this.assetId, title };
     if (this.artist) {
       metadata.artist = this.artist;
     }
     if (this.durationMs > 0) {
       metadata.duration = this.durationMs;
     }
-    if (this.artwork && typeof this.artwork !== 'string') {
+    if (hasPixelMapArtwork && this.artwork && typeof this.artwork !== 'string') {
       metadata.mediaImage = this.artwork;
     }
     this.publishedDurationMs = this.durationMs;
+    this.lastMetadataSignature = sig;
     await session.setAVMetadata(metadata);
     if (metadata.mediaImage) {
       hilog.info(0x0, 'QtubeRelay', 'AVSession creator artwork published pixelMap=1');
@@ -718,12 +754,30 @@ export class BackgroundPlayback {
       return;
     }
     const now = Date.now();
+    const speed = Number.isFinite(this.speed) && this.speed > 0 ? this.speed : 1;
+    const posMs = Math.max(0, this.positionMs);
+    if (this.lastPublishedPlaying === playing &&
+      this.lastPublishedStateDurationMs === this.durationMs &&
+      this.lastPublishedStateSpeed === speed &&
+      (now - this.lastPublishedStateAt) < 1000) {
+      const expectedPos = playing ?
+        this.lastPublishedStatePosMs + Math.round((now - this.lastPublishedStateAt) * speed) :
+        this.lastPublishedStatePosMs;
+      if (Math.abs(posMs - expectedPos) < 1500) {
+        return;
+      }
+    }
     this.lastTimelineUpdate = now;
+    this.lastPublishedPlaying = playing;
+    this.lastPublishedStateAt = now;
+    this.lastPublishedStatePosMs = posMs;
+    this.lastPublishedStateSpeed = speed;
+    this.lastPublishedStateDurationMs = this.durationMs;
     const state: avSession.AVPlaybackState = {
       state: playing ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
-      position: { elapsedTime: Math.max(0, this.positionMs), updateTime: now },
+      position: { elapsedTime: posMs, updateTime: now },
       // HarmonyOS AVPlaybackState::IsValid requires speed > 0 even in PLAYBACK_STATE_PAUSE.
-      speed: Number.isFinite(this.speed) && this.speed > 0 ? this.speed : 1
+      speed
     };
     if (this.durationMs > 0) {
       state.duration = this.durationMs;
@@ -755,44 +809,63 @@ export class BackgroundPlayback {
       return;
     }
     const agent = await BackgroundPlayback.buildLaunchAgent(this.context);
-    if (!BackgroundPlayback.sharedSession) {
-      const session = await avSession.createAVSession(this.context, 'Qtube', 'video');
-      try {
-        session.on('play', () => BackgroundPlayback.activeOwner?.control(true));
-        session.on('pause', () => BackgroundPlayback.activeOwner?.control(false));
-        session.on('stop', () => BackgroundPlayback.activeOwner?.control(false));
-        session.on('seek', (milliseconds: number) => BackgroundPlayback.activeOwner?.seekTo?.(milliseconds / 1000));
-        session.on('playNext', () => BackgroundPlayback.activeOwner?.nextHandler?.());
-        session.on('playPrevious', () => BackgroundPlayback.activeOwner?.previousHandler?.());
-        await session.setLaunchAbility(agent).catch(() => {});
-        await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY).catch((error: BusinessError) => {
-          hilog.warn(0x0, 'QtubeRelay', 'setBackgroundPlayMode skipped code=%{public}d', error.code);
-        });
-        await session.activate();
-        BackgroundPlayback.sharedSession = session;
-        BackgroundPlayback.sharedSessionActive = true;
-        AppStorage.setOrCreate(AVSESSION_PIN_KEY, session);
-      } catch (error) {
-        await session.destroy().catch(() => {});
-        throw new Error(String(error));
+    // Start continuous background task in parallel with AVSession activation so rapid
+    // foreground-to-background transitions never get suspended waiting for AVSession IPCs.
+    const continuousTaskPromise = BackgroundPlayback.startContinuousTask(this.context, agent)
+      .catch((error: BusinessError) => {
+        hilog.warn(0x0, 'QtubeRelay', 'Parallel background audio task failed code=%{public}s', String(error.code ?? error));
+      });
+    const sessionReadyPromise = (async (): Promise<void> => {
+      if (!BackgroundPlayback.sharedSession) {
+        const session = await avSession.createAVSession(this.context, 'Qtube', 'video');
+        try {
+          session.on('play', () => BackgroundPlayback.activeOwner?.control(true));
+          session.on('pause', () => BackgroundPlayback.activeOwner?.control(false));
+          session.on('stop', () => BackgroundPlayback.activeOwner?.control(false));
+          session.on('seek', (milliseconds: number) => BackgroundPlayback.activeOwner?.seekTo?.(milliseconds / 1000));
+          session.on('playNext', () => BackgroundPlayback.activeOwner?.nextHandler?.());
+          session.on('playPrevious', () => BackgroundPlayback.activeOwner?.previousHandler?.());
+          await session.setLaunchAbility(agent).catch(() => {});
+          await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY).catch((error: BusinessError) => {
+            hilog.warn(0x0, 'QtubeRelay', 'setBackgroundPlayMode skipped code=%{public}d', error.code);
+          });
+          await session.activate();
+          BackgroundPlayback.sharedSession = session;
+          BackgroundPlayback.sharedSessionActive = true;
+          AppStorage.setOrCreate(AVSESSION_PIN_KEY, session);
+        } catch (error) {
+          await session.destroy().catch(() => {});
+          throw new Error(String(error));
+        }
+      } else if (!BackgroundPlayback.sharedSessionActive) {
+        try {
+          await BackgroundPlayback.sharedSession.activate();
+          BackgroundPlayback.sharedSessionActive = true;
+        } catch (error) {
+          hilog.warn(0x0, 'QtubeRelay', 'AVSession reactivate failed code=%{public}s', String((error as BusinessError).code ?? error));
+        }
       }
-    } else if (!BackgroundPlayback.sharedSessionActive) {
-      try {
-        await BackgroundPlayback.sharedSession.activate();
-        BackgroundPlayback.sharedSessionActive = true;
-      } catch (error) {
-        hilog.warn(0x0, 'QtubeRelay', 'AVSession reactivate failed code=%{public}s', String((error as BusinessError).code ?? error));
+      // Cancel any pending debounced metadata publish since we are publishing now,
+      // and stamp lastTimelineUpdate before awaiting so concurrent reportTimeline() calls
+      // do not queue a back-to-back SetAVPlaybackState IPC right behind this one.
+      if (this.metadataDebounceTimer !== -1) {
+        clearTimeout(this.metadataDebounceTimer);
+        this.metadataDebounceTimer = -1;
       }
-    }
-    await this.publishMetadata().catch((error: BusinessError) => {
-      hilog.warn(0x0, 'QtubeRelay', 'Media metadata update failed code=%{public}s', String(error.code ?? error));
-    });
-    await this.publishPlaybackState(true).catch((error: BusinessError) => {
-      hilog.warn(0x0, 'QtubeRelay', 'Media playback state update failed code=%{public}s', String(error.code ?? error));
-    });
+      this.lastTimelineUpdate = Date.now();
+      await this.publishMetadata().catch((error: BusinessError) => {
+        hilog.warn(0x0, 'QtubeRelay', 'Media metadata update failed code=%{public}s', String(error.code ?? error));
+      });
+      await this.publishPlaybackState(true).catch((error: BusinessError) => {
+        hilog.warn(0x0, 'QtubeRelay', 'Media playback state update failed code=%{public}s', String(error.code ?? error));
+      });
+    })();
+    await Promise.all([continuousTaskPromise, sessionReadyPromise]);
     if (!this.playing || this.closed || BackgroundPlayback.activeOwner !== this) {
       return;
     }
-    await BackgroundPlayback.startContinuousTask(this.context, agent);
+    if (BackgroundPlayback.activeTaskId === undefined) {
+      await BackgroundPlayback.startContinuousTask(this.context, agent);
+    }
   }
 }

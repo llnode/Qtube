@@ -1,6 +1,7 @@
 import dns from 'node:dns';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { YouTubeEngine } from './youtubeEngine.mjs';
@@ -22,8 +23,29 @@ try {
   dns.setDefaultResultOrder('ipv4first');
 } catch {}
 
+// Configure persistent HTTP/1.1 keep-alive connection pool & optional UPSTREAM_PROXY for global fetch() (undici)
+void (async () => {
+  try {
+    const undici = await import('undici');
+    if (typeof undici?.setGlobalDispatcher === 'function') {
+      const proxyUrl = (process.env.UPSTREAM_PROXY || '').trim();
+      const poolOpts = {
+        keepAliveTimeout: 30_000,
+        keepAliveMaxTimeout: 60_000,
+        connections: 32,
+        pipelining: 1,
+      };
+      if (proxyUrl && typeof undici.ProxyAgent === 'function') {
+        undici.setGlobalDispatcher(new undici.ProxyAgent({ uri: proxyUrl, ...poolOpts }));
+      } else if (typeof undici.Agent === 'function') {
+        undici.setGlobalDispatcher(new undici.Agent(poolOpts));
+      }
+    }
+  } catch (_) {}
+})();
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.20';
+export const BRIDGE_VERSION = '1.3.21';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -341,15 +363,32 @@ function readRawBody(req, maxBytes = MAX_OTA_BUNDLE_BYTES, timeoutMs = 60_000) {
   });
 }
 
+const GZIP_MIN_BYTES = 2048;
+
 function sendJson(res, status, payload) {
   if (res.headersSent || res.destroyed) return;
-  const body = Buffer.from(JSON.stringify(payload), 'utf8');
-  res.writeHead(status, {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(body.length),
     'Cache-Control': 'no-store'
-  });
-  res.end(body);
+  };
+  if (raw.length >= GZIP_MIN_BYTES && res._qtubeAcceptGzip === true) {
+    const compressed = zlib.gzipSync(raw, { level: 4 });
+    const existingVary = String(res.getHeader('Vary') || '').trim();
+    if (!existingVary) {
+      res.setHeader('Vary', 'Accept-Encoding');
+    } else if (!/\bAccept-Encoding\b/i.test(existingVary)) {
+      res.setHeader('Vary', `${existingVary}, Accept-Encoding`);
+    }
+    headers['Content-Encoding'] = 'gzip';
+    headers['Content-Length'] = String(compressed.length);
+    res.writeHead(status, headers);
+    res.end(compressed);
+    return;
+  }
+  headers['Content-Length'] = String(raw.length);
+  res.writeHead(status, headers);
+  res.end(raw);
 }
 
 async function readJsonBody(req, maxBytes = 256 * 1024, timeoutMs = 15_000) {
@@ -384,6 +423,7 @@ function publicBaseUrlFor(req) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    res._qtubeAcceptGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
     const reqStart = Date.now();
     let parsedUrl;
     try {
@@ -736,6 +776,22 @@ const server = http.createServer(async (req, res) => {
         }
 
         console.log(`[qtube-bridge] OTA staged v${BRIDGE_VERSION} -> v${applied.toVersion}; hot-reloading…`);
+        let exited = false;
+        const finishExit = () => {
+          if (exited) return;
+          exited = true;
+          tokenStore.flush();
+          engine.shutdown();
+          try { server.closeIdleConnections?.(); } catch (_) {}
+          server.close(() => {
+            process.exit(OTA_RELOAD_EXIT_CODE);
+          });
+          setTimeout(() => process.exit(OTA_RELOAD_EXIT_CODE), 400).unref();
+        };
+        res.once('finish', () => {
+          setTimeout(finishExit, 80).unref();
+        });
+        setTimeout(finishExit, 1500).unref();
         sendJson(res, 200, {
           ok: true,
           mode: 'ota',
@@ -743,13 +799,6 @@ const server = http.createServer(async (req, res) => {
           toVersion: applied.toVersion,
           restarting: true,
         });
-
-        setTimeout(() => {
-          tokenStore.flush();
-          engine.shutdown();
-          server.close(() => {});
-          process.exit(OTA_RELOAD_EXIT_CODE);
-        }, 250);
         return;
       } catch (err) {
         otaUpgradeInProgress = false;
@@ -1093,6 +1142,13 @@ const server = http.createServer(async (req, res) => {
     if (msg === 'SIGN_IN_REQUIRED') {
       return sendJson(res, 401, { ok: false, code: 'SIGN_IN_REQUIRED', error: 'YouTube sign-in required on bridge server' });
     }
+    const isClientBadReq = /^(Invalid video ID|Invalid JSON|Payload too large|Missing )/i.test(msg);
+    if (isClientBadReq) {
+      if (!res.headersSent && !res.destroyed) {
+        return sendJson(res, 400, { ok: false, error: msg });
+      }
+      return;
+    }
     engine.lastError = msg;
     if (!res.headersSent && !res.destroyed) {
       return sendJson(res, 502, { ok: false, error: msg });
@@ -1128,6 +1184,7 @@ function gracefulShutdown() {
   console.log('[qtube-bridge] shutting down...');
   tokenStore.flush();
   engine.shutdown();
+  try { server.closeIdleConnections?.(); } catch (_) {}
   server.close(() => {
     process.exit(0);
   });

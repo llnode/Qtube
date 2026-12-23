@@ -1,9 +1,17 @@
 import bridge from 'libqtube_player.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { image } from '@kit.ImageKit';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { deviceInfo, systemDateTime } from '@kit.BasicServicesKit';
 import { BackgroundPlayback } from './BackgroundPlayback';
 import { AudioSyncManager } from './AudioSyncManager';
+
+function monotonicNowMs(): number {
+  try {
+    return systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, false);
+  } catch (_) {
+    return Date.now();
+  }
+}
 
 const TAG = 'QtubeMpv';
 
@@ -88,6 +96,15 @@ export class MpvControlPlayer {
       if (initialPlay) {
         MpvControlPlayer.activePlayingIds.add(this.id);
       }
+      // Subscribe to C++ event-thread push wakeups so state transitions react in <1ms
+      // and paused/idle JS polling drops to 0 Hz.
+      try {
+        bridge.setEventCallback(this.id, () => {
+          if (this.id > 0 && !this.completed) {
+            this.poll();
+          }
+        });
+      } catch (_) {}
     }
     this.wantsPlay = autoplay;
     this.settleUntilMs = Date.now() + 1000;
@@ -122,10 +139,13 @@ export class MpvControlPlayer {
     }
     const inBackground = AppStorage.get<boolean>('qtubeInBackground') === true;
     const pausedIdle = this.started && !this.wantsPlay && !this.playing && !this.seeking && this.pausedSettlePolls <= 0;
-    // Keep a low-frequency heartbeat while paused so mpv events drain and external ao_ohaudio focus resumes are observed.
-    const defaultDelay = (!this.started || this.seeking) ? 40 :
-      pausedIdle ? (inBackground ? 2000 : 1000) :
-      (inBackground ? (this.videoOutputEnabled ? 250 : 1000) : 150);
+    if (pausedIdle && delayOverride === undefined) {
+      // Dedicated C++ event thread pushes external focus/state transitions via TSFN;
+      // zero ArkTS timer wakeups while paused and settled!
+      return;
+    }
+    const defaultDelay = (!this.started || this.seeking) ? 80 :
+      (inBackground ? (this.videoOutputEnabled ? 500 : 1500) : 450);
     const delay = delayOverride !== undefined ? delayOverride : defaultDelay;
     this.timer = setTimeout(() => this.poll(), delay);
   }
@@ -197,14 +217,20 @@ export class MpvControlPlayer {
         this.pausedSettlePolls--;
       }
       if (!this.seeking) {
-        const now = Date.now();
-        const mediaDelta = (sample.position - this.lastTickPosition) * 1000;
-        if (this.lastTickAt && mediaDelta - (now - this.lastTickAt) > 500) {
-          hilog.warn(0, TAG, 'Playback clock jumped at %{public}d ms by %{public}d ms',
-            Math.round(this.clock * 1000), Math.round(mediaDelta));
+        const now = monotonicNowMs();
+        if (this.lastTickAt === 0) {
+          this.lastTickAt = now;
+          this.lastTickPosition = sample.position;
+        } else if (sample.position !== this.lastTickPosition) {
+          const mediaDelta = (sample.position - this.lastTickPosition) * 1000;
+          const expectedMediaDelta = Math.max(0, now - this.lastTickAt) * Math.max(0.25, this.speed);
+          if (mediaDelta - expectedMediaDelta > 750) {
+            hilog.warn(0, TAG, 'Playback clock jumped at %{public}d ms by %{public}d ms (speed=%{public}.2f)',
+              Math.round(this.clock * 1000), Math.round(mediaDelta), this.speed);
+          }
+          this.lastTickAt = now;
+          this.lastTickPosition = sample.position;
         }
-        this.lastTickAt = now;
-        this.lastTickPosition = sample.position;
       }
     } else {
       this.lastTickAt = 0;
@@ -346,7 +372,11 @@ export class MpvControlPlayer {
   }
 
   setVolume(volume: number): boolean {
-    return this.id > 0 && bridge.setVolume(this.id, volume);
+    const ok = this.id > 0 && bridge.setVolume(this.id, volume);
+    if (ok && volume > 0) {
+      this.muted = false;
+    }
+    return ok;
   }
 
   estimatedTime(now: number): number {
@@ -356,6 +386,7 @@ export class MpvControlPlayer {
   setSpeed(speed: number): void {
     if (this.id > 0 && this.speed !== speed && bridge.setSpeed(this.id, speed)) {
       this.speed = speed;
+      this.lastTickAt = 0;
     }
   }
 
@@ -400,6 +431,20 @@ export class MpvControlPlayer {
     }
   }
 
+  swapSurface(surfaceId: string, width: number, height: number): boolean {
+    if (this.id <= 0 || !surfaceId) {
+      return false;
+    }
+    if (bridge.swapSurface(this.id, surfaceId, width, height)) {
+      if (width > 0 && height > 0) {
+        this.surfaceWidth = width;
+        this.surfaceHeight = height;
+      }
+      return true;
+    }
+    return false;
+  }
+
   videoAspect(): number {
     return this.aspect;
   }
@@ -433,8 +478,18 @@ export class MpvControlPlayer {
     if (this.id > 0) {
       bridge.setVideoOutput(this.id, enabled);
       if (changed) {
+        if (enabled) {
+          this.lastTickAt = 0;
+        }
         this.schedulePoll(enabled ? 40 : undefined);
       }
+    }
+  }
+
+  detachSurface(): void {
+    if (this.id > 0) {
+      this.videoOutputEnabled = false;
+      bridge.detachSurface(this.id);
     }
   }
 

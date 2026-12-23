@@ -20,10 +20,17 @@ https://{$BRIDGE_DOMAIN} {
 		header_up X-Forwarded-Proto {scheme}
 		header_up X-Forwarded-Host {host}
 		header_up X-Real-IP {remote_host}
+		transport http {
+			keepalive 55s
+			keepalive_idle_conns 64
+			read_timeout 0
+			write_timeout 0
+		}
 	}
 }
 
 http://{$BRIDGE_DOMAIN} {
+	encode zstd gzip
 	@cf_https header CF-Visitor *https*
 	@cf_edge header CF-Connecting-IP *
 	handle @cf_https {
@@ -32,6 +39,12 @@ http://{$BRIDGE_DOMAIN} {
 			header_up X-Forwarded-Proto https
 			header_up X-Forwarded-Host {host}
 			header_up X-Real-IP {remote_host}
+			transport http {
+				keepalive 55s
+				keepalive_idle_conns 64
+				read_timeout 0
+				write_timeout 0
+			}
 		}
 	}
 	handle @cf_edge {
@@ -40,6 +53,12 @@ http://{$BRIDGE_DOMAIN} {
 			header_up X-Forwarded-Proto https
 			header_up X-Forwarded-Host {host}
 			header_up X-Real-IP {remote_host}
+			transport http {
+				keepalive 55s
+				keepalive_idle_conns 64
+				read_timeout 0
+				write_timeout 0
+			}
 		}
 	}
 	handle {

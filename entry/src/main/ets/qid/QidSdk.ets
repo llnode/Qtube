@@ -613,7 +613,11 @@ export class QidSdk {
         body
       );
       if (!tok.access_token) {
-        await QidSdk.saveSession(null);
+        const errCode = String(tok.error || '').toLowerCase();
+        // Only wipe stored refresh token on explicit OAuth grant invalidation, never on transient 5xx/empty responses.
+        if (errCode === 'invalid_grant' || errCode === 'invalid_token' || errCode === 'unauthorized_client') {
+          await QidSdk.saveSession(null);
+        }
         return null;
       }
       const next: QidSession = {
@@ -757,6 +761,9 @@ export class QidSdk {
         readTimeout: 12000,
       });
       const text = typeof resp.result === 'string' ? resp.result : '';
+      if (resp.responseCode >= 500 || resp.responseCode === 429) {
+        throw new Error(`HTTP ${resp.responseCode}`);
+      }
       return JSON.parse(text || '{}') as T;
     } finally {
       req.destroy();
@@ -777,6 +784,9 @@ export class QidSdk {
         readTimeout: 12000,
       });
       const text = typeof resp.result === 'string' ? resp.result : '';
+      if (resp.responseCode >= 500 || resp.responseCode === 429) {
+        throw new Error(`HTTP ${resp.responseCode}`);
+      }
       return JSON.parse(text || '{}') as T;
     } finally {
       req.destroy();

@@ -24,9 +24,12 @@ import {
   LocalYouTubeVisitor
 } from './LocalYouTubeAuth';
 import { isBridgeActiveNow, readBridgeConfigFromStorage } from './BridgePreferences';
+import { HttpPool } from './HttpPool';
+import { LocalCaptionClient } from './LocalCaptionClient';
 import { LocalMediaProxy } from './LocalMediaProxy';
 import { MpvControlPlayer } from './MpvControlPlayer';
-import { resolvePreferredPlaybackHeight } from './PlaybackPreferences';
+import { effectiveYouTubeLanguage, resolvePreferredPlaybackHeight } from './PlaybackPreferences';
+import playerBridge from 'libqtube_player.so';
 import type { BridgeStreamFormat, BridgeStreamManifest } from './RemoteBridgeClient';
 
 type JsonObj = Record<string, Object | null | undefined>;
@@ -374,8 +377,12 @@ export class LocalStreamSolver {
   static clearCaches(): void {
     LocalStreamSolver.cache.clear();
     LocalStreamSolver.clientCooldownUntil.clear();
+    LocalStreamSolver.clientCooldownStrikes.clear();
     LocalYouTubeVisitor.clear();
     LocalMediaProxy.clearCache();
+    try {
+      playerBridge.clearNativeStreams();
+    } catch (_) {}
   }
 
   static invalidate(videoId: string): void {
@@ -384,18 +391,29 @@ export class LocalStreamSolver {
     }
   }
 
+  private static isLiveMediaUrlToken(url: string): boolean {
+    if (url.startsWith('ytlocal://')) {
+      try {
+        return playerBridge.hasNativeStream(url);
+      } catch (_) {
+        return false;
+      }
+    }
+    return LocalMediaProxy.hasProxyUrl(url);
+  }
+
   private static hasLiveProxyTokens(entry: CachedBaseManifest): boolean {
     const m = entry.manifest;
     if (m.isLive) {
       return !m.hlsUrl || LocalMediaProxy.hasProxyUrl(m.hlsUrl);
     }
-    if (m.videoUrl && !LocalMediaProxy.hasProxyUrl(m.videoUrl)) {
+    if (m.videoUrl && !LocalStreamSolver.isLiveMediaUrlToken(m.videoUrl)) {
       return false;
     }
-    if (m.audioUrl && !LocalMediaProxy.hasProxyUrl(m.audioUrl)) {
+    if (m.audioUrl && !LocalStreamSolver.isLiveMediaUrlToken(m.audioUrl)) {
       return false;
     }
-    if (!m.videoUrl && m.muxedUrl && !LocalMediaProxy.hasProxyUrl(m.muxedUrl)) {
+    if (!m.videoUrl && m.muxedUrl && !LocalStreamSolver.isLiveMediaUrlToken(m.muxedUrl)) {
       return false;
     }
     return true;
@@ -479,20 +497,21 @@ export class LocalStreamSolver {
     }
   }
 
-  private static async discoverPlayerId(client: http.HttpRequest): Promise<string> {
+  private static async discoverPlayerId(): Promise<string> {
     try {
       const apiHdrs: Record<string, string> = {};
       apiHdrs['User-Agent'] = WEB_UA;
-      const apiResp = await client.request(YT_ORIGIN + '/iframe_api', {
-        method: http.RequestMethod.GET,
-        header: apiHdrs,
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: 6000,
-        readTimeout: 8000
-      });
-      if (apiResp.responseCode === 200 && typeof apiResp.result === 'string') {
-        const pid = extractYouTubePlayerId(apiResp.result);
+      const apiResp = await HttpPool.requestText(
+        'youtube',
+        YT_ORIGIN + '/iframe_api',
+        http.RequestMethod.GET,
+        apiHdrs,
+        undefined,
+        6000,
+        8000
+      );
+      if (apiResp.status === 200 && apiResp.body) {
+        const pid = extractYouTubePlayerId(apiResp.body);
         if (pid) {
           return pid;
         }
@@ -502,16 +521,17 @@ export class LocalStreamSolver {
       const tvHdrs: Record<string, string> = {};
       tvHdrs['User-Agent'] = TV_COBALT_UA;
       tvHdrs['Accept-Language'] = 'en-US,en;q=0.9';
-      const tvResp = await client.request(YT_ORIGIN + '/tv', {
-        method: http.RequestMethod.GET,
-        header: tvHdrs,
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: 6000,
-        readTimeout: 8000
-      });
-      if (tvResp.responseCode === 200 && typeof tvResp.result === 'string') {
-        const pid = extractYouTubePlayerId(tvResp.result);
+      const tvResp = await HttpPool.requestText(
+        'youtube',
+        YT_ORIGIN + '/tv',
+        http.RequestMethod.GET,
+        tvHdrs,
+        undefined,
+        6000,
+        8000
+      );
+      if (tvResp.status === 200 && tvResp.body) {
+        const pid = extractYouTubePlayerId(tvResp.body);
         if (pid) {
           return pid;
         }
@@ -526,13 +546,21 @@ export class LocalStreamSolver {
     if (!forceRefresh && current && Date.now() - current.savedAt < PLAYER_CACHE_TTL_MS) {
       return current;
     }
-    // Reuse an already-verified fresh 'tv' player state for 'tcl' so we never pay double JSVM startup CPU/RAM
+    // Reuse an already-verified or in-flight 'tv' player state for 'tcl' so we never pay double JSVM startup CPU/RAM
     // when embedded EJS relies on tv-player-ias.js (which carries the exact same signatureTimestamp).
     if (!forceRefresh && key === 'tcl') {
       const tvState = LocalStreamSolver.ejsStates.get('tv');
       if (tvState && Date.now() - tvState.savedAt < PLAYER_CACHE_TTL_MS) {
         LocalStreamSolver.ejsStates.set('tcl', tvState);
         return tvState;
+      }
+      const tvInFlight = LocalStreamSolver.ejsInitPromises.get('tv');
+      if (tvInFlight) {
+        const waited = await tvInFlight.catch(() => undefined);
+        if (waited && Date.now() - waited.savedAt < PLAYER_CACHE_TTL_MS) {
+          LocalStreamSolver.ejsStates.set('tcl', waited);
+          return waited;
+        }
       }
     }
     const existingPromise = LocalStreamSolver.ejsInitPromises.get(key);
@@ -545,7 +573,7 @@ export class LocalStreamSolver {
       const diskPath = LocalStreamSolver.ejsCacheFilePath(key);
       if (!forceRefresh && diskPath) {
         try {
-          const raw = fs.readTextSync(diskPath);
+          const raw = await fs.readText(diskPath);
           const parsed = JSON.parse(raw) as StoredEjsDiskCache;
           if (parsed && parsed.version && parsed.preprocessed && parsed.sts > 0 &&
             Date.now() - Number(parsed.savedAt || 0) < PLAYER_CACHE_TTL_MS) {
@@ -569,9 +597,8 @@ export class LocalStreamSolver {
         } catch (_) {}
       }
 
-      const client = http.createHttp();
       try {
-        const playerId = await LocalStreamSolver.discoverPlayerId(client);
+        const playerId = await LocalStreamSolver.discoverPlayerId();
         // Prefer tv-player-ias.js first (proven solvable for both n & sig on the embedded EJS bundle),
         // with tcl variants as fallback whenever YouTube/bundle changes.
         const candidatePaths: string[] = key === 'tcl'
@@ -593,16 +620,17 @@ export class LocalStreamSolver {
           hdrs['Accept-Language'] = 'en-US,en;q=0.9';
           let playerJs = '';
           try {
-            const jsResp = await client.request(YT_ORIGIN + jsPath, {
-              method: http.RequestMethod.GET,
-              header: hdrs,
-              expectDataType: http.HttpDataType.STRING,
-              usingCache: false,
-              connectTimeout: 6000,
-              readTimeout: 12000
-            });
-            if (jsResp.responseCode === 200 && typeof jsResp.result === 'string' && jsResp.result.length > 1000) {
-              playerJs = jsResp.result;
+            const jsResp = await HttpPool.requestText(
+              'youtube',
+              YT_ORIGIN + jsPath,
+              http.RequestMethod.GET,
+              hdrs,
+              undefined,
+              6000,
+              12000
+            );
+            if (jsResp.status === 200 && jsResp.body && jsResp.body.length > 1000) {
+              playerJs = jsResp.body;
             }
           } catch (_) {}
           if (!playerJs) {
@@ -632,22 +660,22 @@ export class LocalStreamSolver {
               LocalStreamSolver.ejsStates.set('tcl', st);
             }
             if (diskPath) {
-              try {
-                const diskObj: StoredEjsDiskCache = {
-                  variant: key,
-                  version: playerId,
-                  jsPath,
-                  sts,
-                  preprocessed: preReply.preprocessed_player,
-                  savedAt: now
-                };
-                const file = fs.openSync(diskPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY);
+              const diskObj: StoredEjsDiskCache = {
+                variant: key,
+                version: playerId,
+                jsPath,
+                sts,
+                preprocessed: preReply.preprocessed_player,
+                savedAt: now
+              };
+              const serialized = JSON.stringify(diskObj);
+              fs.open(diskPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.WRITE_ONLY).then(async (file) => {
                 try {
-                  fs.writeSync(file.fd, JSON.stringify(diskObj));
+                  await fs.write(file.fd, serialized);
                 } finally {
-                  fs.closeSync(file);
+                  await fs.close(file).catch(() => {});
                 }
-              } catch (_) {}
+              }).catch(() => {});
             }
             hilog.warn(0, TAG, 'EJS preprocessed %{public}s %{public}s sts=%{public}d in %{public}dms',
               key, jsPath, sts, Date.now() - t0);
@@ -662,8 +690,6 @@ export class LocalStreamSolver {
       } catch (err) {
         hilog.warn(0, TAG, 'EJS bootstrap failed variant=%{public}s: %{public}s', key, String((err as Error)?.message || err));
         return undefined;
-      } finally {
-        client.destroy();
       }
     })();
 
@@ -862,24 +888,19 @@ export class LocalStreamSolver {
       }
     }
 
-    const client = http.createHttp();
-    try {
-      const resp = await client.request(YT_ORIGIN + '/youtubei/v1/player?prettyPrint=false', {
-        method: http.RequestMethod.POST,
-        header: headers,
-        extraData: JSON.stringify(payload),
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: PLAYER_CONNECT_TIMEOUT_MS,
-        readTimeout: PLAYER_READ_TIMEOUT_MS
-      });
-      if (resp.responseCode < 200 || resp.responseCode >= 300 || typeof resp.result !== 'string') {
-        return { status: resp.responseCode };
-      }
-      return { status: resp.responseCode, data: JSON.parse(resp.result) as JsonObj };
-    } finally {
-      client.destroy();
+    const resp = await HttpPool.requestText(
+      'youtube',
+      YT_ORIGIN + '/youtubei/v1/player?prettyPrint=false',
+      http.RequestMethod.POST,
+      headers,
+      JSON.stringify(payload),
+      PLAYER_CONNECT_TIMEOUT_MS,
+      PLAYER_READ_TIMEOUT_MS
+    );
+    if (resp.status < 200 || resp.status >= 300 || !resp.body) {
+      return { status: resp.status };
     }
+    return { status: resp.status, data: JSON.parse(resp.body) as JsonObj };
   }
 
   private static buildCandidateFromPlayerJson(
@@ -1107,7 +1128,6 @@ export class LocalStreamSolver {
     cookieHeader: string
   ): Promise<number> {
     if (!targetUrl || bytePos < 0) return 206;
-    const client = http.createHttp();
     try {
       const headers = buildUpstreamMediaHeaders(
         targetUrl,
@@ -1116,20 +1136,18 @@ export class LocalStreamSolver {
         def.sendWebOrigin,
         'bytes=' + bytePos.toString() + '-' + bytePos.toString()
       );
-      const resp = await client.request(targetUrl, {
-        method: http.RequestMethod.GET,
-        header: headers,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        usingCache: false,
-        connectTimeout: LATE_PROBE_TIMEOUT_MS,
-        readTimeout: LATE_PROBE_TIMEOUT_MS
-      });
-      return resp.responseCode;
+      const resp = await HttpPool.requestArrayBuffer(
+        'youtube',
+        targetUrl,
+        http.RequestMethod.GET,
+        headers,
+        LATE_PROBE_TIMEOUT_MS,
+        LATE_PROBE_TIMEOUT_MS
+      );
+      return resp.status;
     } catch (_) {
       // Transient network errors shouldn't misclassify as 403 PO-token cutoff
       return 0;
-    } finally {
-      client.destroy();
     }
   }
 
@@ -1277,16 +1295,39 @@ export class LocalStreamSolver {
         fromCache: manifest.fromCache
       };
     }
+    let useNativeEngine = false;
+    try {
+      useNativeEngine = playerBridge.supportsNativeStreamEngine();
+    } catch (_) {
+      useNativeEngine = false;
+    }
     const wrapUrl = async (rawUrl: string): Promise<string> => {
       if (!rawUrl || !rawUrl.startsWith('https://')) {
         return rawUrl;
       }
       const meta = metaMap.get(rawUrl);
+      const clen = meta?.contentLength ?? parseClenFromUrl(rawUrl);
+      const mime = meta?.mimeType ?? '';
+      if (useNativeEngine) {
+        try {
+          const nativeUri = playerBridge.registerNativeStream(
+            rawUrl,
+            def.userAgent,
+            clen,
+            mime,
+            def.sendWebOrigin ? cookieHeader : '',
+            def.sendWebOrigin
+          );
+          if (nativeUri && nativeUri.startsWith('ytlocal://')) {
+            return nativeUri;
+          }
+        } catch (_) {}
+      }
       return await LocalMediaProxy.registerStream(
         rawUrl,
         def.userAgent,
-        meta?.contentLength ?? parseClenFromUrl(rawUrl),
-        meta?.mimeType ?? '',
+        clen,
+        mime,
         def.sendWebOrigin ? cookieHeader : '',
         def.sendWebOrigin
       );
@@ -1444,6 +1485,10 @@ export class LocalStreamSolver {
         def.key, videoId, status, reason.slice(0, 80));
       return undefined;
     }
+    // Seed LocalCaptionClient directly from this /player response so captions need 0 extra POSTs.
+    try {
+      LocalCaptionClient.seedCatalogFromPlayerJson(videoId, data, effectiveYouTubeLanguage(), 'US');
+    } catch (_) {}
 
     if (def.needsEjs && ejsState) {
       try {
@@ -1522,8 +1567,33 @@ export class LocalStreamSolver {
     const task = (async (): Promise<CachedBaseManifest> => {
       const cookie = QtubeQidService.readLocalYouTubeCookies();
       const signedIn = isSignedInYouTubeCookie(cookie);
-      const visitorData = await LocalYouTubeVisitor.ensure(false).catch(() => '');
-      const candidates = buildLocalSolverClients(signedIn);
+      let visitorData = LocalYouTubeVisitor.peek();
+      const ensureVisitor = async (): Promise<string> => {
+        if (!visitorData) {
+          visitorData = await LocalYouTubeVisitor.ensure(false).catch(() => '');
+        }
+        return visitorData;
+      };
+      const baseCandidates = buildLocalSolverClients(signedIn);
+      // Fast-path ordering: if candidate[0] requires EJS and its solver is still cold on disk/network,
+      // promote the first non-EJS client (VISIONOS) ahead of it while warming EJS in background so cold
+      // video playback starts in ~250ms instead of blocking 2-3s on JSVM preprocessing.
+      const candidates: LocalSolverClientDef[] = baseCandidates.slice();
+      if (candidates.length >= 2 && candidates[0].needsEjs) {
+        const firstVariant = candidates[0].playerVariant || 'tv';
+        const warmState = LocalStreamSolver.ejsStates.get(firstVariant);
+        const isWarm = warmState !== undefined && (Date.now() - warmState.savedAt < PLAYER_CACHE_TTL_MS);
+        if (!isWarm) {
+          LocalStreamSolver.ensureEjsReady(firstVariant, false).catch(() => {});
+          const fastIdx = candidates.findIndex(
+            (c: LocalSolverClientDef) => !c.needsEjs && !LocalStreamSolver.isClientCooledDown(c.key)
+          );
+          if (fastIdx > 0) {
+            const fastDef = candidates.splice(fastIdx, 1)[0];
+            candidates.unshift(fastDef);
+          }
+        }
+      }
 
       let lastErr = 'No direct stream available';
       const t0 = Date.now();
@@ -1558,6 +1628,7 @@ export class LocalStreamSolver {
               continue;
             }
           }
+          const vd = def.useCookie ? '' : await ensureVisitor();
           if (!def.useCookie) {
             triedCookieless = true;
           }
@@ -1566,7 +1637,7 @@ export class LocalStreamSolver {
             videoId,
             cappedHeight,
             cookie,
-            visitorData,
+            vd,
             ejsState,
             false
           );
@@ -1633,10 +1704,14 @@ export class LocalStreamSolver {
     }
     const vTarget = manifest.videoUrl || manifest.muxedUrl;
     const aTarget = manifest.audioUrl;
-    if (vTarget && vTarget.startsWith('http://127.0.0.1:')) {
+    if (vTarget && vTarget.startsWith('ytlocal://')) {
+      try { playerBridge.warmNativeStreamHead(vTarget, DIRECT_RESOLVE_WARM_BYTES); } catch (_) {}
+    } else if (vTarget && vTarget.startsWith('http://127.0.0.1:')) {
       LocalMediaProxy.warmHeadByProxyUrl(vTarget, DIRECT_RESOLVE_WARM_BYTES).catch(() => {});
     }
-    if (aTarget && aTarget.startsWith('http://127.0.0.1:')) {
+    if (aTarget && aTarget.startsWith('ytlocal://')) {
+      try { playerBridge.warmNativeStreamHead(aTarget, DIRECT_AUDIO_WARM_BYTES); } catch (_) {}
+    } else if (aTarget && aTarget.startsWith('http://127.0.0.1:')) {
       LocalMediaProxy.warmHeadByProxyUrl(aTarget, DIRECT_AUDIO_WARM_BYTES).catch(() => {});
     }
   }
@@ -1649,10 +1724,14 @@ export class LocalStreamSolver {
     const aTarget = manifest.audioUrl;
     const audioWarm = Math.min(warmBytes, MAX_AUDIO_WARM_BYTES);
     const jobs: Promise<void>[] = [];
-    if (vTarget && vTarget.startsWith('http://127.0.0.1:')) {
+    if (vTarget && vTarget.startsWith('ytlocal://')) {
+      try { playerBridge.warmNativeStreamHead(vTarget, warmBytes); } catch (_) {}
+    } else if (vTarget && vTarget.startsWith('http://127.0.0.1:')) {
       jobs.push(LocalMediaProxy.warmHeadByProxyUrl(vTarget, warmBytes));
     }
-    if (aTarget && aTarget.startsWith('http://127.0.0.1:')) {
+    if (aTarget && aTarget.startsWith('ytlocal://')) {
+      try { playerBridge.warmNativeStreamHead(aTarget, audioWarm); } catch (_) {}
+    } else if (aTarget && aTarget.startsWith('http://127.0.0.1:')) {
       jobs.push(LocalMediaProxy.warmHeadByProxyUrl(aTarget, audioWarm));
     }
     if (jobs.length > 0) {

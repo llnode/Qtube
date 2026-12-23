@@ -621,6 +621,13 @@ struct Index {
   aboutToAppear(): void {
     hilog.info(0x0, 'VideoLink', 'FloatingTabs api=%{public}d floating=%{public}s immersive=%{public}s',
       deviceInfo.sdkApiVersion, String(SUPPORTS_FLOATING_TABS), String(hasSystemGlass()));
+    // Start cached home load in parallel with appearance preferences when onboarding is already done,
+    // cutting cold-start time-to-first-cards by overlapping disk/network I/O.
+    if (!this.needsOnboarding() && !this.initialFeedBootstrapped) {
+      this.initialFeedBootstrapped = true;
+      this.loadCachedHome();
+      this.consumePendingContinue();
+    }
     this.loadAppearance().finally(() => {
       if (!this.needsOnboarding() && !this.initialFeedBootstrapped) {
         this.initialFeedBootstrapped = true;
@@ -639,7 +646,6 @@ struct Index {
       if (!this.needsOnboarding()) {
         LocalStreamSolver.prewarmInBackground();
       }
-      initializeUiLanguage(context as common.UIAbilityContext).catch(() => {});
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
         this.updateFeedBottomInset();
@@ -1072,27 +1078,28 @@ struct Index {
   private async loadAppearance(): Promise<void> {
     try {
       const store = await this.ensureAppearance();
-      const mode = await store.get('colorMode', 'system');
+      const all = (await store.getAll()) as Record<string, Object | null | undefined>;
+      const mode = all['colorMode'] !== undefined ? all['colorMode'] : 'system';
       if (typeof mode === 'string' && COLOR_MODES.some(choice => choice.value === mode) && mode !== 'system') {
         this.applyColorMode(mode);
       } else {
         AppStorage.setOrCreate('qtubeColorMode', 'system');
       }
-      const language = await store.get('contentLanguage', '');
-      const region = await store.get('contentRegion', '');
-      const quality = await store.get('quality', DEFAULT_QUALITY);
-      const qualityWifi = await store.get('qualityWifi', '');
-      const qualityCellular = await store.get('qualityCellular', '');
-      const hideSubShorts = await store.get('hideSubShorts', false);
-      const homeHideWatched = await store.get('homeHideWatched', true);
-      const syncYtHistory = await store.get('syncYtHistory', true);
-      const resume = await store.get('resumeEnabled', true);
-      const autoplayNext = await store.get('autoplayNext', true);
-      const storedGlassIntensity = await store.get('glassIntensity', DEFAULT_GLASS_INTENSITY);
+      const language = all['contentLanguage'] !== undefined ? all['contentLanguage'] : '';
+      const region = all['contentRegion'] !== undefined ? all['contentRegion'] : '';
+      const quality = all['quality'] !== undefined ? all['quality'] : DEFAULT_QUALITY;
+      const qualityWifi = all['qualityWifi'] !== undefined ? all['qualityWifi'] : '';
+      const qualityCellular = all['qualityCellular'] !== undefined ? all['qualityCellular'] : '';
+      const hideSubShorts = all['hideSubShorts'] !== undefined ? all['hideSubShorts'] : false;
+      const homeHideWatched = all['homeHideWatched'] !== undefined ? all['homeHideWatched'] : true;
+      const syncYtHistory = all['syncYtHistory'] !== undefined ? all['syncYtHistory'] : true;
+      const resume = all['resumeEnabled'] !== undefined ? all['resumeEnabled'] : true;
+      const autoplayNext = all['autoplayNext'] !== undefined ? all['autoplayNext'] : true;
+      const storedGlassIntensity = all['glassIntensity'] !== undefined ? all['glassIntensity'] : DEFAULT_GLASS_INTENSITY;
       const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
-      const hardwareDecode = await store.get('hardwareDecodeV2', false);
-      const bluetoothAutoSync = await store.get('bluetoothAutoSync', true);
-      const storedAudioDelayMs = await store.get('audioDelayMs', 0);
+      const hardwareDecode = all['hardwareDecodeV2'] !== undefined ? all['hardwareDecodeV2'] : false;
+      const bluetoothAutoSync = all['bluetoothAutoSync'] !== undefined ? all['bluetoothAutoSync'] : true;
+      const storedAudioDelayMs = all['audioDelayMs'] !== undefined ? all['audioDelayMs'] : 0;
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
         this.contentLanguage = language;
       }
@@ -1123,27 +1130,27 @@ struct Index {
       this.bluetoothAutoSync = bluetoothAutoSync !== false;
       this.audioDelayMs = typeof storedAudioDelayMs === 'number' ? clampManualAudioDelayMs(storedAudioDelayMs) : 0;
       AudioSyncManager.refreshSettings(this.bluetoothAutoSync, this.audioDelayMs);
-      const stored = await store.get('accent', ACCENTS[0].value);
+      const stored = all['accent'] !== undefined ? all['accent'] : ACCENTS[0].value;
       if (typeof stored === 'string') {
         const current = LEGACY_ACCENTS.get(stored) ?? stored;
         if (ACCENTS.some(option => option.value === current)) {
           this.accent = current;
         }
       }
-      const height = await store.get('tabHeight', DEFAULT_TAB_HEIGHT);
+      const height = all['tabHeight'] !== undefined ? all['tabHeight'] : DEFAULT_TAB_HEIGHT;
       if (typeof height === 'number' && TAB_HEIGHTS.includes(height)) {
         this.tabHeight = height;
       }
-      const storedMineSidebarWidth = await store.get('mineSidebarWidth', 0);
+      const storedMineSidebarWidth = all['mineSidebarWidth'] !== undefined ? all['mineSidebarWidth'] : 0;
       if (typeof storedMineSidebarWidth === 'number' && Number.isFinite(storedMineSidebarWidth) && storedMineSidebarWidth >= MINE_SIDEBAR_WIDTH_MIN_COMPACT) {
         this.mineSidebarWidth = clampMineSidebarWidth(storedMineSidebarWidth, MINE_SIDEBAR_WIDTH_MIN_COMPACT, MINE_SIDEBAR_WIDTH_MAX);
         this.mineSidebarCustomWidthSet = true;
       }
-      const storedShortProgress = await store.get('shortsProgressV1', '');
+      const storedShortProgress = all['shortsProgressV1'] !== undefined ? all['shortsProgressV1'] : '';
       if (typeof storedShortProgress === 'string' && storedShortProgress.length > 0) {
         this.shortProgressCache.restore(storedShortProgress);
       }
-      const storedIcon = await store.get('appIcon', DEFAULT_APP_ICON_ID);
+      const storedIcon = all['appIcon'] !== undefined ? all['appIcon'] : DEFAULT_APP_ICON_ID;
       if (this.appIconApplySeq === 0 && typeof storedIcon === 'string') {
         const normalizedIcon = normalizeAppIconId(storedIcon);
         this.appIconId = normalizedIcon;
@@ -1167,19 +1174,22 @@ struct Index {
         if (!OnboardingPreferences.isLoaded()) {
           await OnboardingPreferences.load(bridgeCtx).catch(() => {});
         }
-        if (QtubeQidService.isSignedIn()) {
-          this.refreshQidCloudServerSummary(false).catch(() => {});
-        }
-        if (bcfg.serverUrl && bcfg.token.length >= 16) {
-          RemoteBridgeClient.testConnection(bcfg.serverUrl, bcfg.token).then(st => {
-            if (st.vault) {
-              this.bridgeVault = st.vault;
-            }
-            if (st.version) {
-              this.evaluateBridgeApiVersion(st.version, st.otaCapable, bcfg.enabled);
-            }
-          }).catch(() => {});
-        }
+        // Defer non-critical background cloud health/summary probes past first paint.
+        setTimeout(() => {
+          if (QtubeQidService.isSignedIn()) {
+            this.refreshQidCloudServerSummary(false).catch(() => {});
+          }
+          if (bcfg.serverUrl && bcfg.token.length >= 16) {
+            RemoteBridgeClient.testConnection(bcfg.serverUrl, bcfg.token).then(st => {
+              if (st.vault) {
+                this.bridgeVault = st.vault;
+              }
+              if (st.version) {
+                this.evaluateBridgeApiVersion(st.version, st.otaCapable, bcfg.enabled);
+              }
+            }).catch(() => {});
+          }
+        }, 1200);
       }
     } catch (_) {
       // An unavailable preferences store leaves the default palette in place.
@@ -2056,8 +2066,7 @@ struct Index {
   }
 
   private queueShortWarmup(): void {
-    const allowWarmup = AppStorage.get<string>('qtubeMseSource') === 'rolling' ||
-      (isNativeApiMode() && !this.shortsBridgeFallbackWeb);
+    const allowWarmup = isNativeApiMode() && !this.shortsBridgeFallbackWeb;
     if (!this.inBackground && !this.watchMinimized && !this.watchSystemPip && !this.shortsSliding &&
       this.watchParams?.shorts && this.watchParams.id === this.shortReadyId && allowWarmup) {
       const next = this.shortsHistory[this.nextShortForwardIndex()];
@@ -2142,11 +2151,11 @@ struct Index {
                   onMuteChannel: () => this.muteVideoChannel(card)
                 })
               }.align(Alignment.Top)
-            }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration + '|' + card.image +
-              '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0') +
+            }, (card: HomeCard) => card.id + '|' + card.title + '|' + card.duration +
+              '|' + (card.shorts ? '1' : '0') +
               '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString())
           }.columnsTemplate('1fr '.repeat(this.shortsColumnCount()).trim())
-            .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(8)
+            .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(4)
             .width('100%').height('100%')
             .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: this.headerBarHeight() + 6, bottom: this.feedBottomReserve(24) })
             .scrollBar(BarState.Off)
@@ -2161,6 +2170,14 @@ struct Index {
             })
         }
       }.width('100%').height('100%').onRefreshing(() => this.loadShortsList(true))
+      if (!this.shortsListLoading && !this.shortsRefreshing && this.shortsHasMore &&
+        this.shortsCards.length > 0 && this.shortsCards.length < SHORTS_INITIAL_COUNT && !this.inBackground) {
+        Button(tr('加载更多', this.uiLocale))
+          .fontSize(13).fontColor(SURFACE).backgroundColor(this.accent)
+          .height(34).borderRadius(17).padding({ left: 16, right: 16 })
+          .margin({ bottom: this.feedBottomReserve(12) })
+          .onClick(() => this.loadShortsList(false, true))
+      }
       if (this.shortsListLoading && !this.shortsRefreshing && this.listShorts().length && !this.inBackground) {
         LoadingProgress().width(24).height(24).color(this.accent).margin({ bottom: this.feedBottomReserve(10) })
           .hitTestBehavior(HitTestMode.None)
@@ -2205,23 +2222,27 @@ struct Index {
       const hidden = await this.loadHiddenFilterState();
       const progressStore = this.ensureProgressStore();
       const locale = parseBridgeLocale(youtubeLocaleParams());
-      const page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, refresh, more);
-      const rawCards = page.cards.filter((c: HomeCard) => !this.isCardHidden(c, hidden));
-      let cards = rawCards;
-      if (this.homeHideWatched && progressStore && rawCards.length > 0) {
-        try {
-          const watchedList = await progressStore.watchedIds(rawCards.map((c: HomeCard) => c.id));
-          if (watchedList.length > 0) {
-            const watchedSet = new Set<string>(watchedList);
-            const unwatched = rawCards.filter((c: HomeCard) => !watchedSet.has(c.id));
-            if (more || unwatched.length >= 6) {
-              cards = unwatched;
-            } else if (unwatched.length > 0) {
-              cards = unwatched.concat(rawCards.filter((c: HomeCard) => watchedSet.has(c.id)));
+      const filterPageCards = async (rawIncoming: HomeCard[], isMorePage: boolean): Promise<HomeCard[]> => {
+        const rawCards = rawIncoming.filter((c: HomeCard) => !this.isCardHidden(c, hidden));
+        let filtered = rawCards;
+        if (this.homeHideWatched && progressStore && rawCards.length > 0) {
+          try {
+            const watchedList = await progressStore.watchedIds(rawCards.map((c: HomeCard) => c.id));
+            if (watchedList.length > 0) {
+              const watchedSet = new Set<string>(watchedList);
+              const unwatched = rawCards.filter((c: HomeCard) => !watchedSet.has(c.id));
+              if (isMorePage || unwatched.length >= 6) {
+                filtered = unwatched;
+              } else if (unwatched.length > 0) {
+                filtered = unwatched.concat(rawCards.filter((c: HomeCard) => watchedSet.has(c.id)));
+              }
             }
-          }
-        } catch (_) {}
-      }
+          } catch (_) {}
+        }
+        return filtered;
+      };
+      const page = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, refresh, more);
+      let cards = await filterPageCards(page.cards, more);
       if (generation !== this.shortsRefreshGeneration || this.inBackground) {
         return true;
       }
@@ -2246,12 +2267,41 @@ struct Index {
           this.refreshVisibleCardProgress(cards);
         }
       }
+      // On wide/foldable displays (4-8 columns), 8-12 cards fit inside a single viewport without scrolling,
+      // preventing onReachEnd from firing. Auto-top-up up to 2 pages so initial grid fills past the fold (>=24 cards).
+      if (!more && this.shortsHasMore && this.shortsCards.length > 0 && this.shortsCards.length < SHORTS_INITIAL_COUNT) {
+        for (let topUp = 0; topUp < 2 && this.shortsHasMore && this.shortsCards.length < SHORTS_INITIAL_COUNT; topUp++) {
+          if (generation !== this.shortsRefreshGeneration || this.inBackground) {
+            break;
+          }
+          try {
+            const extraPage = await RemoteBridgeClient.fetchShortsFeedPage(locale.hl, locale.gl, false, true);
+            const extraFiltered = await filterPageCards(extraPage.cards, true);
+            if (generation !== this.shortsRefreshGeneration || this.inBackground) {
+              break;
+            }
+            this.shortsHasMore = extraPage.hasMore;
+            const seen = new Set(this.shortsCards.map(c => c.id));
+            const additional = extraFiltered.filter(c => !seen.has(c.id));
+            if (additional.length > 0) {
+              this.shortsCards = this.shortsCards.concat(additional);
+              this.syncShortsDataSource();
+              this.cacheShortsCards();
+              this.refreshVisibleCardProgress(additional);
+            } else {
+              break;
+            }
+          } catch (_) {
+            break;
+          }
+        }
+      }
       this.shortsListLoading = false;
       this.shortsRefreshing = false;
       this.shortsListRefreshActive = false;
       if (cards.length > 0 && !this.inBackground) {
         const windowSize = ShortsPreloader.getProfile().manifestWindow;
-        const preloadBatch = (more ? cards : this.shortsCards).slice(0, Math.min(12, Math.max(5, windowSize))).map(c => c.id);
+        const preloadBatch = (more ? cards : this.shortsCards).slice(0, Math.min(6, Math.max(3, windowSize))).map(c => c.id);
         ShortsPreloader.preloadIds(preloadBatch);
       }
       return more ? true : cards.length > 0;
@@ -2508,12 +2558,10 @@ struct Index {
       this.loadShortsCache();
     }
     try {
+      // Do not block first cached home paint on full thumbnail-directory scan; hydrate thumbnails in background.
+      this.thumbnails?.ready().catch(() => {});
       await this.loadHiddenFilterState();
-      const results = await Promise.all([
-        this.homeCache.read(this.localizedCacheKey(HOME_DEFAULT)),
-        this.thumbnails ? this.thumbnails.ready() : Promise.resolve()
-      ]);
-      const cached = results[0];
+      const cached = await this.homeCache.read(this.localizedCacheKey(HOME_DEFAULT));
       if (generation !== this.homeGeneration) {
         return;
       }
@@ -2748,7 +2796,7 @@ struct Index {
     const nextHome = this.homeCards.filter((c: HomeCard) => c.id !== card.id);
     if (nextHome.length !== this.homeCards.length) {
       this.homeCards = nextHome;
-      this.homeDataSource.replaceAll(nextHome);
+      this.homeDataSource.removeWhere((c: HomeCard) => c.id === card.id);
       const cacheSnapshot: HomeSnapshot = {
         cards: nextHome,
         labels: this.chips.map((c: FeedChip) => c.label),
@@ -2793,7 +2841,7 @@ struct Index {
     const nextHome = this.homeCards.filter(keepCard);
     if (nextHome.length !== this.homeCards.length) {
       this.homeCards = nextHome;
-      this.homeDataSource.replaceAll(nextHome);
+      this.homeDataSource.removeWhere((c: HomeCard) => !keepCard(c));
       const cacheSnapshot: HomeSnapshot = {
         cards: nextHome,
         labels: this.chips.map((c: FeedChip) => c.label),
@@ -2896,8 +2944,16 @@ struct Index {
         if (displayCards.length === 0 && watchedFallbackPool.length > 0) {
           displayCards = watchedFallbackPool;
         }
-        this.homeCards = displayCards;
+        const displayWithThumbs: HomeCard[] = displayCards.map((card: HomeCard): HomeCard => ({
+          id: card.id, title: card.title, author: card.author, stats: card.stats, duration: card.duration,
+          shorts: card.shorts, avatar: card.avatar, image: this.thumbnails?.cached(card) || card.image,
+          browsePath: card.browsePath,
+          feedbackToken: card.feedbackToken, dontRecommendToken: card.dontRecommendToken
+        }));
+        this.homeCards = displayWithThumbs;
         this.homeDataSource.replaceAll(this.homeCards);
+        this.thumbnails?.pin(displayCards.map(c => c.id));
+        this.thumbnails?.warm(displayCards);
         this.rememberShownHomeCards(this.homeCards);
         this.refreshVisibleCardProgress(this.homeCards);
         this.publicFallback = snapshot.officialChannel;
@@ -3107,11 +3163,18 @@ struct Index {
           return;
         }
         if (additional.length > 0) {
-          const merged = this.homeCards.concat(additional);
+          const additionalWithThumbs: HomeCard[] = additional.map((card: HomeCard): HomeCard => ({
+            id: card.id, title: card.title, author: card.author, stats: card.stats, duration: card.duration,
+            shorts: card.shorts, avatar: card.avatar, image: this.thumbnails?.cached(card) || card.image,
+            browsePath: card.browsePath,
+            feedbackToken: card.feedbackToken, dontRecommendToken: card.dontRecommendToken
+          }));
+          const merged = this.homeCards.concat(additionalWithThumbs);
           this.homeCards = merged;
-          this.homeDataSource.replaceAll(merged);
-          this.rememberShownHomeCards(additional);
-          this.refreshVisibleCardProgress(additional);
+          this.homeDataSource.append(additionalWithThumbs);
+          this.thumbnails?.warm(additional);
+          this.rememberShownHomeCards(additionalWithThumbs);
+          this.refreshVisibleCardProgress(additionalWithThumbs);
           const snap: HomeSnapshot = {
             cards: merged,
             labels: this.chips.map((c: FeedChip) => c.label),
@@ -3387,11 +3450,9 @@ struct Index {
     }
     const items: WatchParams[] = [this.watchParams];
     if (!this.inBackground && !this.watchMinimized && !this.watchSystemPip) {
-      if (this.shortsPast && !this.isActiveWatch(this.shortsPast)) {
-        items.push(this.shortsPast);
-      }
-      if (this.shortsStandby && !this.isActiveWatch(this.shortsStandby) &&
-        this.shortsStandby.id !== this.shortsPast?.id) {
+      // Mount at most 2 simultaneous WatchPages (active + next standby) to keep GPU/DMA memory bounded;
+      // previous Short resume position is preserved cheaply in shortProgressCache.
+      if (this.shortsStandby && !this.isActiveWatch(this.shortsStandby)) {
         items.push(this.shortsStandby);
       }
     }
@@ -4360,6 +4421,7 @@ struct Index {
     }
     this.browserSyncFinished = true;
     await webview.WebCookieManager.saveCookieAsync().catch(() => {});
+    QtubeQidService.syncCookiesFromWebView();
     RemoteBridgeClient.clearStreamManifestCache();
     ShortsPreloader.clearAll();
     const returnId = this.browserReturnVideoId;
@@ -4557,6 +4619,7 @@ struct Index {
       if (result === 'true' && this.currentVisibleRouteName() === LOGIN_ROUTE && !this.signingInFinish) {
         this.signingInFinish = true;
         await webview.WebCookieManager.saveCookieAsync().catch(() => {});
+        QtubeQidService.syncCookiesFromWebView();
         RemoteBridgeClient.clearStreamManifestCache();
         ShortsPreloader.clearAll();
         LocalStreamSolver.prewarmInBackground();
@@ -6771,6 +6834,7 @@ struct Index {
       Stack({ alignContent: Alignment.BottomEnd }) {
         Image(option.resource)
           .width('100%').height('100%').borderRadius(16).objectFit(ImageFit.Cover).clip(true).draggable(false)
+          .sourceSize({ width: 136, height: 136 })
           .border({
             width: this.appIconId === option.id ? 2.5 : 0.8,
             color: this.appIconId === option.id ? this.accent : $r('app.color.page_rule')
@@ -7959,12 +8023,12 @@ struct Index {
                     onMuteChannel: () => this.muteVideoChannel(card)
                   })
                 }.align(Alignment.Top)
-              }, (card: HomeCard, index: number) => card.id + '|' + card.title + '|' + card.stats + '|' + card.duration +
-                '|' + card.image + '|' + card.author + '|' + card.avatar + '|' + (card.shorts ? '1' : '0') +
+              }, (card: HomeCard, index: number) => card.id + '|' + card.title + '|' + card.duration +
+                '|' + (card.shorts ? '1' : '0') +
                 '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString() +
                 (TELEVISION && index === 0 ? '|tv0' : ''))
             }.columnsTemplate('1fr '.repeat(this.homeColumnCount()).trim()).columnsGap(HOME_GRID_GAP).rowsGap(19)
-              .cachedCount(6)
+              .cachedCount(4)
               .width('100%').height('100%')
               .onAppear(() => this.focusTvHomeCard())
               .padding({

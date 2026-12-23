@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { atomicWriteFileSync } from './atomicFile.mjs';
 
 const MAX_CLIENT_TOKENS = 32;
 const USAGE_FLUSH_INTERVAL_MS = 60_000;
@@ -40,16 +41,28 @@ export class ClientTokenStore {
     this.dataDir = dataDir;
     this.filePath = path.join(dataDir, 'client-tokens.json');
     this.tokens = [];
+    this.hashBuffers = new Map(); // id -> Buffer (pre-decoded 32-byte SHA-256)
     this.dirty = false;
     this.lastPersistAt = 0;
+    this.asyncFlushing = false;
     fs.mkdirSync(dataDir, { recursive: true });
     this._load();
+  }
+
+  _rebuildHashBuffers() {
+    this.hashBuffers.clear();
+    for (const entry of this.tokens) {
+      try {
+        this.hashBuffers.set(entry.id, Buffer.from(entry.hash, 'hex'));
+      } catch (_) {}
+    }
   }
 
   _load() {
     try {
       if (!fs.existsSync(this.filePath)) {
         this.tokens = [];
+        this.hashBuffers.clear();
         return;
       }
       const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
@@ -57,21 +70,36 @@ export class ClientTokenStore {
       this.tokens = list.filter(
         t => t && typeof t.id === 'string' && typeof t.hash === 'string' && t.hash.length === 64 && typeof t.ownerQidSub === 'string' && t.ownerQidSub.length > 0
       );
+      this._rebuildHashBuffers();
     } catch (_) {
       this.tokens = [];
+      this.hashBuffers.clear();
     }
   }
 
   _persist() {
-    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
     const payload = JSON.stringify({ version: 1, tokens: this.tokens }, null, 2);
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpPath, this.filePath);
-    try {
-      fs.chmodSync(this.filePath, 0o600);
-    } catch (_) {}
+    atomicWriteFileSync(this.filePath, payload, 0o600);
     this.dirty = false;
     this.lastPersistAt = Date.now();
+  }
+
+  _flushAsync() {
+    if (!this.dirty || this.asyncFlushing) return;
+    this.asyncFlushing = true;
+    this.dirty = false;
+    this.lastPersistAt = Date.now();
+    const payload = JSON.stringify({ version: 1, tokens: this.tokens }, null, 2);
+    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.promises.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+      .then(() => fs.promises.rename(tmpPath, this.filePath))
+      .catch(() => {
+        this.dirty = true;
+        return fs.promises.unlink(tmpPath).catch(() => {});
+      })
+      .finally(() => {
+        this.asyncFlushing = false;
+      });
   }
 
   flush() {
@@ -128,6 +156,7 @@ export class ClientTokenStore {
       createdBy: cleanText(createdBy, 48)
     };
     this.tokens.push(record);
+    this.hashBuffers.set(record.id, Buffer.from(record.hash, 'hex'));
     this._persist();
     return {
       ok: true,
@@ -140,10 +169,14 @@ export class ClientTokenStore {
     if (typeof rawToken !== 'string' || !rawToken.startsWith('qtc_') || rawToken.length < 24) {
       return null;
     }
-    const candidateBuf = Buffer.from(hashToken(rawToken), 'hex');
+    const candidateBuf = crypto.createHash('sha256').update(rawToken, 'utf8').digest();
     for (const entry of this.tokens) {
       try {
-        const storedBuf = Buffer.from(entry.hash, 'hex');
+        let storedBuf = this.hashBuffers.get(entry.id);
+        if (!storedBuf) {
+          storedBuf = Buffer.from(entry.hash, 'hex');
+          this.hashBuffers.set(entry.id, storedBuf);
+        }
         if (storedBuf.length === candidateBuf.length && crypto.timingSafeEqual(storedBuf, candidateBuf)) {
           return entry;
         }
@@ -194,7 +227,7 @@ export class ClientTokenStore {
     }
     this.dirty = true;
     if (now - this.lastPersistAt >= USAGE_FLUSH_INTERVAL_MS) {
-      this.flush();
+      this._flushAsync();
     }
   }
 
@@ -204,7 +237,7 @@ export class ClientTokenStore {
     record.lastUsedAt = now;
     this.dirty = true;
     if (now - this.lastPersistAt >= USAGE_FLUSH_INTERVAL_MS) {
-      this.flush();
+      this._flushAsync();
     }
   }
 
@@ -218,6 +251,7 @@ export class ClientTokenStore {
       return { ok: false, status: 404, error: 'token_not_found', message: '未找到该令牌或已被撤销。' };
     }
     this.tokens.splice(idx, 1);
+    this.hashBuffers.delete(cleanId);
     this._persist();
     return {
       ok: true,
@@ -235,6 +269,7 @@ export class ClientTokenStore {
     }
     const revoked = before - this.tokens.length;
     if (revoked > 0) {
+      this._rebuildHashBuffers();
       this._persist();
     }
     return revoked;

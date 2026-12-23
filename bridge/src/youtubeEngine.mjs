@@ -1,15 +1,19 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
+import { atomicWriteFileSync } from './atomicFile.mjs';
 import { warmMediaHead, sweepExpiredHeadCache } from './mediaProxy.mjs';
 import { FastTvSolver, buildFullSapisidAuth, WEB_UA, WEB_CLIENT_VERSION } from './fastTvSolver.mjs';
 import {
+  extractCaptionCatalogFromPlayerJson,
   fetchCaptionCatalogFromYouTube,
   fetchCaptionCuesFromTrack,
   translateTextViaGoogle,
+  sweepExpiredTranslateCache,
 } from './captions.mjs';
 import {
   collectCustomEmojisFromHeader,
@@ -57,11 +61,11 @@ const CONTINUATION_TTL_MS = 15 * 60_000;
 const COMMENT_META_TTL_MS = 30 * 60_000;
 const CACHE_SWEEP_INTERVAL_MS = 2 * 60_000;
 const MAX_CACHE_ENTRIES = 200;
-const MAX_INNERTUBE_CLIENTS = 4;
-const MAX_HOME_CONTINUATIONS = 16;
-const MAX_SHORTS_CONTINUATIONS = 8;
-const MAX_SEARCH_CONTINUATIONS = 16;
-const MAX_BROWSE_CONTINUATIONS = 24;
+const MAX_INNERTUBE_CLIENTS = 3;
+const MAX_HOME_CONTINUATIONS = 6;
+const MAX_SHORTS_CONTINUATIONS = 6;
+const MAX_SEARCH_CONTINUATIONS = 6;
+const MAX_BROWSE_CONTINUATIONS = 8;
 const MAX_COMMENT_ACTION_ENTRIES = 600;
 const MAX_VIDEO_COMMENT_PARAMS = 120;
 
@@ -540,11 +544,14 @@ export class YouTubeEngine {
     this.recentHomeIds = new Set();
     this.recentShortsIds = new Set();
     this.watchCache = new Map();
+    this.watchInFlight = new Map();
+    this.homeInFlight = new Map();
     this.commentsCache = new Map();
     this.commentsInFlight = new Map();
     this.streamCache = new Map();
     this.streamInFlight = new Map();
     this.captionCatalogCache = new Map();
+    this.captionCatalogInFlight = new Map();
     this.captionCueCache = new Map();
     this.captionCueInFlight = new Map();
     this.visionOsBlockedUntil = 0;
@@ -556,6 +563,9 @@ export class YouTubeEngine {
     this.lastError = '';
     fs.mkdirSync(dataDir, { recursive: true });
     this.fastTvSolver = new FastTvSolver(dataDir);
+    this.fastTvSolver.onPlayerData = (videoId, playerJson) => {
+      this._seedCaptionCatalogFromPlayerJson(videoId, playerJson);
+    };
     this.ytDlpQueue = Promise.resolve();
     this._loadCookies();
     this._detectYtDlp();
@@ -618,22 +628,33 @@ export class YouTubeEngine {
       evictOlder(this.homeContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.homeLabelsByLocale, COMMENT_META_TTL_MS) +
       evictOlder(this.shortsContinuations, CONTINUATION_TTL_MS) +
+      evictOlder(this.shortsReelContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.searchContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.browseContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.commentActionCache, COMMENT_META_TTL_MS) +
       evictOlder(this.videoCommentParams, COMMENT_META_TTL_MS) +
-      sweepExpiredHeadCache(now);
+      sweepExpiredHeadCache(now) +
+      sweepExpiredTranslateCache(now);
+    while (this.shortsSeedParams.size > 32) {
+      const oldest = this.shortsSeedParams.keys().next().value;
+      if (oldest === undefined) break;
+      this.shortsSeedParams.delete(oldest);
+    }
     return evicted;
   }
 
   _loadCookies() {
     try {
+      // Remove any legacy resting plaintext cookies.txt (yt-dlp uses ephemeral 0600 temp files).
+      if (fs.existsSync(this.cookieTxtPath)) {
+        try { fs.unlinkSync(this.cookieTxtPath); } catch (_) {}
+      }
       if (fs.existsSync(this.cookieJsonPath)) {
+        try { fs.chmodSync(this.cookieJsonPath, 0o600); } catch (_) {}
         const parsed = JSON.parse(fs.readFileSync(this.cookieJsonPath, 'utf8'));
         if (typeof parsed?.cookie === 'string' && parsed.cookie.trim()) {
           this.cookieHeader = parsed.cookie.trim();
           this.signedIn = /(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID|SID)=/.test(this.cookieHeader);
-          fs.writeFileSync(this.cookieTxtPath, cookieStringToNetscape(this.cookieHeader), 'utf8');
         }
       }
     } catch (err) {
@@ -658,11 +679,9 @@ export class YouTubeEngine {
     const clean = String(cookieStr || '').replace(/[\r\n]/g, '').trim();
     this.cookieHeader = clean;
     this.signedIn = /(?:^|;\s*)(?:SAPISID|__Secure-3PAPISID|SID)=/.test(clean);
-    fs.writeFileSync(this.cookieJsonPath, JSON.stringify({ cookie: clean, updatedAt: Date.now() }), 'utf8');
-    if (clean) {
-      fs.writeFileSync(this.cookieTxtPath, cookieStringToNetscape(clean), 'utf8');
-    } else if (fs.existsSync(this.cookieTxtPath)) {
-      fs.unlinkSync(this.cookieTxtPath);
+    atomicWriteFileSync(this.cookieJsonPath, JSON.stringify({ cookie: clean, updatedAt: Date.now() }), 0o600);
+    if (fs.existsSync(this.cookieTxtPath)) {
+      try { fs.unlinkSync(this.cookieTxtPath); } catch (_) {}
     }
     this.clients.clear();
     this.feedCache.clear();
@@ -1337,10 +1356,22 @@ export class YouTubeEngine {
     return { ok: resp.status >= 200 && resp.status < 300, status: resp.status, kind: cleanKind };
   }
 
+  _seedCaptionCatalogFromPlayerJson(videoId, playerJson, hl = 'en', gl = 'US') {
+    if (!VIDEO_ID_RE.test(videoId || '') || !playerJson || typeof playerJson !== 'object') return;
+    if (playerJson?.playabilityStatus?.status !== 'OK') return;
+    const catalog = extractCaptionCatalogFromPlayerJson(playerJson, hl);
+    if (!catalog) return;
+    const cacheKey = `capcat|${videoId}|*|*`;
+    this._putBounded(this.captionCatalogCache, cacheKey, { at: Date.now(), data: catalog }, MAX_CAPTION_CATALOG_ENTRIES);
+  }
+
   async _getClient(hl = 'en', gl = 'US') {
     const safeHl = /^[a-zA-Z-]{2,10}$/.test(hl) ? hl : 'en';
     const safeGl = /^[A-Z]{2}$/i.test(gl) ? gl.toUpperCase() : 'US';
-    const key = `${safeHl}|${safeGl}|${this.cookieHeader.length}`;
+    const cookieSig = this.cookieHeader
+      ? crypto.createHash('sha256').update(this.cookieHeader, 'utf8').digest('hex').slice(0, 16)
+      : '0';
+    const key = `${safeHl}|${safeGl}|${cookieSig}`;
     if (!this.clients.has(key)) {
       const promise = Innertube.create({
         lang: safeHl,
@@ -1401,10 +1432,8 @@ export class YouTubeEngine {
           if (!data && !this.prefetchInFlight.has(id)) {
             this.prefetchInFlight.add(id);
             try {
-              const fastData = await this.fastTvSolver.resolve(id, 1080, this.cookieHeader);
+              const fastData = await this.resolveStream({ id, maxHeight: 1080, fastOnly: true });
               if (fastData && (fastData.videoUrl || fastData.muxedUrl || fastData.hlsUrl)) {
-                this.streamCache.set(cacheKey, { at: Date.now(), data: fastData });
-                this._trimCache(this.streamCache);
                 data = fastData;
               }
             } catch (_) {
@@ -1633,10 +1662,14 @@ export class YouTubeEngine {
     const savedLocaleLabels = this._getUnexpired(this.homeLabelsByLocale, localeKey, COMMENT_META_TTL_MS)?.labels || [];
     if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
       const cachedLabels = cached.data?.labels?.length ? cached.data.labels : savedLocaleLabels;
-      if (cachedLabels.length > 0) {
+      if (cachedLabels.length > 0 || (Array.isArray(cached.data?.cards) && cached.data.cards.length > 0)) {
         return { ...cached.data, labels: cachedLabels, fromCache: true };
       }
     }
+    if (!refresh && !more && this.homeInFlight.has(cacheKey)) {
+      return await this.homeInFlight.get(cacheKey);
+    }
+    const runHome = async () => {
 
     const yt = await this._getClient(hl, gl);
     let feed = null;
@@ -1777,6 +1810,17 @@ export class YouTubeEngine {
       this._prefetchStreams(orderedCards, 4, 2);
     }
     return { ...data, fromCache: false };
+    };
+    if (!refresh && !more) {
+      const p = runHome().finally(() => {
+        if (this.homeInFlight.get(cacheKey) === p) {
+          this.homeInFlight.delete(cacheKey);
+        }
+      });
+      this.homeInFlight.set(cacheKey, p);
+      return await p;
+    }
+    return await runHome();
   }
 
   async _hydrateShortsOembed(cards) {
@@ -1788,7 +1832,10 @@ export class YouTubeEngine {
           headers: { 'User-Agent': WEB_UA },
           signal: AbortSignal.timeout(2_500)
         });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          try { await resp.body?.cancel(); } catch (_) {}
+          return;
+        }
         const j = await resp.json();
         if (typeof j?.title === 'string' && j.title.trim()) {
           c.title = j.title.trim().slice(0, 220);
@@ -1807,10 +1854,22 @@ export class YouTubeEngine {
     let contToken = state?.token || '';
     let hasMore = false;
 
+    const extractReelEndpoint = (cmd) => {
+      if (!cmd || typeof cmd !== 'object') return null;
+      if (cmd.reelWatchEndpoint) return cmd.reelWatchEndpoint;
+      const execCmds = cmd.commandExecutorCommand?.commands;
+      if (Array.isArray(execCmds)) {
+        for (const sub of execCmds) {
+          if (sub?.reelWatchEndpoint) return sub.reelWatchEndpoint;
+        }
+      }
+      return null;
+    };
+
     const collectEntries = (resp) => {
       const entries = Array.isArray(resp?.entries) ? resp.entries : [];
       for (const entry of entries) {
-        const ep = entry?.command?.reelWatchEndpoint;
+        const ep = extractReelEndpoint(entry?.command);
         const vid = String(ep?.videoId || '').trim();
         if (!VIDEO_ID_RE.test(vid) || seen.has(vid)) continue;
         seen.add(vid);
@@ -1843,21 +1902,26 @@ export class YouTubeEngine {
     };
 
     try {
-      if (!contToken) {
-        const savedSeed = seedParams || this.shortsSeedParams.get(key) || '';
+      const hadSavedToken = Boolean(contToken);
+      const runSeedInit = async (allowSavedSeed) => {
+        const savedSeed = allowSavedSeed ? (seedParams || this.shortsSeedParams.get(key) || '') : '';
         const initBody = savedSeed
           ? { sequenceParams: savedSeed }
           : { inputType: 'REEL_WATCH_INPUT_TYPE_SEEDLESS', sequenceParams: 'CA8%3D' };
         let initResp = await this._postInnerTubeWeb('reel/reel_watch_sequence', initBody, hl, gl, 8_000).catch(() => null);
         let nextTok = collectEntries(initResp);
-        if (!nextTok && savedSeed) {
+        if ((!nextTok || collected.length === 0) && savedSeed) {
           initResp = await this._postInnerTubeWeb('reel/reel_watch_sequence', {
             inputType: 'REEL_WATCH_INPUT_TYPE_SEEDLESS',
             sequenceParams: 'CA8%3D'
           }, hl, gl, 8_000).catch(() => null);
           nextTok = collectEntries(initResp);
         }
-        contToken = nextTok;
+        return nextTok;
+      };
+
+      if (!contToken) {
+        contToken = await runSeedInit(true);
       }
 
       for (let step = 0; step < 3 && collected.length < targetCount && contToken; step++) {
@@ -1869,7 +1933,17 @@ export class YouTubeEngine {
         }
         contToken = nextTok;
       }
-      if (contToken) {
+      // If a stale continuation token yielded 0 cards, discard it and bootstrap a fresh seedless sequence once.
+      if (collected.length === 0 && hadSavedToken) {
+        this.shortsReelContinuations.delete(key);
+        contToken = await runSeedInit(false);
+        if (collected.length < targetCount && contToken) {
+          const resp = await this._postInnerTubeWeb('reel/reel_watch_sequence', { continuation: contToken }, hl, gl, 8_000).catch(() => null);
+          const nextTok = collectEntries(resp);
+          contToken = nextTok && nextTok !== contToken ? nextTok : '';
+        }
+      }
+      if (contToken && collected.length > 0) {
         hasMore = true;
         this._putBounded(this.shortsReelContinuations, key, { token: contToken, at: Date.now() }, MAX_SHORTS_CONTINUATIONS);
       } else {
@@ -1928,16 +2002,16 @@ export class YouTubeEngine {
       }
     }
 
-    // 2. For infinite swipe pagination (`more=true`) or when Home/Subscriptions shelves have < 14 Shorts,
+    // 2. For infinite swipe pagination (`more=true`) or when Home/Subscriptions shelves have < 24 Shorts,
     //    use YouTube's real `/youtubei/v1/reel/reel_watch_sequence` personalized sequence instead of
     //    generic hashtag search fallback queries (which caused unrelated ad/clickbait Shorts).
-    if (more || cards.length < 14) {
+    if (more || cards.length < 24) {
       const seq = await this._fetchShortsReelSequence({
         hl,
         gl,
         seedParams: seedHolder.value,
         reset: Boolean(refresh && !more),
-        targetCount: more ? 16 : Math.max(12, 22 - cards.length),
+        targetCount: more ? 20 : Math.max(16, 28 - cards.length),
         seen
       });
       for (const c of seq.cards) {
@@ -2455,7 +2529,10 @@ export class YouTubeEngine {
     if (cached && Date.now() - cached.at < WATCH_CACHE_TTL_MS) {
       return cached.data;
     }
-
+    if (this.watchInFlight.has(cacheKey)) {
+      return await this.watchInFlight.get(cacheKey);
+    }
+    const task = (async () => {
     // Kick off 1-shot fast initial comments in parallel with yt.getInfo(id) instead of serially after it.
     const commentsPromise = this.getCommentsPage({ videoId: id, continuation: '', hl, gl }).catch(() => null);
     const yt = await this._getClient(hl, gl);
@@ -2482,7 +2559,7 @@ export class YouTubeEngine {
     let commentsContinuation = '';
     let commentsHasMore = false;
     let canComment = this.signedIn;
-    let rawNext = null;
+    const rawNext = info?.page || null;
     try {
       // Bound wait on initial comments so slow comments never hold back watch title/description/likes/related.
       let graceTimer = null;
@@ -2550,6 +2627,13 @@ export class YouTubeEngine {
     this.watchCache.set(cacheKey, { at: Date.now(), data });
     this._trimCache(this.watchCache);
     return data;
+    })().finally(() => {
+      if (this.watchInFlight.get(cacheKey) === task) {
+        this.watchInFlight.delete(cacheKey);
+      }
+    });
+    this.watchInFlight.set(cacheKey, task);
+    return await task;
   }
 
   async _getInternalCaptionCatalog(id, hl = 'zh-CN', gl = 'US') {
@@ -2559,20 +2643,32 @@ export class YouTubeEngine {
     const cleanHl = String(hl || 'zh-CN').trim() || 'zh-CN';
     const cleanGl = String(gl || 'US').trim() || 'US';
     const cacheKey = `capcat|${id}|${cleanHl}|${cleanGl}`;
-    const cached = this._getUnexpired(this.captionCatalogCache, cacheKey, CAPTION_CATALOG_TTL_MS);
+    const cached = this._getUnexpired(this.captionCatalogCache, cacheKey, CAPTION_CATALOG_TTL_MS)
+      || this._getUnexpired(this.captionCatalogCache, `capcat|${id}|*|*`, CAPTION_CATALOG_TTL_MS);
     if (cached?.data) {
       return cached.data;
     }
-    const visitorData = await this.fastTvSolver._ensureVisitorData(false).catch(() => '');
-    const catalog = await fetchCaptionCatalogFromYouTube({
-      videoId: id,
-      hl: cleanHl,
-      gl: cleanGl,
-      visitorData,
-      cookieHeader: this.cookieHeader,
+    if (this.captionCatalogInFlight.has(cacheKey)) {
+      return await this.captionCatalogInFlight.get(cacheKey);
+    }
+    const task = (async () => {
+      const visitorData = await this.fastTvSolver._ensureVisitorData(false).catch(() => '');
+      const catalog = await fetchCaptionCatalogFromYouTube({
+        videoId: id,
+        hl: cleanHl,
+        gl: cleanGl,
+        visitorData,
+        cookieHeader: this.cookieHeader,
+      });
+      this._putBounded(this.captionCatalogCache, cacheKey, { at: Date.now(), data: catalog }, MAX_CAPTION_CATALOG_ENTRIES);
+      return catalog;
+    })().finally(() => {
+      if (this.captionCatalogInFlight.get(cacheKey) === task) {
+        this.captionCatalogInFlight.delete(cacheKey);
+      }
     });
-    this._putBounded(this.captionCatalogCache, cacheKey, { at: Date.now(), data: catalog }, MAX_CAPTION_CATALOG_ENTRIES);
-    return catalog;
+    this.captionCatalogInFlight.set(cacheKey, task);
+    return await task;
   }
 
   async getCaptionCatalog({ id, hl = 'zh-CN', gl = 'US' }) {
@@ -2974,21 +3070,30 @@ export class YouTubeEngine {
           '--ignore-no-formats-error',
           '--skip-download'
         ];
-        if (useCookies && this.signedIn && fs.existsSync(this.cookieTxtPath)) {
-          args.push('--cookies', this.cookieTxtPath);
+        let tmpCookiePath = '';
+        if (useCookies && this.signedIn && this.cookieHeader) {
+          tmpCookiePath = path.join(os.tmpdir(), `qtube-ytdlp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+          atomicWriteFileSync(tmpCookiePath, cookieStringToNetscape(this.cookieHeader), 0o600);
+          args.push('--cookies', tmpCookiePath);
         }
         if (process.env.UPSTREAM_PROXY) {
           args.push('--proxy', process.env.UPSTREAM_PROXY);
         }
         args.push(`https://www.youtube.com/watch?v=${id}`);
-        return await this._spawnYtDlpJson(args, 14_000, 16 * 1024 * 1024);
+        try {
+          return await this._spawnYtDlpJson(args, 14_000, 16 * 1024 * 1024);
+        } finally {
+          if (tmpCookiePath) {
+            try { fs.unlinkSync(tmpCookiePath); } catch (_) {}
+          }
+        }
       });
 
       let info;
       const hasPlayableFormats = (obj) => Array.isArray(obj?.formats) &&
         obj.formats.some(f => f?.url && /^https:\/\//.test(f.url) && f.vcodec && f.vcodec !== 'none');
 
-      const firstUseCookies = this.signedIn && fs.existsSync(this.cookieTxtPath);
+      const firstUseCookies = this.signedIn && Boolean(this.cookieHeader);
       try {
         info = await runYtDlp(firstUseCookies);
         if (!hasPlayableFormats(info)) {

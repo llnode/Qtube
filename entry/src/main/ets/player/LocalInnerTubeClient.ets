@@ -1,4 +1,6 @@
 import { http } from '@kit.NetworkKit';
+import { HttpPool } from './HttpPool';
+import { parseJsonOffThread } from './JsonWorker';
 import { url as arkUrl } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { tr, trf } from '../i18n/UiLanguage';
@@ -1293,28 +1295,27 @@ export class LocalInnerTubeClient {
     const maxAttempts = isRetryableInnerTubeReadEndpoint(endpoint) ? 2 : 1;
     let lastErr: Error = new Error('InnerTube ' + endpoint + ' failed');
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const client = http.createHttp();
       try {
-        const resp = await client.request(YT_ORIGIN + '/youtubei/v1/' + endpoint + '?prettyPrint=false', {
-          method: http.RequestMethod.POST,
-          header: headers,
-          extraData: bodyStr,
-          expectDataType: http.HttpDataType.STRING,
-          maxLimit: INNERTUBE_MAX_LIMIT_BYTES,
-          usingCache: false,
-          connectTimeout: Math.min(8000, timeoutMs),
-          readTimeout: timeoutMs
-        });
-        if (resp.responseCode >= 200 && resp.responseCode < 300 && typeof resp.result === 'string') {
-          const parsed = JSON.parse(resp.result) as JsonObj;
+        const resp = await HttpPool.requestText(
+          'youtube',
+          YT_ORIGIN + '/youtubei/v1/' + endpoint + '?prettyPrint=false',
+          http.RequestMethod.POST,
+          headers,
+          bodyStr,
+          Math.min(8000, timeoutMs),
+          timeoutMs,
+          INNERTUBE_MAX_LIMIT_BYTES
+        );
+        if (resp.status >= 200 && resp.status < 300 && resp.body) {
+          const parsed = await parseJsonOffThread(resp.body) as JsonObj;
           const vd = asStr(dig(parsed, ['responseContext', 'visitorData']));
           if (vd) {
             LocalYouTubeVisitor.update(vd);
           }
           return parsed;
         }
-        lastErr = new Error('InnerTube ' + endpoint + ' HTTP ' + resp.responseCode.toString());
-        const retryableStatus = resp.responseCode === 429 || resp.responseCode >= 500;
+        lastErr = new Error('InnerTube ' + endpoint + ' HTTP ' + resp.status.toString());
+        const retryableStatus = resp.status === 429 || resp.status >= 500;
         if (!retryableStatus || attempt + 1 >= maxAttempts) {
           throw lastErr;
         }
@@ -1324,8 +1325,6 @@ export class LocalInnerTubeClient {
         if (attempt + 1 >= maxAttempts || wrapped.message.includes(' HTTP 4') && !wrapped.message.includes(' HTTP 429')) {
           throw wrapped;
         }
-      } finally {
-        client.destroy();
       }
       await new Promise<void>((resolve) => {
         setTimeout(() => resolve(), 300);
@@ -1389,6 +1388,7 @@ export class LocalInnerTubeClient {
     more: boolean = false
   ): Promise<HomeSnapshot> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
+    const startCookieSig = LocalInnerTubeClient.lastCookieSig;
     const localeKey = hl + '|' + gl;
     const rawChip = (chip || '').trim();
     const normChip = isAllChipLabel(rawChip) ? '' : rawChip;
@@ -1704,7 +1704,7 @@ export class LocalInnerTubeClient {
       officialChannel,
       hasMore: continuations.length > 0
     };
-    if (!more && orderedCards.length > 0) {
+    if (!more && orderedCards.length > 0 && LocalInnerTubeClient.lastCookieSig === startCookieSig) {
       LocalInnerTubeClient.putBounded<TimedHomeSnapshot>(
         LocalInnerTubeClient.homeFeedCache,
         cacheKey,
@@ -1730,29 +1730,24 @@ export class LocalInnerTubeClient {
     }
     if (need.length === 0) return;
     await Promise.all(need.map(async (c: HomeCard): Promise<void> => {
-      const client = http.createHttp();
       try {
-        const resp = await client.request(
+        const resp = await HttpPool.requestText(
+          'youtube',
           'https://www.youtube.com/oembed?url=https://www.youtube.com/shorts/' + encodeURIComponent(c.id) + '&format=json',
-          {
-            method: http.RequestMethod.GET,
-            header: { 'User-Agent': WEB_UA },
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: true,
-            connectTimeout: 2500,
-            readTimeout: 2500
-          }
+          http.RequestMethod.GET,
+          { 'User-Agent': WEB_UA },
+          undefined,
+          2500,
+          2500
         );
-        if (resp.responseCode === 200 && typeof resp.result === 'string') {
-          const parsed = asObj(JSON.parse(resp.result) as Object);
+        if (resp.status === 200 && resp.body) {
+          const parsed = asObj(JSON.parse(resp.body) as Object);
           const t = asStr(parsed?.['title']).trim();
           const a = asStr(parsed?.['author_name']).trim();
           if (t) c.title = t.slice(0, 220);
           if (a && !c.author) c.author = a.slice(0, 100);
         }
       } catch (_) {
-      } finally {
-        client.destroy();
       }
     }));
   }
@@ -1771,12 +1766,25 @@ export class LocalInnerTubeClient {
     let contToken = savedTok?.token ?? '';
     let hasMore = false;
 
+    const extractReelEndpoint = (cmd: JsonObj | undefined): JsonObj | undefined => {
+      if (!cmd) return undefined;
+      const direct = asObj(cmd['reelWatchEndpoint']);
+      if (direct) return direct;
+      const execCmds = asArr(asObj(cmd['commandExecutorCommand'])?.['commands']);
+      for (let k = 0; k < execCmds.length; k++) {
+        const sub = asObj(asObj(execCmds[k])?.['reelWatchEndpoint']);
+        if (sub) return sub;
+      }
+      return undefined;
+    };
+
     const collectEntries = (resp: JsonObj | undefined): string => {
       if (!resp) return '';
+      const beforeCount = collected.length;
       const entries = asArr(resp['entries']);
       for (let i = 0; i < entries.length; i++) {
         const entry = asObj(entries[i]);
-        const ep = asObj(asObj(entry?.['command'])?.['reelWatchEndpoint']);
+        const ep = extractReelEndpoint(asObj(entry?.['command']));
         const vid = asStr(ep?.['videoId']).trim();
         if (!VIDEO_ID_RE.test(vid) || seen.has(vid)) continue;
         seen.add(vid);
@@ -1801,6 +1809,30 @@ export class LocalInnerTubeClient {
           shorts: true
         });
       }
+      // Fallback: extract any newer shortsLockupViewModel / reelItemRenderer cards embedded in entries or actions.
+      if (collected.length === beforeCount) {
+        const fallbackCards: HomeCard[] = [];
+        const fbSeen = new Set<string>();
+        const fbSeeds: string[] = [];
+        collectRawVideoCards(resp, fbSeen, fallbackCards, {
+          forceShorts: true,
+          skipShortsShelves: false,
+          onlyShorts: false,
+          limit: Math.max(8, targetCount),
+          continuations: [],
+          seedParamsOut: fbSeeds
+        });
+        if (fbSeeds.length > 0 && !LocalInnerTubeClient.shortsSeedParams.get(key)) {
+          LocalInnerTubeClient.shortsSeedParams.set(key, fbSeeds[0]);
+        }
+        for (let i = 0; i < fallbackCards.length; i++) {
+          const fc = fallbackCards[i];
+          if (VIDEO_ID_RE.test(fc.id) && !seen.has(fc.id)) {
+            seen.add(fc.id);
+            collected.push(fc);
+          }
+        }
+      }
       const contEp = asObj(resp['continuationEndpoint']);
       return asStr(asObj(contEp?.['continuationCommand'])?.['token']) ||
         asStr(asObj(contEp?.['reelWatchSequenceEndpoint'])?.['continuation']) ||
@@ -1808,8 +1840,9 @@ export class LocalInnerTubeClient {
     };
 
     try {
-      if (!contToken) {
-        const savedSeed = seedParams || LocalInnerTubeClient.shortsSeedParams.get(key) || '';
+      const hadSavedToken = contToken.length > 0;
+      const runSeedInit = async (allowSavedSeed: boolean): Promise<string> => {
+        const savedSeed = allowSavedSeed ? (seedParams || LocalInnerTubeClient.shortsSeedParams.get(key) || '') : '';
         const initBody: Record<string, Object> = {};
         if (savedSeed) {
           initBody['sequenceParams'] = savedSeed;
@@ -1824,7 +1857,7 @@ export class LocalInnerTubeClient {
           initResp = undefined;
         }
         let nextTok = collectEntries(initResp);
-        if (!nextTok && savedSeed) {
+        if ((!nextTok || collected.length === 0) && savedSeed) {
           const seedlessBody: Record<string, Object> = {};
           seedlessBody['inputType'] = 'REEL_WATCH_INPUT_TYPE_SEEDLESS';
           seedlessBody['sequenceParams'] = 'CA8%3D';
@@ -1835,7 +1868,11 @@ export class LocalInnerTubeClient {
           }
           nextTok = collectEntries(initResp);
         }
-        contToken = nextTok;
+        return nextTok;
+      };
+
+      if (!contToken) {
+        contToken = await runSeedInit(true);
       }
 
       for (let step = 0; step < 3 && collected.length < targetCount && contToken; step++) {
@@ -1849,7 +1886,19 @@ export class LocalInnerTubeClient {
         }
         contToken = nextTok;
       }
-      if (contToken) {
+      // If a stale continuation token yielded 0 cards, discard it and bootstrap a fresh seedless sequence once.
+      if (collected.length === 0 && hadSavedToken) {
+        LocalInnerTubeClient.shortsReelContinuations.delete(key);
+        contToken = await runSeedInit(false);
+        if (collected.length < targetCount && contToken) {
+          const contBody: Record<string, Object> = {};
+          contBody['continuation'] = contToken;
+          const resp = await LocalInnerTubeClient.postInnerTube('reel/reel_watch_sequence', contBody, hl, gl, 8000);
+          const nextTok = collectEntries(resp);
+          contToken = nextTok && nextTok !== contToken ? nextTok : '';
+        }
+      }
+      if (contToken && collected.length > 0) {
         hasMore = true;
         LocalInnerTubeClient.putBounded<TimedToken>(
           LocalInnerTubeClient.shortsReelContinuations,
@@ -1907,6 +1956,7 @@ export class LocalInnerTubeClient {
     more: boolean = false
   ): Promise<BridgeShortsPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
+    const startCookieSig = LocalInnerTubeClient.lastCookieSig;
     const signedIn = isSignedInYouTubeCookie(cookie);
     const key = hl + '|' + gl;
     const seedKey = 'reel|' + hl + '|' + gl;
@@ -1920,7 +1970,7 @@ export class LocalInnerTubeClient {
     }
 
     const addCards = (items: HomeCard[]): void => {
-      for (let i = 0; i < items.length && collected.length < 36; i++) {
+      for (let i = 0; i < items.length && collected.length < 48; i++) {
         const c = items[i];
         if (!c.id || seen.has(c.id)) continue;
         seen.add(c.id);
@@ -1997,23 +2047,81 @@ export class LocalInnerTubeClient {
       if (seedParamsOut.length > 0) {
         LocalInnerTubeClient.shortsSeedParams.set(seedKey, seedParamsOut[0]);
       }
+      if (nextHomeCont) {
+        LocalInnerTubeClient.putBounded<TimedToken>(
+          LocalInnerTubeClient.shortsContinuations,
+          key,
+          { token: nextHomeCont, at: Date.now() },
+          MAX_CONTINUATION_ENTRIES
+        );
+      }
     }
 
-    // 2. For infinite swipe pagination (`more=true`) or when Home/Subscriptions shelves yield < 14 Shorts,
+    // 2. For infinite swipe pagination (`more=true`) or when Home/Subscriptions shelves yield < 24 Shorts,
     //    use YouTube's real `/youtubei/v1/reel/reel_watch_sequence` personalized queue instead of
     //    generic hashtag search fallback queries (which caused unrelated ad/clickbait Shorts).
     let reelHasMore = false;
-    if (more || collected.length < 14) {
+    if (more || collected.length < 24) {
       const seq = await LocalInnerTubeClient.fetchShortsReelSequence(
         hl,
         gl,
         seedParamsOut.length > 0 ? seedParamsOut[0] : '',
         refresh && !more,
-        more ? 16 : Math.max(12, 22 - collected.length),
+        more ? 20 : Math.max(16, 28 - collected.length),
         seen
       );
       addCards(seq.cards);
       reelHasMore = seq.hasMore;
+    }
+
+    // 3. Fallback when reel_watch_sequence returns empty/few items on `more=true`:
+    //    pull additional personalized Shorts shelves from persisted Home continuations instead of returning count=0.
+    if (more && collected.length < 6) {
+      const savedHome = LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.shortsContinuations, key);
+      let cont = savedHome?.token ?? '';
+      for (let round = 0; round < 3 && collected.length < 12; round++) {
+        const body: Record<string, Object> = {};
+        if (cont) {
+          body['continuation'] = cont;
+        } else if (round === 0) {
+          body['browseId'] = 'FEwhat_to_watch';
+        } else {
+          break;
+        }
+        try {
+          const data = await LocalInnerTubeClient.postInnerTube('browse', body, hl, gl, 10000);
+          const batch: HomeCard[] = [];
+          const batchSeen = new Set<string>();
+          const conts: string[] = [];
+          collectRawVideoCards(data, batchSeen, batch, {
+            forceShorts: false,
+            skipShortsShelves: false,
+            onlyShorts: true,
+            limit: 28,
+            continuations: conts,
+            seedParamsOut
+          });
+          addCards(batch);
+          cont = conts.length > 0 && conts[0] !== cont ? conts[0] : '';
+          nextHomeCont = cont;
+          if (!cont) break;
+        } catch (_) {
+          break;
+        }
+      }
+      if (seedParamsOut.length > 0) {
+        LocalInnerTubeClient.shortsSeedParams.set(seedKey, seedParamsOut[0]);
+      }
+      if (nextHomeCont) {
+        LocalInnerTubeClient.putBounded<TimedToken>(
+          LocalInnerTubeClient.shortsContinuations,
+          key,
+          { token: nextHomeCont, at: Date.now() },
+          MAX_CONTINUATION_ENTRIES
+        );
+      } else {
+        LocalInnerTubeClient.shortsContinuations.delete(key);
+      }
     }
 
     // Soft deduplication matching cloud `youtubeEngine.mjs` (never starves page to empty)
@@ -2041,10 +2149,10 @@ export class LocalInnerTubeClient {
 
     const res: BridgeShortsPageResult = {
       cards: finalCards,
-      hasMore: reelHasMore || Boolean(nextHomeCont) || finalCards.length >= 6,
+      hasMore: (reelHasMore && finalCards.length > 0) || Boolean(nextHomeCont) || finalCards.length >= 6,
       personalized: signedIn
     };
-    if (!more && finalCards.length > 0) {
+    if (!more && finalCards.length > 0 && LocalInnerTubeClient.lastCookieSig === startCookieSig) {
       LocalInnerTubeClient.putBounded<TimedShortsResult>(
         LocalInnerTubeClient.shortsFeedCache,
         key,
@@ -2052,9 +2160,7 @@ export class LocalInnerTubeClient {
         12
       );
     }
-    if (finalCards.length > 0) {
-      LocalStreamSolver.prefetchIds(finalCards.map(c => c.id), 10, 8, 1024 * 1024);
-    }
+    // ShortsPreloader is the sole bandwidth arbiter for Shorts prefetching (avoid duplicate 10-video prefetch storm).
 
     hilog.info(0, TAG, 'Local shorts more=%{public}s count=%{public}d hasMore=%{public}s reelSeq=%{public}s',
       more ? '1' : '0', finalCards.length, res.hasMore ? '1' : '0', reelHasMore ? '1' : '0');
@@ -2064,19 +2170,21 @@ export class LocalInnerTubeClient {
   static async fetchSearchSuggestions(query: string, hl: string, gl: string): Promise<string[]> {
     const q = (query || '').trim();
     if (!q) return [];
-    const client = http.createHttp();
     try {
       const url = 'https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=' +
         encodeURIComponent(hl || 'en') + '&gl=' + encodeURIComponent(gl || 'US') +
         '&q=' + encodeURIComponent(q);
-      const resp = await client.request(url, {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.STRING,
-        connectTimeout: 4000,
-        readTimeout: 5000
-      });
-      if (resp.responseCode !== 200 || typeof resp.result !== 'string') return [];
-      const parsed = JSON.parse(resp.result) as Object[];
+      const resp = await HttpPool.requestText(
+        'youtube',
+        url,
+        http.RequestMethod.GET,
+        undefined,
+        undefined,
+        4000,
+        5000
+      );
+      if (resp.status !== 200 || !resp.body) return [];
+      const parsed = JSON.parse(resp.body) as Object[];
       const raw = asArr(parsed[1]);
       const out: string[] = [];
       for (let i = 0; i < raw.length; i++) {
@@ -2086,13 +2194,12 @@ export class LocalInnerTubeClient {
       return out.slice(0, 10);
     } catch (_) {
       return [];
-    } finally {
-      client.destroy();
     }
   }
 
   static async fetchSearch(query: string, sp: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
+    const startCookieSig = LocalInnerTubeClient.lastCookieSig;
     const signedIn = isSignedInYouTubeCookie(cookie);
     const q = (query || '').trim();
     if (!q) {
@@ -2156,7 +2263,7 @@ export class LocalInnerTubeClient {
       links: links.slice(0, 12),
       hasMore: conts.length > 0
     };
-    if (!more) {
+    if (!more && LocalInnerTubeClient.lastCookieSig === startCookieSig) {
       LocalInnerTubeClient.putBounded<TimedBrowseSnapshot>(
         LocalInnerTubeClient.searchFeedCache,
         cacheKey,
@@ -3048,6 +3155,7 @@ export class LocalInnerTubeClient {
 
   static async fetchCommentsPage(videoId: string, continuation: string, hl: string, gl: string): Promise<BridgeCommentsPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
+    const startCookieSig = LocalInnerTubeClient.lastCookieSig;
     const signedIn = isSignedInYouTubeCookie(cookie);
     const safeHl = hl || 'en';
     const safeGl = gl || 'US';
@@ -3076,13 +3184,15 @@ export class LocalInnerTubeClient {
           const fastData = await LocalInnerTubeClient.postInnerTube('next', fastBody, safeHl, safeGl, 10000);
           const parsedFast = LocalInnerTubeClient.parseCommentsResponse(videoId, fastData, signedIn, false);
           if (parsedFast.comments.length > 0 || parsedFast.commentCount) {
-            const fastEntry: TimedCommentsPageResult = { at: Date.now(), data: parsedFast };
-            LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
-              LocalInnerTubeClient.commentsPageCache,
-              cacheKey,
-              fastEntry,
-              MAX_COMMENTS_CACHE_ENTRIES
-            );
+            if (LocalInnerTubeClient.lastCookieSig === startCookieSig) {
+              const fastEntry: TimedCommentsPageResult = { at: Date.now(), data: parsedFast };
+              LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+                LocalInnerTubeClient.commentsPageCache,
+                cacheKey,
+                fastEntry,
+                MAX_COMMENTS_CACHE_ENTRIES
+              );
+            }
             return parsedFast;
           }
         } catch (_) {
@@ -3101,26 +3211,30 @@ export class LocalInnerTubeClient {
           hasMore: false,
           canComment: signedIn
         };
-        const emptyEntry: TimedCommentsPageResult = { at: Date.now(), data: empty };
-        LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
-          LocalInnerTubeClient.commentsPageCache,
-          cacheKey,
-          emptyEntry,
-          MAX_COMMENTS_CACHE_ENTRIES
-        );
+        if (LocalInnerTubeClient.lastCookieSig === startCookieSig) {
+          const emptyEntry: TimedCommentsPageResult = { at: Date.now(), data: empty };
+          LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+            LocalInnerTubeClient.commentsPageCache,
+            cacheKey,
+            emptyEntry,
+            MAX_COMMENTS_CACHE_ENTRIES
+          );
+        }
         return empty;
       }
       const body: Record<string, Object> = {};
       body['continuation'] = sectionTok;
       const data = await LocalInnerTubeClient.postInnerTube('next', body, safeHl, safeGl, 12000);
       const parsed = LocalInnerTubeClient.parseCommentsResponse(videoId, data, signedIn, false);
-      const parsedEntry: TimedCommentsPageResult = { at: Date.now(), data: parsed };
-      LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
-        LocalInnerTubeClient.commentsPageCache,
-        cacheKey,
-        parsedEntry,
-        MAX_COMMENTS_CACHE_ENTRIES
-      );
+      if (LocalInnerTubeClient.lastCookieSig === startCookieSig) {
+        const parsedEntry: TimedCommentsPageResult = { at: Date.now(), data: parsed };
+        LocalInnerTubeClient.putBounded<TimedCommentsPageResult>(
+          LocalInnerTubeClient.commentsPageCache,
+          cacheKey,
+          parsedEntry,
+          MAX_COMMENTS_CACHE_ENTRIES
+        );
+      }
       return parsed;
     })();
     LocalInnerTubeClient.commentsPageInFlight.set(cacheKey, task);
@@ -3253,30 +3367,28 @@ export class LocalInnerTubeClient {
     } catch (_) {
       return false;
     }
-    const client = http.createHttp();
     try {
       const headers: Record<string, string> = {};
       headers['User-Agent'] = WEB_UA;
       headers['Origin'] = YT_ORIGIN;
       headers['Referer'] = YT_ORIGIN + '/watch?v=' + id;
       headers['Cookie'] = cookie;
-      const resp = await client.request(finalUrl, {
-        method: http.RequestMethod.GET,
-        header: headers,
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: 4000,
-        readTimeout: 5000
-      });
-      const ok = resp.responseCode >= 200 && resp.responseCode < 300;
+      const resp = await HttpPool.requestText(
+        'youtube',
+        finalUrl,
+        http.RequestMethod.GET,
+        headers,
+        undefined,
+        4000,
+        5000
+      );
+      const ok = resp.status >= 200 && resp.status < 300;
       if (ok && cleanKind === 'playback') {
         LocalInnerTubeClient.invalidateBrowseCacheByPaths(['/feed/history']);
       }
       return ok;
     } catch (_) {
       return false;
-    } finally {
-      client.destroy();
     }
   }
 

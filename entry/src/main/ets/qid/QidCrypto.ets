@@ -133,7 +133,8 @@ export async function verifyRs256JwtOffline(
     const signingInput = textEncoder.encodeInto(`${parts[0]}.${parts[1]}`);
     await verifier.update({ data: signingInput });
     const sigBytes = base64UrlToBytes(parts[2]);
-    const valid = await verifier.verify({ data: signingInput }, { data: sigBytes });
+    // Pass null because signingInput was already fed via update(); passing it again double-hashes the input.
+    const valid = await verifier.verify(null, { data: sigBytes });
     if (!valid) return null;
     return decoded;
   } catch (_) {

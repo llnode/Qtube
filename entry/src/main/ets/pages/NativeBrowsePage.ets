@@ -190,12 +190,15 @@ export struct NativeBrowsePage {
         this.historyStore = this.progressLookup;
         this.reloadLocalHistory();
       }
-      const generation = this.generation;
-      this.cache.readBrowse(this.cacheKey()).then(snapshot => {
-        if (generation === this.generation && !this.snapshot && snapshot) {
-          this.snapshot = snapshot;
-        }
-      }).catch(() => {});
+      // Avoid duplicate SQLite readBrowse when refresh(false) runs immediately below.
+      if (!isNativeApiMode() || this.inBackground) {
+        const generation = this.generation;
+        this.cache.readBrowse(this.cacheKey()).then(snapshot => {
+          if (generation === this.generation && !this.snapshot && snapshot) {
+            this.snapshot = snapshot;
+          }
+        }).catch(() => {});
+      }
     }
     if (isNativeApiMode() && !this.inBackground) {
       this.refresh(false);
@@ -378,7 +381,17 @@ export struct NativeBrowsePage {
         }).catch(() => {});
       }
       this.refreshViaBridge(generation, forceNetwork).then((handled: boolean) => {
-        if (!handled && generation === this.generation && !this.inBackground) {
+        if (generation !== this.generation) {
+          return;
+        }
+        if (handled) {
+          // Reset sticky WebView fallback once native/bridge API recovers.
+          if (this.bridgeFallbackWeb) {
+            this.bridgeFallbackWeb = false;
+            this.webAttached = false;
+            WebPowerCoordinator.release(this.webOwner);
+          }
+        } else if (!this.inBackground) {
           this.bridgeFallbackWeb = true;
           this.refreshLocalWeb(forceNetwork);
         }
