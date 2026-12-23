@@ -16,7 +16,8 @@ function monotonicNowMs(): number {
 const TAG = 'QtubeMpv';
 
 export function isHardwareDecodeAllowed(): boolean {
-  const userHardwareDecode = AppStorage.get<boolean>('qtubeHardwareDecode') === true;
+  const stored = AppStorage.get<boolean>('qtubeHardwareDecode');
+  const userHardwareDecode = stored !== undefined ? stored : true;
   return userHardwareDecode && deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
 }
 
@@ -42,6 +43,7 @@ export class MpvControlPlayer {
   private speed: number = 1;
   private zoom: number = 0;
   private videoOutputEnabled: boolean = true;
+  private audioOnlySource: boolean = false;
   private muted: boolean = false;
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
@@ -73,12 +75,13 @@ export class MpvControlPlayer {
   constructor(url: string, surfaceId: string, autoplay: boolean, base: number,
     start: number, width: number, height: number, background?: BackgroundPlayback, _useTvHardware: boolean = false,
     muted: boolean = false, outputFrameRateLimit: number = 0, videoOutputEnabled: boolean = true,
-    allowHardwareOverride?: boolean, audioUrl: string = '') {
+    allowHardwareOverride?: boolean, audioUrl: string = '', audioOnlySource: boolean = false) {
     this.base = base;
     this.background = background;
     this.surfaceWidth = width;
     this.surfaceHeight = height;
     this.videoOutputEnabled = videoOutputEnabled;
+    this.audioOnlySource = audioOnlySource;
     this.muted = muted;
     AudioSyncManager.init();
     const initialAudioDelaySec = AudioSyncManager.getEffectiveDelaySec();
@@ -465,6 +468,10 @@ export class MpvControlPlayer {
     return this.videoOutputEnabled;
   }
 
+  isAudioOnlySource(): boolean {
+    return this.audioOnlySource;
+  }
+
   syncNow(): number {
     if (this.id > 0) {
       this.poll();
@@ -515,7 +522,8 @@ export class MpvControlPlayer {
     return true;
   }
 
-  replaceMedia(url: string, audioUrl: string, startSeconds: number, autoplay?: boolean): boolean {
+  replaceMedia(url: string, audioUrl: string, startSeconds: number, autoplay?: boolean,
+    audioOnlySource: boolean = false): boolean {
     if (this.id <= 0 || !url) {
       return false;
     }
@@ -524,6 +532,7 @@ export class MpvControlPlayer {
     if (!bridge.replaceMedia(this.id, url, audioUrl || '', target)) {
       return false;
     }
+    this.audioOnlySource = audioOnlySource;
     this.applyAudioDelay(AudioSyncManager.getEffectiveDelaySec());
     this.base = 0;
     this.started = false;

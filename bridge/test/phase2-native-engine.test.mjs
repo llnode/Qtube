@@ -91,3 +91,33 @@ test('Phase 2: ArkTS client wires ytlocal:// native streams, 0-Hz paused wakeup,
     assert.equal(watchEts.includes(forbidden), false, `Watch.ets must not retain retired SABR/Relay symbol: ${forbidden}`);
   }
 });
+
+test('Thermal & power hardening: hwdec default h264/hevc, 4-thread SW cap, 4K SW 30fps cap, 1Hz bg event thread, 48kHz audio, bg audio-only, and windowed thumbnails', () => {
+  const mpvCpp = readRepo('entry/src/main/cpp/mpv_bridge.cpp');
+  assert.ok(mpvCpp.includes('{"vd-lavc-threads", "4"}'), 'must cap software decode threads to 4');
+  assert.ok(mpvCpp.includes('{"audio-samplerate", "48000"}'), 'must output native 48kHz audio to avoid audio_server resampling');
+  assert.ok(mpvCpp.includes('SampleClockAndSync') && mpvCpp.includes('"mpv_get_property"') && mpvCpp.includes('"mpv_wakeup"'),
+    'must sample time-pos/avsync on bounded cadence in StartEventThread instead of 60Hz property observers');
+  assert.ok(mpvCpp.includes('MaybeSync4kSwFpsCapLocked') && mpvCpp.includes('lavfi=[fps=30]'),
+    'must automatically cap 4K software decode to 30fps');
+  assert.ok(mpvCpp.includes('const char* readahead = enabled ? "8" : "3"'),
+    'must throttle demuxer readahead when vid=no in background');
+
+  const indexEts = readRepo('entry/src/main/ets/pages/Index.ets');
+  assert.ok(indexEts.includes("all['hardwareDecodeV3'] !== undefined ? all['hardwareDecodeV3'] : true"),
+    'must default hardwareDecodeV3 ON for h264/hevc safe whitelist on phones/tablets');
+  assert.ok(!indexEts.includes('.cachedCount(4)'), 'Index grids must reduce offscreen cachedCount to 2');
+
+  const mpvPlayer = readRepo('entry/src/main/ets/player/MpvControlPlayer.ets');
+  assert.ok(mpvPlayer.includes('stored !== undefined ? stored : true') && mpvPlayer.includes('isAudioOnlySource()'),
+    'MpvControlPlayer must default hwdec ON when unset and track audioOnlySource');
+
+  const videoCard = readRepo('entry/src/main/ets/components/VideoCard.ets');
+  assert.ok(videoCard.includes('if (card.id && seen.has(card.id))'),
+    'HomeCardDataSource must deduplicate card IDs to prevent AceLazyForEach repeat key churn');
+
+  const watchEts = readRepo('entry/src/main/ets/pages/Watch.ets');
+  assert.ok(watchEts.includes('computeOutputFrameRateLimit') && watchEts.includes('audioOnlyBg') &&
+    watchEts.includes('relatedVisibleLimit') && watchEts.includes('commentsVisibleLimit'),
+    'Watch.ets must wire 4K SW fps cap, background audio-only source, and windowed related/comments rendering');
+});

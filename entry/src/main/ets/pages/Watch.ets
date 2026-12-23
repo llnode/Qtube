@@ -388,6 +388,8 @@ export struct WatchPage {
   private fullscreenChatDismissed: boolean = false;
   private restoreInlineLiveChat: boolean = false;
   @State related: RelatedVideo[] = [];
+  @State private relatedVisibleLimit: number = 8;
+  @State private commentsVisibleLimit: number = 10;
   @State views: string = '';
   @State likes: string = '';
   @State liked: boolean = false;
@@ -1353,6 +1355,7 @@ export struct WatchPage {
     this.disliked = details.disliked;
     this.liveChat = details.liveChat;
     this.related = details.related;
+    this.relatedVisibleLimit = 8;
     this.syncPipControls();
     this.views = details.views;
     if (details.videoAspect > 0 && Number.isFinite(details.videoAspect)) {
@@ -1365,6 +1368,7 @@ export struct WatchPage {
     this.commentNotice = details.commentNotice;
     if (!this.commentsOpen && this.comments.length < details.comments.length) {
       this.comments = details.comments;
+      this.commentsVisibleLimit = 10;
     }
     this.syncContinueState();
   }
@@ -2676,6 +2680,9 @@ export struct WatchPage {
       let started = false;
       if (stillReusable && reuseMpv && !manifest.isLive) {
         const wantVideo = !(this.inBackground && !this.systemPip && !this.standby);
+        const audioOnlyBg = !wantVideo && !usedLocalPreload && audioUrl.length > 0;
+        const effectivePrimary = audioOnlyBg ? audioUrl : primaryUrl;
+        const effectiveAudio = audioOnlyBg ? '' : audioUrl;
         if (reuseMpv.isVideoOutputEnabled() !== wantVideo) {
           reuseMpv.setVideoOutput(wantVideo);
         }
@@ -2687,7 +2694,7 @@ export struct WatchPage {
         this.nativeProgressAt = this.nativeStartAt;
         this.lastNativeProgress = start;
         reuseMpv.setSuppressTimelineReport(false);
-        if (reuseMpv.replaceMedia(primaryUrl, audioUrl, start, this.requestedAutoplay && !this.standby)) {
+        if (reuseMpv.replaceMedia(effectivePrimary, effectiveAudio, start, this.requestedAutoplay && !this.standby, audioOnlyBg)) {
           this.attachNativeMpvHandlers(generation, reuseMpv, this.initialVideo.shorts ? 'short' : 'video');
           if (this.rate > 0 && this.rate !== 1) {
             reuseMpv.setSpeed(this.rate);
@@ -2763,10 +2770,14 @@ export struct WatchPage {
       this.disliked = details.disliked;
       this.subscribed = details.subscribed;
       this.liveChat = details.liveChat;
-      if (details.related.length > 0) this.related = details.related;
+      if (details.related.length > 0) {
+        this.related = details.related;
+        this.relatedVisibleLimit = 8;
+      }
       if (details.commentCount) this.commentCount = details.commentCount;
       if (this.comments.length === 0 && details.comments.length > 0) {
         this.comments = details.comments;
+        this.commentsVisibleLimit = 10;
         this.bridgeCommentsContinuation = ext.commentsContinuation;
         this.commentsHasMore = ext.commentsHasMore;
         this.commentsLoadedId = id;
@@ -3244,11 +3255,19 @@ export struct WatchPage {
           }
         }
         native.setVideoOutput(true);
-        let restoredInPlace = shouldSeek ? native.seek(seekTarget) : true;
-        if (!restoredInPlace && this.activeBridgeVideoUrl) {
-          if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, native.shouldPlay())) {
+        let restoredInPlace = false;
+        if (native.isAudioOnlySource() && this.activeBridgeVideoUrl) {
+          if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, native.shouldPlay(), false)) {
             this.attachNativeMpvHandlers(this.generation, native, 'short');
             restoredInPlace = true;
+          }
+        } else {
+          restoredInPlace = shouldSeek ? native.seek(seekTarget) : true;
+          if (!restoredInPlace && this.activeBridgeVideoUrl) {
+            if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, native.shouldPlay(), false)) {
+              this.attachNativeMpvHandlers(this.generation, native, 'short');
+              restoredInPlace = true;
+            }
           }
         }
         if (restoredInPlace) {
@@ -3381,6 +3400,19 @@ export struct WatchPage {
     }
   }
 
+  private computeOutputFrameRateLimit(videoUrl: string, heightHint: number = 0): number {
+    const matchedFmt = this.bridgeManifest?.formats?.find(f => f.videoUrl === videoUrl);
+    const height = matchedFmt?.height || heightHint || this.bridgeManifest?.height || this.nativeVideoHeight || 0;
+    if (height < 2160) {
+      return 0;
+    }
+    const vcodec = (matchedFmt?.vcodec || '').toLowerCase();
+    const isHwWhitelistedCodec = vcodec.includes('avc1') || vcodec.includes('h264') ||
+      vcodec.includes('hevc') || vcodec.includes('hvc1') || vcodec.includes('hev1');
+    const hwAvailable = isHardwareDecodeAllowed() && !this.hwdecFallbackForCurrentVideo && isHwWhitelistedCodec;
+    return hwAvailable ? 0 : 30;
+  }
+
   private startSurfacePlayback(generation: number, manifest: string = '',
     prepared?: MpvControlPlayer, audioUrl: string = ''): boolean {
     const source = manifest || this.params?.localPath || '';
@@ -3389,7 +3421,11 @@ export struct WatchPage {
       return false;
     }
     const videoOutputEnabled = !(this.inBackground && !this.systemPip && !this.standby);
+    const audioOnlyBg = !videoOutputEnabled && !prepared && !this.params?.localPath && !this.isLiveStream && audioUrl.length > 0;
+    const effectiveSource = audioOnlyBg ? audioUrl : source;
+    const effectiveAudioUrl = audioOnlyBg ? '' : audioUrl;
     const allowHardwareOverride = this.hwdecFallbackForCurrentVideo ? false : undefined;
+    const outputFrameRateLimit = audioOnlyBg ? 0 : this.computeOutputFrameRateLimit(source);
     // Release any previous player BEFORE creating a new one on the same surface so mpv_bridge's
     // WaitForSurfaceRetirement(surface) actually waits for VkSwapchainKHR / BufferQueue teardown.
     if (!prepared && this.nativeControl) {
@@ -3397,10 +3433,10 @@ export struct WatchPage {
       this.nativeControl = undefined;
       oldNative.release();
     }
-    const native = prepared ?? new MpvControlPlayer(source, surface, this.requestedAutoplay && !this.standby,
+    const native = prepared ?? new MpvControlPlayer(effectiveSource, surface, this.requestedAutoplay && !this.standby,
       0, this.isLiveStream ? 0 : this.requestedStart,
       this.nativeSurfaceWidth, this.nativeSurfaceHeight, this.backgroundPlayback, false, false,
-      0, videoOutputEnabled, allowHardwareOverride, audioUrl);
+      outputFrameRateLimit, videoOutputEnabled, allowHardwareOverride, effectiveAudioUrl, audioOnlyBg);
     if (!native.isActive()) {
       native.release();
       return false;
@@ -4308,8 +4344,9 @@ export struct WatchPage {
         const restoreTolerance = this.initialVideo.shorts ? 0.2 : 0.1;
         const allowResyncSeek = !this.isLiveStream &&
           (this.bridgeManifest !== undefined || Boolean(this.params?.localPath));
+        const frameRateLimit = this.computeOutputFrameRateLimit(source);
         const candidate = await this.stageQuality(generation, attempt, current, source, 0, false, restoreLead,
-          restoreTimeout, restoreTolerance, undefined, 0, allowHardwareOverride, audioUrl, allowResyncSeek);
+          restoreTimeout, restoreTolerance, undefined, frameRateLimit, allowHardwareOverride, audioUrl, allowResyncSeek);
         if (candidate && this.qualityStageValid(generation, attempt, current) &&
           this.promoteQuality(current, candidate, () => {})) {
           restored = true;
@@ -4349,8 +4386,14 @@ export struct WatchPage {
       if (this.params?.localPath) {
         this.openLocalVideo(current.currentTime(), current.shouldPlay());
       } else if (this.bridgeManifest && this.activeBridgeVideoUrl) {
-        current.setVideoOutput(true);
-        current.seek(Math.max(0, current.currentTime()));
+        if (current.isAudioOnlySource()) {
+          current.setVideoOutput(true);
+          current.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl,
+            Math.max(0, current.currentTime()), current.shouldPlay(), false);
+        } else {
+          current.setVideoOutput(true);
+          current.seek(Math.max(0, current.currentTime()));
+        }
       } else if (this.params?.id) {
         this.openLink(this.params.id, current.currentTime(), current.shouldPlay(), false);
       }
@@ -4990,6 +5033,7 @@ export struct WatchPage {
     this.liveChat = false;
     this.liveMessages = [];
     this.comments = [];
+    this.commentsVisibleLimit = 10;
     this.commentTranslations = {};
     this.commentCount = '';
     this.commentNotice = '';
@@ -5001,6 +5045,7 @@ export struct WatchPage {
     this.detailsRenderRetries = 0;
     this.sourceRenderRetries = 0;
     this.related = [];
+    this.relatedVisibleLimit = 8;
     this.channel = '';
     this.channelAvatar = '';
     this.channelPath = '';
@@ -7371,14 +7416,20 @@ export struct WatchPage {
       }.width('100%').layoutWeight(1)
         .padding({ left: DETAIL_SIDE_INSET, right: DETAIL_SIDE_INSET }).scrollBar(BarState.Off)
         .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+        .onReachEnd(() => {
+          if (this.relatedVisibleLimit < this.related.length) {
+            this.relatedVisibleLimit = Math.min(this.related.length, this.relatedVisibleLimit + 8);
+          }
+        })
     }.width('100%').layoutWeight(1).padding({ top: 20 }).backgroundColor($r('app.color.page_surface'))
   }
 
   private relatedRows(): RelatedVideo[][] {
     const rows: RelatedVideo[][] = [];
     const columns = this.relatedColumnCount();
-    for (let index = 0; index < this.related.length; index += columns) {
-      rows.push(this.related.slice(index, index + columns));
+    const limit = Math.min(this.related.length, Math.max(columns * 2, this.relatedVisibleLimit));
+    for (let index = 0; index < limit; index += columns) {
+      rows.push(this.related.slice(index, Math.min(limit, index + columns)));
     }
     return rows;
   }
@@ -7403,7 +7454,7 @@ export struct WatchPage {
       if (comment.avatar) {
         Image(comment.avatar).width(nested ? 24 : 32).height(nested ? 24 : 32)
           .borderRadius(16).objectFit(ImageFit.Cover).accessibilityLevel('no')
-          .draggable(false).sourceSize({ width: 96, height: 96 })
+          .draggable(false).sourceSize({ width: 64, height: 64 })
       } else {
         Text(comment.author.replace(/^@+/, '').slice(0, 1) || '@').width(nested ? 24 : 32).height(nested ? 24 : 32)
           .fontSize(12).fontColor(this.accent).textAlign(TextAlign.Center).borderRadius(16).backgroundColor(PALE)
@@ -7543,12 +7594,17 @@ export struct WatchPage {
     } else if (this.commentsRetry) {
       Button(tr('重试', this.uiLocale), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontColor(this.accent).height(38)
         .onClick(() => this.loadCommentPage((nested ? this.replies.length : this.comments.length) + COMMENT_PAGE_SIZE))
-    } else if (nested ? this.repliesHasMore : this.commentsHasMore) {
-      ForEach([nested ? this.replies.length : this.comments.length], (loaded: number) => {
+    } else if (nested ? this.repliesHasMore : (this.commentsVisibleLimit < this.comments.length || this.commentsHasMore)) {
+      ForEach([nested ? this.replies.length : (this.commentsVisibleLimit * 10000 + this.comments.length)], (loaded: number) => {
         Blank().width('100%').height(18)
           .onVisibleAreaChange([0.25], (visible, ratio) => {
             if (visible && ratio >= 0.25 && nested === Boolean(this.replyParent)) {
-              this.loadCommentPage(loaded + COMMENT_PAGE_SIZE);
+              if (!nested && this.commentsVisibleLimit < this.comments.length) {
+                this.commentsVisibleLimit = Math.min(this.comments.length, this.commentsVisibleLimit + 10);
+              } else {
+                const count = nested ? this.replies.length : this.comments.length;
+                this.loadCommentPage(count + COMMENT_PAGE_SIZE);
+              }
             }
           }, true)
       }, (loaded: number) => (nested ? 'r:' : 'c:') + loaded.toString())
@@ -7586,7 +7642,7 @@ export struct WatchPage {
             if (!this.commentsBusy && !this.commentsRetry && this.comments.length === 0 && !(docked && this.standby)) {
               Text(this.commentNotice || tr('暂无评论', this.uiLocale)).fontSize(14).fontColor(SECONDARY)
             }
-            ForEach(this.comments, (comment: WebComment) => {
+            ForEach(this.comments.slice(0, this.commentsVisibleLimit), (comment: WebComment) => {
               this.commentRow(comment, false)
             }, (comment: WebComment) => this.commentForEachKey(comment))
             if (!this.replyParent) {
@@ -7597,8 +7653,12 @@ export struct WatchPage {
           .visibility(this.replyParent ? Visibility.Hidden : Visibility.Visible)
           .accessibilityLevel(this.replyParent ? 'no-hide-descendants' : 'auto')
           .onReachEnd(() => {
-            if (!this.replyParent && this.commentsHasMore && !this.commentsRetry) {
-              this.loadCommentPage(this.comments.length + COMMENT_PAGE_SIZE);
+            if (!this.replyParent) {
+              if (this.commentsVisibleLimit < this.comments.length) {
+                this.commentsVisibleLimit = Math.min(this.comments.length, this.commentsVisibleLimit + 10);
+              } else if (this.commentsHasMore && !this.commentsRetry) {
+                this.loadCommentPage(this.comments.length + COMMENT_PAGE_SIZE);
+              }
             }
           })
 

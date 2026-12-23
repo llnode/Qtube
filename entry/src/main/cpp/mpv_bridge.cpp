@@ -36,8 +36,10 @@ struct MpvApi {
     decltype(&mpv_set_option) optionNode = nullptr;
     decltype(&mpv_set_property) propertySync = nullptr;
     decltype(&mpv_set_property_async) property = nullptr;
+    decltype(&mpv_get_property) getProperty = nullptr;
     decltype(&mpv_command_async) command = nullptr;
     decltype(&mpv_wait_event) wait = nullptr;
+    decltype(&mpv_wakeup) wakeup = nullptr;
     decltype(&mpv_observe_property) observe = nullptr;
     decltype(&mpv_request_log_messages) requestLogs = nullptr;
     decltype(&mpv_error_string) error = nullptr;
@@ -51,6 +53,8 @@ struct MpvApi {
             return false;
         }
         Symbol(library, streamCbAddRo, "mpv_stream_cb_add_ro");
+        Symbol(library, getProperty, "mpv_get_property");
+        Symbol(library, wakeup, "mpv_wakeup");
         return Symbol(library, create, "mpv_create") && Symbol(library, initialize, "mpv_initialize") &&
             Symbol(library, terminate, "mpv_terminate_destroy") && Symbol(library, option, "mpv_set_option_string") &&
             Symbol(library, optionNode, "mpv_set_option") && Symbol(library, propertySync, "mpv_set_property") &&
@@ -114,6 +118,8 @@ struct Player {
     bool hdrOutput = false;
     bool hardwareDecodeRequested = false;
     bool hwdecFallbackTriggered = false;
+    std::string hwdecCurrent;
+    bool sw4kFpsCapped = false;
 
     // Dedicated C++ event wakeup loop & coalesced ArkTS push notification
     std::atomic<bool> stopping {false};
@@ -347,6 +353,9 @@ void RetirePlayer(std::shared_ptr<Player> player)
         mpv.property(player->handle, 0, "vid", MPV_FORMAT_STRING, &noVid);
         const char* stopCmd[] = {"stop", nullptr};
         mpv.command(player->handle, 0, stopCmd);
+        if (mpv.wakeup) {
+            mpv.wakeup(player->handle);
+        }
     }
     RetireTask task {};
     task.surface = player->surface;
@@ -470,6 +479,30 @@ const char* HwDecCodecsWhitelist()
     return list.c_str();
 }
 
+void MaybeSync4kSwFpsCapLocked(Player& player)
+{
+    if (!player.handle) {
+        return;
+    }
+    if (player.height >= 2160 && player.hwdecCurrent == "no" && !player.sw4kFpsCapped) {
+        player.sw4kFpsCapped = true;
+        const char* vf30 = "lavfi=[fps=30]";
+        const char* skipNonkey = "nonkey";
+        mpv.property(player.handle, 0, "vf", MPV_FORMAT_STRING, &vf30);
+        mpv.property(player.handle, 0, "vd-lavc-skiploopfilter", MPV_FORMAT_STRING, &skipNonkey);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+            "4K software decode auto-capped to 30 fps (height=%{public}lld)",
+            static_cast<long long>(player.height));
+    } else if (player.sw4kFpsCapped && !player.hwdecCurrent.empty() && player.hwdecCurrent != "no") {
+        player.sw4kFpsCapped = false;
+        const char* emptyVf = "";
+        mpv.property(player.handle, 0, "vf", MPV_FORMAT_STRING, &emptyVf);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag,
+            "Cleared 4K software fps cap after hardware decoder active (%{public}s)",
+            player.hwdecCurrent.c_str());
+    }
+}
+
 bool ReadPropertyLocked(Player& player, const mpv_event_property* property, uint64_t id)
 {
     if (!property || !property->data) {
@@ -498,13 +531,16 @@ bool ReadPropertyLocked(Player& player, const mpv_event_property* property, uint
         player.droppedFrames = *static_cast<int64_t*>(property->data);
     } else if (id == 5 && property->format == MPV_FORMAT_STRING) {
         const auto* mode = *static_cast<char**>(property->data);
+        player.hwdecCurrent = mode ? mode : "";
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder %{public}s", mode ? mode : "unknown");
+        MaybeSync4kSwFpsCapLocked(player);
     } else if (id == 6 && property->format == MPV_FORMAT_INT64) {
         const int64_t next = *static_cast<int64_t*>(property->data);
         const bool changed = next != player.height;
         player.height = next;
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video height %{public}lld px",
             static_cast<long long>(player.height));
+        MaybeSync4kSwFpsCapLocked(player);
         return changed;
     } else if (id == 7 && property->format == MPV_FORMAT_INT64) {
         const int64_t next = *static_cast<int64_t*>(property->data);
@@ -712,19 +748,77 @@ void NotifyArkTsIfSubscribed(Player& player)
     }
 }
 
+void SampleClockAndSync(const std::shared_ptr<Player>& player, bool includeAvsync)
+{
+    if (!mpv.getProperty || !player || !player->handle || player->stopping.load(std::memory_order_acquire)) {
+        return;
+    }
+    double pos = -1.0;
+    const bool hasPos = mpv.getProperty(player->handle, "time-pos", MPV_FORMAT_DOUBLE, &pos) >= 0 &&
+        std::isfinite(pos) && pos >= 0.0;
+    double sync = 0.0;
+    const bool hasSync = includeAvsync &&
+        mpv.getProperty(player->handle, "avsync", MPV_FORMAT_DOUBLE, &sync) >= 0 &&
+        std::isfinite(sync);
+    if (!hasPos && !hasSync) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(player->stateMutex);
+    if (hasPos) {
+        if (!player->seeking || player->seekReplyReceived) {
+            player->lastTimePos = pos;
+        }
+        if (!player->seeking) {
+            player->position = pos;
+        }
+    }
+    if (hasSync) {
+        player->avsync = sync;
+    }
+}
+
 void StartEventThread(const std::shared_ptr<Player>& player)
 {
     player->eventThread = std::thread([player] {
+        auto lastSampleAt = std::chrono::steady_clock::now() - std::chrono::seconds(10);
         while (!player->stopping.load(std::memory_order_acquire)) {
-            const mpv_event* event = mpv.wait(player->handle, 0.25);
+            double waitSec = 0.25;
+            {
+                std::lock_guard<std::mutex> lock(player->stateMutex);
+                if (!player->started || player->seeking || player->replacingMedia) {
+                    waitSec = 0.08;
+                } else if (player->paused) {
+                    waitSec = 5.0;
+                } else if (!player->videoOutputEnabled) {
+                    waitSec = 1.0;
+                } else {
+                    waitSec = 0.25;
+                }
+            }
+            const mpv_event* event = mpv.wait(player->handle, waitSec);
             if (player->stopping.load(std::memory_order_acquire)) {
                 break;
             }
             bool notify = false;
+            bool forceClockSample = false;
+            bool shouldSampleClock = false;
+            bool sampleAvsync = false;
             {
                 std::lock_guard<std::mutex> lock(player->stateMutex);
+                auto handleEv = [&](const mpv_event* ev) {
+                    if (!ev || ev->event_id == MPV_EVENT_NONE) {
+                        return;
+                    }
+                    if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART || ev->event_id == MPV_EVENT_SEEK ||
+                        (ev->event_id == MPV_EVENT_COMMAND_REPLY && ev->reply_userdata >= 100)) {
+                        forceClockSample = true;
+                    }
+                    if (ProcessEventLocked(*player, ev)) {
+                        notify = true;
+                    }
+                };
                 if (event && event->event_id != MPV_EVENT_NONE) {
-                    notify = ProcessEventLocked(*player, event);
+                    handleEv(event);
                     if (event->event_id == MPV_EVENT_SHUTDOWN) {
                         break;
                     }
@@ -734,9 +828,7 @@ void StartEventThread(const std::shared_ptr<Player>& player)
                         if (!nextEv || nextEv->event_id == MPV_EVENT_NONE) {
                             break;
                         }
-                        if (ProcessEventLocked(*player, nextEv)) {
-                            notify = true;
-                        }
+                        handleEv(nextEv);
                         if (nextEv->event_id == MPV_EVENT_SHUTDOWN) {
                             player->stopping.store(true, std::memory_order_release);
                             break;
@@ -752,8 +844,23 @@ void StartEventThread(const std::shared_ptr<Player>& player)
                     if (player->lastTimePos >= 0) {
                         player->position = player->lastTimePos;
                     }
+                    forceClockSample = true;
                     notify = true;
                 }
+                if (!player->replacingMedia && player->started && !player->completed) {
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto minGap = player->videoOutputEnabled
+                        ? std::chrono::milliseconds(200)
+                        : std::chrono::milliseconds(900);
+                    if (forceClockSample || (!player->paused && (now - lastSampleAt) >= minGap)) {
+                        shouldSampleClock = true;
+                        sampleAvsync = player->videoOutputEnabled && !player->paused;
+                    }
+                }
+            }
+            if (shouldSampleClock) {
+                SampleClockAndSync(player, sampleAvsync);
+                lastSampleAt = std::chrono::steady_clock::now();
             }
             if (notify) {
                 NotifyArkTsIfSubscribed(*player);
@@ -845,8 +952,8 @@ napi_value Create(napi_env env, napi_callback_info info)
         {"wid", surface.c_str()}, {"vo", "gpu-next"}, {"gpu-api", "vulkan"}, {"gpu-context", "ohosvk"},
         // Follow the input transfer function so SDR clips keep their SDR surface.
         {"target-colorspace-hint", "yes"}, {"target-colorspace-hint-mode", "source"},
-        {"ao", "ohaudio"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
-        {"vd-lavc-threads", "0"},
+        {"ao", "ohaudio"}, {"audio-samplerate", "48000"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
+        {"vd-lavc-threads", "4"},
         {"hwdec-codecs", HwDecCodecsWhitelist()},
         {"video-sync", "audio"}, {"framedrop", hardwareDecode ? "vo" : "decoder+vo"},
         // Lightweight libplacebo pipeline and persistent shader cache (preserve native FBO/swapchain for HDR & resize integrity).
@@ -868,9 +975,7 @@ napi_value Create(napi_env env, napi_callback_info info)
             OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, "MPV option %{public}s: %{public}s", name, mpv.error(result));
         }
     }
-    if (!hardwareDecode) {
-        mpv.option(handle, "vd-lavc-skiploopfilter", outputFrameRateLimit > 0 ? "nonkey" : "nonref");
-    }
+    mpv.option(handle, "vd-lavc-skiploopfilter", outputFrameRateLimit > 0 ? "nonkey" : "nonref");
     if (std::abs(audioDelay) >= 0.0005) {
         const auto delayStr = std::to_string(audioDelay);
         mpv.option(handle, "audio-delay", delayStr.c_str());
@@ -1003,7 +1108,12 @@ napi_value Create(napi_env env, napi_callback_info info)
         qtube_stream::AttachProtocol(handle, mpv.streamCbAddRo);
     }
     mpv.requestLogs(handle, "warn");
-    mpv.observe(handle, 1, "time-pos", MPV_FORMAT_DOUBLE);
+    // Only observe low-frequency state properties; time-pos/avsync are sampled on bounded cadence in StartEventThread
+    // so background audio-only playback wakes at 1 Hz instead of ~60 Hz.
+    if (!mpv.getProperty) {
+        mpv.observe(handle, 1, "time-pos", MPV_FORMAT_DOUBLE);
+        mpv.observe(handle, 15, "avsync", MPV_FORMAT_DOUBLE);
+    }
     mpv.observe(handle, 2, "pause", MPV_FORMAT_FLAG);
     mpv.observe(handle, 3, "paused-for-cache", MPV_FORMAT_FLAG);
     mpv.observe(handle, 4, "frame-drop-count", MPV_FORMAT_INT64);
@@ -1017,7 +1127,6 @@ napi_value Create(napi_env env, napi_callback_info info)
     mpv.observe(handle, 12, "audio-out-params/samplerate", MPV_FORMAT_INT64);
     mpv.observe(handle, 13, "volume", MPV_FORMAT_DOUBLE);
     mpv.observe(handle, 14, "mute", MPV_FORMAT_FLAG);
-    mpv.observe(handle, 15, "avsync", MPV_FORMAT_DOUBLE);
     const char* command[] = {"loadfile", url.c_str(), "replace", nullptr};
     const int queued = mpv.command(handle, 1, command);
     if (queued < 0) {
@@ -1036,6 +1145,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     player->audioDelay = audioDelay;
     player->hardwareDecodeRequested = hardwareDecode;
     player->hwdecFallbackTriggered = false;
+    player->sw4kFpsCapped = (outputFrameRateLimit == 30);
     if (!audioOptionAttached && audioUrlAllowed) {
         player->pendingAudioUrl = audioUrl;
     }
@@ -1149,7 +1259,11 @@ napi_value Playing(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     int pause = playing ? 0 : 1;
-    return Boolean(env, mpv.property(it->second->handle, 0, "pause", MPV_FORMAT_FLAG, &pause) >= 0);
+    const bool ok = mpv.property(it->second->handle, 0, "pause", MPV_FORMAT_FLAG, &pause) >= 0;
+    if (ok && mpv.wakeup) {
+        mpv.wakeup(it->second->handle);
+    }
+    return Boolean(env, ok);
 }
 
 napi_value SetVolume(napi_env env, napi_callback_info info)
@@ -1313,10 +1427,15 @@ napi_value SetVideoOutput(napi_env env, napi_callback_info info)
             sw = it->second->surfaceWidth;
             sh = it->second->surfaceHeight;
         }
+        const char* readahead = enabled ? "8" : "3";
+        mpv.property(it->second->handle, 0, "demuxer-readahead-secs", MPV_FORMAT_STRING, &readahead);
         if (enabled && sw > 0 && sh > 0) {
             const auto size = std::to_string(sw) + "x" + std::to_string(sh);
             const char* sizeValue = size.c_str();
             mpv.property(it->second->handle, 2, "ohos-surface-size", MPV_FORMAT_STRING, &sizeValue);
+        }
+        if (mpv.wakeup) {
+            mpv.wakeup(it->second->handle);
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video output vid=%{public}s", value);
     }
@@ -1356,6 +1475,9 @@ napi_value Seek(napi_env env, napi_callback_info info)
         player.seekStartedAt = std::chrono::steady_clock::now();
         player.completed = false;
         player.position = seconds;
+    }
+    if (status >= 0 && mpv.wakeup) {
+        mpv.wakeup(player.handle);
     }
     return Boolean(env, status >= 0);
 }
@@ -1401,6 +1523,7 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         const char* lavfReconnect = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2";
         mpv.property(player.handle, 0, "stream-lavf-o", MPV_FORMAT_STRING, &lavfReconnect);
     }
+    bool hadSw4kCap = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
         player.started = false;
@@ -1418,8 +1541,17 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         player.displayHeight = 0;
         player.hdrOutput = false;
         player.hwdecFallbackTriggered = false;
+        player.hwdecCurrent.clear();
+        hadSw4kCap = player.sw4kFpsCapped;
+        player.sw4kFpsCapped = false;
         player.lastTimePos = -1;
         player.position = startSeconds;
+    }
+    if (hadSw4kCap) {
+        const char* emptyVf = "";
+        const char* skipNonref = "nonref";
+        mpv.property(player.handle, 0, "vf", MPV_FORMAT_STRING, &emptyVf);
+        mpv.property(player.handle, 0, "vd-lavc-skiploopfilter", MPV_FORMAT_STRING, &skipNonref);
     }
     const auto startStr = std::to_string(startSeconds);
     const char* setStart[] = {"set", "start", startStr.c_str(), nullptr};
@@ -1451,6 +1583,9 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         std::lock_guard<std::mutex> lock(player.stateMutex);
         player.replacingMedia = false;
         return Boolean(env, false);
+    }
+    if (mpv.wakeup) {
+        mpv.wakeup(player.handle);
     }
     return Boolean(env, true);
 }

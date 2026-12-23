@@ -34,7 +34,19 @@ export class HomeCardDataSource implements IDataSource {
   }
 
   replaceAll(next: HomeCard[]): void {
-    this.items = next.slice();
+    const seen = new Set<string>();
+    const deduped: HomeCard[] = [];
+    for (let i = 0; i < next.length; i++) {
+      const card = next[i];
+      if (card.id && seen.has(card.id)) {
+        continue;
+      }
+      if (card.id) {
+        seen.add(card.id);
+      }
+      deduped.push(card);
+    }
+    this.items = deduped;
     for (const listener of this.listeners) {
       listener.onDataReloaded();
     }
@@ -44,11 +56,31 @@ export class HomeCardDataSource implements IDataSource {
     if (!extra.length) {
       return;
     }
-    const startIdx = this.items.length;
-    for (let i = 0; i < extra.length; i++) {
-      this.items.push(extra[i]);
+    const seen = new Set<string>();
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].id) {
+        seen.add(this.items[i].id);
+      }
     }
+    const fresh: HomeCard[] = [];
     for (let i = 0; i < extra.length; i++) {
+      const card = extra[i];
+      if (card.id && seen.has(card.id)) {
+        continue;
+      }
+      if (card.id) {
+        seen.add(card.id);
+      }
+      fresh.push(card);
+    }
+    if (!fresh.length) {
+      return;
+    }
+    const startIdx = this.items.length;
+    for (let i = 0; i < fresh.length; i++) {
+      this.items.push(fresh[i]);
+    }
+    for (let i = 0; i < fresh.length; i++) {
       for (const listener of this.listeners) {
         listener.onDataAdd(startIdx + i);
       }

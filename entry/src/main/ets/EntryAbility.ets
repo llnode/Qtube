@@ -76,7 +76,8 @@ export default class EntryAbility extends UIAbility {
         'qCloudMaxHeight': AppStorage.get<number>(BRIDGE_MAX_HEIGHT_KEY) ?? 1080,
         'qCloudRemoteVersion': AppStorage.get<string>(BRIDGE_REMOTE_API_VERSION_KEY) ?? '',
         'playerMode': isBridgeActiveNow() ? 'qCloud-native' : 'local-native',
-        'hardwareDecode': AppStorage.get<boolean>('qtubeHardwareDecode') === true,
+        'hardwareDecode': AppStorage.get<boolean>('qtubeHardwareDecode') !== false &&
+          deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv',
         'audioRoute': AppStorage.get<string>(AUDIO_OUTPUT_ROUTE_KEY) ?? 'speaker',
         'bluetoothAutoSync': AppStorage.get<boolean>(BLUETOOTH_AUTO_SYNC_KEY) !== false,
         'audioDelayMs': AppStorage.get<number>(AUDIO_DELAY_MS_KEY) ?? 0,

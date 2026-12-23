@@ -366,7 +366,7 @@ struct Index {
   private homeProgressReadSeq: number = 0;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
   @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
-  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
+  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
   @StorageLink(GLASS_INTENSITY_KEY) glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
   @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
   @StorageLink(AUDIO_DELAY_MS_KEY) audioDelayMs: number = 0;
@@ -1097,7 +1097,7 @@ struct Index {
       const autoplayNext = all['autoplayNext'] !== undefined ? all['autoplayNext'] : true;
       const storedGlassIntensity = all['glassIntensity'] !== undefined ? all['glassIntensity'] : DEFAULT_GLASS_INTENSITY;
       const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
-      const hardwareDecode = all['hardwareDecodeV2'] !== undefined ? all['hardwareDecodeV2'] : false;
+      const hardwareDecode = all['hardwareDecodeV3'] !== undefined ? all['hardwareDecodeV3'] : true;
       const bluetoothAutoSync = all['bluetoothAutoSync'] !== undefined ? all['bluetoothAutoSync'] : true;
       const storedAudioDelayMs = all['audioDelayMs'] !== undefined ? all['audioDelayMs'] : 0;
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
@@ -2155,7 +2155,7 @@ struct Index {
               '|' + (card.shorts ? '1' : '0') +
               '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString())
           }.columnsTemplate('1fr '.repeat(this.shortsColumnCount()).trim())
-            .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(4)
+            .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(2)
             .width('100%').height('100%')
             .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: this.headerBarHeight() + 6, bottom: this.feedBottomReserve(24) })
             .scrollBar(BarState.Off)
@@ -5155,7 +5155,7 @@ struct Index {
                   Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
                     .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
                       this.hardwareDecode = enabled;
-                      this.storeSetting('hardwareDecodeV2', enabled);
+                      this.storeSetting('hardwareDecodeV3', enabled);
                     })
                 }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
               }
@@ -8028,7 +8028,7 @@ struct Index {
                 '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString() +
                 (TELEVISION && index === 0 ? '|tv0' : ''))
             }.columnsTemplate('1fr '.repeat(this.homeColumnCount()).trim()).columnsGap(HOME_GRID_GAP).rowsGap(19)
-              .cachedCount(4)
+              .cachedCount(2)
               .width('100%').height('100%')
               .onAppear(() => this.focusTvHomeCard())
               .padding({
