@@ -10,9 +10,15 @@ import {
   parseVttCueBlocks,
   VISIONOS_CLIENT_VERSION,
   VISIONOS_UA,
-  WEB_UA
+  WEB_CLIENT_VERSION,
+  WEB_UA,
+  YT_ORIGIN
 } from './LocalApiHelpers';
-import { LocalYouTubeVisitor } from './LocalYouTubeAuth';
+import {
+  buildYouTubeSapisidAuthHeader,
+  isSignedInYouTubeCookie,
+  LocalYouTubeVisitor
+} from './LocalYouTubeAuth';
 import type {
   BridgeCaptionCatalog,
   BridgeCaptionCue,
@@ -25,6 +31,8 @@ type JsonObj = Record<string, Object | null | undefined>;
 
 const CATALOG_TTL_MS = 15 * 60 * 1000;
 const MAX_LOCAL_CATALOGS = 40;
+const TEXT_TRANSLATE_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_TEXT_TRANSLATE_CACHE = 500;
 const TRANSLATE_BATCH_MAX_LINES = 36;
 const TRANSLATE_BATCH_MAX_CHARS = 2000;
 const TRANSLATE_CONCURRENCY = 3;
@@ -57,6 +65,11 @@ interface TimedTextResult {
 export interface LocalTextTranslateResult {
   translatedText: string;
   detectedSourceLang: string;
+}
+
+interface TimedTextTranslateResult {
+  at: number;
+  data: LocalTextTranslateResult;
 }
 
 interface HttpTextResult {
@@ -294,10 +307,28 @@ function appendQueryParam(rawUrl: string, key: string, value: string): string {
 
 export class LocalCaptionClient {
   private static catalogCache: Map<string, CachedLocalCatalog> = new Map();
+  private static catalogInFlight: Map<string, Promise<CachedLocalCatalog>> = new Map();
   private static cuesInFlight: Map<string, Promise<BridgeCaptionCuesResult>> = new Map();
+  private static textTranslateCache: Map<string, TimedTextTranslateResult> = new Map();
 
   static clearCaches(): void {
     LocalCaptionClient.catalogCache.clear();
+    LocalCaptionClient.catalogInFlight.clear();
+    LocalCaptionClient.textTranslateCache.clear();
+  }
+
+  private static putTextTranslateCache(key: string, data: LocalTextTranslateResult): void {
+    if (LocalCaptionClient.textTranslateCache.has(key)) {
+      LocalCaptionClient.textTranslateCache.delete(key);
+    }
+    LocalCaptionClient.textTranslateCache.set(key, { at: Date.now(), data });
+    while (LocalCaptionClient.textTranslateCache.size > MAX_TEXT_TRANSLATE_CACHE) {
+      const first = LocalCaptionClient.textTranslateCache.keys().next();
+      if (first.done) {
+        break;
+      }
+      LocalCaptionClient.textTranslateCache.delete(first.value);
+    }
   }
 
   private static async httpText(
@@ -409,99 +440,148 @@ export class LocalCaptionClient {
     return { at: Date.now(), tracks, translationLanguages };
   }
 
-  private static async getInternalCatalog(videoId: string, hl: string, gl: string): Promise<CachedLocalCatalog> {
+  private static async getInternalCatalog(
+    videoId: string,
+    hl: string,
+    gl: string,
+    forceRefresh: boolean = false
+  ): Promise<CachedLocalCatalog> {
     const cleanHl = (hl || 'zh-CN').trim() || 'zh-CN';
     const cleanGl = (gl || 'US').trim() || 'US';
     const cacheKey = videoId + '|' + cleanHl + '|' + cleanGl;
-    const cached = LocalCaptionClient.catalogCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
-      return cached;
-    }
-
-    const vd = await LocalYouTubeVisitor.ensure(false).catch(() => '');
-    const cookieHeader = QtubeQidService.readLocalYouTubeCookies();
-    let bestEmpty: CachedLocalCatalog | undefined = undefined;
-
-    // 3-client cascade matching `bridge/src/captions.mjs`: VISIONOS -> ANDROID (+Cookie) -> IOS (+Cookie)
-    const attempts: number[] = [0, 1, 2];
-    for (let i = 0; i < attempts.length; i++) {
-      const mode = attempts[i];
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'User-Agent': mode === 0 ? VISIONOS_UA : (mode === 1 ? ANDROID_UA : IOS_UA),
-          'X-YouTube-Client-Name': mode === 0 ? '101' : (mode === 1 ? '3' : '5'),
-          'X-YouTube-Client-Version': mode === 0 ? VISIONOS_CLIENT_VERSION : (mode === 1 ? ANDROID_CLIENT_VERSION : IOS_CLIENT_VERSION)
-        };
-        if (vd) {
-          headers['X-Goog-Visitor-Id'] = vd;
-        }
-        if (cookieHeader && mode !== 0) {
-          headers['Cookie'] = cookieHeader;
-        }
-        const clientObj: Record<string, Object> = {};
-        if (mode === 0) {
-          clientObj['clientName'] = 'VISIONOS';
-          clientObj['clientVersion'] = VISIONOS_CLIENT_VERSION;
-          clientObj['deviceMake'] = 'Apple';
-          clientObj['deviceModel'] = 'RealityDevice17,1';
-          clientObj['osName'] = 'visionOS';
-          clientObj['osVersion'] = '26.5.23O471';
-        } else if (mode === 1) {
-          clientObj['clientName'] = 'ANDROID';
-          clientObj['clientVersion'] = ANDROID_CLIENT_VERSION;
-          clientObj['androidSdkVersion'] = 34;
-        } else {
-          clientObj['clientName'] = 'IOS';
-          clientObj['clientVersion'] = IOS_CLIENT_VERSION;
-          clientObj['deviceMake'] = 'Apple';
-          clientObj['deviceModel'] = 'iPhone16,2';
-          clientObj['osName'] = 'iPhone';
-          clientObj['osVersion'] = '18.3.2.22D82';
-        }
-        clientObj['hl'] = cleanHl;
-        clientObj['gl'] = cleanGl;
-        if (vd) {
-          clientObj['visitorData'] = vd;
-        }
-        const ctxObj: Record<string, Object> = {};
-        ctxObj['client'] = clientObj;
-        const payload: Record<string, Object> = {};
-        payload['videoId'] = videoId;
-        payload['context'] = ctxObj;
-        payload['contentCheckOk'] = true;
-        payload['racyCheckOk'] = true;
-        const resp = await LocalCaptionClient.httpText(
-          'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-          http.RequestMethod.POST,
-          headers,
-          JSON.stringify(payload),
-          10000
-        );
-        if (resp.status >= 200 && resp.status < 300 && resp.body) {
-          const parsed = JSON.parse(resp.body) as JsonObj;
-          const catalog = LocalCaptionClient.parseCatalog(parsed, cleanHl);
-          if (catalog.tracks.length > 0) {
-            LocalCaptionClient.putCatalog(cacheKey, catalog);
-            return catalog;
-          }
-          const playability = asObj(parsed['playabilityStatus']);
-          if (!bestEmpty && asStr(playability?.['status']) === 'OK') {
-            bestEmpty = catalog;
-          }
-        }
-      } catch (_) {
-        // Try next InnerTube client
+    if (forceRefresh) {
+      LocalCaptionClient.catalogCache.delete(cacheKey);
+    } else {
+      const cached = LocalCaptionClient.catalogCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < CATALOG_TTL_MS) {
+        return cached;
+      }
+      const pending = LocalCaptionClient.catalogInFlight.get(cacheKey);
+      if (pending) {
+        return await pending;
       }
     }
 
-    const finalCatalog: CachedLocalCatalog = bestEmpty ?? { at: Date.now(), tracks: [], translationLanguages: [] };
-    LocalCaptionClient.putCatalog(cacheKey, finalCatalog);
-    return finalCatalog;
+    const task = (async (): Promise<CachedLocalCatalog> => {
+      const vd = await LocalYouTubeVisitor.ensure(false).catch(() => '');
+      const cookieHeader = QtubeQidService.readLocalYouTubeCookies();
+      const signedIn = isSignedInYouTubeCookie(cookieHeader);
+      let bestEmpty: CachedLocalCatalog | undefined = undefined;
+
+      // 3-client cascade matching `bridge/src/captions.mjs` + authed WEB (SAPISIDHASH) rescue when signed in:
+      // VISIONOS -> ANDROID (+Cookie) -> IOS (+Cookie) -> WEB (+SAPISIDHASH +Cookie)
+      const attempts: number[] = signedIn ? [0, 1, 2, 3] : [0, 1, 2];
+      for (let i = 0; i < attempts.length; i++) {
+        const mode = attempts[i];
+        try {
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'User-Agent': mode === 0 ? VISIONOS_UA : (mode === 1 ? ANDROID_UA : (mode === 2 ? IOS_UA : WEB_UA)),
+            'X-YouTube-Client-Name': mode === 0 ? '101' : (mode === 1 ? '3' : (mode === 2 ? '5' : '1')),
+            'X-YouTube-Client-Version': mode === 0 ? VISIONOS_CLIENT_VERSION : (mode === 1 ? ANDROID_CLIENT_VERSION : (mode === 2 ? IOS_CLIENT_VERSION : WEB_CLIENT_VERSION))
+          };
+          if (vd && mode !== 3) {
+            headers['X-Goog-Visitor-Id'] = vd;
+          }
+          if (mode === 3) {
+            headers['Origin'] = YT_ORIGIN;
+            headers['Referer'] = YT_ORIGIN + '/watch?v=' + videoId;
+            headers['X-Origin'] = YT_ORIGIN;
+            headers['X-Goog-AuthUser'] = '0';
+            if (cookieHeader) {
+              headers['Cookie'] = cookieHeader;
+              const auth = await buildYouTubeSapisidAuthHeader(cookieHeader, YT_ORIGIN);
+              if (auth) {
+                headers['Authorization'] = auth;
+              }
+            }
+          } else if (cookieHeader && mode !== 0) {
+            headers['Cookie'] = cookieHeader;
+          }
+          const clientObj: Record<string, Object> = {};
+          if (mode === 0) {
+            clientObj['clientName'] = 'VISIONOS';
+            clientObj['clientVersion'] = VISIONOS_CLIENT_VERSION;
+            clientObj['deviceMake'] = 'Apple';
+            clientObj['deviceModel'] = 'RealityDevice17,1';
+            clientObj['osName'] = 'visionOS';
+            clientObj['osVersion'] = '26.5.23O471';
+          } else if (mode === 1) {
+            clientObj['clientName'] = 'ANDROID';
+            clientObj['clientVersion'] = ANDROID_CLIENT_VERSION;
+            clientObj['androidSdkVersion'] = 34;
+          } else if (mode === 2) {
+            clientObj['clientName'] = 'IOS';
+            clientObj['clientVersion'] = IOS_CLIENT_VERSION;
+            clientObj['deviceMake'] = 'Apple';
+            clientObj['deviceModel'] = 'iPhone16,2';
+            clientObj['osName'] = 'iPhone';
+            clientObj['osVersion'] = '18.3.2.22D82';
+          } else {
+            clientObj['clientName'] = 'WEB';
+            clientObj['clientVersion'] = WEB_CLIENT_VERSION;
+          }
+          clientObj['hl'] = cleanHl;
+          clientObj['gl'] = cleanGl;
+          if (vd && mode !== 3) {
+            clientObj['visitorData'] = vd;
+          }
+          const ctxObj: Record<string, Object> = {};
+          ctxObj['client'] = clientObj;
+          const payload: Record<string, Object> = {};
+          payload['videoId'] = videoId;
+          payload['context'] = ctxObj;
+          payload['contentCheckOk'] = true;
+          payload['racyCheckOk'] = true;
+          const resp = await LocalCaptionClient.httpText(
+            'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+            http.RequestMethod.POST,
+            headers,
+            JSON.stringify(payload),
+            10000
+          );
+          if (resp.status >= 200 && resp.status < 300 && resp.body) {
+            const parsed = JSON.parse(resp.body) as JsonObj;
+            const catalog = LocalCaptionClient.parseCatalog(parsed, cleanHl);
+            if (catalog.tracks.length > 0) {
+              LocalCaptionClient.putCatalog(cacheKey, catalog);
+              return catalog;
+            }
+            const playability = asObj(parsed['playabilityStatus']);
+            if (!bestEmpty && asStr(playability?.['status']) === 'OK') {
+              bestEmpty = catalog;
+            }
+          }
+        } catch (_) {
+          // Try next InnerTube client
+        }
+      }
+
+      if (bestEmpty) {
+        LocalCaptionClient.putCatalog(cacheKey, bestEmpty);
+        return bestEmpty;
+      }
+      // Do NOT cache transient failures for 15 minutes so the user's Retry button succeeds immediately.
+      return { at: Date.now(), tracks: [], translationLanguages: [] };
+    })();
+
+    LocalCaptionClient.catalogInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (LocalCaptionClient.catalogInFlight.get(cacheKey) === task) {
+        LocalCaptionClient.catalogInFlight.delete(cacheKey);
+      }
+    }
   }
 
-  static async fetchCaptionCatalog(videoId: string, hl: string, gl: string): Promise<BridgeCaptionCatalog> {
-    const catalog = await LocalCaptionClient.getInternalCatalog(videoId, hl, gl);
+  static async fetchCaptionCatalog(
+    videoId: string,
+    hl: string,
+    gl: string,
+    forceRefresh: boolean = false
+  ): Promise<BridgeCaptionCatalog> {
+    const catalog = await LocalCaptionClient.getInternalCatalog(videoId, hl, gl, forceRefresh);
     const tracks: BridgeCaptionTrack[] = [];
     for (let i = 0; i < catalog.tracks.length; i++) {
       const t = catalog.tracks[i];
@@ -831,6 +911,14 @@ export class LocalCaptionClient {
     if (!rawText.trim() || !tl) {
       return { translatedText: rawText, detectedSourceLang: '' };
     }
+    const cacheKey = sl + '|' + tl + '|' + rawText;
+    const cached = LocalCaptionClient.textTranslateCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < TEXT_TRANSLATE_CACHE_TTL_MS) {
+      // Refresh LRU recency (matching Cloud `captions.mjs` 30-min / 500-entry LRU)
+      LocalCaptionClient.textTranslateCache.delete(cacheKey);
+      LocalCaptionClient.textTranslateCache.set(cacheKey, cached);
+      return cached.data;
+    }
     const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=' +
       encodeURIComponent(sl) + '&tl=' + encodeURIComponent(tl) + '&dt=t';
     const headers: Record<string, string> = {
@@ -857,9 +945,11 @@ export class LocalCaptionClient {
       }
     }
     const detected = Array.isArray(parsed) && typeof parsed[2] === 'string' ? (parsed[2] as string) : '';
-    return {
+    const out: LocalTextTranslateResult = {
       translatedText: full || rawText,
       detectedSourceLang: detected
     };
+    LocalCaptionClient.putTextTranslateCache(cacheKey, out);
+    return out;
   }
 }

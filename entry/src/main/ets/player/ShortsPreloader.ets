@@ -2,6 +2,7 @@ import { connection, http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { isNativeApiMode, readBridgeConfigFromStorage, resolveDirectYouTubeUserAgent } from './BridgePreferences';
+import { resolvePreferredPlaybackHeight } from './PlaybackPreferences';
 import { BridgeStreamManifest, RemoteBridgeClient } from './RemoteBridgeClient';
 
 export interface ShortsPreloadProfile {
@@ -265,7 +266,8 @@ export class ShortsPreloader {
     ShortsPreloader.lastWarmSignature = sig;
     ShortsPreloader.lastWarmAt = now;
     const cfg = readBridgeConfigFromStorage();
-    RemoteBridgeClient.preloadStreamManifests(targets, cfg.maxHeight, warmBytes).catch((err: Error) => {
+    const targetHeight = resolvePreferredPlaybackHeight(cfg.maxHeight);
+    RemoteBridgeClient.preloadStreamManifests(targets, targetHeight, warmBytes).catch((err: Error) => {
       hilog.warn(0x0, 'QtubeShortsPreload', 'Background manifest warm error: %{public}s', String(err?.message || err));
     });
   }
@@ -321,7 +323,8 @@ export class ShortsPreloader {
 
     // RemoteBridgeClient.preloadStreamManifests automatically skips already-cached IDs,
     // so sliding +1 after playing a Short ONLY sends the 1 newly entered Short to the server!
-    RemoteBridgeClient.preloadStreamManifests(targets, cfg.maxHeight, profile.warmBytes)
+    const targetHeight = resolvePreferredPlaybackHeight(cfg.maxHeight);
+    RemoteBridgeClient.preloadStreamManifests(targets, targetHeight, profile.warmBytes)
       .then((manifests: Map<string, BridgeStreamManifest>) => {
         if (ShortsPreloader.paused || gen !== ShortsPreloader.generation || seq !== ShortsPreloader.windowSeq || !ShortsPreloader.cacheDir) {
           return;

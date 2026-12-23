@@ -15,7 +15,7 @@ import {
 import { LocalInnerTubeClient } from './LocalInnerTubeClient';
 import { LocalStreamSolver } from './LocalStreamSolver';
 import { LocalCaptionClient } from './LocalCaptionClient';
-import { effectiveYouTubeLanguage } from './PlaybackPreferences';
+import { effectiveYouTubeLanguage, resolvePreferredPlaybackHeight } from './PlaybackPreferences';
 import { QtubeQidService } from '../qid/QtubeQidService';
 
 type JsonObj = Record<string, Object | null | undefined>;
@@ -684,8 +684,8 @@ export class RemoteBridgeClient {
 
   static getCachedStreamManifest(videoId: string, maxHeight?: number): BridgeStreamManifest | undefined {
     const cfg = readBridgeConfigFromStorage();
-    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
-    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
       return LocalStreamSolver.getCachedManifest(videoId, targetHeight);
     }
     const key = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
@@ -1768,7 +1768,7 @@ export class RemoteBridgeClient {
 
   static invalidateStreamManifest(videoId: string, maxHeight?: number): void {
     const cfg = readBridgeConfigFromStorage();
-    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
     RemoteBridgeClient.streamManifestCache.delete(cacheKey);
     LocalStreamSolver.invalidate(videoId);
@@ -1780,7 +1780,7 @@ export class RemoteBridgeClient {
     forceRefresh: boolean = false
   ): Promise<BridgeStreamManifest> {
     const cfg = readBridgeConfigFromStorage();
-    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
       return await LocalStreamSolver.resolveStream(videoId, targetHeight, forceRefresh);
     }
@@ -1843,7 +1843,7 @@ export class RemoteBridgeClient {
     warmBytes: number = 1024 * 1024
   ): Promise<Map<string, BridgeStreamManifest>> {
     const cfg = readBridgeConfigFromStorage();
-    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : cfg.maxHeight;
+    const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
     const result = new Map<string, BridgeStreamManifest>();
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
       const localMap = await LocalStreamSolver.preloadBatch(ids, targetHeight, warmBytes);
@@ -1933,19 +1933,30 @@ export class RemoteBridgeClient {
     }
   }
 
-  static async fetchCaptionCatalog(videoId: string, hl: string, gl: string): Promise<BridgeCaptionCatalog> {
+  static async fetchCaptionCatalog(
+    videoId: string,
+    hl: string,
+    gl: string,
+    forceRefresh: boolean = false
+  ): Promise<BridgeCaptionCatalog> {
     const cfg = readBridgeConfigFromStorage();
     const cleanHl = (hl || 'zh-CN').trim() || 'zh-CN';
     const cleanGl = (gl || 'US').trim() || 'US';
     const useCloud = isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token);
     const cacheKey = (useCloud ? cfg.serverUrl : 'local') + '|' + videoId + '|' + cleanHl + '|' + cleanGl;
-    const cached = RemoteBridgeClient.captionCatalogCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < CAPTION_CLIENT_CACHE_TTL_MS) {
-      return cached.data;
+    if (forceRefresh) {
+      RemoteBridgeClient.captionCatalogCache.delete(cacheKey);
+    } else {
+      const cached = RemoteBridgeClient.captionCatalogCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < CAPTION_CLIENT_CACHE_TTL_MS) {
+        return cached.data;
+      }
     }
     if (!useCloud) {
-      const localRes = await LocalCaptionClient.fetchCaptionCatalog(videoId, cleanHl, cleanGl);
-      RemoteBridgeClient.putCaptionCatalogCache(cacheKey, localRes);
+      const localRes = await LocalCaptionClient.fetchCaptionCatalog(videoId, cleanHl, cleanGl, forceRefresh);
+      if (localRes.tracks.length > 0) {
+        RemoteBridgeClient.putCaptionCatalogCache(cacheKey, localRes);
+      }
       return localRes;
     }
     try {
@@ -2032,7 +2043,9 @@ export class RemoteBridgeClient {
     }
     if (!useCloud) {
       const localRes = await LocalCaptionClient.fetchCaptionCues(videoId, cleanVss, cleanLang, cleanTlang, cleanHl, cleanGl);
-      RemoteBridgeClient.putCaptionCuesCache(cacheKey, localRes);
+      if (localRes.cues.length > 0) {
+        RemoteBridgeClient.putCaptionCuesCache(cacheKey, localRes);
+      }
       return localRes;
     }
     try {

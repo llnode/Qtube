@@ -23,9 +23,10 @@ import {
   isSignedInYouTubeCookie,
   LocalYouTubeVisitor
 } from './LocalYouTubeAuth';
-import { isBridgeActiveNow } from './BridgePreferences';
+import { isBridgeActiveNow, readBridgeConfigFromStorage } from './BridgePreferences';
 import { LocalMediaProxy } from './LocalMediaProxy';
 import { MpvControlPlayer } from './MpvControlPlayer';
+import { resolvePreferredPlaybackHeight } from './PlaybackPreferences';
 import type { BridgeStreamFormat, BridgeStreamManifest } from './RemoteBridgeClient';
 
 type JsonObj = Record<string, Object | null | undefined>;
@@ -44,6 +45,8 @@ const RESOLVE_BUDGET_MS = 14000;
 const MAX_ALT_AUDIO_PROBES = 2;
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_WARM_BYTES = 1024 * 1024;
+const DIRECT_RESOLVE_WARM_BYTES = 512 * 1024;
+const DIRECT_AUDIO_WARM_BYTES = 256 * 1024;
 const MAX_WARM_BYTES = 2 * 1024 * 1024;
 const MAX_AUDIO_WARM_BYTES = 384 * 1024;
 
@@ -358,8 +361,8 @@ export class LocalStreamSolver {
     if (isBridgeActiveNow()) {
       return;
     }
-    // Always prewarm visitorData + tv EJS (used by TV_SAMSUNG for both guest & signed-in);
-    // additionally prewarm tcl EJS (TV_DOWNGRADED) when signed in.
+    // Pre-bind loopback proxy TCP listener alongside visitorData + tv/tcl EJS so first playback has zero cold socket bind.
+    LocalMediaProxy.ensureListening().catch(() => {});
     LocalYouTubeVisitor.ensure(false).catch(() => {});
     LocalStreamSolver.ensureEjsReady('tv', false).catch(() => {});
     const cookie = QtubeQidService.readLocalYouTubeCookies();
@@ -924,6 +927,10 @@ export class LocalStreamSolver {
       else if (t.isAudio) audioTracks.push(t);
     }
 
+    const trackingObj = asObj(data['playbackTracking']);
+    const playbackTrackingUrl = safeStatsTrackingUrl(asStr(asObj(trackingObj?.['videostatsPlaybackUrl'])?.['baseUrl']));
+    const watchtimeTrackingUrl = safeStatsTrackingUrl(asStr(asObj(trackingObj?.['videostatsWatchtimeUrl'])?.['baseUrl']));
+
     if (isLive && hlsUrl) {
       return {
         manifest: {
@@ -940,6 +947,8 @@ export class LocalStreamSolver {
           height: 1080,
           aspect: 16 / 9,
           formats: [],
+          playbackTrackingUrl,
+          watchtimeTrackingUrl,
           fromCache: false
         },
         formatWidths: new Map<number, number>(),
@@ -963,6 +972,8 @@ export class LocalStreamSolver {
           height: 1080,
           aspect: 16 / 9,
           formats: [],
+          playbackTrackingUrl,
+          watchtimeTrackingUrl,
           fromCache: false
         },
         formatWidths: new Map<number, number>(),
@@ -1064,10 +1075,6 @@ export class LocalStreamSolver {
     if (!playUrl) {
       return undefined;
     }
-
-    const trackingObj = asObj(data['playbackTracking']);
-    const playbackTrackingUrl = safeStatsTrackingUrl(asStr(asObj(trackingObj?.['videostatsPlaybackUrl'])?.['baseUrl']));
-    const watchtimeTrackingUrl = safeStatsTrackingUrl(asStr(asObj(trackingObj?.['videostatsWatchtimeUrl'])?.['baseUrl']));
 
     return {
       manifest: {
@@ -1590,7 +1597,8 @@ export class LocalStreamSolver {
   static async resolveStream(
     videoId: string,
     maxHeight: number = 1080,
-    forceRefresh: boolean = false
+    forceRefresh: boolean = false,
+    autoWarmHead: boolean = true
   ): Promise<BridgeStreamManifest> {
     if (!VIDEO_ID_RE.test(videoId || '')) {
       throw new Error('Invalid video ID');
@@ -1599,11 +1607,36 @@ export class LocalStreamSolver {
     if (!forceRefresh) {
       const cached = LocalStreamSolver.getCachedManifest(videoId, cleanHeight);
       if (cached) {
+        if (autoWarmHead && !cached.isLive) {
+          LocalStreamSolver.scheduleDirectHeadWarm(cached);
+        }
         return cached;
       }
     }
     const base = await LocalStreamSolver.resolveBase(videoId, cleanHeight, forceRefresh);
-    return projectManifestForHeight(base, cleanHeight, false);
+    const projected = projectManifestForHeight(base, cleanHeight, false);
+    if (autoWarmHead && !projected.isLive) {
+      LocalStreamSolver.scheduleDirectHeadWarm(projected);
+    }
+    return projected;
+  }
+
+  /**
+   * Matches Cloud `youtubeEngine.mjs#resolveStream` v1.3.19: fire-and-forget RAM head warm
+   * (512 KiB video + 256 KiB audio) on every direct VOD resolve so libmpv gets immediate byte-0 bursts.
+   */
+  private static scheduleDirectHeadWarm(manifest: BridgeStreamManifest): void {
+    if (manifest.isLive) {
+      return;
+    }
+    const vTarget = manifest.videoUrl || manifest.muxedUrl;
+    const aTarget = manifest.audioUrl;
+    if (vTarget && vTarget.startsWith('http://127.0.0.1:')) {
+      LocalMediaProxy.warmHeadByProxyUrl(vTarget, DIRECT_RESOLVE_WARM_BYTES).catch(() => {});
+    }
+    if (aTarget && aTarget.startsWith('http://127.0.0.1:')) {
+      LocalMediaProxy.warmHeadByProxyUrl(aTarget, DIRECT_AUDIO_WARM_BYTES).catch(() => {});
+    }
   }
 
   private static async warmManifestHead(manifest: BridgeStreamManifest, warmBytes: number): Promise<void> {
@@ -1660,7 +1693,7 @@ export class LocalStreamSolver {
           const myPos = idx++;
           const vid = cleanIds[myPos];
           try {
-            const m = await LocalStreamSolver.resolveStream(vid, cleanHeight, false);
+            const m = await LocalStreamSolver.resolveStream(vid, cleanHeight, false, false);
             out[vid] = m;
             if (clampedWarm > 0 && !m.isLive) {
               warmQueue.push({ idx: myPos, manifest: m });
@@ -1707,11 +1740,15 @@ export class LocalStreamSolver {
     ids: string[],
     maxCount: number = 4,
     warmHeadCount: number = 2,
-    warmBytes: number = 512 * 1024
+    warmBytes: number = 512 * 1024,
+    maxHeight?: number
   ): void {
     if (LocalStreamSolver.isPlaybackBusy()) {
       return;
     }
+    const targetHeight = (typeof maxHeight === 'number' && maxHeight >= 144)
+      ? Math.min(2160, Math.round(maxHeight))
+      : resolvePreferredPlaybackHeight(readBridgeConfigFromStorage().maxHeight);
     const targets: string[] = [];
     for (let i = 0; i < ids.length && targets.length < maxCount; i++) {
       const id = (ids[i] || '').trim();
@@ -1737,11 +1774,11 @@ export class LocalStreamSolver {
             }
             const pos = cursor++;
             const vid = targets[pos];
-            let manifest = LocalStreamSolver.getCachedManifest(vid, 1080);
+            let manifest = LocalStreamSolver.getCachedManifest(vid, targetHeight);
             if (!manifest && !LocalStreamSolver.prefetchInFlight.has(vid)) {
               LocalStreamSolver.prefetchInFlight.add(vid);
               try {
-                manifest = await LocalStreamSolver.resolveStream(vid, 1080, false);
+                manifest = await LocalStreamSolver.resolveStream(vid, targetHeight, false, false);
               } catch (_) {
                 // Best-effort background warmup only
               } finally {

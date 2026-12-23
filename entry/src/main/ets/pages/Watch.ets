@@ -8210,7 +8210,7 @@ export struct WatchPage {
     this.captionUpgradeNeeded = false;
     try {
       const loc = this.captionRequestLocale();
-      const catalog: BridgeCaptionCatalog = await RemoteBridgeClient.fetchCaptionCatalog(id, loc.hl, loc.gl);
+      const catalog: BridgeCaptionCatalog = await RemoteBridgeClient.fetchCaptionCatalog(id, loc.hl, loc.gl, force);
       if (seq !== this.captionRequestSeq || this.params?.id !== id) {
         return;
       }
@@ -8470,7 +8470,9 @@ export struct WatchPage {
     hilog.info(0, 'QtubeTvFormats', 'Requested %{public}d p from %{public}d p; stream options=%{public}d',
       height, currentHeight, this.startupBootstrap?.formats.length ?? 0);
     if (this.bridgeManifest && this.bridgeManifest.formats.length > 0 && !this.isLiveStream) {
-      const targetHeight = value === 'auto' ? readBridgeConfigFromStorage().maxHeight : Number.parseInt(value);
+      const targetHeight = value === 'auto'
+        ? resolvePreferredPlaybackHeight(readBridgeConfigFromStorage().maxHeight)
+        : Number.parseInt(value);
       const chosenFmt: BridgeStreamFormat | undefined =
         this.bridgeManifest.formats.find(f => f.height === targetHeight) ??
         this.bridgeManifest.formats.find(f => f.height <= targetHeight) ??

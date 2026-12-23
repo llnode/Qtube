@@ -44,12 +44,22 @@ type JsonObj = Record<string, Object | null | undefined>;
 const TAG = 'QtubeLocalApi';
 const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const FEED_CACHE_TTL_MS = 180 * 1000;
+const BROWSE_CACHE_TTL_MS = 90 * 1000;
+const HISTORY_BROWSE_CACHE_TTL_MS = 25 * 1000;
 const WATCH_CACHE_TTL_MS = 180 * 1000;
 const COMMENTS_CACHE_TTL_MS = 180 * 1000;
 const ACCOUNT_CACHE_TTL_MS = 5 * 60 * 1000;
+const CHANNEL_ID_CACHE_TTL_MS = 60 * 60 * 1000;
+const CHANNEL_META_CACHE_TTL_MS = 15 * 60 * 1000;
 const CONTINUATION_TTL_MS = 15 * 60 * 1000;
 const COMMENT_META_TTL_MS = 30 * 60 * 1000;
+const WATCH_COMMENTS_GRACE_MS = 1800;
+const VISITOR_ENSURE_CAP_MS = 1500;
+const INNERTUBE_MAX_LIMIT_BYTES = 16 * 1024 * 1024;
 const MAX_FEED_CACHE_ENTRIES = 24;
+const MAX_BROWSE_CACHE_ENTRIES = 24;
+const MAX_CHANNEL_ID_CACHE_ENTRIES = 64;
+const MAX_CHANNEL_META_CACHE_ENTRIES = 32;
 const MAX_WATCH_CACHE_ENTRIES = 64;
 const MAX_COMMENTS_CACHE_ENTRIES = 80;
 const MAX_CONTINUATION_ENTRIES = 24;
@@ -105,6 +115,31 @@ interface TimedWatchResult {
 interface TimedCommentsPageResult {
   at: number;
   data: BridgeCommentsPageResult;
+}
+
+interface TimedChannelId {
+  at: number;
+  browseId: string;
+}
+
+interface TimedChannelMeta {
+  at: number;
+  header: ChannelHeaderMeta;
+  tabSpecs: ChannelTabSpec[];
+}
+
+interface FastCommentsOutcome {
+  timedOut: boolean;
+  data?: BridgeCommentsPageResult;
+}
+
+function isRetryableInnerTubeReadEndpoint(endpoint: string): boolean {
+  return endpoint === 'browse' ||
+    endpoint === 'next' ||
+    endpoint === 'search' ||
+    endpoint === 'navigation/resolve_url' ||
+    endpoint === 'reel/reel_watch_sequence' ||
+    endpoint === 'account/account_menu';
 }
 
 export interface LocalAccountSummary {
@@ -975,10 +1010,17 @@ function extractRawChannelTabs(data: JsonObj): ChannelTabSpec[] {
 export class LocalInnerTubeClient {
   private static lastCookieSig: string = '';
   private static homeFeedCache: Map<string, TimedHomeSnapshot> = new Map();
+  private static homeInFlight: Map<string, Promise<HomeSnapshot>> = new Map();
   private static homeLabelsByLocale: Map<string, TimedLabels> = new Map();
   private static shortsFeedCache: Map<string, TimedShortsResult> = new Map();
+  private static shortsInFlight: Map<string, Promise<BridgeShortsPageResult>> = new Map();
   private static searchFeedCache: Map<string, TimedBrowseSnapshot> = new Map();
+  private static browseCache: Map<string, TimedBrowseSnapshot> = new Map();
+  private static browseInFlight: Map<string, Promise<BrowseSnapshot>> = new Map();
+  private static channelIdCache: Map<string, TimedChannelId> = new Map();
+  private static channelMetaCache: Map<string, TimedChannelMeta> = new Map();
   private static watchCache: Map<string, TimedWatchResult> = new Map();
+  private static watchInFlight: Map<string, Promise<BridgeWatchDetailsResult>> = new Map();
   private static commentsPageCache: Map<string, TimedCommentsPageResult> = new Map();
   private static commentsPageInFlight: Map<string, Promise<BridgeCommentsPageResult>> = new Map();
   private static accountCache?: TimedAccountSummary = undefined;
@@ -999,10 +1041,17 @@ export class LocalInnerTubeClient {
   static clearCaches(): void {
     LocalYouTubeVisitor.clear();
     LocalInnerTubeClient.homeFeedCache.clear();
+    LocalInnerTubeClient.homeInFlight.clear();
     LocalInnerTubeClient.homeLabelsByLocale.clear();
     LocalInnerTubeClient.shortsFeedCache.clear();
+    LocalInnerTubeClient.shortsInFlight.clear();
     LocalInnerTubeClient.searchFeedCache.clear();
+    LocalInnerTubeClient.browseCache.clear();
+    LocalInnerTubeClient.browseInFlight.clear();
+    LocalInnerTubeClient.channelIdCache.clear();
+    LocalInnerTubeClient.channelMetaCache.clear();
     LocalInnerTubeClient.watchCache.clear();
+    LocalInnerTubeClient.watchInFlight.clear();
     LocalInnerTubeClient.commentsPageCache.clear();
     LocalInnerTubeClient.commentsPageInFlight.clear();
     LocalInnerTubeClient.accountCache = undefined;
@@ -1019,6 +1068,21 @@ export class LocalInnerTubeClient {
     LocalInnerTubeClient.browseContinuations.clear();
     LocalInnerTubeClient.commentActionCache.clear();
     LocalInnerTubeClient.videoCommentParams.clear();
+  }
+
+  private static invalidateBrowseCacheByPaths(paths: string[]): void {
+    if (paths.length === 0) return;
+    const keys = Array.from(LocalInnerTubeClient.browseCache.keys());
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      for (let j = 0; j < paths.length; j++) {
+        const p = paths[j];
+        if (p && (key.endsWith('|' + p) || key.includes('|' + p + '/'))) {
+          LocalInnerTubeClient.browseCache.delete(key);
+          break;
+        }
+      }
+    }
   }
 
   private static invalidateWatchCache(videoId: string): void {
@@ -1174,7 +1238,15 @@ export class LocalInnerTubeClient {
     timeoutMs: number = 14000
   ): Promise<JsonObj> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const visitorData = LocalYouTubeVisitor.peek();
+    let visitorData = LocalYouTubeVisitor.peek();
+    if (!visitorData && !cookie) {
+      visitorData = await Promise.race<string>([
+        LocalYouTubeVisitor.ensure(false).catch(() => ''),
+        new Promise<string>((resolve) => {
+          setTimeout(() => resolve(''), VISITOR_ENSURE_CAP_MS);
+        })
+      ]);
+    }
     const clientObj: Record<string, Object> = {};
     clientObj['clientName'] = 'WEB';
     clientObj['clientVersion'] = WEB_CLIENT_VERSION;
@@ -1217,32 +1289,99 @@ export class LocalInnerTubeClient {
       }
     }
 
-    const client = http.createHttp();
-    try {
-      const resp = await client.request(YT_ORIGIN + '/youtubei/v1/' + endpoint + '?prettyPrint=false', {
-        method: http.RequestMethod.POST,
-        header: headers,
-        extraData: JSON.stringify(payload),
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: Math.min(8000, timeoutMs),
-        readTimeout: timeoutMs
+    const bodyStr = JSON.stringify(payload);
+    const maxAttempts = isRetryableInnerTubeReadEndpoint(endpoint) ? 2 : 1;
+    let lastErr: Error = new Error('InnerTube ' + endpoint + ' failed');
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const client = http.createHttp();
+      try {
+        const resp = await client.request(YT_ORIGIN + '/youtubei/v1/' + endpoint + '?prettyPrint=false', {
+          method: http.RequestMethod.POST,
+          header: headers,
+          extraData: bodyStr,
+          expectDataType: http.HttpDataType.STRING,
+          maxLimit: INNERTUBE_MAX_LIMIT_BYTES,
+          usingCache: false,
+          connectTimeout: Math.min(8000, timeoutMs),
+          readTimeout: timeoutMs
+        });
+        if (resp.responseCode >= 200 && resp.responseCode < 300 && typeof resp.result === 'string') {
+          const parsed = JSON.parse(resp.result) as JsonObj;
+          const vd = asStr(dig(parsed, ['responseContext', 'visitorData']));
+          if (vd) {
+            LocalYouTubeVisitor.update(vd);
+          }
+          return parsed;
+        }
+        lastErr = new Error('InnerTube ' + endpoint + ' HTTP ' + resp.responseCode.toString());
+        const retryableStatus = resp.responseCode === 429 || resp.responseCode >= 500;
+        if (!retryableStatus || attempt + 1 >= maxAttempts) {
+          throw lastErr;
+        }
+      } catch (err) {
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        lastErr = wrapped;
+        if (attempt + 1 >= maxAttempts || wrapped.message.includes(' HTTP 4') && !wrapped.message.includes(' HTTP 429')) {
+          throw wrapped;
+        }
+      } finally {
+        client.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(() => resolve(), 300);
       });
-      if (resp.responseCode < 200 || resp.responseCode >= 300 || typeof resp.result !== 'string') {
-        throw new Error('InnerTube ' + endpoint + ' HTTP ' + resp.responseCode.toString());
-      }
-      const parsed = JSON.parse(resp.result) as JsonObj;
-      const vd = asStr(dig(parsed, ['responseContext', 'visitorData']));
-      if (vd) {
-        LocalYouTubeVisitor.update(vd);
-      }
-      return parsed;
-    } finally {
-      client.destroy();
     }
+    throw lastErr;
   }
 
   static async fetchHomeFeed(
+    hl: string,
+    gl: string,
+    chip: string = '',
+    refresh: boolean = false,
+    more: boolean = false
+  ): Promise<HomeSnapshot> {
+    LocalInnerTubeClient.syncCookieScope();
+    const localeKey = hl + '|' + gl;
+    const rawChip = (chip || '').trim();
+    const normChip = isAllChipLabel(rawChip) ? '' : rawChip;
+    const cacheKey = localeKey + '|' + normChip;
+
+    if (!refresh && !more) {
+      const savedLabelsEntry = LocalInnerTubeClient.homeLabelsByLocale.get(localeKey);
+      const savedLocaleLabels: string[] = (savedLabelsEntry && Date.now() - savedLabelsEntry.at < COMMENT_META_TTL_MS)
+        ? savedLabelsEntry.labels
+        : [];
+      const cachedFeed = LocalInnerTubeClient.homeFeedCache.get(cacheKey);
+      if (cachedFeed && Date.now() - cachedFeed.at < FEED_CACHE_TTL_MS) {
+        const cachedLabels = cachedFeed.data.labels.length > 0 ? cachedFeed.data.labels : savedLocaleLabels;
+        if (cachedLabels.length > 0 || cachedFeed.data.cards.length > 0) {
+          return {
+            cards: cachedFeed.data.cards,
+            labels: cachedLabels,
+            officialChannel: cachedFeed.data.officialChannel,
+            hasMore: cachedFeed.data.hasMore
+          };
+        }
+      }
+      const pending = LocalInnerTubeClient.homeInFlight.get(cacheKey);
+      if (pending) {
+        return await pending;
+      }
+      const task = LocalInnerTubeClient.fetchHomeFeedCore(hl, gl, chip, false, false);
+      LocalInnerTubeClient.homeInFlight.set(cacheKey, task);
+      try {
+        return await task;
+      } finally {
+        if (LocalInnerTubeClient.homeInFlight.get(cacheKey) === task) {
+          LocalInnerTubeClient.homeInFlight.delete(cacheKey);
+        }
+      }
+    }
+    return await LocalInnerTubeClient.fetchHomeFeedCore(hl, gl, chip, refresh, more);
+  }
+
+  private static async fetchHomeFeedCore(
     hl: string,
     gl: string,
     chip: string = '',
@@ -1737,15 +1876,40 @@ export class LocalInnerTubeClient {
     refresh: boolean = false,
     more: boolean = false
   ): Promise<BridgeShortsPageResult> {
+    LocalInnerTubeClient.syncCookieScope();
+    const key = hl + '|' + gl;
+    if (!refresh && !more) {
+      const cached = LocalInnerTubeClient.shortsFeedCache.get(key);
+      if (cached && Date.now() - cached.at < FEED_CACHE_TTL_MS && cached.data.cards.length > 0) {
+        return cached.data;
+      }
+      const pending = LocalInnerTubeClient.shortsInFlight.get(key);
+      if (pending) {
+        return await pending;
+      }
+      const task = LocalInnerTubeClient.fetchShortsFeedPageCore(hl, gl, false, false);
+      LocalInnerTubeClient.shortsInFlight.set(key, task);
+      try {
+        return await task;
+      } finally {
+        if (LocalInnerTubeClient.shortsInFlight.get(key) === task) {
+          LocalInnerTubeClient.shortsInFlight.delete(key);
+        }
+      }
+    }
+    return await LocalInnerTubeClient.fetchShortsFeedPageCore(hl, gl, refresh, more);
+  }
+
+  private static async fetchShortsFeedPageCore(
+    hl: string,
+    gl: string,
+    refresh: boolean = false,
+    more: boolean = false
+  ): Promise<BridgeShortsPageResult> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
     const signedIn = isSignedInYouTubeCookie(cookie);
     const key = hl + '|' + gl;
     const seedKey = 'reel|' + hl + '|' + gl;
-
-    const cached = LocalInnerTubeClient.shortsFeedCache.get(key);
-    if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS && cached.data.cards.length > 0) {
-      return cached.data;
-    }
 
     const collected: HomeCard[] = [];
     const seen = new Set<string>();
@@ -2008,6 +2172,13 @@ export class LocalInnerTubeClient {
     if (direct && direct[1]) {
       return direct[1];
     }
+    const idCacheKey = (basePath || '').trim().toLowerCase();
+    if (idCacheKey) {
+      const hit = LocalInnerTubeClient.channelIdCache.get(idCacheKey);
+      if (hit && Date.now() - hit.at < CHANNEL_ID_CACHE_TTL_MS) {
+        return hit.browseId;
+      }
+    }
     const candidates: string[] = [YT_ORIGIN + basePath];
     if (basePath.includes('%')) {
       try {
@@ -2028,6 +2199,14 @@ export class LocalInnerTubeClient {
           const ep = asObj(resp['endpoint']);
           const bid = asStr(asObj(ep?.['browseEndpoint'])?.['browseId']);
           if (bid.startsWith('UC')) {
+            if (idCacheKey) {
+              LocalInnerTubeClient.putBounded<TimedChannelId>(
+                LocalInnerTubeClient.channelIdCache,
+                idCacheKey,
+                { at: Date.now(), browseId: bid },
+                MAX_CHANNEL_ID_CACHE_ENTRIES
+              );
+            }
             return bid;
           }
           const nextUrl = asStr(asObj(ep?.['urlEndpoint'])?.['url']);
@@ -2046,13 +2225,55 @@ export class LocalInnerTubeClient {
 
   static async fetchBrowse(browsePath: string, hl: string, gl: string, more: boolean = false): Promise<BrowseSnapshot> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInYouTubeCookie(cookie);
-    const isZh = (hl || '').toLowerCase().startsWith('zh');
+    const startCookieSig = LocalInnerTubeClient.lastCookieSig;
     let cleanPath = (browsePath || '').trim();
     if (cleanPath === '/feed/watch_later') cleanPath = '/playlist?list=WL';
     else if (cleanPath === '/feed/liked_videos') cleanPath = '/playlist?list=LL';
 
     const cacheKey = hl + '|' + gl + '|' + cleanPath;
+    if (!more) {
+      const ttl = cleanPath === '/feed/history' ? HISTORY_BROWSE_CACHE_TTL_MS : BROWSE_CACHE_TTL_MS;
+      const cached = LocalInnerTubeClient.browseCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < ttl) {
+        return cached.data;
+      }
+      const pending = LocalInnerTubeClient.browseInFlight.get(cacheKey);
+      if (pending) {
+        return await pending;
+      }
+      const task = LocalInnerTubeClient.fetchBrowseCore(cleanPath, cacheKey, hl, gl, false, cookie).then((res: BrowseSnapshot): BrowseSnapshot => {
+        if (LocalInnerTubeClient.lastCookieSig === startCookieSig &&
+          (res.cards.length > 0 || res.links.length > 0 || res.title.length > 0)) {
+          LocalInnerTubeClient.putBounded<TimedBrowseSnapshot>(
+            LocalInnerTubeClient.browseCache,
+            cacheKey,
+            { at: Date.now(), data: res },
+            MAX_BROWSE_CACHE_ENTRIES
+          );
+        }
+        return res;
+      });
+      LocalInnerTubeClient.browseInFlight.set(cacheKey, task);
+      try {
+        return await task;
+      } finally {
+        if (LocalInnerTubeClient.browseInFlight.get(cacheKey) === task) {
+          LocalInnerTubeClient.browseInFlight.delete(cacheKey);
+        }
+      }
+    }
+    return await LocalInnerTubeClient.fetchBrowseCore(cleanPath, cacheKey, hl, gl, true, cookie);
+  }
+
+  private static async fetchBrowseCore(
+    cleanPath: string,
+    cacheKey: string,
+    hl: string,
+    gl: string,
+    more: boolean,
+    cookie: string
+  ): Promise<BrowseSnapshot> {
+    const signedIn = isSignedInYouTubeCookie(cookie);
     const cards: HomeCard[] = [];
     const links: BrowseLink[] = [];
     const tabs: BrowseLink[] = [];
@@ -2145,7 +2366,11 @@ export class LocalInnerTubeClient {
       title = tr('我的');
       if (signedIn) {
         let ownChannelPath = '';
-        const acc = await LocalInnerTubeClient.getAccountSummary(hl, gl);
+        const libBody: Record<string, Object> = {};
+        libBody['browseId'] = 'FElibrary';
+        const accPromise = LocalInnerTubeClient.getAccountSummary(hl, gl).catch(() => undefined);
+        const libPromise = LocalInnerTubeClient.postInnerTube('browse', libBody, hl, gl, 12000).catch(() => undefined);
+        const acc = await accPromise;
         if (acc) {
           if (acc.name) title = acc.name;
           if (acc.handle) {
@@ -2160,17 +2385,15 @@ export class LocalInnerTubeClient {
         links.push({ title: tr('观看历史'), path: '/feed/history', avatar: '' });
         links.push({ title: tr('稍后观看'), path: '/playlist?list=WL', avatar: '' });
         links.push({ title: tr('赞过的视频'), path: '/playlist?list=LL', avatar: '' });
-        try {
-          const libBody: Record<string, Object> = {};
-          libBody['browseId'] = 'FElibrary';
-          const libData = await LocalInnerTubeClient.postInnerTube('browse', libBody, hl, gl, 12000);
+        const libData = await libPromise;
+        if (libData) {
           const plCards: HomeCard[] = [];
           const plLinks: BrowseLink[] = [];
           collectRawPlaylists(libData, new Set<string>(['/playlist?list=WL', '/playlist?list=LL']), plCards, plLinks, 20);
           for (let i = 0; i < plLinks.length; i++) {
             links.push(plLinks[i]);
           }
-        } catch (_) {}
+        }
       }
     } else if (cleanPath.startsWith('/playlist?list=')) {
       const listId = cleanPath.slice('/playlist?list='.length).split('&')[0];
@@ -2190,16 +2413,33 @@ export class LocalInnerTubeClient {
       const requestedTab = tabMatch ? tabMatch[2].toLowerCase() : 'default';
       const browseId = await LocalInnerTubeClient.resolveChannelBrowseId(basePath || cleanPath, hl, gl);
       if (browseId) {
-        const baseBody: Record<string, Object> = {};
-        baseBody['browseId'] = browseId;
-        const baseData = await LocalInnerTubeClient.postInnerTube('browse', baseBody, hl, gl, 14000);
-        const hdr = extractRawChannelHeader(baseData, basePath);
+        const metaKey = hl + '|' + gl + '|' + browseId;
+        const cachedMeta = LocalInnerTubeClient.channelMetaCache.get(metaKey);
+        const freshMeta = (cachedMeta && Date.now() - cachedMeta.at < CHANNEL_META_CACHE_TTL_MS) ? cachedMeta : undefined;
+        let baseData: JsonObj | undefined = undefined;
+        let hdr: ChannelHeaderMeta;
+        let tabSpecs: ChannelTabSpec[];
+        if (freshMeta && requestedTab !== 'featured') {
+          hdr = freshMeta.header;
+          tabSpecs = freshMeta.tabSpecs;
+        } else {
+          const baseBody: Record<string, Object> = {};
+          baseBody['browseId'] = browseId;
+          baseData = await LocalInnerTubeClient.postInnerTube('browse', baseBody, hl, gl, 14000);
+          hdr = extractRawChannelHeader(baseData, basePath);
+          tabSpecs = extractRawChannelTabs(baseData);
+          LocalInnerTubeClient.putBounded<TimedChannelMeta>(
+            LocalInnerTubeClient.channelMetaCache,
+            metaKey,
+            { at: Date.now(), header: hdr, tabSpecs },
+            MAX_CHANNEL_META_CACHE_ENTRIES
+          );
+        }
         title = hdr.title;
         subtitle = hdr.subtitle;
         description = hdr.description;
         avatar = hdr.avatar;
 
-        const tabSpecs = extractRawChannelTabs(baseData);
         const tabBase = basePath || ('/channel/' + browseId);
         const videosSpec = tabSpecs.find(t => t.key === 'videos');
         const shortsSpec = tabSpecs.find(t => t.key === 'shorts');
@@ -2246,8 +2486,9 @@ export class LocalInnerTubeClient {
           activeMode = 'shorts';
         }
 
-        let tabData = baseData;
-        if (targetSpec && targetSpec.params && !targetSpec.selected) {
+        let tabData: JsonObj | undefined = baseData;
+        const needTabFetch = Boolean(targetSpec && targetSpec.params && (!baseData || !targetSpec.selected));
+        if (needTabFetch && targetSpec) {
           const tabBody: Record<string, Object> = {};
           tabBody['browseId'] = browseId;
           tabBody['params'] = targetSpec.params;
@@ -2256,6 +2497,12 @@ export class LocalInnerTubeClient {
           } catch (_) {
             tabData = baseData;
           }
+        }
+        if (!tabData) {
+          const baseBody: Record<string, Object> = {};
+          baseBody['browseId'] = browseId;
+          baseData = await LocalInnerTubeClient.postInnerTube('browse', baseBody, hl, gl, 14000);
+          tabData = baseData;
         }
 
         if (activeMode === 'playlists') {
@@ -2293,7 +2540,7 @@ export class LocalInnerTubeClient {
               }
             } catch (_) {}
           }
-          if (cards.length === 0 && tabData !== baseData) {
+          if (cards.length === 0 && baseData && tabData !== baseData) {
             collectRawVideoCards(baseData, seen, cards, {
               forceShorts: false,
               skipShortsShelves: false,
@@ -2563,12 +2810,36 @@ export class LocalInnerTubeClient {
       throw new Error('Invalid video ID');
     }
     const cookie = LocalInnerTubeClient.syncCookieScope();
-    const signedIn = isSignedInYouTubeCookie(cookie);
+    const startCookieSig = LocalInnerTubeClient.lastCookieSig;
     const cacheKey = videoId + '|' + hl + '|' + gl;
     const cached = LocalInnerTubeClient.watchCache.get(cacheKey);
     if (cached && Date.now() - cached.at < WATCH_CACHE_TTL_MS) {
       return cached.data;
     }
+    const pending = LocalInnerTubeClient.watchInFlight.get(cacheKey);
+    if (pending) {
+      return await pending;
+    }
+    const task = LocalInnerTubeClient.fetchWatchDetailsExtendedCore(videoId, hl, gl, cacheKey, cookie, startCookieSig);
+    LocalInnerTubeClient.watchInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (LocalInnerTubeClient.watchInFlight.get(cacheKey) === task) {
+        LocalInnerTubeClient.watchInFlight.delete(cacheKey);
+      }
+    }
+  }
+
+  private static async fetchWatchDetailsExtendedCore(
+    videoId: string,
+    hl: string,
+    gl: string,
+    cacheKey: string,
+    cookie: string,
+    startCookieSig: string
+  ): Promise<BridgeWatchDetailsResult> {
+    const signedIn = isSignedInYouTubeCookie(cookie);
 
     const body: Record<string, Object> = {};
     body['videoId'] = videoId;
@@ -2683,20 +2954,37 @@ export class LocalInnerTubeClient {
     });
     const related: RelatedVideo[] = relatedCards;
 
-    // Initial comments page (already fetched in parallel via 1-shot token; fallback to section token only if empty)
+    // Initial comments page (already fetched in parallel via 1-shot token; capped at 1800ms grace
+    // matching Cloud `youtubeEngine.mjs` so slow comments never stall Watch title/likes/related UI).
     let comments: WebComment[] = [];
     let commentCount = '';
     let commentsContinuation = '';
     let commentsHasMore = false;
     let canComment = signedIn;
-    const fastComments = await fastCommentsPromise;
-    if (fastComments && (fastComments.comments.length > 0 || fastComments.commentCount)) {
+    let graceTimer: number = -1;
+    const fastOutcome = await Promise.race<FastCommentsOutcome>([
+      fastCommentsPromise.then((res: BridgeCommentsPageResult | undefined): FastCommentsOutcome => {
+        if (graceTimer >= 0) {
+          clearTimeout(graceTimer);
+          graceTimer = -1;
+        }
+        return { timedOut: false, data: res };
+      }),
+      new Promise<FastCommentsOutcome>((resolve) => {
+        graceTimer = setTimeout(() => {
+          graceTimer = -1;
+          resolve({ timedOut: true });
+        }, WATCH_COMMENTS_GRACE_MS);
+      })
+    ]);
+    const fastComments = fastOutcome.data;
+    if (!fastOutcome.timedOut && fastComments && (fastComments.comments.length > 0 || fastComments.commentCount)) {
       comments = fastComments.comments;
       commentCount = fastComments.commentCount;
       commentsContinuation = fastComments.continuation;
       commentsHasMore = fastComments.hasMore;
       canComment = fastComments.canComment;
-    } else {
+    } else if (!fastOutcome.timedOut) {
       const commentTok = LocalInnerTubeClient.extractCommentSectionToken(data);
       if (commentTok) {
         try {
@@ -2747,12 +3035,14 @@ export class LocalInnerTubeClient {
       canComment,
       signedIn
     };
-    LocalInnerTubeClient.putBounded<TimedWatchResult>(
-      LocalInnerTubeClient.watchCache,
-      cacheKey,
-      { at: Date.now(), data: result },
-      MAX_WATCH_CACHE_ENTRIES
-    );
+    if (LocalInnerTubeClient.lastCookieSig === startCookieSig) {
+      LocalInnerTubeClient.putBounded<TimedWatchResult>(
+        LocalInnerTubeClient.watchCache,
+        cacheKey,
+        { at: Date.now(), data: result },
+        MAX_WATCH_CACHE_ENTRIES
+      );
+    }
     return result;
   }
 
@@ -2891,6 +3181,7 @@ export class LocalInnerTubeClient {
     body['target'] = target;
     await LocalInnerTubeClient.postInnerTube(endpoint, body, 'en', 'US', 10000);
     LocalInnerTubeClient.invalidateWatchCache(videoId);
+    LocalInnerTubeClient.invalidateBrowseCacheByPaths(['/playlist?list=LL', '/feed/you', '/feed/library']);
     return {
       ok: true,
       liked: action === 'like',
@@ -2977,7 +3268,11 @@ export class LocalInnerTubeClient {
         connectTimeout: 4000,
         readTimeout: 5000
       });
-      return resp.responseCode >= 200 && resp.responseCode < 300;
+      const ok = resp.responseCode >= 200 && resp.responseCode < 300;
+      if (ok && cleanKind === 'playback') {
+        LocalInnerTubeClient.invalidateBrowseCacheByPaths(['/feed/history']);
+      }
+      return ok;
     } catch (_) {
       return false;
     } finally {
@@ -3012,6 +3307,11 @@ export class LocalInnerTubeClient {
     if (videoId) {
       LocalInnerTubeClient.invalidateWatchCache(videoId);
     }
+    const invalidPaths: string[] = ['/feed/subscriptions', '/feed/channels', '/channel/' + cid];
+    if (channelPath) {
+      invalidPaths.push(channelPath.replace(/\/+$/, ''));
+    }
+    LocalInnerTubeClient.invalidateBrowseCacheByPaths(invalidPaths);
     return {
       ok: true,
       subscribed: subscribe,

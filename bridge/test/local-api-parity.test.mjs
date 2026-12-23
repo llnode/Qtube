@@ -64,9 +64,11 @@ test('LocalApiHelpers client cascade, versions, and UAs match Cloud fastTvSolver
   assert.equal(tvDowngraded.sendWebOrigin, false);
   assert.equal(tvDowngraded.playerVariant, 'tcl');
   assert.equal(tvDowngraded.useSts, true);
+  assert.equal(tvDowngraded.cooldownOnLate403, true);
   assert.equal(tvSamsung.sendWebOrigin, false);
   assert.equal(tvSamsung.playerVariant, 'tv');
   assert.equal(tvSamsung.osName, 'Tizen');
+  assert.equal(tvSamsung.cooldownOnLate403, true);
   assert.equal(webCreator.sendWebOrigin, true);
   assert.equal(webCreator.cooldownOnLate403, true);
   assert.equal(webSafari.sendWebOrigin, true);
@@ -254,29 +256,51 @@ test('Local engine structural parity: zero circular imports, unified dispatch, i
   // LocalStreamSolver must NOT import LocalInnerTubeClient (breaks circularity) and must guard prewarm in Cloud mode
   assert.equal(streamSrc.includes("from './LocalInnerTubeClient'"), false);
   assert.ok(streamSrc.includes('if (isBridgeActiveNow())'));
+  assert.ok(streamSrc.includes('LocalMediaProxy.ensureListening()'));
+  assert.ok(streamSrc.includes('scheduleDirectHeadWarm'));
+  assert.ok(streamSrc.includes('resolvePreferredPlaybackHeight'));
   assert.ok(streamSrc.includes('verifyVodPastCutoff'));
   assert.ok(streamSrc.includes("ensureEjsReady('tcl'"));
 
-  // LocalMediaProxy must use adaptive chunking and mid-chunk retry recovery
+  // LocalMediaProxy must use adaptive chunking, mid-chunk retry recovery, and head-hit next-chunk pipelining
   assert.ok(proxySrc.includes('selectLocalChunkSize'));
   assert.ok(proxySrc.includes('MAX_CHUNK_RETRIES'));
   assert.ok(proxySrc.includes('parseClenFromUrl'));
+  assert.ok(proxySrc.includes('PrefetchedLocalChunk'));
 
-  // LocalInnerTubeClient must parse engagementToolbarSurfaceEntityPayload and prefetch streams
+  // LocalInnerTubeClient must parse engagementToolbarSurfaceEntityPayload, cache browse/channel metadata,
+  // cap watch comments grace, deduplicate in-flight requests, retry transient reads, and prefetch streams
   assert.ok(innerTubeSrc.includes('engagementToolbarSurfaceEntityPayload'));
   assert.ok(innerTubeSrc.includes('LocalStreamSolver.prefetchIds'));
   assert.ok(innerTubeSrc.includes('FEsubscriptions'));
   assert.ok(innerTubeSrc.includes('FEtrending'));
+  assert.ok(innerTubeSrc.includes('browseCache'));
+  assert.ok(innerTubeSrc.includes('channelIdCache'));
+  assert.ok(innerTubeSrc.includes('channelMetaCache'));
+  assert.ok(innerTubeSrc.includes('WATCH_COMMENTS_GRACE_MS = 1800'));
+  assert.ok(innerTubeSrc.includes('isRetryableInnerTubeReadEndpoint'));
+  assert.ok(innerTubeSrc.includes('INNERTUBE_MAX_LIMIT_BYTES'));
+  assert.ok(innerTubeSrc.includes('watchInFlight'));
+  assert.ok(innerTubeSrc.includes('browseInFlight'));
 
-  // LocalCaptionClient must support 3 clients (VISIONOS/ANDROID/IOS), VTT, Cookie, and 3-worker translation
+  // LocalCaptionClient must support 4 clients (VISIONOS/ANDROID/IOS + authed WEB), VTT, Cookie,
+  // 3-worker translation, catalog in-flight dedupe, and bounded LRU textTranslateCache
   assert.ok(captionSrc.includes('TRANSLATE_CONCURRENCY = 3'));
   assert.ok(captionSrc.includes('parseVttCueBlocks'));
   assert.ok(captionSrc.includes("'IOS'"));
+  assert.ok(captionSrc.includes('buildYouTubeSapisidAuthHeader'));
+  assert.ok(captionSrc.includes('textTranslateCache'));
+  assert.ok(captionSrc.includes('catalogInFlight'));
 
-  // RemoteBridgeClient must forward invalidation, warmBytes, and caption cache clear to local engine
+  // RemoteBridgeClient must forward invalidation, warmBytes, hybrid cache lookup, preferred height, and caption cache clear to local engine
   assert.ok(remoteSrc.includes('LocalStreamSolver.invalidate(videoId)'));
   assert.ok(remoteSrc.includes('LocalCaptionClient.clearCaches()'));
   assert.ok(remoteSrc.includes('LocalStreamSolver.preloadBatch(ids, targetHeight, warmBytes)'));
+  assert.ok(remoteSrc.includes('if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {\n      return LocalStreamSolver.getCachedManifest(videoId, targetHeight);'));
+  assert.ok(remoteSrc.includes('resolvePreferredPlaybackHeight(cfg.maxHeight)'));
+
+  const shortsPreloaderSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'ShortsPreloader.ets'), 'utf8');
+  assert.ok(shortsPreloaderSrc.includes('resolvePreferredPlaybackHeight(cfg.maxHeight)'));
 
   // SearchPage must use unified RemoteBridgeClient.fetchSearchSuggestions without separate local HTTP branch
   assert.equal(searchSrc.includes('suggestqueries.google.com'), false);
