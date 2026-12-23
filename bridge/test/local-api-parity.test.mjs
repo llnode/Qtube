@@ -573,6 +573,88 @@ test('Tablet/PC Shorts layout: Qwitter-width icon-only left rail + docked right 
 
   const shortList = policy.partitionHomeFilterChips(['All', 'News', 'Music'], 'News', 390, false);
   assert.deepEqual(shortList.inlineChips, ['All', 'News', 'Music']);
+
+  // BUG-000275: phone/foldable default browseOrientation uses auto_rotation_restricted
+  // (respects system rotation lock while allowing landscape rotation), preserving tablet/2in1/TV/external.
+  const phonePolicy = policy.evaluateDisplayPolicy({
+    deviceType: 'phone',
+    displayWidthVp: 412,
+    displayHeightVp: 915,
+    windowWidthVp: 412,
+    windowHeightVp: 915,
+    isExternalDisplay: false,
+    isFloatingWindow: false
+  });
+  assert.equal(phonePolicy.browseOrientation, 'auto_rotation_restricted');
+  const tabletPolicy = policy.evaluateDisplayPolicy({
+    deviceType: 'tablet',
+    displayWidthVp: 1024,
+    displayHeightVp: 640,
+    windowWidthVp: 1024,
+    windowHeightVp: 640,
+    isExternalDisplay: false,
+    isFloatingWindow: false
+  });
+  assert.equal(tabletPolicy.browseOrientation, 'follow_desktop');
+  const tvPolicy = policy.evaluateDisplayPolicy({
+    deviceType: 'tv',
+    displayWidthVp: 1920,
+    displayHeightVp: 1080,
+    windowWidthVp: 1920,
+    windowHeightVp: 1080,
+    isExternalDisplay: false,
+    isFloatingWindow: false
+  });
+  assert.equal(tvPolicy.browseOrientation, 'unchanged');
+  const extPolicy = policy.evaluateDisplayPolicy({
+    deviceType: 'phone',
+    displayWidthVp: 1920,
+    displayHeightVp: 1080,
+    windowWidthVp: 1920,
+    windowHeightVp: 1080,
+    isExternalDisplay: true,
+    isFloatingWindow: false
+  });
+  assert.equal(extPolicy.browseOrientation, 'landscape');
+  const mirrorPolicy = policy.evaluateDisplayPolicy({
+    deviceType: 'phone',
+    displayWidthVp: 412,
+    displayHeightVp: 915,
+    windowWidthVp: 412,
+    windowHeightVp: 915,
+    isExternalDisplay: false,
+    isFloatingWindow: false,
+    hasMirrorOrExternalDisplay: true
+  });
+  assert.equal(mirrorPolicy.browseOrientation, 'auto_rotation_landscape');
+
+  // BUG-000282 / BUG-000283 / BUG-000284 / BUG-000290 invariants
+  const mpvBridgeSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/cpp/mpv_bridge.cpp'), 'utf8');
+  const whitelistBlock = mpvBridgeSrc.slice(
+    mpvBridgeSrc.indexOf('const char* HwDecCodecsWhitelist()'),
+    mpvBridgeSrc.indexOf('napi_value Create(')
+  );
+  assert.ok(whitelistBlock.includes('OH_AVCODEC_MIMETYPE_VIDEO_AVC'));
+  assert.ok(whitelistBlock.includes('OH_AVCODEC_MIMETYPE_VIDEO_HEVC'));
+  assert.equal(whitelistBlock.includes('OH_AVCODEC_MIMETYPE_VIDEO_VP8'), false);
+  assert.equal(whitelistBlock.includes('OH_AVCODEC_MIMETYPE_VIDEO_VP9'), false);
+  assert.equal(whitelistBlock.includes('OH_AVCODEC_MIMETYPE_VIDEO_AV1'), false);
+  assert.ok(mpvBridgeSrc.includes('hwdecFallbackTriggered'));
+  assert.ok(mpvBridgeSrc.includes('Stride change unsupported'));
+
+  const watchBugfixSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/ets/pages/Watch.ets'), 'utf8');
+  assert.ok(watchBugfixSrc.includes('hwdecFallbackForCurrentVideo'));
+  assert.ok(watchBugfixSrc.includes('triedLocalAfterBridgeMediaFail'));
+  assert.equal(watchBugfixSrc.includes('if (this.firstPartySource && this.embedDenied)'), false);
+  assert.ok(watchBugfixSrc.includes('!this.embedDenied && !this.embeddingBlocked'));
+  assert.ok(watchBugfixSrc.includes('fetchStreamManifest(id, preferredHeight, false, false)'));
+  assert.ok(watchBugfixSrc.includes('this.initialVideo.shorts ? 10000 : 16000'));
+
+  const deploySrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'VpsDeployService.ets'), 'utf8');
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'bridge/src/server.mjs'), 'utf8');
+  const bundledMatch = deploySrc.match(/BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'([^']+)'/);
+  const serverMatch = serverSrc.match(/export const BRIDGE_VERSION = '([^']+)'/);
+  assert.ok(bundledMatch && serverMatch && bundledMatch[1] === serverMatch[1]);
   assert.deepEqual(shortList.overflowChips, []);
   assert.equal(shortList.selectedInOverflow, false);
 

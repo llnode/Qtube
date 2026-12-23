@@ -31,7 +31,7 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, SYNC_YT_HISTORY_KEY, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
-import { MpvControlPlayer } from '../player/MpvControlPlayer';
+import { isHardwareDecodeAllowed, MpvControlPlayer } from '../player/MpvControlPlayer';
 import { NativeSabrSource, SABR_QUALITY_HEIGHT, SabrBootstrap, bestSabrHeight, hasSabrHdr, hasSabrQuality, sabrQualities } from '../player/sabr/NativeSabrSource';
 import { SabrProtocolException } from '../player/sabr/upstream/extractor/sabr/SabrProtocolException';
 import { HttpError } from '../player/sabr/upstream/network/HttpDownloader';
@@ -616,6 +616,8 @@ export struct WatchPage {
   private nativeStartAt: number = 0;
   private lastNativeProgress: number = 0;
   private retriedNativePlayback: boolean = false;
+  private hwdecFallbackForCurrentVideo: boolean = false;
+  private triedLocalAfterBridgeMediaFail: boolean = false;
   private webRecoveryUntil: number = 0;
   private nativeSurfaceId: string = '';
   private bridgeManifest?: BridgeStreamManifest;
@@ -2622,7 +2624,7 @@ export struct WatchPage {
     let prefetchError: Error | undefined = undefined;
     const bridgeManifestPromise: Promise<BridgeStreamManifest | undefined> | undefined =
       (useBridge && id && bridgeCfg)
-        ? RemoteBridgeClient.fetchStreamManifest(id, preferredHeight).catch((err: Error) => {
+        ? RemoteBridgeClient.fetchStreamManifest(id, preferredHeight, false, false).catch((err: Error) => {
             prefetchFailed = true;
             prefetchError = err instanceof Error ? err : new Error(String(err));
             hilog.warn(0x0, 'QtubeBridge', 'Prefetch manifest error for %{public}s: %{public}s', id, String(err?.message || err));
@@ -2679,7 +2681,8 @@ export struct WatchPage {
 
   private async openBridgePlayback(generation: number, id: string, start: number,
     prefetchedManifest?: Promise<BridgeStreamManifest | undefined>, reuseMpv?: MpvControlPlayer,
-    forceRefresh: boolean = false, getPrefetchError?: () => Error | undefined): Promise<boolean> {
+    forceRefresh: boolean = false, getPrefetchError?: () => Error | undefined,
+    forceLocalFallback: boolean = false): Promise<boolean> {
     if (!id) {
       return false;
     }
@@ -2691,10 +2694,14 @@ export struct WatchPage {
       const cfg = readBridgeConfigFromStorage();
       const targetHeight = resolvePreferredPlaybackHeight(cfg.maxHeight);
       const bridgeActive = isBridgeActiveNow();
-      let streamSource = bridgeActive ? (cfg.proxyMedia ? 'qcloud-proxy' : 'hybrid-local') : 'local-solver';
+      let streamSource = forceLocalFallback
+        ? 'local-fallback-after-bridge-media-error'
+        : (bridgeActive ? (cfg.proxyMedia ? 'qcloud-proxy' : 'hybrid-local') : 'local-solver');
       let manifest: BridgeStreamManifest;
       try {
-        if (!forceRefresh && prefetchedManifest) {
+        if (forceLocalFallback) {
+          manifest = await LocalStreamSolver.resolveStream(id, targetHeight, forceRefresh, false);
+        } else if (!forceRefresh && prefetchedManifest) {
           const prefetched = await prefetchedManifest;
           if (prefetched) {
             manifest = prefetched;
@@ -2703,17 +2710,17 @@ export struct WatchPage {
             if (pErr) {
               throw pErr;
             }
-            manifest = await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, false);
+            manifest = await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, false, false);
           }
         } else {
-          manifest = await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, forceRefresh);
+          manifest = await RemoteBridgeClient.fetchStreamManifest(id, targetHeight, forceRefresh, false);
         }
       } catch (bridgeErr) {
-        if (bridgeActive && cfg.proxyMedia) {
+        if (!forceLocalFallback && bridgeActive && cfg.proxyMedia) {
           // If VPS datacenter IP hits 403/timeout, try on-device LocalStreamSolver before dropping to slow WebView.
           hilog.warn(0x0, 'QtubeBridge', 'qCloud stream failed for %{public}s; trying LocalStreamSolver: %{public}s',
             id, String((bridgeErr as Error)?.message || bridgeErr));
-          manifest = await LocalStreamSolver.resolveStream(id, targetHeight, forceRefresh);
+          manifest = await LocalStreamSolver.resolveStream(id, targetHeight, forceRefresh, false);
           streamSource = 'local-fallback-after-bridge-error';
         } else {
           throw bridgeErr instanceof Error ? bridgeErr : new Error(String(bridgeErr));
@@ -3280,6 +3287,8 @@ export struct WatchPage {
   private retryCurrentVideo(): void {
     this.sourceRenderRetries = 0;
     this.retriedNativePlayback = false;
+    this.hwdecFallbackForCurrentVideo = false;
+    this.triedLocalAfterBridgeMediaFail = false;
     this.triedNonAvcFallback = false;
     this.preferAvc = AppStorage.get<string>('qtubeMseSource') !== 'audio';
     this.relaySuppressed = false;
@@ -3638,7 +3647,9 @@ export struct WatchPage {
     }
     const standaloneManifest = !!manifest && !sabr && this.liveHlsRelay !== undefined;
     const videoOutputEnabled = !(this.inBackground && !this.systemPip && !this.standby);
-    const allowHardwareOverride = sabr ? (this.sabrSource?.supportsVideoHardware() ?? useTvHardware) : undefined;
+    const allowHardwareOverride = this.hwdecFallbackForCurrentVideo
+      ? false
+      : (sabr ? (this.sabrSource?.supportsVideoHardware() ?? useTvHardware) : undefined);
     // Release any previous player BEFORE creating a new one on the same surface so mpv_bridge's
     // WaitForSurfaceRetirement(surface) actually waits for VkSwapchainKHR / BufferQueue teardown.
     if (!prepared && this.nativeControl) {
@@ -3821,9 +3832,45 @@ export struct WatchPage {
             }
           }
           const resumeAt = this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime());
+          const vid = this.params.id;
+          const gen = this.generation;
+          if (isHardwareDecodeAllowed() && !this.hwdecFallbackForCurrentVideo) {
+            this.hwdecFallbackForCurrentVideo = true;
+            hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed with hardware decode; retrying with software decode at %{public}d s',
+              Math.round(resumeAt));
+            this.stopPlayerPolling();
+            this.closeRelay(this.systemPip && this.nativePip !== undefined);
+            this.bridgeManifest = undefined;
+            this.activeBridgeVideoUrl = '';
+            this.activeBridgeAudioUrl = '';
+            this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, false).then((ok: boolean) => {
+              if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+                this.bridgeFallbackWeb = true;
+                this.openLink(vid, resumeAt, !this.isPaused);
+              }
+            });
+            return;
+          }
           if (!this.retriedNativePlayback) {
             hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed at %{public}d s; refreshing cloud stream', Math.round(resumeAt));
             this.resumeStalledNativePlayback(resumeAt);
+            return;
+          }
+          if (isBridgeActiveNow() && readBridgeConfigFromStorage().proxyMedia && !this.triedLocalAfterBridgeMediaFail) {
+            this.triedLocalAfterBridgeMediaFail = true;
+            hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed after refresh at %{public}d s; trying LocalStreamSolver',
+              Math.round(resumeAt));
+            this.stopPlayerPolling();
+            this.closeRelay(this.systemPip && this.nativePip !== undefined);
+            this.bridgeManifest = undefined;
+            this.activeBridgeVideoUrl = '';
+            this.activeBridgeAudioUrl = '';
+            this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true, undefined, true).then((ok: boolean) => {
+              if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+                this.bridgeFallbackWeb = true;
+                this.openLink(vid, resumeAt, !this.isPaused);
+              }
+            });
             return;
           }
           hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed after refresh at %{public}d s; falling back to local engine', Math.round(resumeAt));
@@ -3856,9 +3903,6 @@ export struct WatchPage {
       this.openLink(this.params.id, this.requestedStart, this.requestedAutoplay);
       return;
     }
-    if (this.firstPartySource && this.embedDenied) {
-      this.embeddingBlocked = true;
-    }
     if (!this.embeddingBlocked && this.restorePreviousQuality()) {
       return;
     }
@@ -3872,7 +3916,7 @@ export struct WatchPage {
       this.openLink(this.params.id, position, this.requestedAutoplay);
       return;
     }
-    if (!this.embeddingBlocked && this.params?.id && !this.params.localPath && !this.initialVideo.shorts &&
+    if (!this.embedDenied && !this.embeddingBlocked && this.params?.id && !this.params.localPath && !this.initialVideo.shorts &&
       !this.embeddedPlaybackFallback && embedError !== 100 && embedError !== 153) {
       const position = this.nativeVisible ? this.nativeControl?.currentTime() ?? this.requestedStart : this.requestedStart;
       this.embeddedPlaybackFallback = true;
@@ -3954,7 +3998,7 @@ export struct WatchPage {
       this.syncSourceWebPower(true);
       return true;
     }
-    const startupGraceMs = this.isLiveStream ? 22000 : 16000;
+    const startupGraceMs = this.isLiveStream ? 22000 : (this.initialVideo.shorts ? 10000 : 16000);
     if (!this.nativeVisible && native.shouldPlay() && now - this.nativeStartAt >= startupGraceMs) {
       this.resumeStalledNativePlayback(Math.max(this.requestedStart, time));
       return true;
@@ -4015,17 +4059,51 @@ export struct WatchPage {
       Math.floor(time), Math.floor(this.duration));
     if (this.usesNativePlayback()) {
       if (this.bridgeManifest !== undefined && this.params?.id) {
+        const vid = this.params.id;
+        const gen = this.generation;
+        const resumeAt = this.isLiveStream ? 0 : Math.max(0, time);
+        if (isHardwareDecodeAllowed() && !this.hwdecFallbackForCurrentVideo) {
+          this.hwdecFallbackForCurrentVideo = true;
+          hilog.warn(0x0, 'QtubeBridge', 'Bridge stream stalled with hardware decode; retrying with software decode at %{public}d s',
+            Math.round(resumeAt));
+          this.stopPlayerPolling();
+          this.closeRelay(this.systemPip && this.nativePip !== undefined);
+          this.bridgeManifest = undefined;
+          this.activeBridgeVideoUrl = '';
+          this.activeBridgeAudioUrl = '';
+          this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, false).then((ok: boolean) => {
+            if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+              this.bridgeFallbackWeb = true;
+              this.openLink(vid, resumeAt, this.requestedAutoplay);
+            }
+          });
+          return;
+        }
         if (!this.retriedNativePlayback) {
           this.retriedNativePlayback = true;
-          const vid = this.params.id;
-          const gen = this.generation;
-          const resumeAt = this.isLiveStream ? 0 : Math.max(0, time);
           this.stopPlayerPolling();
           this.closeRelay(this.systemPip && this.nativePip !== undefined);
           this.bridgeManifest = undefined;
           this.activeBridgeVideoUrl = '';
           this.activeBridgeAudioUrl = '';
           this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true).then((ok: boolean) => {
+            if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+              this.bridgeFallbackWeb = true;
+              this.openLink(vid, resumeAt, this.requestedAutoplay);
+            }
+          });
+          return;
+        }
+        if (isBridgeActiveNow() && readBridgeConfigFromStorage().proxyMedia && !this.triedLocalAfterBridgeMediaFail) {
+          this.triedLocalAfterBridgeMediaFail = true;
+          hilog.warn(0x0, 'QtubeBridge', 'Bridge stream stalled after refresh at %{public}d s; trying LocalStreamSolver',
+            Math.round(resumeAt));
+          this.stopPlayerPolling();
+          this.closeRelay(this.systemPip && this.nativePip !== undefined);
+          this.bridgeManifest = undefined;
+          this.activeBridgeVideoUrl = '';
+          this.activeBridgeAudioUrl = '';
+          this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true, undefined, true).then((ok: boolean) => {
             if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
               this.bridgeFallbackWeb = true;
               this.openLink(vid, resumeAt, this.requestedAutoplay);
@@ -4720,7 +4798,7 @@ export struct WatchPage {
             }
           }
         } else {
-          const openTimeout = this.liveHlsRelay ? 14000 : (this.previousQuality !== undefined ? 15000 : 8500);
+          const openTimeout = this.liveHlsRelay ? 14000 : ((this.previousQuality !== undefined || this.firstPartySource) ? 15000 : 8500);
           if (Date.now() - this.playerOpeningAt >= openTimeout) {
             if (this.liveHlsRelay) {
               hilog.warn(0x0, 'QtubeRelay', 'Live HLS open timed out; falling back');
@@ -4860,7 +4938,7 @@ export struct WatchPage {
       this.syncSourceWebPower();
       if (this.usesNativePlayback()) {
         if (!this.nativeControl?.isActive() &&
-          Date.now() - this.playerOpeningAt >= (this.previousQuality !== undefined ? 15000 : 8500)) {
+          Date.now() - this.playerOpeningAt >= ((this.previousQuality !== undefined || this.firstPartySource) ? 15000 : 8500)) {
           if (waitForSabr || this.sabrSource) {
             this.fallBackFromSabr();
           } else {
@@ -5186,7 +5264,7 @@ export struct WatchPage {
       }
       if (source) {
         const frameRateLimit = isSabr ? (this.sabrSource?.outputFrameRateLimit() ?? 0) : 0;
-        const allowHardwareOverride = isSabr ? hardware : undefined;
+        const allowHardwareOverride = this.hwdecFallbackForCurrentVideo ? false : (isSabr ? hardware : undefined);
         const restoreLead = this.initialVideo.shorts ? Math.min(lead, 0.35) : lead;
         const restoreTimeout = this.initialVideo.shorts ? 2500 : 7500;
         const restoreTolerance = this.initialVideo.shorts ? 0.2 : 0.1;
@@ -6520,6 +6598,8 @@ export struct WatchPage {
     this.firstPartySource = false;
     this.embedDenied = false;
     this.retriedNativePlayback = false;
+    this.hwdecFallbackForCurrentVideo = false;
+    this.triedLocalAfterBridgeMediaFail = false;
     this.triedNonAvcFallback = false;
     this.relaySuppressed = false;
     this.preferAvc = AppStorage.get<string>('qtubeMseSource') !== 'audio';
@@ -7611,10 +7691,8 @@ export struct WatchPage {
           Column({ space: 8 }) {
             Text(this.playerError).fontSize(14).fontColor(SURFACE).textAlign(TextAlign.Center)
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
-              if (!this.embeddingBlocked) {
-                Button(tr('重试', this.uiLocale)).margin({ left: 4, right: 4, top: 4, bottom: 4 })
-                  .onClick(() => this.retryCurrentVideo())
-              }
+              Button(tr('重试', this.uiLocale)).margin({ left: 4, right: 4, top: 4, bottom: 4 })
+                .onClick(() => this.retryCurrentVideo())
               if (!this.params?.localPath) {
                 Button(tr('网页验证', this.uiLocale)).margin({ left: 4, right: 4, top: 4, bottom: 4 })
                   .onClick(() => this.openInAppBrowser(true))

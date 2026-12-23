@@ -1777,12 +1777,13 @@ export class RemoteBridgeClient {
   static async fetchStreamManifest(
     videoId: string,
     maxHeight?: number,
-    forceRefresh: boolean = false
+    forceRefresh: boolean = false,
+    autoWarmHead: boolean = true
   ): Promise<BridgeStreamManifest> {
     const cfg = readBridgeConfigFromStorage();
     const targetHeight = maxHeight && maxHeight > 0 ? maxHeight : resolvePreferredPlaybackHeight(cfg.maxHeight);
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !cfg.proxyMedia) {
-      return await LocalStreamSolver.resolveStream(videoId, targetHeight, forceRefresh);
+      return await LocalStreamSolver.resolveStream(videoId, targetHeight, forceRefresh, autoWarmHead);
     }
     const cacheKey = RemoteBridgeClient.streamCacheKey(cfg, targetHeight, videoId);
     if (forceRefresh) {

@@ -294,7 +294,7 @@ test('Client-side regression invariants across audio, UI, search, regions, and w
   assert.ok(watchSrc.includes('if (details.description) {\n      this.description = details.description;\n    }'));
   assert.ok(watchSrc.includes('if (this.initialVideo.shorts && !this.isLiveStream'));
   assert.ok(watchSrc.includes('effectiveTopOverlayY('));
-  assert.ok(watchSrc.includes('LocalStreamSolver.resolveStream(id, targetHeight, forceRefresh)'));
+  assert.ok(watchSrc.includes('LocalStreamSolver.resolveStream(id, targetHeight, forceRefresh'));
 
   const watchDetailsSrc = readRepo('entry/src/main/ets/player/WatchDetails.ets');
   assert.ok(watchDetailsSrc.includes('ytInitialPlayerResponse?.videoDetails?.shortDescription'));

@@ -152,6 +152,10 @@ export function evaluateDisplayPolicy(input: DisplayPolicyInput): DisplayPolicyD
     browseOrientation = 'auto_rotation_unspecified';
   } else if (isLargeDevice) {
     browseOrientation = 'follow_desktop';
+  } else {
+    // On phones/foldables, follow_desktop stays locked to portrait; auto_rotation_restricted
+    // enables sensor auto-rotation while still respecting the system Control Center rotation lock.
+    browseOrientation = 'auto_rotation_restricted';
   }
 
   const enableLandscapeMultiWindow = bigLandscapeDisplay || isLargeDevice;

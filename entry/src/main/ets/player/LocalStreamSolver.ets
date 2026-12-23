@@ -1440,6 +1440,8 @@ export class LocalStreamSolver {
       if (/not a bot|sign in to confirm|page needs to be reloaded/i.test(reason)) {
         LocalStreamSolver.coolDownClient(def.key, reason.slice(0, 60));
       }
+      hilog.warn(0, TAG, '%{public}s playability rejected id=%{public}s status=%{public}s reason=%{public}s',
+        def.key, videoId, status, reason.slice(0, 80));
       return undefined;
     }
 

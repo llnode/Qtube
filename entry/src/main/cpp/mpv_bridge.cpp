@@ -96,6 +96,8 @@ struct Player {
     int surfaceWidth = 0;
     int surfaceHeight = 0;
     bool hdrOutput = false;
+    bool hardwareDecodeRequested = false;
+    bool hwdecFallbackTriggered = false;
 };
 std::map<int32_t, Player> players;
 int32_t nextPlayer = 0;
@@ -329,12 +331,11 @@ const char* DirectGoogleVideoUserAgent(const std::string& url)
 const char* HwDecCodecsWhitelist()
 {
     static const std::string list = [] {
+        // Restrict ohcodec-copy to H.264/HEVC; VP8/VP9/AV1 hardware copy can trigger stride/mosaic corruption
+        // on newer Kirin/OpenHarmony builds while multi-threaded software decode / libdav1d stays clean.
         const std::pair<const char*, const char*> codecs[] = {
             {OH_AVCODEC_MIMETYPE_VIDEO_AVC, "h264"},
-            {OH_AVCODEC_MIMETYPE_VIDEO_HEVC, "hevc"},
-            {OH_AVCODEC_MIMETYPE_VIDEO_VP8, "vp8"},
-            {OH_AVCODEC_MIMETYPE_VIDEO_VP9, "vp9"},
-            {OH_AVCODEC_MIMETYPE_VIDEO_AV1, "av1"}
+            {OH_AVCODEC_MIMETYPE_VIDEO_HEVC, "hevc"}
         };
         std::string supported;
         for (const auto& [mime, name] : codecs) {
@@ -598,6 +599,8 @@ napi_value Create(napi_env env, napi_callback_info info)
     player.paused = !playing;
     player.videoOutputEnabled = videoOutputEnabled;
     player.audioDelay = audioDelay;
+    player.hardwareDecodeRequested = hardwareDecode;
+    player.hwdecFallbackTriggered = false;
     if (!audioOptionAttached && !audioUrl.empty() &&
         (audioUrl.rfind("http://", 0) == 0 || audioUrl.rfind("https://", 0) == 0 || IsPrivateShortsCache(audioUrl))) {
         player.pendingAudioUrl = audioUrl;
@@ -676,6 +679,22 @@ void Drain(Player& player)
             const auto* log = static_cast<mpv_event_log_message*>(event->data);
             if (log && log->prefix && log->text && std::string(log->text).find("://") == std::string::npos) {
                 const std::string prefix(log->prefix);
+                const std::string text(log->text);
+                if (player.hardwareDecodeRequested && !player.hwdecFallbackTriggered &&
+                    (text.find("Stride change unsupported") != std::string::npos ||
+                     text.find("OHCodec: unsupported") != std::string::npos ||
+                     text.find("Failed to create ohcodec") != std::string::npos ||
+                     text.find("Failed to init ohcodec") != std::string::npos ||
+                     text.find("Failed to alloc ohcodec") != std::string::npos ||
+                     text.find("Invalid width/height") != std::string::npos)) {
+                    player.hwdecFallbackTriggered = true;
+                    const char* noHwdec = "no";
+                    const char* swFramedrop = "decoder+vo";
+                    mpv.property(player.handle, 0, "hwdec", MPV_FORMAT_STRING, &noHwdec);
+                    mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &swFramedrop);
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+                        "OHCodec issue detected; switching to software decode: %{public}s", log->text);
+                }
                 if (prefix == "vd") {
                     OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder detail %{public}s", log->text);
                 } else if (prefix == "ao" || prefix.rfind("ao/", 0) == 0 || prefix == "ad") {

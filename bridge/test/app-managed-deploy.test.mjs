@@ -91,7 +91,7 @@ test('HarmonyOS App removes standalone terminal install/upgrade flows and passes
   const wizard = readFileSync(join(REPO_ROOT, 'entry/src/main/ets/components/VpsInstallerWizard.ets'), 'utf8');
   const indexPage = readFileSync(join(REPO_ROOT, 'entry/src/main/ets/pages/Index.ets'), 'utf8');
 
-  assert.match(deploySvc, /BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'1\.3\.19'/);
+  assert.match(deploySvc, /BUNDLED_BRIDGE_API_VERSION:\s*string\s*=\s*'1\.3\.20'/);
   assert.match(deploySvc, /'--app-managed'/);
   for (const text of [deploySvc, wizard, indexPage]) {
     assert.doesNotMatch(text, /raw\.githubusercontent\.com\/llnode\/Qtube/i);
