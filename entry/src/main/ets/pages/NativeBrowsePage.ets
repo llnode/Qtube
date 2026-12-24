@@ -689,7 +689,8 @@ export struct NativeBrowsePage {
   }
 
   private supportsGridPinchZoom(): boolean {
-    return this.section === 'search' || this.section === 'subscriptions';
+    return this.section === 'search' || this.section === 'subscriptions' ||
+      this.section === 'mine' || this.section === 'detail';
   }
 
   private subscriptionsColumns(): number {
@@ -712,15 +713,7 @@ export struct NativeBrowsePage {
     if (this.section === 'search') {
       return this.searchColumns();
     }
-    if (this.section === 'subscriptions') {
-      return this.subscriptionsColumns();
-    }
-    const available = this.resultWidth();
-    if (available <= 0) {
-      return 2;
-    }
-    const preferred = available >= 900 ? 270 : 235;
-    return Math.max(2, Math.min(6, Math.floor((available + CARD_GAP) / (preferred + CARD_GAP))));
+    return this.subscriptionsColumns();
   }
 
   @Builder
@@ -1095,7 +1088,7 @@ export struct NativeBrowsePage {
             '|p' + Math.round((this.cardProgressMap[card.id] ?? 0) * 100).toString())
         }.width('100%').height('100%')
           .columnsTemplate('1fr '.repeat(this.gridColumns()).trim())
-          .columnsGap(CARD_GAP).rowsGap(this.section === 'subscriptions' ? 19 : 13).cachedCount(2)
+          .columnsGap(CARD_GAP).rowsGap(this.section === 'search' ? 13 : 19).cachedCount(2)
           .padding({ top: this.topPadding, left: BROWSE_INSET, right: BROWSE_INSET, bottom: this.bottomPadding })
           .scrollBar(BarState.Off)
           .onReachEnd(() => this.more())
@@ -1124,10 +1117,10 @@ export struct NativeBrowsePage {
             .onActionEnd(() => {
               if (!this.supportsGridPinchZoom()) return;
               this.searchLastPinchAt = Date.now();
-              if (this.section === 'subscriptions') {
-                this.resizeSubscriptionsCards();
-              } else {
+              if (this.section === 'search') {
                 this.resizeSearchCards();
+              } else {
+                this.resizeSubscriptionsCards();
               }
             })
             .onActionCancel(() => {

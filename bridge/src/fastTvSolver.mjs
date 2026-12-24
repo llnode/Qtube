@@ -39,6 +39,8 @@ export const VISIONOS_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) Apple
 export const VISIONOS_CLIENT_VERSION = '1.02';
 export const IOS_UA = 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
 export const IOS_CLIENT_VERSION = '21.26.4';
+export const ANDROID_VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+export const ANDROID_VR_CLIENT_VERSION = '1.65.10';
 
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const VISITOR_DATA_TTL_MS = 25 * 60 * 1000;     // 25 minutes
@@ -502,8 +504,13 @@ export class FastTvSolver {
         item.u.searchParams.set(item.sp, solvedSig);
       }
       const oldN = item.u.searchParams.get('n');
-      if (oldN && nMap[oldN]) {
-        item.u.searchParams.set('n', nMap[oldN]);
+      if (oldN) {
+        const solvedN = nMap[oldN];
+        if (!solvedN || solvedN === oldN) {
+          // Never emit an unsolved n= throttled URL (~40 KB/s) into the player.
+          continue;
+        }
+        item.u.searchParams.set('n', solvedN);
       }
       resolved.push({ ...item.f, url: item.u.toString() });
     }
@@ -621,9 +628,18 @@ export class FastTvSolver {
     for (const f of adaptive) {
       if (!f?.url || typeof f.mimeType !== 'string' || !f.mimeType.startsWith('video/') || !f.height) continue;
       const h = Number(f.height);
-      const isAvc = /avc1/i.test(f.mimeType);
-      const isMp4 = f.mimeType.startsWith('video/mp4');
-      const score = (isAvc ? 20000 : 0) + (isMp4 ? 5000 : 0) + Number(f.fps || 30) * 10 + Number(f.bitrate || 0) / 10000;
+      const lowMime = f.mimeType.toLowerCase();
+      const isAvc = lowMime.includes('avc1') || lowMime.includes('h264');
+      const isVp9 = lowMime.includes('vp9') || lowMime.includes('vp09');
+      const isAv1 = lowMime.includes('av01') || lowMime.includes('av1');
+      const isMp4 = lowMime.startsWith('video/mp4');
+      // Match LocalApiHelpers#scoreVideoCandidate: AVC -> VP9 -> AV1 (HarmonyOS hwdec is h264/hevc only,
+      // so 1440p/4K VP9 WebM decodes far faster in software than AV1 MP4).
+      let codecTier = isMp4 ? 5000 : 0;
+      if (isAvc) codecTier = 30000;
+      else if (isVp9) codecTier = 20000;
+      else if (isAv1) codecTier = 10000;
+      const score = codecTier + Number(f.fps || 30) * 10 + Number(f.bitrate || 0) / 10000;
       const prev = videoByHeight.get(h);
       if (!prev || score > prev.score) {
         videoByHeight.set(h, { format: f, score });
@@ -1095,6 +1111,28 @@ export class FastTvSolver {
       resolvedBy: 'innertube-ios'
     });
 
+    // 5.5. Cookieless ANDROID_VR (matches LocalApiHelpers.ets fallback before WEB_SAFARI / yt-dlp)
+    candidates.push({
+      key: 'ANDROID_VR',
+      name: 'ANDROID_VR',
+      cid: '28',
+      ver: ANDROID_VR_CLIENT_VERSION,
+      ua: ANDROID_VR_UA,
+      useCookie: false,
+      sendWebOrigin: false,
+      useSts: false,
+      needsEjs: false,
+      cooldownOnLate403: false,
+      extraClient: {
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12L',
+        androidSdkVersion: 32
+      },
+      resolvedBy: 'innertube-android-vr'
+    });
+
     // 6. Authenticated WEB_SAFARI (rescues live HLS when TVHTML5/WEB_CREATOR omit hlsManifestUrl and guest clients hit bot-check)
     if (cookieHeader) {
       candidates.push({
@@ -1111,6 +1149,22 @@ export class FastTvSolver {
         cooldownOnLate403: true,
         resolvedBy: 'innertube-web-safari-ejs'
       });
+    }
+
+    // Fast-path ordering: when candidate[0] requires EJS and its solver is cold, promote the first
+    // non-EJS client (VISIONOS) ahead of it while warming EJS in background (matches LocalStreamSolver.ets).
+    if (candidates.length >= 2 && candidates[0].needsEjs) {
+      const firstVariant = candidates[0].playerVariant || 'tv';
+      const warmState = this.playerStates[firstVariant];
+      const isWarm = Boolean(this.jsc && warmState && (Date.now() - warmState.savedAt < PLAYER_CACHE_TTL_MS));
+      if (!isWarm) {
+        this._ensureReady(firstVariant, false).catch(() => {});
+        const fastIdx = candidates.findIndex(c => !c.needsEjs && !this._isClientCooledDown(c.key));
+        if (fastIdx > 0) {
+          const [fastCfg] = candidates.splice(fastIdx, 1);
+          candidates.unshift(fastCfg);
+        }
+      }
     }
 
     const deadline = Date.now() + RESOLVE_BUDGET_MS;

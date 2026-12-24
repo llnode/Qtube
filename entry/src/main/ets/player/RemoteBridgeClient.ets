@@ -838,7 +838,8 @@ export class RemoteBridgeClient {
     method: http.RequestMethod = http.RequestMethod.GET,
     body?: string,
     timeoutMs: number = 15000,
-    extraHeaders?: Record<string, string>
+    extraHeaders?: Record<string, string>,
+    retriedQidAuth: boolean = false
   ): Promise<JsonObj> {
     const base = normalizeBridgeUrl(serverUrl);
     if (!base) {
@@ -871,6 +872,9 @@ export class RemoteBridgeClient {
         }
       } catch (_) {}
     }
+    const sentQidHeaders = Boolean(
+      headers['X-QID-Token'] || headers['X-QID-Id-Token'] || headers['X-QID-Access-Token']
+    );
     let respStatus = 0;
     let text = '';
     try {
@@ -897,6 +901,35 @@ export class RemoteBridgeClient {
     let parsed: JsonObj = {};
     if (text) {
       parsed = JSON.parse(text) as JsonObj;
+    }
+    if (respStatus === 401 && sentQidHeaders && !retriedQidAuth) {
+      const errCode401 = asStr(parsed['error']);
+      if (errCode401 === 'invalid_qid_token' || errCode401 === 'qid_verification_failed' || !errCode401) {
+        const refreshedQid = await QtubeQidService.forceRefreshTokens();
+        if (refreshedQid && (refreshedQid.accessToken || refreshedQid.idToken)) {
+          const retryExtra: Record<string, string> = {};
+          if (extraHeaders) {
+            const eKeys = Object.keys(extraHeaders);
+            for (let i = 0; i < eKeys.length; i++) {
+              const k = eKeys[i];
+              if (k !== 'X-QID-Token' && k !== 'X-QID-Id-Token' && k !== 'X-QID-Access-Token') {
+                retryExtra[k] = extraHeaders[k];
+              }
+            }
+          }
+          RemoteBridgeClient.applyQidHeaders(retryExtra, refreshedQid.idToken, refreshedQid.accessToken);
+          return await RemoteBridgeClient.requestJson(
+            serverUrl,
+            token,
+            path,
+            method,
+            body,
+            timeoutMs,
+            retryExtra,
+            true
+          );
+        }
+      }
     }
     if (respStatus < 200 || respStatus >= 300) {
       const code = asStr(parsed['code']);
@@ -2165,7 +2198,7 @@ export class RemoteBridgeClient {
       '/api/v1/stream/' + encodeURIComponent(videoId) + qs,
       http.RequestMethod.GET,
       undefined,
-      14000
+      18000
     ).then((data: JsonObj): BridgeStreamManifest => {
       const manifest = parseStreamManifest(data, videoId, cfg);
       if (reqGen === RemoteBridgeClient.cacheGeneration) {

@@ -4,6 +4,7 @@ import { http } from '@kit.NetworkKit';
 import { tr } from '../i18n/UiLanguage';
 import {
   QidJwk,
+  decodeJwtPayload,
   generateRandomBase64Url,
   sha256Base64Url,
   verifyRs256JwtOffline,
@@ -583,6 +584,22 @@ export class QidSdk {
     return refreshed ? refreshed.accessToken : null;
   }
 
+  private static isIdTokenFresh(rawJwt: string): boolean {
+    if (!rawJwt) {
+      return false;
+    }
+    const decoded = decodeJwtPayload(rawJwt);
+    if (!decoded) {
+      return false;
+    }
+    const exp = Number(decoded.payload['exp'] || 0);
+    return Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000) + 30;
+  }
+
+  static async forceRefreshSession(): Promise<QidSession | null> {
+    return await QidSdk.refreshSessionSingleFlight();
+  }
+
   private static async refreshSessionSingleFlight(): Promise<QidSession | null> {
     if (QidSdk.refreshInFlight) {
       return await QidSdk.refreshInFlight;
@@ -623,7 +640,7 @@ export class QidSdk {
       const next: QidSession = {
         accessToken: tok.access_token,
         refreshToken: tok.refresh_token || cur.refreshToken,
-        idToken: tok.id_token || cur.idToken,
+        idToken: tok.id_token || (QidSdk.isIdTokenFresh(cur.idToken) ? cur.idToken : ''),
         expiresAtMs: Date.now() + Math.max(60, Number(tok.expires_in || 900)) * 1000,
         user: cur.user,
       };

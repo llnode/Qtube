@@ -1524,6 +1524,7 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         mpv.property(player.handle, 0, "stream-lavf-o", MPV_FORMAT_STRING, &lavfReconnect);
     }
     bool hadSw4kCap = false;
+    bool hadHwdecFallback = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
         player.started = false;
@@ -1540,12 +1541,19 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         player.width = 0;
         player.displayHeight = 0;
         player.hdrOutput = false;
+        hadHwdecFallback = player.hardwareDecodeRequested && player.hwdecFallbackTriggered;
         player.hwdecFallbackTriggered = false;
         player.hwdecCurrent.clear();
         hadSw4kCap = player.sw4kFpsCapped;
         player.sw4kFpsCapped = false;
         player.lastTimePos = -1;
         player.position = startSeconds;
+    }
+    if (hadHwdecFallback) {
+        const char* hwCopy = "ohcodec-copy";
+        const char* hwFramedrop = "vo";
+        mpv.property(player.handle, 0, "hwdec", MPV_FORMAT_STRING, &hwCopy);
+        mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &hwFramedrop);
     }
     if (hadSw4kCap) {
         const char* emptyVf = "";

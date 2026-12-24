@@ -3414,7 +3414,7 @@ export class YouTubeEngine {
         }
         args.push(`https://www.youtube.com/watch?v=${id}`);
         try {
-          return await this._spawnYtDlpJson(args, 14_000, 16 * 1024 * 1024);
+          return await this._spawnYtDlpJson(args, 10_000, 16 * 1024 * 1024);
         } finally {
           if (tmpCookiePath) {
             try { fs.unlinkSync(tmpCookiePath); } catch (_) {}

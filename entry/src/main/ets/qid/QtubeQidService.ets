@@ -6,6 +6,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import { QidNativePollHandle, QidSdk, QidSession } from './QidSdk';
+import { decodeJwtPayload } from './QidCrypto';
 
 const COOKIE_MIRROR_STORE = 'qtube-yt-cookie-mirror';
 
@@ -280,14 +281,50 @@ export class QtubeQidService {
     return await QidSdk.getBearerToken();
   }
 
+  private static isIdTokenFresh(rawJwt: string): boolean {
+    if (!rawJwt) {
+      return false;
+    }
+    const decoded = decodeJwtPayload(rawJwt);
+    if (!decoded) {
+      return false;
+    }
+    const exp = Number(decoded.payload['exp'] || 0);
+    return Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000) + 30;
+  }
+
   static async getValidTokens(): Promise<QidTokenBundle | null> {
     const access = await QidSdk.getBearerToken();
     const sess = QidSdk.getSession();
     if (!sess || !sess.user || !sess.user.sub) {
       return null;
     }
-    const idToken = sess.idToken || '';
+    const rawId = sess.idToken || '';
+    const idToken = QtubeQidService.isIdTokenFresh(rawId) ? rawId : '';
     const accessToken = access || sess.accessToken || '';
+    if (!idToken && !accessToken) {
+      return null;
+    }
+    return {
+      idToken,
+      accessToken,
+      sub: sess.user.sub,
+      name: sess.user.name || '',
+      email: sess.user.email || '',
+      avatar: normalizeAvatarUrl(sess.user.picture || '')
+    };
+  }
+
+  static async forceRefreshTokens(): Promise<QidTokenBundle | null> {
+    const sess = await QidSdk.forceRefreshSession();
+    if (!sess || !sess.user || !sess.user.sub) {
+      QtubeQidService.syncStorageFromSdk();
+      return null;
+    }
+    QtubeQidService.syncStorageFromSdk();
+    const rawId = sess.idToken || '';
+    const idToken = QtubeQidService.isIdTokenFresh(rawId) ? rawId : '';
+    const accessToken = sess.accessToken || '';
     if (!idToken && !accessToken) {
       return null;
     }

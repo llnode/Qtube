@@ -1,7 +1,42 @@
 export type VerticalGestureSide = 'none' | 'brightness' | 'volume' | 'fullscreen';
+export type DoubleTapSeekSide = 'none' | 'back' | 'forward';
 
 export const LEFT_BRIGHTNESS_ZONE_RATIO = 0.25;
 export const RIGHT_VOLUME_ZONE_RATIO = 0.75;
+export const DOUBLE_TAP_SEEK_SECONDS = 10;
+export const DOUBLE_TAP_BACK_ZONE_RATIO = 0.38;
+export const DOUBLE_TAP_FORWARD_ZONE_RATIO = 0.62;
+
+export function classifyDoubleTapSeekZone(
+  localX: number,
+  width: number,
+  localY: number = Number.NaN,
+  height: number = 0,
+  controlsVisible: boolean = false,
+  fullscreen: boolean = false
+): DoubleTapSeekSide {
+  if (!Number.isFinite(localX) || !Number.isFinite(width) || width <= 0) {
+    return 'none';
+  }
+  const edgeExclusion = width > 160 ? 20 : 0;
+  if (edgeExclusion > 0 && (localX < edgeExclusion || localX > width - edgeExclusion)) {
+    return 'none';
+  }
+  if (Number.isFinite(localY) && Number.isFinite(height) && height > 110) {
+    const topExclusion = controlsVisible ? 52 : 24;
+    const bottomExclusion = controlsVisible ? (fullscreen ? 72 : 52) : 24;
+    if (localY < topExclusion || localY > height - bottomExclusion) {
+      return 'none';
+    }
+  }
+  if (localX < width * DOUBLE_TAP_BACK_ZONE_RATIO) {
+    return 'back';
+  }
+  if (localX > width * DOUBLE_TAP_FORWARD_ZONE_RATIO) {
+    return 'forward';
+  }
+  return 'none';
+}
 
 export const MIN_WINDOW_BRIGHTNESS = 0.01;
 export const MAX_WINDOW_BRIGHTNESS = 1.0;

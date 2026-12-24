@@ -60,10 +60,13 @@ import {
 import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { EMBED_ORIGIN, parseVideoId } from '../player/YouTubeLink';
 import {
+  classifyDoubleTapSeekZone,
   classifyVerticalGestureZone,
   computeBrightnessFromDrag,
   computeVolumeFromDrag,
   DEFAULT_BRIGHTNESS_START,
+  DOUBLE_TAP_SEEK_SECONDS,
+  DoubleTapSeekSide,
   VerticalGestureSide,
   volumePercent,
   youtubeBrowserUrlForVideo
@@ -426,6 +429,10 @@ export struct WatchPage {
   @State private horizontalSeekStart: number = 0;
   @State private horizontalSeekLimit: number = 0;
   private horizontalSeekEndedAt: number = 0;
+  @State private doubleTapSeekSide: string = '';
+  @State private doubleTapSeekSeconds: number = 0;
+  private doubleTapSeekTimer: number = -1;
+  private doubleTapSeekAt: number = 0;
   private playbackSurfaceWidth: number = 0;
   private playbackSurfaceHeight: number = 0;
   private playbackSurfaceGlobalX: number = 0;
@@ -866,6 +873,7 @@ export struct WatchPage {
   private standbyChanged(): void {
     this.endLongPressSpeed();
     this.finishHorizontalSeek(false);
+    this.clearDoubleTapSeekHud();
     this.resetVerticalGestureState(true);
     this.hideShortControls();
     if (this.standby) {
@@ -1164,6 +1172,7 @@ export struct WatchPage {
     this.releaseNavigationOwnership();
     this.endLongPressSpeed();
     this.finishHorizontalSeek(false);
+    this.clearDoubleTapSeekHud();
     this.resetVerticalGestureState(true);
     this.mainWindowRef = undefined;
     WindowDisplayAdapter.setContinuePositionReader(this.watchOwnerId, undefined);
@@ -2345,6 +2354,9 @@ export struct WatchPage {
         if (this.params?.id === videoId && this.detailGeneration === detailGen) {
           const em = String((err as Error)?.message || err);
           this.feedback = em.includes('SIGN_IN_REQUIRED') ? signInMessage : failedMessage;
+          if (this.initialVideo.shorts && this.feedback) {
+            this.showPipMessage(this.feedback);
+          }
         }
       } finally {
         this.likeBusy = false;
@@ -2354,6 +2366,9 @@ export struct WatchPage {
     if (!this.detailsWebReady) {
       this.mountDetails();
       this.feedback = tr('正在连接 YouTube，请稍后再试。', this.uiLocale);
+      if (this.initialVideo.shorts) {
+        this.showPipMessage(this.feedback);
+      }
       return;
     }
     const detailGen = this.detailGeneration;
@@ -2370,6 +2385,9 @@ export struct WatchPage {
       }
       if (result === '"sign-in"' || result === 'sign-in') {
         this.feedback = signInMessage;
+        if (this.initialVideo.shorts) {
+          this.showPipMessage(this.feedback);
+        }
       } else if (result === '"sent"' || result === 'sent') {
         const previous = this.interactionState(action);
         for (let attempt = 0; attempt < 4; attempt++) {
@@ -2390,12 +2408,21 @@ export struct WatchPage {
           }
         }
         this.feedback = unconfirmedMessage;
+        if (this.initialVideo.shorts) {
+          this.showPipMessage(this.feedback);
+        }
       } else {
         this.feedback = failedMessage;
+        if (this.initialVideo.shorts) {
+          this.showPipMessage(this.feedback);
+        }
       }
     } catch (_) {
       if (this.params?.id === videoId && this.detailGeneration === detailGen) {
         this.feedback = failedMessage;
+        if (this.initialVideo.shorts) {
+          this.showPipMessage(this.feedback);
+        }
       }
     } finally {
       this.likeBusy = false;
@@ -3581,16 +3608,20 @@ export struct WatchPage {
           const resumeAt = this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime());
           const vid = this.params.id;
           const gen = this.generation;
+          const refreshBrokenCloud = !this.nativeVisible && isBridgeActiveNow();
+          if (refreshBrokenCloud) {
+            RemoteBridgeClient.invalidateStreamManifest(vid);
+          }
           if (isHardwareDecodeAllowed() && !this.hwdecFallbackForCurrentVideo) {
             this.hwdecFallbackForCurrentVideo = true;
-            hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed with hardware decode; retrying with software decode at %{public}d s',
-              Math.round(resumeAt));
+            hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed with hardware decode; retrying with software decode at %{public}d s (refresh=%{public}s)',
+              Math.round(resumeAt), refreshBrokenCloud ? '1' : '0');
             this.stopPlayerPolling();
             this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
             this.bridgeManifest = undefined;
             this.activeBridgeVideoUrl = '';
             this.activeBridgeAudioUrl = '';
-            this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, false).then((ok: boolean) => {
+            this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, refreshBrokenCloud).then((ok: boolean) => {
               if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
                 this.bridgeFallbackWeb = true;
                 this.openLink(vid, resumeAt, !this.isPaused);
@@ -3750,16 +3781,20 @@ export struct WatchPage {
       const vid = this.params.id;
       const gen = this.generation;
       const resumeAt = this.isLiveStream ? 0 : Math.max(0, time);
+      const refreshStalledCloud = !this.nativeVisible && isBridgeActiveNow();
+      if (refreshStalledCloud) {
+        RemoteBridgeClient.invalidateStreamManifest(vid);
+      }
       if (isHardwareDecodeAllowed() && !this.hwdecFallbackForCurrentVideo) {
         this.hwdecFallbackForCurrentVideo = true;
-        hilog.warn(0x0, 'QtubeBridge', 'Bridge stream stalled with hardware decode; retrying with software decode at %{public}d s',
-          Math.round(resumeAt));
+        hilog.warn(0x0, 'QtubeBridge', 'Bridge stream stalled with hardware decode; retrying with software decode at %{public}d s (refresh=%{public}s)',
+          Math.round(resumeAt), refreshStalledCloud ? '1' : '0');
         this.stopPlayerPolling();
         this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
         this.bridgeManifest = undefined;
         this.activeBridgeVideoUrl = '';
         this.activeBridgeAudioUrl = '';
-        this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, false).then((ok: boolean) => {
+        this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, refreshStalledCloud).then((ok: boolean) => {
           if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
             this.bridgeFallbackWeb = true;
             this.openLink(vid, resumeAt, this.requestedAutoplay);
@@ -4670,6 +4705,91 @@ export struct WatchPage {
     }
   }
 
+  private clearDoubleTapSeekHud(): void {
+    clearTimeout(this.doubleTapSeekTimer);
+    this.doubleTapSeekTimer = -1;
+    this.doubleTapSeekSide = '';
+    this.doubleTapSeekSeconds = 0;
+    this.doubleTapSeekAt = 0;
+  }
+
+  private handleDoubleTapSeek(event: GestureEvent, alternate: boolean): void {
+    if (alternate !== this.alternateSurfaceActive) {
+      return;
+    }
+    if (this.longPressSpeedActive || Date.now() - this.longPressEndedAt < 300 ||
+      this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt < 250 ||
+      this.verticalGestureActive || Date.now() - this.verticalGestureEndedAt < 250 ||
+      this.controlSurfaceTouch || this.dragging || this.followingShortDrag ||
+      this.followingMiniDrag || this.pinchStartZoom !== undefined ||
+      this.menu || this.commentsOverlayPlayer()) {
+      return;
+    }
+    if (this.minimized) {
+      if (Date.now() - this.miniDragEndedAt < 250) {
+        return;
+      }
+      this.setMinimizedAnimated(false);
+      this.showVideoControls();
+      return;
+    }
+    const limit = this.activeSeekLimit();
+    if (this.standby || this.inBackground || this.officialControls || this.usingDirectPlayer ||
+      this.isLiveStream || !this.playerReady || limit <= 0) {
+      if (this.initialVideo.shorts) {
+        this.tapVideo();
+      } else {
+        this.toggleVideoControls();
+      }
+      return;
+    }
+    const finger = event.fingerList && event.fingerList.length > 0 ? event.fingerList[0] : undefined;
+    const width = this.playbackSurfaceWidth > 0 ? this.playbackSurfaceWidth : this.availableWidth;
+    const height = this.playbackSurfaceHeight;
+    let localX = finger ? Number(finger.localX) : Number.NaN;
+    let localY = finger ? Number(finger.localY) : Number.NaN;
+    if ((!Number.isFinite(localX) || localX <= 0) && finger && Number.isFinite(Number(finger.globalX))) {
+      localX = Number(finger.globalX) - this.playbackSurfaceGlobalX;
+    }
+    if ((!Number.isFinite(localY) || localY <= 0) && finger && Number.isFinite(Number(finger.globalY))) {
+      localY = Number(finger.globalY) - this.playbackSurfaceGlobalY;
+    }
+    const side: DoubleTapSeekSide = classifyDoubleTapSeekZone(
+      localX,
+      width,
+      localY,
+      height,
+      this.videoControlsVisible,
+      this.fullscreen
+    );
+    if (side === 'none') {
+      if (this.initialVideo.shorts) {
+        this.tapVideo();
+      } else {
+        this.toggleVideoControls();
+      }
+      return;
+    }
+    const currentClock = this.nativeVisible && this.nativeControl?.isActive()
+      ? this.nativeControl.currentTime()
+      : Math.max(this.playbackTime, this.livePlaybackClock);
+    const delta = side === 'forward' ? DOUBLE_TAP_SEEK_SECONDS : -DOUBLE_TAP_SEEK_SECONDS;
+    const target = Math.max(0, Math.min(Math.max(0, limit - 0.25), currentClock + delta));
+    const now = Date.now();
+    const accumulate = now - this.doubleTapSeekAt < 900 && this.doubleTapSeekSide === side;
+    const nextSeconds = accumulate ? this.doubleTapSeekSeconds + DOUBLE_TAP_SEEK_SECONDS : DOUBLE_TAP_SEEK_SECONDS;
+    this.doubleTapSeekSide = side;
+    this.doubleTapSeekSeconds = nextSeconds;
+    this.doubleTapSeekAt = now;
+    this.seekPlayback(target);
+    clearTimeout(this.doubleTapSeekTimer);
+    this.doubleTapSeekTimer = setTimeout(() => {
+      this.doubleTapSeekTimer = -1;
+      this.doubleTapSeekSide = '';
+      this.doubleTapSeekSeconds = 0;
+    }, 750);
+  }
+
   private horizontalSeekDeltaLabel(): string {
     const diff = Math.round(this.seekPreview - this.horizontalSeekStart);
     return (diff >= 0 ? '+' : '-') + Math.abs(diff).toString() + 's';
@@ -5030,6 +5150,7 @@ export struct WatchPage {
     this.resetYtStats(video.id, shortPosition);
     this.checkpointAt = 0;
     this.isLiveStream = false;
+    this.clearDoubleTapSeekHud();
     this.liveChat = false;
     this.liveMessages = [];
     this.comments = [];
@@ -5841,15 +5962,30 @@ export struct WatchPage {
     Row() {
       Column({ space: 6 }) {
         if (this.channel) {
-          Row({ space: 7 }) {
-            if (this.channelAvatar) {
-              Image(this.channelAvatar).width(27).height(27).borderRadius(14).objectFit(ImageFit.Cover)
-                .draggable(false).sourceSize({ width: 84, height: 84 })
-            }
-            Text(this.channel).fontSize(14).fontWeight(FontWeight.Bold).fontColor(SURFACE)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .textShadow({ radius: 5, color: BACKGROUND, offsetY: 1 })
-          }.onClick(() => this.openChannel())
+          Row({ space: 8 }) {
+            Row({ space: 7 }) {
+              if (this.channelAvatar) {
+                Image(this.channelAvatar).width(27).height(27).borderRadius(14).objectFit(ImageFit.Cover)
+                  .draggable(false).sourceSize({ width: 84, height: 84 }).flexShrink(0)
+              }
+              Text(this.channel).fontSize(14).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+                .flexShrink(1).constraintSize({ minWidth: 0 })
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .textShadow({ radius: 5, color: BACKGROUND, offsetY: 1 })
+            }.flexShrink(1).constraintSize({ minWidth: 0 }).onClick(() => this.openChannel())
+            Button(this.subscribed ? tr('已订阅', this.uiLocale) : tr('订阅频道', this.uiLocale), { type: ButtonType.Capsule })
+              .height(26)
+              .padding({ left: 10, right: 10 })
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.subscribed ? '#E6FFFFFF' : '#111111')
+              .backgroundColor(this.subscribed ? '#40FFFFFF' : '#F0FFFFFF')
+              .border({ width: this.subscribed ? 0.75 : 0, color: '#4DFFFFFF' })
+              .flexShrink(0)
+              .enabled(!this.likeBusy && !this.subscribed)
+              .accessibilityText(this.subscribed ? tr('已订阅', this.uiLocale) : tr('订阅频道', this.uiLocale))
+              .onClick(() => this.interact('subscribe'))
+          }.width('100%').alignItems(VerticalAlign.Center)
         }
         Text(this.title).fontSize(14).fontColor(SURFACE).maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -5911,27 +6047,32 @@ export struct WatchPage {
       .visibility(this.usesNativePlayback() ? Visibility.Visible : Visibility.None)
       .zIndex(this.usesNativePlayback() ? (alternate === this.alternateSurfaceActive ? 1 : 0) : -1)
       .hitTestBehavior(alternate === this.alternateSurfaceActive ? HitTestMode.Default : HitTestMode.None)
-      .gesture(TapGesture({ distanceThreshold: 8 }).onAction(() => {
-        if (alternate !== this.alternateSurfaceActive) {
-          return;
-        }
-        if (this.longPressSpeedActive || Date.now() - this.longPressEndedAt < 300 ||
-          this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt < 250 ||
-          this.verticalGestureActive || Date.now() - this.verticalGestureEndedAt < 250) {
-          return;
-        }
-        if (this.minimized) {
-          if (this.followingMiniDrag || Date.now() - this.miniDragEndedAt < 250) {
+      .gesture(GestureGroup(GestureMode.Exclusive,
+        TapGesture({ count: 2, distanceThreshold: 24 }).onAction((event: GestureEvent) => {
+          this.handleDoubleTapSeek(event, alternate);
+        }),
+        TapGesture({ count: 1, distanceThreshold: 8 }).onAction(() => {
+          if (alternate !== this.alternateSurfaceActive) {
             return;
           }
-          this.setMinimizedAnimated(false);
-          this.showVideoControls();
-        } else if (this.initialVideo.shorts) {
-          this.tapVideo();
-        } else {
-          this.toggleVideoControls();
-        }
-      }))
+          if (this.longPressSpeedActive || Date.now() - this.longPressEndedAt < 300 ||
+            this.horizontalSeekActive || Date.now() - this.horizontalSeekEndedAt < 250 ||
+            this.verticalGestureActive || Date.now() - this.verticalGestureEndedAt < 250) {
+            return;
+          }
+          if (this.minimized) {
+            if (this.followingMiniDrag || Date.now() - this.miniDragEndedAt < 250) {
+              return;
+            }
+            this.setMinimizedAnimated(false);
+            this.showVideoControls();
+          } else if (this.initialVideo.shorts) {
+            this.tapVideo();
+          } else {
+            this.toggleVideoControls();
+          }
+        })
+      ))
   }
 
   @Builder
@@ -6187,6 +6328,29 @@ export struct WatchPage {
         }.padding({ left: 16, right: 16, top: 11, bottom: 11 }).borderRadius(14)
           .backgroundColor('#CC181818').border({ width: 0.75, color: '#33FFFFFF' })
           .position({ x: '50%', y: '50%' }).translate({ x: '-50%', y: '-50%' })
+          .hitTestBehavior(HitTestMode.None).accessibilityLevel('no').zIndex(4)
+      }
+      if (this.doubleTapSeekSide && !this.horizontalSeekActive && !this.minimized && !this.standby) {
+        Row() {
+          if (this.doubleTapSeekSide === 'back') {
+            Column({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.backward_end_fill')).fontSize(18).fontColor([SURFACE])
+              Text('-' + this.doubleTapSeekSeconds.toString() + 's')
+                .fontSize(13).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+            }.padding({ left: 16, right: 16, top: 10, bottom: 10 }).borderRadius(14)
+              .backgroundColor('#C8181818').border({ width: 0.75, color: '#33FFFFFF' })
+          }
+          Blank()
+          if (this.doubleTapSeekSide === 'forward') {
+            Column({ space: 4 }) {
+              SymbolGlyph($r('sys.symbol.forward_end_fill')).fontSize(18).fontColor([SURFACE])
+              Text('+' + this.doubleTapSeekSeconds.toString() + 's')
+                .fontSize(13).fontWeight(FontWeight.Bold).fontColor(SURFACE)
+            }.padding({ left: 16, right: 16, top: 10, bottom: 10 }).borderRadius(14)
+              .backgroundColor('#C8181818').border({ width: 0.75, color: '#33FFFFFF' })
+          }
+        }.width('100%').padding({ left: 28, right: 28 })
+          .position({ x: 0, y: '50%' }).translate({ y: '-50%' })
           .hitTestBehavior(HitTestMode.None).accessibilityLevel('no').zIndex(4)
       }
       if (this.horizontalSeekActive && !this.minimized && !this.standby) {

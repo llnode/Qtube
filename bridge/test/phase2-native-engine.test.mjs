@@ -259,6 +259,9 @@ registerHooks({
     'Bottom Tablet button group must place 通知 -> 新增 -> 设置 in exact order');
   assert.ok(indexEts.includes('includeMineSettings: !this.usesSideRail()'),
     'Tablet Mine tab must render dedicated My Page separated from Settings');
+  const browseEts = readRepo('entry/src/main/ets/pages/NativeBrowsePage.ets');
+  assert.ok(browseEts.includes('return this.subscriptionsColumns();') && browseEts.includes('computeFeedGridColumns(this.resultWidth()'),
+    'Mine and detail video grids must compute responsive column count from live width identically to Home/Subscriptions');
   assert.ok(indexEts.includes('onShowFileSelector') && indexEts.includes('PhotoViewPicker'),
     'Built-in YouTube browser must wire onShowFileSelector for Studio video upload & post image selection');
   assert.ok(readRepo('bridge/src/server.mjs').includes("pathname === '/api/v1/notifications'") &&

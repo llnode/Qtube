@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripTypeScriptTypes } from 'node:module';
 import {
   buildUpstreamHeaders,
   handleMediaProxy,
@@ -283,6 +285,8 @@ test('FastTvSolver.resolve records visionOsTried and cools down TV_DOWNGRADED on
   try {
     const solver = new FastTvSolver(dir);
     solver._ensureVisitorData = async () => 'CgTestVisitorData1234567890';
+    solver.jsc = () => ({});
+    solver.playerStates.tcl = { sts: 20000, preprocessedPlayer: 'ok', savedAt: Date.now() };
     solver._ensureReady = async () => ({ sts: 20000, preprocessedPlayer: 'ok' });
 
     const triedKeys = [];
@@ -422,4 +426,110 @@ test('handleMediaProxy retries transient live HLS playlist/segment errors and re
   } finally {
     await new Promise((r) => srv.close(r));
   }
+});
+
+test('FastTvSolver drops unsolved n= URLs, prefers VP9 over AV1 at 1440p/4K, promotes VISIONOS on cold EJS, and falls back to ANDROID_VR', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qtube-fast-solver-hardening-'));
+  try {
+    const solver = new FastTvSolver(dir);
+    solver.jsc = () => ({ type: 'preprocessed', responses: [{ type: 'result', data: { goodN: 'solvedGood' } }] });
+
+    const deciphered = solver._decipherFormats(
+      [
+        { itag: 137, url: 'https://rr1---sn.googlevideo.com/videoplayback?n=goodN&itag=137', mimeType: 'video/mp4; codecs="avc1.640028"', height: 1080 },
+        { itag: 248, url: 'https://rr1---sn.googlevideo.com/videoplayback?n=badN&itag=248', mimeType: 'video/webm; codecs="vp9"', height: 1080 },
+        { itag: 140, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=140', mimeType: 'audio/mp4; codecs="mp4a.40.2"' }
+      ],
+      'dummy-pp'
+    );
+    assert.deepEqual(deciphered.map(f => f.itag), [137, 140]);
+    assert.ok(deciphered[0].url.includes('n=solvedGood'));
+
+    const built4k = solver._buildStreamResult(
+      'vid4k123456',
+      {
+        videoDetails: { title: '4K Test', author: 'Chan', isLive: false, lengthSeconds: '120' },
+        streamingData: {
+          adaptiveFormats: [
+            { itag: 401, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=401', mimeType: 'video/mp4; codecs="av01.0.12M.08"', width: 3840, height: 2160, fps: 60, bitrate: 18000000 },
+            { itag: 315, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=315', mimeType: 'video/webm; codecs="vp9"', width: 3840, height: 2160, fps: 60, bitrate: 16000000 },
+            { itag: 137, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=137', mimeType: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, fps: 30, bitrate: 4000000 },
+            { itag: 248, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=248', mimeType: 'video/webm; codecs="vp9"', width: 1920, height: 1080, fps: 30, bitrate: 4500000 },
+            { itag: 140, url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=140', mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000 }
+          ]
+        }
+      },
+      2160,
+      'test',
+      null
+    );
+    assert.ok(built4k?.result);
+    const fmt2160 = built4k.result.formats.find(f => f.height === 2160);
+    const fmt1080 = built4k.result.formats.find(f => f.height === 1080);
+    assert.ok(fmt2160?.vcodec.includes('vp9'), `Expected VP9 over AV1 at 2160p, got ${fmt2160?.vcodec}`);
+    assert.ok(fmt1080?.vcodec.includes('avc1'), `Expected AVC over VP9 at 1080p, got ${fmt1080?.vcodec}`);
+
+    // Cold EJS promotes VISIONOS ahead of TV_DOWNGRADED and cascades through ANDROID_VR
+    const order = [];
+    solver._ensureVisitorData = async () => 'visitor-1';
+    solver._ensureReady = async () => null;
+    solver._tryInnerTubeClient = async (cfg) => {
+      order.push(cfg.key);
+      if (cfg.key === 'ANDROID_VR') {
+        return {
+          id: 'vidVr123456',
+          isLive: false,
+          videoUrl: 'https://rr1---sn.googlevideo.com/videoplayback?itag=137',
+          audioUrl: 'https://rr1---sn.googlevideo.com/videoplayback?itag=140',
+          muxedUrl: '',
+          formats: []
+        };
+      }
+      return null;
+    };
+    const res = await solver.resolve('vidVr123456', 1080, 'SAPISID=abc');
+    assert.ok(res?.videoUrl);
+    assert.equal(order[0], 'VISIONOS', `Expected VISIONOS promoted when EJS is cold, got ${order.join(',')}`);
+    assert.ok(order.includes('ANDROID_VR'), `Expected ANDROID_VR fallback in ${order.join(',')}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-000293/295/306/316 client hardening: double-tap ±10s zone, Shorts subscribe, QID expiry refresh, hwdec ReplaceMedia restore', async () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const readRepo = (rel) => readFileSync(join(repoRoot, rel), 'utf8');
+
+  const rawPolicy = readRepo('entry/src/main/ets/player/PlayerGesturePolicy.ets');
+  const tmpPolicy = join(tmpdir(), `qtube-doubletap-${process.pid}-${Date.now()}.mjs`);
+  writeFileSync(tmpPolicy, stripTypeScriptTypes(rawPolicy, { mode: 'strip' }), 'utf8');
+  try {
+    const policy = await import(pathToFileURL(tmpPolicy).href);
+    assert.equal(policy.DOUBLE_TAP_SEEK_SECONDS, 10);
+    assert.equal(policy.classifyDoubleTapSeekZone(10, 400, 120, 240, false, false), 'none');
+    assert.equal(policy.classifyDoubleTapSeekZone(80, 400, 120, 240, false, false), 'back');
+    assert.equal(policy.classifyDoubleTapSeekZone(200, 400, 120, 240, false, false), 'none');
+    assert.equal(policy.classifyDoubleTapSeekZone(320, 400, 120, 240, false, false), 'forward');
+    assert.equal(policy.classifyDoubleTapSeekZone(390, 400, 120, 240, false, false), 'none');
+    assert.equal(policy.classifyDoubleTapSeekZone(80, 400, 10, 240, true, false), 'none');
+    assert.equal(policy.classifyDoubleTapSeekZone(320, 400, 230, 240, true, true), 'none');
+  } finally {
+    rmSync(tmpPolicy, { force: true });
+  }
+
+  const watchEts = readRepo('entry/src/main/ets/pages/Watch.ets');
+  assert.ok(watchEts.includes('GestureGroup(GestureMode.Exclusive,') && watchEts.includes('TapGesture({ count: 2, distanceThreshold: 24 })'));
+  assert.ok(watchEts.includes("tr('订阅频道', this.uiLocale)") && watchEts.includes("tr('已订阅', this.uiLocale)"));
+  assert.ok(watchEts.includes('this.doubleTapSeekSide') && watchEts.includes('this.clearDoubleTapSeekHud()'));
+  assert.ok(watchEts.includes('RemoteBridgeClient.invalidateStreamManifest(vid);'));
+
+  const qidSdk = readRepo('entry/src/main/ets/qid/QidSdk.ets');
+  const qidSvc = readRepo('entry/src/main/ets/qid/QtubeQidService.ets');
+  const bridgeClient = readRepo('entry/src/main/ets/player/RemoteBridgeClient.ets');
+  assert.ok(qidSdk.includes('forceRefreshSession') && qidSdk.includes('isIdTokenFresh(cur.idToken)'));
+  assert.ok(qidSvc.includes('forceRefreshTokens') && qidSvc.includes('isIdTokenFresh(rawId)'));
+  assert.ok(bridgeClient.includes('retriedQidAuth') && bridgeClient.includes('QtubeQidService.forceRefreshTokens()'));
+
+  const mpvCpp = readRepo('entry/src/main/cpp/mpv_bridge.cpp');
+  assert.ok(mpvCpp.includes('hadHwdecFallback = player.hardwareDecodeRequested && player.hwdecFallbackTriggered;'));
 });
