@@ -235,6 +235,49 @@ export interface BridgeCommentPostResult {
   comment?: WebComment;
 }
 
+export interface CloudNotificationItem {
+  id: string;
+  message: string;
+  sentTimeText: string;
+  channelAvatar: string;
+  videoThumb: string;
+  videoId: string;
+  isShorts: boolean;
+  browsePath: string;
+  url: string;
+  read: boolean;
+  recordClickParams: string;
+}
+
+export interface CloudNotificationsResult {
+  ok: boolean;
+  signedIn: boolean;
+  unseenCount: number;
+  items: CloudNotificationItem[];
+  updatedAt: number;
+  requiresQCloud?: boolean;
+  requiresUpgrade?: boolean;
+  error?: string;
+}
+
+export interface CloudUnseenResult {
+  ok: boolean;
+  signedIn: boolean;
+  unseenCount: number;
+  requiresQCloud?: boolean;
+  requiresUpgrade?: boolean;
+}
+
+export interface CreatePostResult {
+  ok: boolean;
+  postId: string;
+  channelId: string;
+  text: string;
+  webPostUrl: string;
+  code?: string;
+  error?: string;
+}
+
 export interface BridgeShortsPageResult {
   cards: HomeCard[];
   hasMore: boolean;
@@ -1900,6 +1943,163 @@ export class RemoteBridgeClient {
       return data['ok'] === true;
     } catch (_) {
       return false;
+    }
+  }
+
+  static async fetchCloudNotificationsUnseen(hl: string, gl: string, refresh: boolean = false): Promise<CloudUnseenResult> {
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return { ok: false, signedIn: false, unseenCount: 0, requiresQCloud: true };
+    }
+    try {
+      const q = '/api/v1/notifications/unseen?hl=' + encodeURIComponent(hl || 'zh-CN') +
+        '&gl=' + encodeURIComponent(gl || 'US') +
+        (refresh ? '&refresh=1' : '');
+      const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, q, http.RequestMethod.GET, undefined, 8000);
+      return {
+        ok: data['ok'] !== false,
+        signedIn: asBool(data['signedIn']),
+        unseenCount: Math.max(0, Math.floor(asNum(data['unseenCount'])))
+      };
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      if (msg.includes('HTTP 404') || msg.includes('Not Found')) {
+        return { ok: false, signedIn: false, unseenCount: 0, requiresUpgrade: true };
+      }
+      return { ok: false, signedIn: false, unseenCount: 0 };
+    }
+  }
+
+  static async fetchCloudNotifications(hl: string, gl: string, refresh: boolean = false): Promise<CloudNotificationsResult> {
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return { ok: false, signedIn: false, unseenCount: 0, items: [], updatedAt: Date.now(), requiresQCloud: true };
+    }
+    try {
+      const q = '/api/v1/notifications?hl=' + encodeURIComponent(hl || 'zh-CN') +
+        '&gl=' + encodeURIComponent(gl || 'US') +
+        (refresh ? '&refresh=1' : '');
+      const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, q, http.RequestMethod.GET, undefined, 12000);
+      const rawItems: Object[] = Array.isArray(data['items']) ? (data['items'] as Object[]) : [];
+      const items: CloudNotificationItem[] = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const it: Object = rawItems[i];
+        if (!it || typeof it !== 'object') continue;
+        const obj = it as JsonObj;
+        const msg = asStr(obj['message']);
+        if (!msg) continue;
+        items.push({
+          id: asStr(obj['id']) || ('n-' + i.toString()),
+          message: msg,
+          sentTimeText: asStr(obj['sentTimeText']),
+          channelAvatar: wrapMedia(asStr(obj['channelAvatar']), cfg),
+          videoThumb: wrapMedia(asStr(obj['videoThumb']), cfg),
+          videoId: asStr(obj['videoId']),
+          isShorts: asBool(obj['isShorts']),
+          browsePath: asStr(obj['browsePath']),
+          url: asStr(obj['url']),
+          read: asBool(obj['read']),
+          recordClickParams: asStr(obj['recordClickParams'])
+        });
+      }
+      return {
+        ok: true,
+        signedIn: asBool(data['signedIn']),
+        unseenCount: Math.max(0, Math.floor(asNum(data['unseenCount']))),
+        items,
+        updatedAt: asNum(data['updatedAt']) || Date.now()
+      };
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      if (msg.includes('HTTP 404') || msg.includes('Not Found')) {
+        return {
+          ok: false,
+          signedIn: false,
+          unseenCount: 0,
+          items: [],
+          updatedAt: Date.now(),
+          requiresUpgrade: true,
+          error: msg
+        };
+      }
+      return {
+        ok: false,
+        signedIn: false,
+        unseenCount: 0,
+        items: [],
+        updatedAt: Date.now(),
+        error: msg
+      };
+    }
+  }
+
+  static async markCloudNotificationsRead(
+    serializedInteraction: string,
+    markAll: boolean,
+    hl: string,
+    gl: string
+  ): Promise<boolean> {
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return false;
+    }
+    try {
+      const data = await RemoteBridgeClient.requestJson(
+        cfg.serverUrl,
+        cfg.token,
+        '/api/v1/notifications/read',
+        http.RequestMethod.POST,
+        JSON.stringify({ serializedInteraction, markAll, hl, gl }),
+        8000
+      );
+      return data['ok'] === true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static async createCommunityPost(text: string, hl: string, gl: string): Promise<CreatePostResult> {
+    const cleanText = (text || '').trim();
+    if (!cleanText) {
+      return { ok: false, postId: '', channelId: '', text: '', webPostUrl: 'https://www.youtube.com/feed/you', code: 'EMPTY', error: 'Post text is empty' };
+    }
+    const cfg = readBridgeConfigFromStorage();
+    if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
+      return await LocalInnerTubeClient.createCommunityPost(cleanText, hl, gl);
+    }
+    try {
+      const data = await RemoteBridgeClient.requestJson(
+        cfg.serverUrl,
+        cfg.token,
+        '/api/v1/create/post',
+        http.RequestMethod.POST,
+        JSON.stringify({ text: cleanText, hl, gl }),
+        15000
+      );
+      return {
+        ok: data['ok'] === true,
+        postId: asStr(data['postId']),
+        channelId: asStr(data['channelId']),
+        text: asStr(data['text']) || cleanText,
+        webPostUrl: asStr(data['webPostUrl']) || 'https://www.youtube.com/feed/you',
+        code: asStr(data['code']),
+        error: asStr(data['error'])
+      };
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      if (msg.includes('HTTP 404') || msg.includes('Not Found')) {
+        // Fallback transparently to local InnerTube if qCloud bridge hasn't OTA-upgraded to v1.3.22 yet.
+        return await LocalInnerTubeClient.createCommunityPost(cleanText, hl, gl);
+      }
+      return {
+        ok: false,
+        postId: '',
+        channelId: '',
+        text: cleanText,
+        webPostUrl: 'https://www.youtube.com/feed/you',
+        code: msg.includes('401') || msg.includes('SIGN_IN_REQUIRED') ? 'SIGN_IN_REQUIRED' : 'POST_NOT_AVAILABLE',
+        error: msg
+      };
     }
   }
 

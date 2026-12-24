@@ -57,6 +57,7 @@ export function createFloatingTabMaterial(): uiMaterial.ImmersiveMaterial | unde
 }
 
 let cachedHeaderGlassMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
+let cachedVideoGlassMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
 
 export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
   if (!hasSystemGlass()) {
@@ -78,6 +79,26 @@ export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | unde
   return cachedHeaderGlassMaterial;
 }
 
+export function createVideoGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+  if (!hasSystemGlass()) {
+    return undefined;
+  }
+  if (!cachedVideoGlassMaterial) {
+    try {
+      cachedVideoGlassMaterial = new uiMaterial.ImmersiveMaterial({
+        style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
+        materialColor: Color.Transparent,
+        interactive: false,
+        applyShadow: false,
+        colorInvert: false
+      });
+    } catch (_) {
+      return undefined;
+    }
+  }
+  return cachedVideoGlassMaterial;
+}
+
 export class HeaderGlassModifier implements AttributeModifier<CommonAttribute> {
   private fallback: ResourceColor;
   private borderColor: ResourceColor;
@@ -89,6 +110,26 @@ export class HeaderGlassModifier implements AttributeModifier<CommonAttribute> {
 
   applyNormalAttribute(instance: CommonAttribute): void {
     const mat = createHeaderGlassMaterial();
+    if (mat) {
+      instance.systemMaterial(mat);
+    } else {
+      instance.backgroundColor(this.fallback);
+    }
+    instance.border({ width: 0.75, color: this.borderColor });
+  }
+}
+
+export class VideoGlassModifier implements AttributeModifier<CommonAttribute> {
+  private fallback: ResourceColor;
+  private borderColor: ResourceColor;
+
+  constructor(fallback: ResourceColor = '#5C14171A', borderColor: ResourceColor = '#2EFFFFFF') {
+    this.fallback = fallback;
+    this.borderColor = borderColor;
+  }
+
+  applyNormalAttribute(instance: CommonAttribute): void {
+    const mat = createVideoGlassMaterial();
     if (mat) {
       instance.systemMaterial(mat);
     } else {

@@ -8,8 +8,11 @@ import {
   hasSystemGlass,
   HeaderGlassModifier,
   normalizeGlassIntensity,
-  SUPPORTS_FLOATING_TABS
+  SUPPORTS_FLOATING_TABS,
+  VideoGlassModifier
 } from '../components/SystemGlass';
+import { CloudNotificationsSheet } from '../components/CloudNotificationsSheet';
+import { YouTubeCreateSheet } from '../components/YouTubeCreateSheet';
 import { NO_MEDIA_PLAY_ORIGINS, NO_MEDIA_PLAY_SCRIPT, WebPowerCoordinator } from '../player/WebPowerCoordinator';
 import {
   computeCompactSideRailWidth,
@@ -27,6 +30,8 @@ import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { AbilityConstant, bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
+import { picker } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { QmartBugReporterSheet, QmartBugSdk } from '@qmart/bug-sdk';
@@ -47,7 +52,7 @@ import { AUTOPLAY_NEXT_KEY, SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, D
   NETWORK_QUALITY_CHOICES, QUALITY_WIFI_KEY, QUALITY_CELLULAR_KEY, HIDE_SUB_SHORTS_KEY,
   HOME_HIDE_WATCHED_KEY, SYNC_YT_HISTORY_KEY,
   effectiveYouTubeLanguage, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
-import { isAllChipLabel } from '../player/LocalApiHelpers';
+import { isAllChipLabel, WEB_UA } from '../player/LocalApiHelpers';
 import {
   BRIDGE_API_UPDATE_AVAILABLE_KEY,
   BRIDGE_OTA_CAPABLE_KEY,
@@ -64,6 +69,7 @@ import {
 import {
   BridgeClientTokenItem,
   BridgeVaultSummary,
+  CloudNotificationItem,
   isClientTerminalToken,
   parseBridgeLocale,
   RemoteBridgeClient
@@ -399,7 +405,13 @@ struct Index {
   @State feedCutoutRight: number = 0;
   private lastKnownTopInset: number = 0;
   @State homeChipsPopupOpen: boolean = false;
+  @State tabletSettingsOpen: boolean = false;
+  @State notificationsSheetOpen: boolean = false;
+  @State createSheetOpen: boolean = false;
+  @State cloudUnreadNotificationCount: number = 0;
+  private lastNotificationsUnseenCheckAt: number = 0;
   private headerGlassModifier: HeaderGlassModifier = new HeaderGlassModifier($r('app.color.popup_material'), $r('app.color.glass_outline'));
+  private videoGlassModifier: VideoGlassModifier = new VideoGlassModifier('#5C14171A', '#2EFFFFFF');
   private readonly onAvoidAreaChange = (): void => {
     this.updateFeedBottomInset();
   };
@@ -634,6 +646,7 @@ struct Index {
         this.loadCachedHome();
         this.consumePendingContinue();
       }
+      this.refreshCloudUnreadNotifications(false);
     });
     bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then(info => {
       this.appVersion = info.versionName;
@@ -839,6 +852,7 @@ struct Index {
       if (isBridgeActiveNow() && Date.now() - this.bridgeApiLastCheckAt > 5 * 60 * 1000) {
         this.checkBridgeApiUpdateNow(true).catch(() => {});
       }
+      this.refreshCloudUnreadNotifications(false);
       if (this.loginVisible) {
         if (this.loginAttached) {
           WebPowerCoordinator.wakeController(this.loginWeb, 'login-web');
@@ -974,12 +988,47 @@ struct Index {
     return shouldUseSideRail(this.viewportWidth, this.viewportHeight, TELEVISION);
   }
 
+  private useTabletButtonGroupRail(): boolean {
+    return this.usesSideRail() && !IS_PC_DEVICE;
+  }
+
+  private tabletRailPillWidth(): number {
+    return 46;
+  }
+
+  private tabletRailOuterWidth(): number {
+    return this.tabletRailPillWidth() + 4;
+  }
+
+  private tabletRailStripWidth(): number {
+    // Margin left 10 + outer pill width 50 + right gap 8 = 68vp (exact pixel match with Qgram Tablet rail).
+    return 10 + this.tabletRailOuterWidth() + 8;
+  }
+
+  private tabletTopRailHeight(): number {
+    return this.compactLandscape() ? 204 : 226;
+  }
+
+  private tabletBottomRailHeight(): number {
+    return this.compactLandscape() ? 122 : 136;
+  }
+
+  private tabletRailStripBg(): ResourceColor {
+    if (this.tabletSettingsOpen || this.notificationsSheetOpen || this.createSheetOpen || this.usesSettingsBackdrop()) {
+      return SETTINGS_BG;
+    }
+    return $r('app.color.page_surface');
+  }
+
   private isShortsSideRailMode(): boolean {
     return this.usesSideRail() && Boolean(this.watchParams?.shorts) &&
       !this.watchMinimized && !this.watchSystemPip && !this.watchFullscreen;
   }
 
   private activeSideRailWidth(): number {
+    if (this.useTabletButtonGroupRail()) {
+      return this.tabletRailStripWidth();
+    }
     return computeCompactSideRailWidth(this.viewportWidth);
   }
 
@@ -3586,7 +3635,7 @@ struct Index {
   }
 
   private isMineSplitTabActive(): boolean {
-    return this.usesMineSplitLayout() && this.activeTab === 3 && this.navDepth === 0;
+    return this.usesMineSplitLayout() && this.tabletSettingsOpen && this.navDepth === 0;
   }
 
   private mineSidebarMinWidth(): number {
@@ -3801,27 +3850,32 @@ struct Index {
     }
     this.lastMineSplitLayout = nowSplit;
     if (!nowSplit) {
-      // Wide -> Narrow: migrate active Mine split routes into main Navigation stack so fold keeps context.
-      if (this.activeTab === 3 && this.mineSplitRoot.length > 0 && this.appearanceRoutes.size() === 0) {
+      // Wide -> Narrow: migrate active Settings split routes into main Navigation stack so fold keeps context.
+      if (this.tabletSettingsOpen) {
         const root = this.mineSplitRoot;
         const nested = this.mineSplitRoutes.getAllPathName();
         this.mineSplitRoutes.clear(false);
         this.mineSplitRoot = '';
         this.syncMineSplitDepth();
-        this.appearanceRoutes.pushPathByName(root, undefined, false);
-        for (let i = 0; i < nested.length; i++) {
-          this.appearanceRoutes.pushPathByName(nested[i], undefined, false);
+        this.tabletSettingsOpen = false;
+        this.activeTab = 3;
+        if (root.length > 0 && this.appearanceRoutes.size() === 0) {
+          this.appearanceRoutes.pushPathByName(root, undefined, false);
+          for (let i = 0; i < nested.length; i++) {
+            this.appearanceRoutes.pushPathByName(nested[i], undefined, false);
+          }
+          this.syncNavDepth();
         }
-        this.syncNavDepth();
       }
     } else {
-      // Narrow -> Wide: migrate Mine/Settings stack routes into right split detail pane on unfold.
+      // Narrow -> Wide: migrate Settings stack routes into Tablet Settings 2-pane workspace on unfold.
       if (this.activeTab === 3 && this.appearanceRoutes.size() > 0 && this.mineSplitRoot.length === 0) {
         const names = this.appearanceRoutes.getAllPathName();
-        const allMine = names.length > 0 && names.every((r: string): boolean => this.isMineSplitRoute(r));
-        if (allMine) {
+        const allSettings = names.length > 0 && names.every((r: string): boolean => this.isSettingsBgRoute(r));
+        if (allSettings) {
           this.appearanceRoutes.clear(false);
           this.syncNavDepth();
+          this.tabletSettingsOpen = true;
           this.mineSplitRoot = names[0];
           for (let i = 1; i < names.length; i++) {
             this.mineSplitRoutes.pushPathByName(names[i], undefined, false);
@@ -3900,13 +3954,184 @@ struct Index {
     } else {
       this.clearRoutesForSideRail();
     }
+    this.tabletSettingsOpen = false;
+    this.notificationsSheetOpen = false;
+    this.createSheetOpen = false;
     this.homeTabTapped(index);
     if (this.activeTab !== index) {
       this.switchTab(index);
     }
   }
 
+  private openNotificationsFromRail(): void {
+    const inShortsWatch = Boolean(this.watchParams?.shorts) && !this.watchMinimized && !this.watchSystemPip;
+    if (inShortsWatch) {
+      this.closeWatch(false);
+    }
+    this.clearRoutesForSideRail();
+    this.createSheetOpen = false;
+    this.notificationsSheetOpen = !this.notificationsSheetOpen;
+    if (this.notificationsSheetOpen) {
+      QmartBugSdk.addBreadcrumb('nav', 'Open Cloud Notifications');
+    }
+  }
+
+  private openCreateFromRail(): void {
+    const inShortsWatch = Boolean(this.watchParams?.shorts) && !this.watchMinimized && !this.watchSystemPip;
+    if (inShortsWatch) {
+      this.closeWatch(false);
+    }
+    this.notificationsSheetOpen = false;
+    this.createSheetOpen = !this.createSheetOpen;
+    if (this.createSheetOpen) {
+      QmartBugSdk.addBreadcrumb('nav', 'Open YouTube Create');
+    }
+  }
+
+  private openSettingsFromRail(initialRoute: string = ''): void {
+    const inShortsWatch = Boolean(this.watchParams?.shorts) && !this.watchMinimized && !this.watchSystemPip;
+    if (inShortsWatch) {
+      this.closeWatch(false);
+    }
+    this.clearRoutesForSideRail();
+    this.notificationsSheetOpen = false;
+    this.createSheetOpen = false;
+    this.tabletSettingsOpen = true;
+    QmartBugSdk.addBreadcrumb('nav', 'Open Tablet Settings');
+    if (initialRoute) {
+      this.openMineSplitRoot(initialRoute);
+    }
+  }
+
+  private openQCloudFromNotifications(): void {
+    this.notificationsSheetOpen = false;
+    if (this.usesMineSplitLayout()) {
+      this.openSettingsFromRail(BRIDGE_ROUTE);
+    } else {
+      this.pushRoute(BRIDGE_ROUTE);
+    }
+  }
+
+  private handleNotificationItemTap(item: CloudNotificationItem): void {
+    this.notificationsSheetOpen = false;
+    if (item.videoId) {
+      if (item.isShorts) {
+        this.openHomeCard({
+          id: item.videoId,
+          title: item.message,
+          author: '',
+          avatar: item.channelAvatar,
+          stats: item.sentTimeText,
+          image: item.videoThumb,
+          duration: 'Shorts',
+          shorts: true
+        });
+      } else {
+        this.presentWatch({
+          id: item.videoId,
+          title: item.message,
+          kids: false,
+          shorts: false
+        });
+      }
+      return;
+    }
+    if (item.browsePath && isNativeBrowsePath(item.browsePath)) {
+      this.openBrowse(item.browsePath, item.message);
+      return;
+    }
+    if (item.url) {
+      this.openYouTubeBrowser(item.url);
+    }
+  }
+
+  private refreshCloudUnreadNotifications(force: boolean = false): void {
+    if (this.inBackground || !isBridgeActiveNow()) {
+      if (!isBridgeActiveNow()) {
+        this.cloudUnreadNotificationCount = 0;
+      }
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - this.lastNotificationsUnseenCheckAt < 90000) {
+      return;
+    }
+    this.lastNotificationsUnseenCheckAt = now;
+    const locale = parseBridgeLocale(youtubeLocaleParams());
+    RemoteBridgeClient.fetchCloudNotificationsUnseen(locale.hl, locale.gl, force).then(res => {
+      if (res.ok && res.signedIn) {
+        this.cloudUnreadNotificationCount = res.unseenCount;
+      } else if (res.requiresQCloud) {
+        this.cloudUnreadNotificationCount = 0;
+      }
+    }).catch(() => {});
+  }
+
+  private isStudioDesktopUrl(rawUrl: string): boolean {
+    const lower = (rawUrl || '').toLowerCase();
+    return lower.includes('studio.youtube.com') || lower.includes('youtube.com/upload') || lower.includes('/posts');
+  }
+
+  private handleBrowserFileSelector(event?: OnShowFileSelectorEvent): boolean {
+    if (!event || !event.result) {
+      return false;
+    }
+    const result = event.result;
+    const param = event.fileSelector;
+    let acceptTypes: string[] = [];
+    let isMulti = false;
+    try {
+      acceptTypes = param ? param.getAcceptType() : [];
+      isMulti = param ? param.getMode() === FileSelectorMode.FileOpenMultipleMode : false;
+    } catch (_) {}
+    const acceptJoined = acceptTypes.join(',').toLowerCase();
+    const wantsVideo = acceptJoined.includes('video') || acceptJoined.includes('.mp4') || acceptJoined.includes('.mov');
+    const wantsImage = acceptJoined.includes('image') || acceptJoined.includes('.jpg') || acceptJoined.includes('.png') || acceptJoined.includes('.webp');
+
+    const pickViaDocument = async (): Promise<void> => {
+      try {
+        const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        const docPicker = ctx ? new picker.DocumentViewPicker(ctx) : new picker.DocumentViewPicker();
+        const opts = new picker.DocumentSelectOptions();
+        opts.maxSelectNumber = isMulti ? 10 : 1;
+        const uris = await docPicker.select(opts);
+        result.handleFileList(Array.isArray(uris) ? uris : []);
+      } catch (_) {
+        try { result.handleFileList([]); } catch (_) {}
+      }
+    };
+
+    if (wantsVideo || wantsImage) {
+      const photoPicker = new photoAccessHelper.PhotoViewPicker();
+      const opts = new photoAccessHelper.PhotoSelectOptions();
+      opts.MIMEType = (wantsVideo && !wantsImage)
+        ? photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE
+        : ((!wantsVideo && wantsImage)
+          ? photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE
+          : photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE);
+      opts.maxSelectNumber = isMulti ? 10 : 1;
+      opts.isOriginalSupported = true;
+      photoPicker.select(opts).then((pickRes: photoAccessHelper.PhotoSelectResult) => {
+        const uris = pickRes && Array.isArray(pickRes.photoUris) ? pickRes.photoUris : [];
+        result.handleFileList(uris);
+      }).catch(() => {
+        pickViaDocument().catch(() => {});
+      });
+      return true;
+    }
+
+    pickViaDocument().catch(() => {});
+    return true;
+  }
+
   private navigateToL1Qid(): void {
+    if (this.usesSideRail()) {
+      this.openSettingsFromRail();
+      if (this.usesMineSplitLayout()) {
+        this.closeMineSplitDetail();
+      }
+      return;
+    }
     this.activeTab = 3;
     if (!this.usesSideRail()) {
       this.tabs.changeIndex(3);
@@ -3914,9 +4139,6 @@ struct Index {
     if (this.appearanceRoutes.size() > 0) {
       this.appearanceRoutes.clear(!IS_PC_DEVICE);
       this.syncNavDepth();
-    }
-    if (this.usesMineSplitLayout()) {
-      this.closeMineSplitDetail();
     }
   }
 
@@ -3945,10 +4167,13 @@ struct Index {
     if (this.watchParams && !this.watchMinimized && !this.watchSystemPip) {
       return false;
     }
+    if (this.tabletSettingsOpen || this.notificationsSheetOpen || this.createSheetOpen) {
+      return true;
+    }
     if (this.navDepth > 0) {
       return this.isSettingsBgRoute(this.activeRouteName);
     }
-    return this.activeTab === 3;
+    return !this.usesSideRail() && this.activeTab === 3;
   }
 
   onBackPress(): boolean {
@@ -3957,6 +4182,14 @@ struct Index {
     }
     if (this.bugReporterOpen) {
       this.bugReporterOpen = false;
+      return true;
+    }
+    if (this.createSheetOpen) {
+      this.createSheetOpen = false;
+      return true;
+    }
+    if (this.notificationsSheetOpen) {
+      this.notificationsSheetOpen = false;
       return true;
     }
     if (this.closeWatchOnBack()) {
@@ -3972,6 +4205,10 @@ struct Index {
         return true;
       }
       this.popRoute();
+      return true;
+    }
+    if (this.tabletSettingsOpen) {
+      this.tabletSettingsOpen = false;
       return true;
     }
     if (this.activeTab !== 0) {
@@ -4355,6 +4592,9 @@ struct Index {
     if (this.currentVisibleRouteName() === BROWSER_ROUTE) {
       if (this.browserAttached) {
         try {
+          if (this.isStudioDesktopUrl(targetUrl)) {
+            this.browserWeb.setCustomUserAgent(WEB_UA);
+          }
           this.browserWeb.loadUrl(targetUrl);
           return;
         } catch (_) {}
@@ -4925,13 +5165,19 @@ struct Index {
           ForEach([this.browserWebRevision], (rev: number) => {
             Web({ src: this.browserUrl, controller: this.browserWeb })
               .mediaOptions({ audioExclusive: false, audioSessionType: AudioSessionType.AMBIENT })
-              .javaScriptAccess(true).domStorageAccess(true).fileAccess(false).mediaPlayGestureAccess(true)
+              .javaScriptAccess(true).domStorageAccess(true).fileAccess(true).mediaPlayGestureAccess(true)
               .enableWebAVSession(false)
+              .onShowFileSelector((event?: OnShowFileSelectorEvent): boolean => this.handleBrowserFileSelector(event))
               .onControllerAttached(() => {
                 if (rev !== this.browserWebRevision) {
                   return;
                 }
                 this.browserAttached = true;
+                if (this.isStudioDesktopUrl(this.browserUrl)) {
+                  try {
+                    this.browserWeb.setCustomUserAgent(WEB_UA);
+                  } catch (_) {}
+                }
                 WebPowerCoordinator.markWebReady();
                 this.preconnectWebOnce();
                 if (this.browserVisible && !this.inBackground) {
@@ -5457,6 +5703,34 @@ struct Index {
       .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       .alignItems(HorizontalAlign.Center)
     }.width('100%').height('100%').backgroundColor(SETTINGS_BG)
+  }
+
+  @Builder
+  settingsLeftSidebarPane() {
+    Scroll() {
+      Column({ space: 14 }) {
+        Text(tr('设置', this.uiLocale))
+          .fontSize(22)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(INK)
+          .width('100%')
+          .padding({ left: 4, top: IS_PC_DEVICE ? 4 : 6, bottom: 2 })
+        this.mineSettings()
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({
+        top: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 12,
+        left: 14,
+        right: 14,
+        bottom: this.feedBottomReserve(24)
+      })
+    }
+    .width('100%')
+    .height('100%')
+    .align(Alignment.Top)
+    .scrollBar(BarState.Off)
+    .backgroundColor(SETTINGS_BG)
   }
 
   @Builder
@@ -6764,17 +7038,8 @@ struct Index {
                 } else {
                   this.dismissBridgeUpgradeBanner();
                   if (this.usesMineSplitLayout()) {
-                    if (this.appearanceRoutes.size() > 0) {
-                      this.appearanceRoutes.clear(false);
-                      this.syncNavDepth();
-                    }
-                    if (this.activeTab !== 3) {
-                      this.switchTab(3);
-                    }
+                    this.openSettingsFromRail(BRIDGE_ROUTE);
                     if (this.currentVisibleRouteName() !== BRIDGE_OTA_ROUTE) {
-                      if (this.mineSplitRoot !== BRIDGE_ROUTE) {
-                        this.openMineSplitRoot(BRIDGE_ROUTE);
-                      }
                       this.pushRoute(BRIDGE_OTA_ROUTE);
                     }
                   } else if (this.activeRouteName !== BRIDGE_OTA_ROUTE) {
@@ -8147,6 +8412,271 @@ struct Index {
   }
 
   @Builder
+  tabletRailNavButton(
+    icon: Resource,
+    labelKey: string,
+    localizeLabel: boolean,
+    selected: boolean,
+    darkVideo: boolean,
+    showDot: boolean,
+    onPress: () => void
+  ) {
+    Button({ type: ButtonType.Normal, stateEffect: true }) {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        SymbolGlyph(icon)
+          .fontSize(this.compactLandscape() ? 19 : 20)
+          .fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor([
+            selected
+              ? this.accent
+              : (darkVideo ? '#FFFFFF' : TAB_INACTIVE)
+          ])
+        if (showDot) {
+          Circle()
+            .width(6.5)
+            .height(6.5)
+            .fill(this.accent)
+            .margin({ top: -1, right: -1 })
+        }
+      }
+    }
+    .width(40)
+    .height(this.compactLandscape() ? 34 : 38)
+    .borderRadius(this.compactLandscape() ? 17 : 19)
+    .padding(0)
+    .backgroundColor(Color.Transparent)
+    .accessibilityText(localizeLabel ? tr(labelKey, this.uiLocale) : labelKey)
+    .accessibilitySelected(selected)
+    .onClick(() => onPress())
+  }
+
+  @Builder
+  buildTabletTopRailContent(darkVideo: boolean) {
+    Column() {
+      Column({ space: 2 }) {
+        Image(appIconResource(this.appIconId))
+          .width(28)
+          .height(28)
+          .objectFit(ImageFit.Cover)
+          .syncLoad(true)
+          .clip(true)
+          .draggable(false)
+          .borderRadius(8)
+          .margin({ top: 2, bottom: 4 })
+          .accessibilityText($r('app.string.app_name'))
+          .onClick(() => this.handleSideRailTabPress(0))
+
+        Row()
+          .width(22)
+          .height(0.5)
+          .backgroundColor(darkVideo ? '#33FFFFFF' : $r('app.color.glass_outline'))
+          .margin({ bottom: 2 })
+
+        this.tabletRailNavButton(
+          $r('sys.symbol.house_fill'), '首页', true,
+          !darkVideo && !this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen && this.activeTab === 0,
+          darkVideo, false,
+          () => this.handleSideRailTabPress(0)
+        )
+        this.tabletRailNavButton(
+          $r('sys.symbol.play_circle_fill'), 'Shorts', false,
+          darkVideo || (!this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen && this.activeTab === 1),
+          darkVideo, false,
+          () => this.handleSideRailTabPress(1)
+        )
+        this.tabletRailNavButton(
+          $r('sys.symbol.square_stack_3d_fill'), '订阅', true,
+          !darkVideo && !this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen && this.activeTab === 2,
+          darkVideo, false,
+          () => this.handleSideRailTabPress(2)
+        )
+        this.tabletRailNavButton(
+          $r('sys.symbol.person_fill'), '我的', true,
+          !darkVideo && !this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen && this.activeTab === 3,
+          darkVideo, false,
+          () => this.handleSideRailTabPress(3)
+        )
+      }
+      .width(this.tabletRailPillWidth())
+      .padding({ top: 6, bottom: 6, left: 2, right: 2 })
+      .borderRadius(23)
+      .alignItems(HorizontalAlign.Center)
+      .backgroundColor(Color.Transparent)
+      .attributeModifier(darkVideo ? this.videoGlassModifier : this.headerGlassModifier)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Start)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor(Color.Transparent)
+  }
+
+  @Builder
+  buildTabletBottomRailContent(darkVideo: boolean) {
+    Column() {
+      Column({ space: 2 }) {
+        // Exact requested order: 通知 -> 新增 -> 设置
+        this.tabletRailNavButton(
+          $r('sys.symbol.bell_fill'), '通知', true,
+          this.notificationsSheetOpen || this.cloudUnreadNotificationCount > 0,
+          darkVideo,
+          this.cloudUnreadNotificationCount > 0,
+          () => this.openNotificationsFromRail()
+        )
+        this.tabletRailNavButton(
+          $r('sys.symbol.plus_circle_fill'), '新增', true,
+          this.createSheetOpen,
+          darkVideo,
+          false,
+          () => this.openCreateFromRail()
+        )
+        this.tabletRailNavButton(
+          $r('sys.symbol.gearshape_fill'), '设置', true,
+          this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen,
+          darkVideo,
+          false,
+          () => this.openSettingsFromRail()
+        )
+      }
+      .width(this.tabletRailPillWidth())
+      .padding({ top: 6, bottom: 6, left: 2, right: 2 })
+      .borderRadius(23)
+      .alignItems(HorizontalAlign.Center)
+      .backgroundColor(Color.Transparent)
+      .attributeModifier(darkVideo ? this.videoGlassModifier : this.headerGlassModifier)
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.End)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor(Color.Transparent)
+  }
+
+  @Builder
+  buildTabletPageTopRailTitle() {
+    this.buildTabletTopRailContent(false);
+  }
+
+  @Builder
+  buildTabletPageBottomRailTitle() {
+    this.buildTabletBottomRailContent(false);
+  }
+
+  @Builder
+  buildTabletShortsTopRailTitle() {
+    this.buildTabletTopRailContent(true);
+  }
+
+  @Builder
+  buildTabletShortsBottomRailTitle() {
+    this.buildTabletBottomRailContent(true);
+  }
+
+  @Builder
+  buildTabletPageLeftRails() {
+    Column() {
+      Navigation()
+        .mode(NavigationMode.Stack)
+        .titleMode(NavigationTitleMode.Mini)
+        .hideBackButton(true)
+        .hideToolBar(true)
+        .title(
+          {
+            builder: this.buildTabletPageTopRailTitle,
+            height: this.tabletTopRailHeight()
+          },
+          { backgroundColor: Color.Transparent }
+        )
+        .width(this.tabletRailOuterWidth())
+        .height(this.tabletTopRailHeight())
+        .backgroundColor(Color.Transparent)
+        .clip(false)
+
+      Blank()
+        .hitTestBehavior(HitTestMode.None)
+
+      Navigation()
+        .mode(NavigationMode.Stack)
+        .titleMode(NavigationTitleMode.Mini)
+        .hideBackButton(true)
+        .hideToolBar(true)
+        .title(
+          {
+            builder: this.buildTabletPageBottomRailTitle,
+            height: this.tabletBottomRailHeight()
+          },
+          { backgroundColor: Color.Transparent }
+        )
+        .width(this.tabletRailOuterWidth())
+        .height(this.tabletBottomRailHeight())
+        .backgroundColor(Color.Transparent)
+        .clip(false)
+    }
+    .width(this.tabletRailOuterWidth())
+    .height('100%')
+    .padding({
+      top: Math.max(10, this.compactLandscape() ? 6 : 12),
+      bottom: Math.max(14, this.feedTabInset() + 10)
+    })
+    .margin({ left: 10 + this.feedCutoutLeft })
+    .alignItems(HorizontalAlign.Center)
+    .hitTestBehavior(HitTestMode.Transparent)
+    .zIndex(4)
+  }
+
+  @Builder
+  buildTabletShortsLeftRails() {
+    Column() {
+      Navigation()
+        .mode(NavigationMode.Stack)
+        .titleMode(NavigationTitleMode.Mini)
+        .hideBackButton(true)
+        .hideToolBar(true)
+        .title(
+          {
+            builder: this.buildTabletShortsTopRailTitle,
+            height: this.tabletTopRailHeight()
+          },
+          { backgroundColor: Color.Transparent }
+        )
+        .width(this.tabletRailOuterWidth())
+        .height(this.tabletTopRailHeight())
+        .backgroundColor(Color.Transparent)
+        .clip(false)
+
+      Blank()
+        .hitTestBehavior(HitTestMode.None)
+
+      Navigation()
+        .mode(NavigationMode.Stack)
+        .titleMode(NavigationTitleMode.Mini)
+        .hideBackButton(true)
+        .hideToolBar(true)
+        .title(
+          {
+            builder: this.buildTabletShortsBottomRailTitle,
+            height: this.tabletBottomRailHeight()
+          },
+          { backgroundColor: Color.Transparent }
+        )
+        .width(this.tabletRailOuterWidth())
+        .height(this.tabletBottomRailHeight())
+        .backgroundColor(Color.Transparent)
+        .clip(false)
+    }
+    .width(this.tabletRailOuterWidth())
+    .height('100%')
+    .padding({
+      top: Math.max(16, this.feedTopInset + 8),
+      bottom: Math.max(14, this.feedBottomInset + 10)
+    })
+    .margin({ left: 10 + this.feedCutoutLeft })
+    .alignItems(HorizontalAlign.Center)
+    .hitTestBehavior(HitTestMode.Transparent)
+    .zIndex(4)
+  }
+
+  @Builder
   sideRail(inShortsOverlay: boolean = false) {
     Column({ space: this.compactLandscape() ? 6 : 8 }) {
       Row() {
@@ -8167,36 +8697,71 @@ struct Index {
       .onClick(() => this.handleSideRailTabPress(0))
 
       SideRailItem({
-        index: 0, activeTab: inShortsOverlay ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: true,
+        index: 0, activeTab: inShortsOverlay ? 1 : (this.tabletSettingsOpen || this.notificationsSheetOpen ? -1 : this.activeTab), compact: this.compactLandscape(), iconOnly: true,
         icon: $r('sys.symbol.house_fill'), selectedIcon: $r('sys.symbol.house_fill'),
         labelKey: '首页', localizeLabel: true,
         onPress: () => this.handleSideRailTabPress(0)
       })
       SideRailItem({
-        index: 1, activeTab: inShortsOverlay ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: true,
+        index: 1, activeTab: inShortsOverlay ? 1 : (this.tabletSettingsOpen || this.notificationsSheetOpen ? -1 : this.activeTab), compact: this.compactLandscape(), iconOnly: true,
         icon: $r('sys.symbol.play_circle_fill'), selectedIcon: $r('sys.symbol.play_circle_fill'),
         labelKey: 'Shorts', localizeLabel: false,
         onPress: () => this.handleSideRailTabPress(1)
       })
       SideRailItem({
-        index: 2, activeTab: inShortsOverlay ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: true,
+        index: 2, activeTab: inShortsOverlay ? 1 : (this.tabletSettingsOpen || this.notificationsSheetOpen ? -1 : this.activeTab), compact: this.compactLandscape(), iconOnly: true,
         icon: $r('sys.symbol.square_stack_3d_fill'), selectedIcon: $r('sys.symbol.square_stack_3d_fill'),
         labelKey: '订阅', localizeLabel: true,
         onPress: () => this.handleSideRailTabPress(2)
       })
       SideRailItem({
-        index: 3, activeTab: inShortsOverlay ? 1 : this.activeTab, compact: this.compactLandscape(), iconOnly: true,
+        index: 3, activeTab: inShortsOverlay ? 1 : (this.tabletSettingsOpen || this.notificationsSheetOpen ? -1 : this.activeTab), compact: this.compactLandscape(), iconOnly: true,
         icon: $r('sys.symbol.person_fill'), selectedIcon: $r('sys.symbol.person_fill'),
         labelKey: '我的', localizeLabel: true,
         onPress: () => this.handleSideRailTabPress(3)
       })
       Blank()
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        Stack({ alignContent: Alignment.TopEnd }) {
+          SymbolGlyph($r('sys.symbol.bell_fill'))
+            .fontSize(19)
+            .fontColor([this.notificationsSheetOpen || this.cloudUnreadNotificationCount > 0 ? this.accent : TAB_INACTIVE])
+          if (this.cloudUnreadNotificationCount > 0) {
+            Circle().width(7).height(7).fill(this.accent).margin({ top: -1, right: -1 })
+          }
+        }
+      }
+      .width(40).height(40)
+      .backgroundColor(this.notificationsSheetOpen ? LIGHT : Color.Transparent)
+      .accessibilityText(tr('通知', this.uiLocale))
+      .onClick(() => this.openNotificationsFromRail())
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.plus_circle_fill'))
+          .fontSize(20)
+          .fontColor([this.createSheetOpen ? this.accent : TAB_INACTIVE])
+      }
+      .width(40).height(40)
+      .backgroundColor(this.createSheetOpen ? LIGHT : Color.Transparent)
+      .accessibilityText(tr('新增', this.uiLocale))
+      .onClick(() => this.openCreateFromRail())
+
+      Button({ type: ButtonType.Circle, stateEffect: true }) {
+        SymbolGlyph($r('sys.symbol.gearshape_fill'))
+          .fontSize(19)
+          .fontColor([this.tabletSettingsOpen && !this.notificationsSheetOpen ? this.accent : TAB_INACTIVE])
+      }
+      .width(40).height(40)
+      .backgroundColor(this.tabletSettingsOpen && !this.notificationsSheetOpen ? LIGHT : Color.Transparent)
+      .accessibilityText(tr('设置', this.uiLocale))
+      .onClick(() => this.openSettingsFromRail())
     }.width(this.activeSideRailWidth() + this.feedCutoutLeft).height('100%')
       .padding({
         top: (inShortsOverlay && !IS_PC_DEVICE) ? this.feedTopInset : 0,
         left: 6 + this.feedCutoutLeft,
         right: 6,
-        bottom: (this.compactLandscape() ? 10 : 24) + (inShortsOverlay ? this.feedBottomInset : this.feedTabInset())
+        bottom: (this.compactLandscape() ? 10 : 20) + (inShortsOverlay ? this.feedBottomInset : this.feedTabInset())
       })
       .backgroundColor($r('app.color.page_surface'))
       .border({ width: { right: 0.5 }, color: $r('app.color.page_rule') })
@@ -8210,28 +8775,16 @@ struct Index {
         Stack() {
           this.homeFeed()
         }.width('100%').height('100%').visibility(this.activeTab === 0 ? Visibility.Visible : Visibility.Hidden)
-        if (this.activeTab === 3 && this.usesMineSplitLayout()) {
-          QtubeResizableWorkspace({
-            showSideBar: true,
-            rightSide: isRtlLocale(this.uiLocale),
-            initialWidth: this.resolvedMineSidebarWidth(),
-            minWidth: this.mineSidebarMinWidth(),
-            maxWidth: MINE_SIDEBAR_WIDTH_MAX,
-            defaultWidth: this.mineSidebarDefaultWidth(),
-            accentColor: this.accent,
-            dividerLabel: tr('拖动调整侧栏宽度', this.uiLocale),
-            onWidthSettled: (width: number) => this.saveMineSidebarWidth(width),
-            sidebarContent: () => { this.mineLeftSidebarPane(); },
-            content: () => { this.mineRightDetailPane(); }
-          }).width('100%').height('100%')
-        } else if (this.activeTab === 2 || this.activeTab === 3) {
+        if (this.activeTab === 2 || this.activeTab === 3) {
           ForEach([this.activeTab.toString() + ':' + this.loginRevision.toString() + ':' +
+            (this.usesSideRail() ? 'rail' : 'tab') + ':' +
             (this.activeTab === 2 ? effectiveYouTubeLanguage() : this.contentLanguage) + ':' + this.contentRegion],
             (_route: string) => {
               NativeBrowsePage({
                 path: this.activeTab === 2 ? '/feed/subscriptions' : '/feed/you',
                 section: this.activeTab === 2 ? 'subscriptions' : 'mine',
                 viewportWidth: this.contentViewportWidth(),
+                includeMineSettings: !this.usesSideRail(),
                 topPadding: this.activeTab === 3 ? (IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 12) : (this.headerBarHeight() + 8),
                 bottomPadding: this.feedBottomReserve(20),
                 onVideo: card => this.openHomeCard(card),
@@ -8253,6 +8806,61 @@ struct Index {
         }
         if (this.activeTab === 1) {
           this.shortsList()
+        }
+        if (this.usesSideRail() && this.tabletSettingsOpen) {
+          QtubeResizableWorkspace({
+            showSideBar: true,
+            rightSide: isRtlLocale(this.uiLocale),
+            initialWidth: this.resolvedMineSidebarWidth(),
+            minWidth: this.mineSidebarMinWidth(),
+            maxWidth: MINE_SIDEBAR_WIDTH_MAX,
+            defaultWidth: this.mineSidebarDefaultWidth(),
+            accentColor: this.accent,
+            dividerLabel: tr('拖动调整侧栏宽度', this.uiLocale),
+            onWidthSettled: (width: number) => this.saveMineSidebarWidth(width),
+            sidebarContent: () => { this.settingsLeftSidebarPane(); },
+            content: () => { this.mineRightDetailPane(); }
+          }).width('100%').height('100%').zIndex(3)
+        }
+        if (this.notificationsSheetOpen) {
+          CloudNotificationsSheet({
+            topInset: IS_PC_DEVICE ? 0 : 0,
+            bottomInset: this.feedTabInset(),
+            hasLeftRail: this.usesSideRail(),
+            pcHeaderAvoidRight: IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0,
+            onClose: () => { this.notificationsSheetOpen = false; },
+            onOpenQCloudSettings: () => { this.openQCloudFromNotifications(); },
+            onUpgradeQCloud: () => {
+              this.notificationsSheetOpen = false;
+              if (this.bridgeOtaCapable || this.hasAnySavedSshInfo()) {
+                this.triggerManualBridgeApiUpgrade(false);
+              } else {
+                this.openQCloudFromNotifications();
+              }
+            },
+            onOpenNotification: (item: CloudNotificationItem) => { this.handleNotificationItemTap(item); },
+            onUnreadCountChange: (count: number) => { this.cloudUnreadNotificationCount = count; }
+          }).width('100%').height('100%').zIndex(4)
+        }
+        if (this.createSheetOpen) {
+          YouTubeCreateSheet({
+            topInset: 0,
+            bottomInset: this.feedTabInset(),
+            pcHeaderAvoidRight: IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0,
+            onClose: () => { this.createSheetOpen = false; },
+            onOpenWebUpload: (url: string) => {
+              this.createSheetOpen = false;
+              this.openYouTubeBrowser(url);
+            },
+            onOpenExternalUrl: (url: string) => {
+              this.createSheetOpen = false;
+              this.openExternalBrowserUrl(url);
+            },
+            onOpenSignIn: () => {
+              this.createSheetOpen = false;
+              this.openNativeSignIn();
+            }
+          }).width('100%').height('100%').zIndex(5)
         }
         if (!this.usesSideRail()) {
           if (SUPPORTS_FLOATING_TABS) {
@@ -8315,7 +8923,7 @@ struct Index {
       }.width('100%').height('100%')
 
       // Tiktoq-style floating transparent Navigation().title(...) hosting Liquid Glass header button groups (ZERO top backdrop)
-      if (this.activeTab !== 3) {
+      if (this.activeTab !== 3 && !this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen) {
         Navigation()
           .mode(NavigationMode.Stack)
           .titleMode(NavigationTitleMode.Mini)
@@ -8329,18 +8937,31 @@ struct Index {
           .hitTestBehavior(HitTestMode.Transparent)
       }
     }.width('100%').height('100%').layoutWeight(1)
-      .backgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
+      .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
   }
 
   @Builder
   mainPage() {
-    Row() {
-      if (this.usesSideRail()) {
-        this.sideRail()
+    Stack({ alignContent: Alignment.TopStart }) {
+      Row() {
+        if (this.useTabletButtonGroupRail()) {
+          // Tablet rail lane: reserves exact space for the two aligned Liquid Glass button groups (Qgram pattern).
+          Column()
+            .width(this.tabletRailStripWidth() + this.feedCutoutLeft)
+            .height('100%')
+            .backgroundColor(this.tabletRailStripBg())
+        } else if (this.usesSideRail()) {
+          this.sideRail()
+        }
+        this.mainBody()
+      }.width('100%').height('100%')
+        .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
+
+      if (this.useTabletButtonGroupRail()) {
+        this.buildTabletPageLeftRails()
       }
-      this.mainBody()
     }.width('100%').height('100%')
-      .backgroundColor(this.activeTab === 3 ? SETTINGS_BG : $r('app.color.page_surface'))
+      .backgroundColor(this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface'))
       .visibility(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? Visibility.Hidden : Visibility.Visible)
       .accessibilityLevel(this.watchParams && !this.watchMinimized && !this.watchSystemPip ? 'no-hide-descendants' : 'auto')
   }
@@ -8497,9 +9118,16 @@ struct Index {
       }, (params: WatchParams) => this.slotKeyFor(params))
 
       if (this.isShortsSideRailMode()) {
-        Column() {
-          this.sideRail(true)
-        }.position({ x: 0, y: 0 }).height('100%').zIndex(4)
+        if (this.useTabletButtonGroupRail()) {
+          Column() {
+            this.buildTabletShortsLeftRails()
+          }.position({ x: 0, y: 0 }).height('100%').zIndex(4)
+            .hitTestBehavior(HitTestMode.Transparent)
+        } else {
+          Column() {
+            this.sideRail(true)
+          }.position({ x: 0, y: 0 }).height('100%').zIndex(4)
+        }
       }
     }.width('100%').height(LayoutPolicy.matchParent).clip(true)
       .ignoreLayoutSafeArea(this.contentIgnoreSafeAreaEdges().length > 0 ? [LayoutSafeAreaType.SYSTEM] : [],

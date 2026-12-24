@@ -44,6 +44,7 @@ export struct NativeBrowsePage {
   @Prop bottomPadding: number = 16;
   @Prop viewportWidth: number = 0;
   @Prop activeMineRoute: string = '';
+  @Prop includeMineSettings: boolean = true;
   @StorageProp('videoLinkAccent') accent: string = '#175EE8';
   @StorageProp('qtubeHistoryRevision') @Watch('reloadLocalHistory') historyRevision: number = 0;
   @State @Watch('syncCardDataSource') snapshot: BrowseSnapshot | undefined = undefined;
@@ -94,8 +95,8 @@ export struct NativeBrowsePage {
   private searchLastPinchAt: number = 0;
 
   private syncCardDataSource(): void {
-    if (this.section === 'mine') {
-      // Never dump video cards below Settings on the Mine page; history & playlists open via dedicated entries.
+    if (this.section === 'mine' && this.includeMineSettings) {
+      // Phone Mine tab embeds Settings directly below Account/Library; keep video cards in dedicated entries.
       this.cardDataSource.replaceAll([]);
       return;
     }
@@ -186,7 +187,7 @@ export struct NativeBrowsePage {
     if (context) {
       this.cache = new HomeCache(context);
       this.progressLookup = new PlaybackProgress(context);
-      if (this.path === '/feed/history') {
+      if (this.path === '/feed/history' || (this.section === 'mine' && !this.includeMineSettings)) {
         this.historyStore = this.progressLookup;
         this.reloadLocalHistory();
       }
@@ -888,7 +889,10 @@ export struct NativeBrowsePage {
           }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
         }
       }.width('100%').borderRadius(22).clip(true).backgroundColor($r('app.color.settings_group_surface'))
-        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+        .border({
+          width: this.includeMineSettings ? 0.5 : 0.75,
+          color: this.includeMineSettings ? $r('app.color.settings_group_edge') : $r('app.color.page_rule')
+        })
     } else if (this.snapshot?.title || this.snapshot?.avatar) {
       Row({ space: 12 }) {
         if (this.snapshot?.avatar) {
@@ -1035,8 +1039,28 @@ export struct NativeBrowsePage {
                     .backgroundColor(this.accent).onClick(() => this.onSignIn())
                 }.width('100%').alignItems(HorizontalAlign.Start)
               }
-              if (this.section === 'mine') {
+              if (this.section === 'mine' && this.includeMineSettings) {
                 this.mineSettings()
+              }
+              if (this.section === 'mine' && !this.includeMineSettings &&
+                (this.localHistory.length > 0 || (this.snapshot?.cards?.length ?? 0) > 0)) {
+                Row() {
+                  Text(tr('最近观看', this.uiLocale))
+                    .fontSize(16.5)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(TEXT)
+                  Blank()
+                  Button(tr('全部历史', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                    .height(30)
+                    .fontSize(12.5)
+                    .fontColor(this.accent)
+                    .backgroundColor($r('app.color.page_raised'))
+                    .padding({ left: 11, right: 11 })
+                    .onClick(() => this.onBrowse('/feed/history', tr('历史记录', this.uiLocale)))
+                }
+                .width('100%')
+                .padding({ left: 2, right: 2, top: 4 })
+                .alignItems(VerticalAlign.Center)
               }
               if (this.message && !this.localHistory.length && this.section !== 'mine') {
                 Row({ space: 8 }) {
@@ -1113,7 +1137,7 @@ export struct NativeBrowsePage {
             }))
       }.width('100%').height('100%').onRefreshing(() => this.refresh(true))
     }.width('100%').height('100%')
-      .backgroundColor(this.section === 'mine' ? $r('app.color.settings_page_bg') : $r('app.color.page_surface'))
+      .backgroundColor(this.section === 'mine' && this.includeMineSettings ? $r('app.color.settings_page_bg') : $r('app.color.page_surface'))
       .direction(isRtlLocale(this.uiLocale) ? Direction.Rtl : Direction.Ltr)
   }
 }

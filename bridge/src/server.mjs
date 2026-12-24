@@ -45,7 +45,7 @@ void (async () => {
 })();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.21';
+export const BRIDGE_VERSION = '1.3.22';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -1084,6 +1084,52 @@ const server = http.createServer(async (req, res) => {
         gl: String(body.gl || 'US')
       });
       return sendJson(res, 200, data);
+    }
+
+    // qCloud YouTube Notifications & Community Post Creation
+    if (req.method === 'GET' && pathname === '/api/v1/notifications/unseen') {
+      const hl = parsedUrl.searchParams.get('hl') || 'zh-CN';
+      const gl = parsedUrl.searchParams.get('gl') || 'US';
+      const refresh = parsedUrl.searchParams.get('refresh') === '1';
+      const data = await engine.getNotificationUnseenCount({ hl, gl, refresh });
+      return sendJson(res, 200, { ok: true, ...data });
+    }
+    if (req.method === 'GET' && pathname === '/api/v1/notifications') {
+      const hl = parsedUrl.searchParams.get('hl') || 'zh-CN';
+      const gl = parsedUrl.searchParams.get('gl') || 'US';
+      const refresh = parsedUrl.searchParams.get('refresh') === '1';
+      const data = await engine.getNotifications({ hl, gl, refresh });
+      return sendJson(res, 200, { ok: true, ...data });
+    }
+    if (req.method === 'POST' && pathname === '/api/v1/notifications/read') {
+      const body = await readJsonBody(req);
+      const data = await engine.markNotificationsRead({
+        serializedInteraction: String(body.serializedInteraction || ''),
+        markAll: body.markAll === true,
+        hl: String(body.hl || 'zh-CN'),
+        gl: String(body.gl || 'US')
+      });
+      return sendJson(res, 200, data);
+    }
+    if (req.method === 'POST' && pathname === '/api/v1/create/post') {
+      const body = await readJsonBody(req);
+      try {
+        const data = await engine.createCommunityPost({
+          text: String(body.text || ''),
+          hl: String(body.hl || 'zh-CN'),
+          gl: String(body.gl || 'US')
+        });
+        return sendJson(res, 200, data);
+      } catch (postErr) {
+        const code = String(postErr?.code || (postErr?.message === 'SIGN_IN_REQUIRED' ? 'SIGN_IN_REQUIRED' : 'POST_FAILED'));
+        const statusCode = code === 'SIGN_IN_REQUIRED' ? 401 : (code === 'POST_NOT_AVAILABLE' ? 422 : 400);
+        return sendJson(res, statusCode, {
+          ok: false,
+          code,
+          error: postErr?.message || 'Failed to create post',
+          webPostUrl: String(postErr?.webPostUrl || 'https://www.youtube.com/feed/you')
+        });
+      }
     }
 
     // Combined HLS master playlist (pairs HLS video + HLS audio into a single libmpv-playable .m3u8)

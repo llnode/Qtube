@@ -36,6 +36,7 @@ import type {
   BridgeShortsPageResult,
   BridgeSubscribeResult,
   BridgeWatchDetailsResult,
+  CreatePostResult,
   PlaybackStatsReport
 } from './RemoteBridgeClient';
 
@@ -3555,5 +3556,136 @@ export class LocalInnerTubeClient {
       liked: action === 'like',
       disliked: action === 'dislike'
     };
+  }
+
+  static async createCommunityPost(text: string, hl: string, gl: string): Promise<CreatePostResult> {
+    const cleanText = (text || '').trim();
+    if (!cleanText) {
+      return { ok: false, postId: '', channelId: '', text: '', webPostUrl: 'https://www.youtube.com/feed/you', code: 'EMPTY', error: 'Post text is empty' };
+    }
+    const cookie = LocalInnerTubeClient.syncCookieScope();
+    if (!isSignedInYouTubeCookie(cookie)) {
+      return {
+        ok: false,
+        postId: '',
+        channelId: '',
+        text: cleanText,
+        webPostUrl: 'https://www.youtube.com/feed/you',
+        code: 'SIGN_IN_REQUIRED',
+        error: 'SIGN_IN_REQUIRED'
+      };
+    }
+    let channelId = '';
+    try {
+      const acctBody: Record<string, Object> = {};
+      acctBody['deviceTheme'] = 'DEVICE_THEME_SUPPORTED';
+      const menu = await LocalInnerTubeClient.postInnerTube('account/account_menu', acctBody, hl, gl, 8000);
+      const findUc = (node: Object | undefined, depth: number): void => {
+        if (channelId || !node || typeof node !== 'object' || depth > 20) return;
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i++) findUc(node[i] as Object, depth + 1);
+          return;
+        }
+        const obj = node as JsonObj;
+        const ep = asObj(obj['browseEndpoint']);
+        const bid = asStr(ep?.['browseId']);
+        if (bid.startsWith('UC') && bid.length >= 20) {
+          channelId = bid;
+          return;
+        }
+        const vals = Object.values(obj);
+        for (let i = 0; i < vals.length; i++) {
+          if (vals[i] && typeof vals[i] === 'object') findUc(vals[i] as Object, depth + 1);
+        }
+      };
+      findUc(menu, 0);
+    } catch (_) {}
+
+    const webPostUrl = channelId
+      ? ('https://www.youtube.com/channel/' + channelId + '/posts')
+      : 'https://www.youtube.com/feed/you';
+    if (!channelId) {
+      return {
+        ok: false,
+        postId: '',
+        channelId: '',
+        text: cleanText,
+        webPostUrl,
+        code: 'POST_NOT_AVAILABLE',
+        error: 'Channel ID unavailable'
+      };
+    }
+
+    let createParams = '';
+    try {
+      const browseBody: Record<string, Object> = {};
+      browseBody['browseId'] = channelId;
+      browseBody['params'] = 'EgVwb3N0c_IGBAoCSgA%3D';
+      const browseResp = await LocalInnerTubeClient.postInnerTube('browse', browseBody, hl, gl, 10000);
+      const findParams = (node: Object | undefined, depth: number): void => {
+        if (createParams || !node || typeof node !== 'object' || depth > 24) return;
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i++) findParams(node[i] as Object, depth + 1);
+          return;
+        }
+        const obj = node as JsonObj;
+        const dlg = asObj(obj['backstagePostDialogRenderer']) ?? asObj(obj['createBackstagePostDialogRenderer']);
+        if (dlg) {
+          const direct = asStr(dlg['createCommentParams']) ||
+            asStr(asObj(asObj(asObj(asObj(dlg['submitButton'])?.['buttonRenderer'])?.['serviceEndpoint'])?.['createCommentEndpoint'])?.['createCommentParams']);
+          if (direct.length >= 8) {
+            createParams = direct;
+            return;
+          }
+        }
+        const ep = asObj(obj['createCommentEndpoint']);
+        const epParams = asStr(ep?.['createCommentParams']);
+        if (epParams.length >= 8) {
+          createParams = epParams;
+          return;
+        }
+        const vals = Object.values(obj);
+        for (let i = 0; i < vals.length; i++) {
+          if (vals[i] && typeof vals[i] === 'object') findParams(vals[i] as Object, depth + 1);
+        }
+      };
+      findParams(browseResp, 0);
+    } catch (_) {}
+
+    if (!createParams) {
+      return {
+        ok: false,
+        postId: '',
+        channelId,
+        text: cleanText,
+        webPostUrl,
+        code: 'POST_NOT_AVAILABLE',
+        error: 'POST_NOT_AVAILABLE'
+      };
+    }
+
+    try {
+      const postBody: Record<string, Object> = {};
+      postBody['createCommentParams'] = createParams;
+      postBody['commentText'] = cleanText;
+      await LocalInnerTubeClient.postInnerTube('comment/create_comment', postBody, hl, gl, 12000);
+      return {
+        ok: true,
+        postId: 'post-' + Date.now().toString(),
+        channelId,
+        text: cleanText,
+        webPostUrl
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        postId: '',
+        channelId,
+        text: cleanText,
+        webPostUrl,
+        code: 'POST_NOT_AVAILABLE',
+        error: String((err as Error)?.message || err)
+      };
+    }
   }
 }

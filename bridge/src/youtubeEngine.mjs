@@ -76,6 +76,7 @@ function textOf(node) {
     const s = String(node.toString()).trim();
     if (s && s !== '[object Object]') return s;
   }
+  if (typeof node.simpleText === 'string') return node.simpleText.trim();
   if (typeof node.text === 'string') return node.text.trim();
   if (Array.isArray(node.runs)) {
     return node.runs.map(r => String(r?.text || '')).join('').trim();
@@ -558,6 +559,9 @@ export class YouTubeEngine {
     this.visionOsFailureCount = 0;
     this.commentActionCache = new Map(); // `${videoId}:${commentId}` -> { likeAction, unlikeAction, dislikeAction, undislikeAction, replyParams, repliesContinuation }
     this.videoCommentParams = new Map(); // `${videoId}` -> createCommentParams
+    this.notificationsCache = new Map(); // `${hl}|${gl}` -> { at, data }
+    this.unseenNotificationsCache = new Map(); // `${hl}|${gl}` -> { at, data }
+    this.myChannelId = '';
     this.prefetchInFlight = new Set();
     this.ytDlpVersion = '';
     this.lastError = '';
@@ -633,6 +637,8 @@ export class YouTubeEngine {
       evictOlder(this.browseContinuations, CONTINUATION_TTL_MS) +
       evictOlder(this.commentActionCache, COMMENT_META_TTL_MS) +
       evictOlder(this.videoCommentParams, COMMENT_META_TTL_MS) +
+      evictOlder(this.notificationsCache, 60_000) +
+      evictOlder(this.unseenNotificationsCache, 60_000) +
       sweepExpiredHeadCache(now) +
       sweepExpiredTranslateCache(now);
     while (this.shortsSeedParams.size > 32) {
@@ -699,6 +705,9 @@ export class YouTubeEngine {
     this.commentsInFlight.clear();
     this.commentActionCache.clear();
     this.videoCommentParams.clear();
+    this.notificationsCache.clear();
+    this.unseenNotificationsCache.clear();
+    this.myChannelId = '';
     return { ok: true, signedIn: this.signedIn };
   }
 
@@ -723,6 +732,9 @@ export class YouTubeEngine {
     this.commentsInFlight.clear();
     this.commentActionCache.clear();
     this.videoCommentParams.clear();
+    this.notificationsCache.clear();
+    this.unseenNotificationsCache.clear();
+    this.myChannelId = '';
     return { ok: true, signedIn: false };
   }
 
@@ -1291,6 +1303,327 @@ export class YouTubeEngine {
     }, 'en', 'US', 8_000);
     this.feedCache.clear();
     return { ok: true };
+  }
+
+  _extractNotificationsFromMenu(root) {
+    const items = [];
+    const seen = new Set();
+    let unseenHint = -1;
+
+    const extractNavTarget = (ep) => {
+      let videoId = '';
+      let isShorts = false;
+      let browsePath = '';
+      let url = '';
+      if (!ep || typeof ep !== 'object') {
+        return { videoId, isShorts, browsePath, url };
+      }
+      if (typeof ep.watchEndpoint?.videoId === 'string' && VIDEO_ID_RE.test(ep.watchEndpoint.videoId)) {
+        videoId = ep.watchEndpoint.videoId;
+      } else if (typeof ep.reelWatchEndpoint?.videoId === 'string' && VIDEO_ID_RE.test(ep.reelWatchEndpoint.videoId)) {
+        videoId = ep.reelWatchEndpoint.videoId;
+        isShorts = true;
+      }
+      const webUrl = String(ep.commandMetadata?.webCommandMetadata?.url || '').trim();
+      if (webUrl) {
+        url = webUrl.startsWith('/') ? `https://www.youtube.com${webUrl}` : webUrl;
+        if (!videoId) {
+          const watchM = /[?&]v=([A-Za-z0-9_-]{11})/.exec(webUrl) || /\/shorts\/([A-Za-z0-9_-]{11})/.exec(webUrl);
+          if (watchM) {
+            videoId = watchM[1];
+            if (/\/shorts\//.test(webUrl)) isShorts = true;
+          }
+        }
+        if (webUrl.startsWith('/') && !webUrl.startsWith('/watch') && !webUrl.startsWith('/shorts/')) {
+          browsePath = webUrl;
+        }
+      }
+      if (!browsePath && typeof ep.browseEndpoint?.canonicalBaseUrl === 'string' && ep.browseEndpoint.canonicalBaseUrl.startsWith('/')) {
+        browsePath = ep.browseEndpoint.canonicalBaseUrl;
+      } else if (!browsePath && typeof ep.browseEndpoint?.browseId === 'string' && ep.browseEndpoint.browseId.startsWith('UC')) {
+        browsePath = `/channel/${ep.browseEndpoint.browseId}`;
+      }
+      return { videoId, isShorts, browsePath, url };
+    };
+
+    const walk = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 28) return;
+      if (Array.isArray(node)) {
+        for (const el of node) walk(el, depth + 1);
+        return;
+      }
+      if (node.updateNotificationsUnseenCountAction && typeof node.updateNotificationsUnseenCountAction.unseenCount === 'number') {
+        unseenHint = Math.max(0, Math.floor(node.updateNotificationsUnseenCountAction.unseenCount));
+      }
+      const r = node.notificationRenderer;
+      if (r && typeof r === 'object') {
+        const message = textOf(r.shortMessage) || textOf(r.title);
+        if (message) {
+          const nav = extractNavTarget(r.navigationEndpoint);
+          const id = String(r.notificationId || `${nav.videoId || nav.browsePath || message.slice(0, 40)}_${textOf(r.sentTimeText)}`);
+          if (!seen.has(id)) {
+            seen.add(id);
+            const recordClickParams = String(
+              r.recordClickEndpoint?.recordNotificationInteractionsEndpoint?.serializedInteractionsRequest ||
+              r.navigationEndpoint?.recordNotificationInteractionsEndpoint?.serializedInteractionsRequest ||
+              ''
+            ).trim();
+            items.push({
+              id,
+              message,
+              sentTimeText: textOf(r.sentTimeText),
+              channelAvatar: bestThumb(r.thumbnail?.thumbnails || r.thumbnail),
+              videoThumb: bestThumb(r.videoThumbnail?.thumbnails || r.videoThumbnail),
+              videoId: nav.videoId,
+              isShorts: nav.isShorts,
+              browsePath: nav.browsePath,
+              url: nav.url,
+              read: r.read === true,
+              recordClickParams
+            });
+          }
+        }
+        return;
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') {
+          walk(val, depth + 1);
+        }
+      }
+    };
+
+    walk(root, 0);
+    const unreadInList = items.filter((it) => !it.read).length;
+    return {
+      items,
+      unseenCount: unseenHint >= 0 ? unseenHint : unreadInList
+    };
+  }
+
+  async getNotificationUnseenCount({ hl = 'zh-CN', gl = 'US', refresh = false } = {}) {
+    if (!this.signedIn) {
+      return { signedIn: false, unseenCount: 0, updatedAt: Date.now() };
+    }
+    const key = `${hl}|${gl}`;
+    const cached = this._getUnexpired(this.unseenNotificationsCache, key, 60_000);
+    if (!refresh && cached) {
+      return cached.data;
+    }
+    let unseenCount = 0;
+    try {
+      const resp = await this._postInnerTubeWeb('notification/get_unseen_count', {}, hl, gl, 8_000);
+      const actions = Array.isArray(resp?.actions) ? resp.actions : [];
+      for (const act of actions) {
+        const cnt = act?.updateNotificationsUnseenCountAction?.unseenCount;
+        if (typeof cnt === 'number' && Number.isFinite(cnt)) {
+          unseenCount = Math.max(0, Math.floor(cnt));
+          break;
+        }
+      }
+    } catch (err) {
+      if (String(err?.message || '') === 'SIGN_IN_REQUIRED') {
+        return { signedIn: false, unseenCount: 0, updatedAt: Date.now() };
+      }
+      throw err;
+    }
+    const data = { signedIn: true, unseenCount, updatedAt: Date.now() };
+    this._putBounded(this.unseenNotificationsCache, key, { at: Date.now(), data }, 16);
+    return data;
+  }
+
+  async getNotifications({ hl = 'zh-CN', gl = 'US', refresh = false } = {}) {
+    if (!this.signedIn) {
+      return { signedIn: false, unseenCount: 0, items: [], updatedAt: Date.now() };
+    }
+    const key = `${hl}|${gl}`;
+    const cached = this._getUnexpired(this.notificationsCache, key, 45_000);
+    if (!refresh && cached) {
+      return { ...cached.data, fromCache: true };
+    }
+    let resp;
+    try {
+      resp = await this._postInnerTubeWeb('notification/get_notification_menu', {
+        notificationsMenuRequestType: 'NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX'
+      }, hl, gl, 10_000);
+    } catch (err) {
+      if (String(err?.message || '') === 'SIGN_IN_REQUIRED') {
+        return { signedIn: false, unseenCount: 0, items: [], updatedAt: Date.now() };
+      }
+      throw err;
+    }
+    const parsed = this._extractNotificationsFromMenu(resp);
+    let unseenCount = parsed.unseenCount;
+    try {
+      const u = await this.getNotificationUnseenCount({ hl, gl, refresh });
+      if (u && typeof u.unseenCount === 'number') {
+        unseenCount = Math.max(unseenCount, u.unseenCount);
+      }
+    } catch (_) {}
+    const data = {
+      signedIn: true,
+      unseenCount,
+      items: parsed.items.slice(0, 50),
+      updatedAt: Date.now()
+    };
+    this._putBounded(this.notificationsCache, key, { at: Date.now(), data }, 16);
+    return { ...data, fromCache: false };
+  }
+
+  async markNotificationsRead({ serializedInteraction = '', markAll = false, hl = 'zh-CN', gl = 'US' } = {}) {
+    if (!this.signedIn) {
+      return { ok: false, code: 'SIGN_IN_REQUIRED', error: 'Sign in to YouTube first' };
+    }
+    const clean = String(serializedInteraction || '').trim();
+    if (clean) {
+      try {
+        await this._postInnerTubeWeb('notification/record_interactions', {
+          serializedInteractionRequest: clean
+        }, hl, gl, 8_000);
+      } catch (_) {}
+    }
+    for (const [k, entry] of this.notificationsCache.entries()) {
+      if (!entry?.data?.items) continue;
+      const nextItems = entry.data.items.map((it) => {
+        if (markAll || (clean && it.recordClickParams === clean)) {
+          return { ...it, read: true };
+        }
+        return it;
+      });
+      const nextUnseen = markAll ? 0 : Math.max(0, nextItems.filter((it) => !it.read).length);
+      this.notificationsCache.set(k, {
+        at: entry.at,
+        data: { ...entry.data, items: nextItems, unseenCount: nextUnseen }
+      });
+    }
+    if (markAll) {
+      for (const [k, entry] of this.unseenNotificationsCache.entries()) {
+        if (entry?.data) {
+          this.unseenNotificationsCache.set(k, { at: Date.now(), data: { ...entry.data, unseenCount: 0 } });
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  async _resolveMyChannelId(hl = 'zh-CN', gl = 'US') {
+    if (this.myChannelId && /^UC[A-Za-z0-9_-]{20,}$/.test(this.myChannelId)) {
+      return this.myChannelId;
+    }
+    const resp = await this._postInnerTubeWeb('account/account_menu', { deviceTheme: 'DEVICE_THEME_SUPPORTED' }, hl, gl, 8_000).catch(() => null);
+    let found = '';
+    const walk = (node, depth = 0) => {
+      if (found || !node || typeof node !== 'object' || depth > 22) return;
+      if (Array.isArray(node)) {
+        for (const el of node) walk(el, depth + 1);
+        return;
+      }
+      const bid = node.browseEndpoint?.browseId;
+      if (typeof bid === 'string' && /^UC[A-Za-z0-9_-]{20,}$/.test(bid)) {
+        found = bid;
+        return;
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') walk(val, depth + 1);
+      }
+    };
+    walk(resp, 0);
+    if (found) {
+      this.myChannelId = found;
+    }
+    return found;
+  }
+
+  async createCommunityPost({ text = '', hl = 'zh-CN', gl = 'US' } = {}) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+      throw new Error('Post text is empty');
+    }
+    if (cleanText.length > 5000) {
+      throw new Error('Post text exceeds maximum length (5000)');
+    }
+    if (!this.signedIn) {
+      throw new Error('SIGN_IN_REQUIRED');
+    }
+    const channelId = await this._resolveMyChannelId(hl, gl);
+    const webPostUrl = channelId
+      ? `https://www.youtube.com/channel/${channelId}/posts`
+      : 'https://www.youtube.com/feed/you';
+    if (!channelId) {
+      const err = new Error('Channel ID unavailable; please post via YouTube Web.');
+      err.code = 'POST_NOT_AVAILABLE';
+      err.webPostUrl = webPostUrl;
+      throw err;
+    }
+    // Browse the channel Posts tab (`EgVwb3N0c_IGBAoCSgA%3D`) to obtain a fresh signed createCommentParams token.
+    const browseResp = await this._postInnerTubeWeb('browse', {
+      browseId: channelId,
+      params: 'EgVwb3N0c_IGBAoCSgA%3D'
+    }, hl, gl, 10_000).catch(() => null);
+
+    let createParams = '';
+    const findPostParams = (node, depth = 0) => {
+      if (createParams || !node || typeof node !== 'object' || depth > 26) return;
+      if (Array.isArray(node)) {
+        for (const el of node) findPostParams(el, depth + 1);
+        return;
+      }
+      const dlg = node.backstagePostDialogRenderer || node.createBackstagePostDialogRenderer;
+      if (dlg && typeof dlg === 'object') {
+        const direct = dlg.createCommentParams ||
+          dlg.submitButton?.buttonRenderer?.serviceEndpoint?.createCommentEndpoint?.createCommentParams ||
+          dlg.sendButton?.buttonRenderer?.serviceEndpoint?.createCommentEndpoint?.createCommentParams ||
+          '';
+        if (typeof direct === 'string' && direct.length >= 8) {
+          createParams = direct;
+          return;
+        }
+      }
+      if (typeof node.createCommentEndpoint?.createCommentParams === 'string' &&
+          node.createCommentEndpoint.createCommentParams.length >= 8) {
+        createParams = node.createCommentEndpoint.createCommentParams;
+        return;
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') findPostParams(val, depth + 1);
+      }
+    };
+    findPostParams(browseResp, 0);
+
+    if (!createParams) {
+      const err = new Error('Direct community post token not exposed by YouTube for this channel; open YouTube Web to publish.');
+      err.code = 'POST_NOT_AVAILABLE';
+      err.webPostUrl = webPostUrl;
+      throw err;
+    }
+
+    const resp = await this._postInnerTubeWeb('comment/create_comment', {
+      createCommentParams: createParams,
+      commentText: cleanText
+    }, hl, gl, 12_000);
+    let postId = '';
+    const findPostId = (node, depth = 0) => {
+      if (postId || !node || typeof node !== 'object' || depth > 18) return;
+      if (Array.isArray(node)) {
+        for (const el of node) findPostId(el, depth + 1);
+        return;
+      }
+      if (typeof node.postId === 'string' && node.postId.trim()) {
+        postId = node.postId.trim();
+        return;
+      }
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') findPostId(val, depth + 1);
+      }
+    };
+    findPostId(resp, 0);
+
+    return {
+      ok: true,
+      postId,
+      channelId,
+      text: cleanText,
+      webPostUrl
+    };
   }
 
   async reportPlaybackStats({

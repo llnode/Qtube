@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BRIDGE_DIR = path.resolve(__dirname, '..');
 const ROOT = path.resolve(__dirname, '../..');
 
 function readRepo(relPath) {
@@ -120,4 +123,145 @@ test('Thermal & power hardening: hwdec default h264/hevc, 4-thread SW cap, 4K SW
   assert.ok(watchEts.includes('computeOutputFrameRateLimit') && watchEts.includes('audioOnlyBg') &&
     watchEts.includes('relatedVisibleLimit') && watchEts.includes('commentsVisibleLimit'),
     'Watch.ets must wire 4K SW fps cap, background audio-only source, and windowed related/comments rendering');
+});
+
+test('Tablet Qgram-style button-group sidebar, qCloud notifications, and YouTube upload/post creator flows', () => {
+  const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qtube-tablet-mock-'));
+  const hookPath = path.join(mockDir, 'mock-youtubei.mjs');
+  fs.writeFileSync(
+    hookPath,
+    `import { registerHooks } from 'node:module';
+const mockSrc = 'export class Innertube { static async create() { return {}; } } export const Log = { Level: { NONE: 0 }, setLevel() {} };';
+registerHooks({
+  resolve(specifier, ctx, next) {
+    if (specifier === 'youtubei.js') {
+      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(mockSrc) };
+    }
+    return next(specifier, ctx);
+  }
+});
+`,
+    'utf8'
+  );
+  const scriptBody = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { YouTubeEngine } from './src/youtubeEngine.mjs';
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qtube-test-notif-'));
+    try {
+      const engine = new YouTubeEngine(dir);
+      const unauth = await engine.getNotifications({ hl: 'zh-CN', gl: 'US', refresh: true });
+      assert.equal(unauth.signedIn, false);
+      assert.equal(unauth.items.length, 0);
+
+      engine.signedIn = true;
+      engine.cookieHeader = 'SAPISID=abc; SID=xyz';
+      const posted = [];
+      engine._postInnerTubeWeb = async (endpoint, body) => {
+        posted.push({ endpoint, body });
+        if (endpoint === 'notification/get_notification_menu') {
+          return {
+            actions: [{
+              openPopupAction: {
+                popup: {
+                  multiPageMenuRenderer: {
+                    sections: [{
+                      multiPageMenuNotificationSectionRenderer: {
+                        items: [{
+                          notificationRenderer: {
+                            notificationId: 'notif-1',
+                            shortMessage: { simpleText: 'MKBHD uploaded a new video' },
+                            sentTimeText: { simpleText: '1 hour ago' },
+                            read: false,
+                            thumbnail: { thumbnails: [{ url: 'https://yt3.ggpht.com/avatar.jpg', width: 88, height: 88 }] },
+                            videoThumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg', width: 480, height: 360 }] },
+                            navigationEndpoint: { watchEndpoint: { videoId: 'dQw4w9WgXcQ' } },
+                            recordClickEndpoint: { recordNotificationInteractionsEndpoint: { serializedInteractionsRequest: 'SER_CLICK_1' } }
+                          }
+                        }]
+                      }
+                    }]
+                  }
+                }
+              }
+            }]
+          };
+        }
+        if (endpoint === 'notification/get_unseen_count') {
+          return { actions: [{ updateNotificationsUnseenCountAction: { unseenCount: 3 } }] };
+        }
+        if (endpoint === 'notification/record_interactions') {
+          return { ok: true };
+        }
+        if (endpoint === 'account/account_menu') {
+          return { browseEndpoint: { browseId: 'UC1234567890123456789012' } };
+        }
+        if (endpoint === 'browse') {
+          return { backstagePostDialogRenderer: { createCommentParams: 'POST_TOKEN_12345678' } };
+        }
+        if (endpoint === 'comment/create_comment') {
+          return { actions: [{ createBackstagePostAction: { postId: 'UgkxTestPost123' } }] };
+        }
+        return {};
+      };
+
+      const notif = await engine.getNotifications({ hl: 'zh-CN', gl: 'US', refresh: true });
+      assert.equal(notif.signedIn, true);
+      assert.equal(notif.unseenCount, 3);
+      assert.equal(notif.items.length, 1);
+      assert.equal(notif.items[0].videoId, 'dQw4w9WgXcQ');
+      assert.equal(notif.items[0].read, false);
+
+      await engine.markNotificationsRead({ serializedInteraction: 'SER_CLICK_1', markAll: true });
+      assert.ok(posted.some((p) => p.endpoint === 'notification/record_interactions' && p.body.serializedInteractionRequest === 'SER_CLICK_1'));
+      const afterRead = await engine.getNotifications({ hl: 'zh-CN', gl: 'US', refresh: false });
+      assert.equal(afterRead.unseenCount, 0);
+      assert.equal(afterRead.items[0].read, true);
+
+      const postRes = await engine.createCommunityPost({ text: 'Hello Qtube subscribers!' });
+      assert.equal(postRes.ok, true);
+      assert.equal(postRes.postId, 'UgkxTestPost123');
+      assert.ok(posted.some((p) => p.endpoint === 'comment/create_comment' && p.body.createCommentParams === 'POST_TOKEN_12345678'));
+      console.log('TABLET_BRIDGE_OK');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  `;
+  try {
+    const out = execFileSync(process.execPath, [`--import=${hookPath}`, '--input-type=module', '-e', scriptBody], {
+      cwd: BRIDGE_DIR,
+      encoding: 'utf8',
+      timeout: 15_000
+    }).trim();
+    assert.equal(out.split('\n').pop(), 'TABLET_BRIDGE_OK');
+  } finally {
+    fs.rmSync(mockDir, { recursive: true, force: true });
+  }
+
+  const indexEts = readRepo('entry/src/main/ets/pages/Index.ets');
+  assert.ok(indexEts.includes('buildTabletTopRailContent') && indexEts.includes('buildTabletBottomRailContent') &&
+    indexEts.includes('buildTabletPageLeftRails') && indexEts.includes('buildTabletShortsLeftRails'),
+    'Index.ets must implement Qgram-style floating top & bottom button-group rail for Tablet');
+  assert.ok(indexEts.includes('builder: this.buildTabletPageTopRailTitle') &&
+    indexEts.includes('builder: this.buildTabletPageBottomRailTitle') &&
+    indexEts.includes('builder: this.buildTabletShortsTopRailTitle') &&
+    indexEts.includes('builder: this.buildTabletShortsBottomRailTitle'),
+    'Navigation.title builder references must be direct member references (never ternary) so ArkTS binds this');
+  const bottomStart = indexEts.indexOf('buildTabletBottomRailContent');
+  const bottomChunk = indexEts.slice(bottomStart, bottomStart + 1400);
+  const idxNotif = bottomChunk.indexOf("'通知'");
+  const idxCreate = bottomChunk.indexOf("'新增'");
+  const idxSettings = bottomChunk.indexOf("'设置'");
+  assert.ok(idxNotif > 0 && idxCreate > idxNotif && idxSettings > idxCreate,
+    'Bottom Tablet button group must place 通知 -> 新增 -> 设置 in exact order');
+  assert.ok(indexEts.includes('includeMineSettings: !this.usesSideRail()'),
+    'Tablet Mine tab must render dedicated My Page separated from Settings');
+  assert.ok(indexEts.includes('onShowFileSelector') && indexEts.includes('PhotoViewPicker'),
+    'Built-in YouTube browser must wire onShowFileSelector for Studio video upload & post image selection');
+  assert.ok(readRepo('bridge/src/server.mjs').includes("pathname === '/api/v1/notifications'") &&
+    readRepo('bridge/src/server.mjs').includes("pathname === '/api/v1/create/post'"),
+    'server.mjs must expose qCloud /api/v1/notifications and /api/v1/create/post endpoints');
 });

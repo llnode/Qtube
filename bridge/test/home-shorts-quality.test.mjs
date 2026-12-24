@@ -494,7 +494,7 @@ test('Static invariants: spam Shorts search removed & Home/Watch/Card/i18n featu
   assert.ok(index.includes('this.subscriptionsHeaderPillGroup()'));
   assert.equal(index.includes('mineHeaderPillGroup'), false, 'Mine page must not duplicate quick-action buttons in top header');
   assert.equal(index.includes('toggleBigScreenLandscape'), false, 'Big-screen/car mode toggle button must be removed from UI');
-  assert.ok(index.includes('if (this.activeTab !== 3)'));
+  assert.ok(index.includes('if (this.activeTab !== 3'));
   assert.ok(index.includes('Flex({ wrap: FlexWrap.Wrap'));
   assert.ok(index.includes("popupColor: $r('app.color.settings_group_surface')"));
   assert.ok(index.includes('.title({ builder: this.header, height: this.headerBarHeight() }, { backgroundColor: Color.Transparent })'));
