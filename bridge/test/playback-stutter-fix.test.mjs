@@ -22,7 +22,7 @@ test('v1.2.47: Watch.ets removes intrusive "正在缓冲视频" text pill & VOD 
   assert.match(watch, /\.accessibilityText\(tr\('正在缓冲视频',\s*this\.uiLocale\)\)/);
 });
 
-test('v1.2.47: C++ yt_stream_engine.hpp uses non-blocking DropPrefetch, post-seek fast chunk, byte-0 defer, and 2-chunk H2/H3 pipelining', () => {
+test('v1.2.47-48: C++ yt_stream_engine.hpp uses non-blocking DropPrefetch, 512 KiB first chunk, immediate byte-0 pipelining, and 2-chunk H2/H3 pipelining', () => {
   const hpp = read('entry/src/main/cpp/yt_stream_engine.hpp');
 
   assert.equal(hpp.includes('std::async(std::launch::async'), false,
@@ -30,9 +30,31 @@ test('v1.2.47: C++ yt_stream_engine.hpp uses non-blocking DropPrefetch, post-see
   assert.equal(hpp.includes('prefetch_->future.wait()'), false,
     'DropPrefetch must be strictly non-blocking and never wait on cancelled transfers');
   assert.match(hpp, /struct PrefetchState \{/);
+  assert.match(hpp, /WaitOrGetHeadBytes\(entry_,\s*1200\)/);
+  assert.match(hpp, /firstChunk \? 512 \* 1024 : 1536 \* 1024/);
   assert.match(hpp, /if \(!inPrefetch\) \{\s*DropPrefetch\(\);\s*isFirstChunk_ = true;\s*\}/);
-  assert.match(hpp, /const bool readyToPrefetch = curStart_ > 0 \|\| \(\(pos_ - curStart_\) \* 2 >= curLen\);/);
+  assert.match(hpp, /if \(!HasPrefetch\(\) && \(totalSize_ <= 0 \|\| nextPos < totalSize_\)\) \{\s*StartPrefetch\(nextPos, false\);\s*\}/);
   assert.match(hpp, /if \(slot->start > 0 && \(totalSize_ <= 0 \|\| slot->end \+ 1 < totalSize_\)\) \{\s*StartPrefetch\(slot->end \+ 1, false\);\s*\}/);
+});
+
+test('v1.2.48: default SW decode, full-core decode, zero-refresh surface recreate, IOS deferred, and fresh recovery generation', () => {
+  const cpp = read('entry/src/main/cpp/mpv_bridge.cpp');
+  const index = read('entry/src/main/ets/pages/Index.ets');
+  const mpvPlayer = read('entry/src/main/ets/player/MpvControlPlayer.ets');
+  const watch = read('entry/src/main/ets/pages/Watch.ets');
+  const solver = read('entry/src/main/ets/player/LocalStreamSolver.ets');
+
+  assert.match(cpp, /\{"vd-lavc-threads",\s*"0"\}/);
+  assert.match(cpp, /\{"hwdec-codecs",\s*hardwareDecode \? HwDecCodecsWhitelist\(\) : "no"\}/);
+  assert.match(cpp, /if \(!player\.hardwareDecodeRequested\) \{\s*return;\s*\}/);
+  assert.match(index, /hardwareDecode:\s*boolean\s*=\s*false;/);
+  assert.match(index, /all\['hardwareDecodeV4'\] !== undefined \? all\['hardwareDecodeV4'\] : false/);
+  assert.match(mpvPlayer, /const userHardwareDecode = stored === true;/);
+  assert.match(solver, /const DIRECT_RESOLVE_WARM_BYTES = 512 \* 1024;/);
+  assert.match(solver, /\(signedIn && c\.key === 'ANDROID_VR'\) \|\| c\.key === 'IOS'/);
+  assert.match(solver, /LocalStreamSolver\.ensureEjsReady\(c\.playerVariant \|\| 'tv', false\)/);
+  assert.match(watch, /private reopenAfterSurfaceRecreate\(\): boolean \{[\s\S]*?if \(this\.bridgeManifest && this\.activeBridgeVideoUrl\) \{[\s\S]*?this\.stopPlayerPolling\(\);\s*const nextGen = this\.generation;/);
+  assert.match(watch, /private retryCurrentVideo\(\): void \{[\s\S]*?this\.stopPlayerPolling\(\);\s*this\.closeNativePlayer\([^)]*\);\s*const gen = this\.generation;/);
 });
 
 test('v1.2.47: mpv_bridge.cpp syncs SW framedrop=decoder+vo, adds adaptive OHCodec 4K/HDR/drop fallback, and expands/syncs network cache', () => {

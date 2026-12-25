@@ -376,7 +376,7 @@ struct Index {
   @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
   @StorageLink(MINI_PLAYER_ENABLED_KEY) miniPlayerEnabled: boolean = true;
   @StorageLink(AUTO_TRANSLATE_CAPTIONS_KEY) autoTranslateCaptions: boolean = false;
-  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
+  @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
   @StorageLink(GLASS_INTENSITY_KEY) glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
   @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
   @StorageLink(AUDIO_DELAY_MS_KEY) audioDelayMs: number = 0;
@@ -1221,7 +1221,7 @@ struct Index {
       const autoTranslateCaptions = all['autoTranslateCaptions'] !== undefined ? all['autoTranslateCaptions'] : false;
       const storedGlassIntensity = all['glassIntensity'] !== undefined ? all['glassIntensity'] : DEFAULT_GLASS_INTENSITY;
       const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
-      const hardwareDecode = all['hardwareDecodeV3'] !== undefined ? all['hardwareDecodeV3'] : true;
+      const hardwareDecode = all['hardwareDecodeV4'] !== undefined ? all['hardwareDecodeV4'] : false;
       const bluetoothAutoSync = all['bluetoothAutoSync'] !== undefined ? all['bluetoothAutoSync'] : true;
       const storedAudioDelayMs = all['audioDelayMs'] !== undefined ? all['audioDelayMs'] : 0;
       if (typeof language === 'string' && CONTENT_LANGUAGES.some(choice => choice.value === language)) {
@@ -5572,7 +5572,7 @@ struct Index {
                   Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
                     .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
                       this.hardwareDecode = enabled;
-                      this.storeSetting('hardwareDecodeV3', enabled);
+                      this.storeSetting('hardwareDecodeV4', enabled);
                     })
                 }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
               }

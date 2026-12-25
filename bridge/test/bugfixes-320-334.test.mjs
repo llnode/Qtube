@@ -293,15 +293,15 @@ test('BUG-000332: local-native fast startup, HttpPool reuse, thumbnail concurren
   const card = readFileSync(join(ROOT, 'entry/src/main/ets/components/VideoCard.ets'), 'utf8');
   const innerTube = readFileSync(join(ROOT, 'entry/src/main/ets/player/LocalInnerTubeClient.ets'), 'utf8');
 
-  assert.match(ytEngineHpp, /WaitOrGetHeadBytes\(entry_,\s*2500\)/);
-  assert.match(ytEngineHpp, /firstChunk \? 128 \* 1024 : 512 \* 1024/);
-  assert.match(ytEngineHpp, /firstChunk \? 256 \* 1024 : 1536 \* 1024/);
-  assert.match(ytEngineHpp, /pos_ \* 2 >= headLen/);
+  assert.match(ytEngineHpp, /WaitOrGetHeadBytes\(entry_,\s*1200\)/);
+  assert.match(ytEngineHpp, /firstChunk \? 256 \* 1024 : 512 \* 1024/);
+  assert.match(ytEngineHpp, /firstChunk \? 512 \* 1024 : 1536 \* 1024/);
+  assert.match(ytEngineHpp, /if \(\(totalSize_ <= 0 \|\| headLen < totalSize_\) && !HasPrefetch\(\)\) \{\s*StartPrefetch\(headLen, false\);\s*\}/);
   assert.match(auth, /HttpPool\.requestText\(/);
   assert.match(thumbs, /HttpPool\.requestArrayBuffer\([\s\S]{0,180}MAX_THUMBNAIL_BYTES/);
   assert.match(thumbs, /while \(this\.active < 6 && this\.queue\.length > 0\)/);
   assert.match(card, /listener\.onDataChange\(idx\)/);
-  assert.match(innerTube, /prefetchIds\(orderedCards\.map\(c => c\.id\),\s*2,\s*1,\s*256 \* 1024\)/);
+  assert.match(innerTube, /prefetchIds\(orderedCards\.map\(c => c\.id\),\s*4,\s*2,\s*512 \* 1024\)/);
 });
 
 test('BUG-000334: 16 content regions, system region helper, and all 15 UI locales synchronized', () => {

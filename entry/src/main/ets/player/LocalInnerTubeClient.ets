@@ -1716,7 +1716,7 @@ export class LocalInnerTubeClient {
         { at: Date.now(), data: result },
         MAX_FEED_CACHE_ENTRIES
       );
-      LocalStreamSolver.prefetchIds(orderedCards.map(c => c.id), 2, 1, 256 * 1024);
+      LocalStreamSolver.prefetchIds(orderedCards.map(c => c.id), 4, 2, 512 * 1024);
     }
 
     hilog.warn(0, TAG, 'Local home chip=%{public}s refresh=%{public}s more=%{public}s cont=%{public}s cards=%{public}d chips=%{public}d signedIn=%{public}s',

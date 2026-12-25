@@ -3189,10 +3189,10 @@ export struct WatchPage {
     this.nativeCompleted = false;
     const start = this.isLiveStream ? 0 : Math.max(0, this.playbackTime);
     const id = this.params?.id || '';
-    const gen = this.generation;
     if (id && this.shouldUseBridgeMedia()) {
       this.stopPlayerPolling();
       this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
+      const gen = this.generation;
       this.bridgeFallbackWeb = false;
       this.bridgeManifest = undefined;
       this.activeBridgeVideoUrl = '';
@@ -3543,7 +3543,12 @@ export struct WatchPage {
     const audioOnlyBg = !videoOutputEnabled && !prepared && !this.params?.localPath && !this.isLiveStream && audioUrl.length > 0;
     const effectiveSource = audioOnlyBg ? audioUrl : source;
     const effectiveAudioUrl = audioOnlyBg ? '' : audioUrl;
-    const allowHardwareOverride = this.hwdecFallbackForCurrentVideo ? false : undefined;
+    const matchedFmt = this.bridgeManifest?.formats?.find(f => f.videoUrl === source);
+    const knownHeight = matchedFmt?.height || this.bridgeManifest?.height || this.nativeVideoHeight || 0;
+    const knownVcodec = (matchedFmt?.vcodec || '').toLowerCase();
+    const preEmptSw = this.hwdecFallbackForCurrentVideo || knownHeight >= 2000 ||
+      knownVcodec.includes('vp09.02') || /av01\.\d+\.\d+[mMhH]\.10/.test(knownVcodec);
+    const allowHardwareOverride = preEmptSw ? false : undefined;
     const outputFrameRateLimit = audioOnlyBg ? 0 : this.computeOutputFrameRateLimit(source);
     // Release any previous player BEFORE creating a new one on the same surface so mpv_bridge's
     // WaitForSurfaceRetirement(surface) actually waits for VkSwapchainKHR / BufferQueue teardown.
@@ -3703,7 +3708,6 @@ export struct WatchPage {
           }
           const resumeAt = this.isLiveStream ? 0 : Math.max(this.requestedStart, native.currentTime());
           const vid = this.params.id;
-          const gen = this.generation;
           const refreshBrokenCloud = !this.nativeVisible && isBridgeActiveNow();
           if (refreshBrokenCloud) {
             RemoteBridgeClient.invalidateStreamManifest(vid);
@@ -3713,12 +3717,13 @@ export struct WatchPage {
             hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed with hardware decode; retrying with software decode at %{public}d s (refresh=%{public}s)',
               Math.round(resumeAt), refreshBrokenCloud ? '1' : '0');
             this.stopPlayerPolling();
+            const nextGen = this.generation;
             this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
             this.bridgeManifest = undefined;
             this.activeBridgeVideoUrl = '';
             this.activeBridgeAudioUrl = '';
-            this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, refreshBrokenCloud).then((ok: boolean) => {
-              if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+            this.openBridgePlayback(nextGen, vid, resumeAt, undefined, undefined, refreshBrokenCloud).then((ok: boolean) => {
+              if (!ok && nextGen === this.generation && !this.nativeControl?.isActive()) {
                 this.bridgeFallbackWeb = true;
                 this.openLink(vid, resumeAt, !this.isPaused);
               }
@@ -3735,12 +3740,13 @@ export struct WatchPage {
             hilog.warn(0x0, 'QtubeBridge', 'Bridge MPV stream failed after refresh at %{public}d s; trying LocalStreamSolver',
               Math.round(resumeAt));
             this.stopPlayerPolling();
+            const nextGen = this.generation;
             this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
             this.bridgeManifest = undefined;
             this.activeBridgeVideoUrl = '';
             this.activeBridgeAudioUrl = '';
-            this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true, undefined, true).then((ok: boolean) => {
-              if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+            this.openBridgePlayback(nextGen, vid, resumeAt, undefined, undefined, true, undefined, true).then((ok: boolean) => {
+              if (!ok && nextGen === this.generation && !this.nativeControl?.isActive()) {
                 this.bridgeFallbackWeb = true;
                 this.openLink(vid, resumeAt, !this.isPaused);
               }
@@ -3879,7 +3885,6 @@ export struct WatchPage {
       Math.floor(time), Math.floor(this.duration));
     if (this.bridgeManifest !== undefined && this.params?.id) {
       const vid = this.params.id;
-      const gen = this.generation;
       const resumeAt = this.isLiveStream ? 0 : Math.max(0, time);
       const refreshStalledCloud = !this.nativeVisible && isBridgeActiveNow();
       if (refreshStalledCloud) {
@@ -3890,12 +3895,13 @@ export struct WatchPage {
         hilog.warn(0x0, 'QtubeBridge', 'Bridge stream stalled with hardware decode; retrying with software decode at %{public}d s (refresh=%{public}s)',
           Math.round(resumeAt), refreshStalledCloud ? '1' : '0');
         this.stopPlayerPolling();
+        const nextGen = this.generation;
         this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
         this.bridgeManifest = undefined;
         this.activeBridgeVideoUrl = '';
         this.activeBridgeAudioUrl = '';
-        this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, refreshStalledCloud).then((ok: boolean) => {
-          if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+        this.openBridgePlayback(nextGen, vid, resumeAt, undefined, undefined, refreshStalledCloud).then((ok: boolean) => {
+          if (!ok && nextGen === this.generation && !this.nativeControl?.isActive()) {
             this.bridgeFallbackWeb = true;
             this.openLink(vid, resumeAt, this.requestedAutoplay);
           }
@@ -3905,12 +3911,13 @@ export struct WatchPage {
       if (!this.retriedNativePlayback) {
         this.retriedNativePlayback = true;
         this.stopPlayerPolling();
+        const nextGen = this.generation;
         this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
         this.bridgeManifest = undefined;
         this.activeBridgeVideoUrl = '';
         this.activeBridgeAudioUrl = '';
-        this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true).then((ok: boolean) => {
-          if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+        this.openBridgePlayback(nextGen, vid, resumeAt, undefined, undefined, true).then((ok: boolean) => {
+          if (!ok && nextGen === this.generation && !this.nativeControl?.isActive()) {
             this.bridgeFallbackWeb = true;
             this.openLink(vid, resumeAt, this.requestedAutoplay);
           }
@@ -3922,12 +3929,13 @@ export struct WatchPage {
         hilog.warn(0x0, 'QtubeBridge', 'Bridge stream stalled after refresh at %{public}d s; trying LocalStreamSolver',
           Math.round(resumeAt));
         this.stopPlayerPolling();
+        const nextGen = this.generation;
         this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
         this.bridgeManifest = undefined;
         this.activeBridgeVideoUrl = '';
         this.activeBridgeAudioUrl = '';
-        this.openBridgePlayback(gen, vid, resumeAt, undefined, undefined, true, undefined, true).then((ok: boolean) => {
-          if (!ok && gen === this.generation && !this.nativeControl?.isActive()) {
+        this.openBridgePlayback(nextGen, vid, resumeAt, undefined, undefined, true, undefined, true).then((ok: boolean) => {
+          if (!ok && nextGen === this.generation && !this.nativeControl?.isActive()) {
             this.bridgeFallbackWeb = true;
             this.openLink(vid, resumeAt, this.requestedAutoplay);
           }
@@ -4474,7 +4482,12 @@ export struct WatchPage {
         lead = 0.85;
       }
       if (source) {
-        const allowHardwareOverride = this.hwdecFallbackForCurrentVideo ? false : undefined;
+        const matchedFmt = this.bridgeManifest?.formats?.find(f => f.videoUrl === source);
+    const knownHeight = matchedFmt?.height || this.bridgeManifest?.height || this.nativeVideoHeight || 0;
+    const knownVcodec = (matchedFmt?.vcodec || '').toLowerCase();
+    const preEmptSw = this.hwdecFallbackForCurrentVideo || knownHeight >= 2000 ||
+      knownVcodec.includes('vp09.02') || /av01\.\d+\.\d+[mMhH]\.10/.test(knownVcodec);
+    const allowHardwareOverride = preEmptSw ? false : undefined;
         const restoreLead = this.initialVideo.shorts ? Math.min(lead, 0.35) : lead;
         const restoreTimeout = this.initialVideo.shorts ? 2500 : 7500;
         const restoreTolerance = this.initialVideo.shorts ? 0.2 : 0.1;
@@ -6154,6 +6167,24 @@ export struct WatchPage {
       return true;
     }
     if (this.params?.id) {
+      // Reuse the already-resolved manifest & stream URLs in place on surface recreate instead of
+      // calling retryCurrentVideo() (which forces a full network re-solve with forceRefresh=true).
+      if (this.bridgeManifest && this.activeBridgeVideoUrl) {
+        const resumeAt = this.isLiveStream ? 0 : Math.max(this.requestedStart, this.playbackTime);
+        this.stopPlayerPolling();
+        const nextGen = this.generation;
+        this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
+        this.requestedStart = resumeAt;
+        this.nativeVisible = false;
+        this.nativeCompleted = false;
+        this.nativeStartAt = Date.now();
+        this.nativeProgressAt = this.nativeStartAt;
+        this.lastNativeProgress = resumeAt;
+        if (this.startSurfacePlayback(nextGen, this.activeBridgeVideoUrl, undefined, this.activeBridgeAudioUrl)) {
+          this.ensurePlaybackPolling();
+          return true;
+        }
+      }
       this.retryCurrentVideo();
       return true;
     }

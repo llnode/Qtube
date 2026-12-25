@@ -17,7 +17,7 @@ const TAG = 'QtubeMpv';
 
 export function isHardwareDecodeAllowed(): boolean {
   const stored = AppStorage.get<boolean>('qtubeHardwareDecode');
-  const userHardwareDecode = stored !== undefined ? stored : true;
+  const userHardwareDecode = stored === true;
   return userHardwareDecode && deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
 }
 

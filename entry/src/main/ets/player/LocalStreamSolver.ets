@@ -49,8 +49,8 @@ const SIGNED_IN_RESOLVE_BUDGET_MS = 12000;
 const MAX_ALT_AUDIO_PROBES = 2;
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_WARM_BYTES = 1024 * 1024;
-const DIRECT_RESOLVE_WARM_BYTES = 256 * 1024;
-const DIRECT_AUDIO_WARM_BYTES = 128 * 1024;
+const DIRECT_RESOLVE_WARM_BYTES = 512 * 1024;
+const DIRECT_AUDIO_WARM_BYTES = 256 * 1024;
 const MAX_WARM_BYTES = 2 * 1024 * 1024;
 const MAX_AUDIO_WARM_BYTES = 384 * 1024;
 
@@ -1596,11 +1596,11 @@ export class LocalStreamSolver {
           coldEjs.push(c);
           if (!triggeredWarm) {
             triggeredWarm = true;
-            LocalStreamSolver.ensureEjsReady('tv', false).catch(() => {});
+            LocalStreamSolver.ensureEjsReady(c.playerVariant || 'tv', false).catch(() => {});
           }
         } else if (c.needsEjs) {
           warmEjs.push(c);
-        } else if (signedIn && c.key === 'ANDROID_VR') {
+        } else if ((signedIn && c.key === 'ANDROID_VR') || c.key === 'IOS') {
           tailFallback.push(c);
         } else {
           fastCookieless.push(c);

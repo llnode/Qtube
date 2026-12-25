@@ -516,6 +516,9 @@ void MaybeSyncDecodePipelineLocked(Player& player, const char* triggerReason)
         const char* hwFramedrop = "vo";
         mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &hwFramedrop);
     }
+    if (!player.hardwareDecodeRequested) {
+        return;
+    }
     const bool is4k = player.width >= 2000 || player.height >= 2000 || player.displayHeight >= 2000;
     if (player.hdrSource && !player.hwdecFallbackTriggered && (usingOhcodec || player.hardwareDecodeRequested)) {
         ApplySwDecodeFallbackLocked(player, triggerReason ? triggerReason : "hdr-source");
@@ -1049,8 +1052,8 @@ napi_value Create(napi_env env, napi_callback_info info)
         // Follow the input transfer function so SDR clips keep their SDR surface.
         {"target-colorspace-hint", "yes"}, {"target-colorspace-hint-mode", "source"},
         {"ao", "ohaudio"}, {"audio-samplerate", "48000"}, {"hwdec", hardwareDecode ? "ohcodec-copy" : "no"}, {"vd-lavc-software-fallback", "yes"},
-        {"vd-lavc-threads", "4"},
-        {"hwdec-codecs", HwDecCodecsWhitelist()},
+        {"vd-lavc-threads", "0"},
+        {"hwdec-codecs", hardwareDecode ? HwDecCodecsWhitelist() : "no"},
         {"video-sync", "audio"}, {"framedrop", hardwareDecode ? "vo" : "decoder+vo"},
         // Lightweight libplacebo pipeline and persistent shader cache (preserve native FBO/swapchain for HDR & resize integrity).
         {"scale", "bilinear"}, {"cscale", "bilinear"}, {"dscale", "bilinear"},
