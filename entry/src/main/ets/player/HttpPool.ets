@@ -247,7 +247,8 @@ export class HttpPool {
     method: http.RequestMethod,
     headers?: Record<string, string>,
     connectTimeoutMs: number = 6000,
-    readTimeoutMs: number = 10000
+    readTimeoutMs: number = 10000,
+    maxLimitBytes?: number
   ): Promise<PooledBufferResponse> {
     const session = HttpPool.getSession(kind);
     if (session) {
@@ -281,6 +282,13 @@ export class HttpPool {
         );
         const resp = await session.fetch(req);
         const buf = resp.body ? resp.body : new ArrayBuffer(0);
+        if (maxLimitBytes && maxLimitBytes > 0 && buf.byteLength > maxLimitBytes) {
+          return {
+            status: 413,
+            body: new ArrayBuffer(0),
+            headers: normalizeResponseHeaders(resp.headers as Object)
+          };
+        }
         return {
           status: resp.statusCode,
           body: buf,
@@ -300,14 +308,18 @@ export class HttpPool {
 
     const client = http.createHttp();
     try {
-      const resp = await client.request(url, {
+      const opts: http.HttpRequestOptions = {
         method,
         header: headers,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         usingCache: false,
         connectTimeout: connectTimeoutMs,
         readTimeout: readTimeoutMs
-      });
+      };
+      if (maxLimitBytes && maxLimitBytes > 0) {
+        opts.maxLimit = maxLimitBytes;
+      }
+      const resp = await client.request(url, opts);
       const buf = resp.result instanceof ArrayBuffer ? resp.result : new ArrayBuffer(0);
       return {
         status: resp.responseCode,

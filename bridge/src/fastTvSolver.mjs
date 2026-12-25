@@ -633,13 +633,20 @@ export class FastTvSolver {
       const isVp9 = lowMime.includes('vp9') || lowMime.includes('vp09');
       const isAv1 = lowMime.includes('av01') || lowMime.includes('av1');
       const isMp4 = lowMime.startsWith('video/mp4');
+      const colorInfo = f.colorInfo || {};
+      const transfer = String(colorInfo.transferCharacteristics || '').toLowerCase();
+      const isHdr = lowMime.includes('vp09.02') ||
+        /av01\.\d+\.\d+[mMhH]\.10/.test(lowMime) ||
+        transfer.includes('smptest2084') ||
+        transfer.includes('arib_std_b67');
       // Match LocalApiHelpers#scoreVideoCandidate: AVC -> VP9 -> AV1 (HarmonyOS hwdec is h264/hevc only,
-      // so 1440p/4K VP9 WebM decodes far faster in software than AV1 MP4).
+      // so 1440p/4K VP9 WebM decodes far faster in software than AV1 MP4), and deprioritize HDR when SDR exists.
       let codecTier = isMp4 ? 5000 : 0;
       if (isAvc) codecTier = 30000;
       else if (isVp9) codecTier = 20000;
       else if (isAv1) codecTier = 10000;
-      const score = codecTier + Number(f.fps || 30) * 10 + Number(f.bitrate || 0) / 10000;
+      const hdrPenalty = isHdr ? -5000 : 0;
+      const score = codecTier + hdrPenalty + Number(f.fps || 30) * 10 + Number(f.bitrate || 0) / 10000;
       const prev = videoByHeight.get(h);
       if (!prev || score > prev.score) {
         videoByHeight.set(h, { format: f, score });
@@ -666,7 +673,10 @@ export class FastTvSolver {
       };
     });
 
-    const chosen = qualityList.find(q => q.height <= cappedHeight) || qualityList[qualityList.length - 1] || null;
+    const chosen = qualityList.find(q => {
+      const effectiveDim = (q.width > 0 && q.height > 0) ? Math.min(q.width, q.height) : q.height;
+      return effectiveDim <= cappedHeight;
+    }) || qualityList[qualityList.length - 1] || null;
     if (!hlsUrl && !chosen?.videoUrl && !bestMuxed?.url) {
       if (hasHttpsHls) {
         const solvedHls = this._decipherHlsUrl(rawHls, state?.preprocessedPlayer || '');
@@ -776,12 +786,44 @@ export class FastTvSolver {
     const dur = Number(result.durationSec || 0);
     const vClen = parseClenFromUrl(result.videoUrl);
     const aClen = parseClenFromUrl(result.audioUrl);
-    const shouldCheck = dur >= LATE_CUTOFF_MIN_DURATION_SEC || aClen > 1200 * 1024;
-    if (!shouldCheck) {
+    const shouldCheckLate = dur >= LATE_CUTOFF_MIN_DURATION_SEC || aClen > 1200 * 1024;
+    const headers = this._probeHeadersForClient(clientCfg, cookieHeader);
+    if (!shouldCheckLate) {
+      // Short VOD: still verify byte 0 on audio/video so immediate 403 streams fail over cleanly.
+      const [v0, a0] = await Promise.all([
+        result.videoUrl ? this._probeSingleByte(result.videoUrl, 0, headers) : Promise.resolve(206),
+        result.audioUrl ? this._probeSingleByte(result.audioUrl, 0, headers) : Promise.resolve(206)
+      ]);
+      if (v0 === 403) {
+        console.warn(`[FAST_SOLVER] ${clientCfg.key} rejected by short-VOD video byte-0 probe (HTTP 403, dur=${dur}s)`);
+        return false;
+      }
+      if (a0 === 403) {
+        if (Array.isArray(audioCandidates) && audioCandidates.length > 1) {
+          const altList = audioCandidates
+            .slice(1)
+            .filter(alt => alt?.url && alt.url !== result.audioUrl)
+            .slice(0, MAX_ALT_AUDIO_PROBES);
+          const probed = await Promise.all(altList.map(async (alt) => ({
+            alt,
+            altStatus: await this._probeSingleByte(alt.url, 0, headers)
+          })));
+          const winner = probed.find(p => p.altStatus === 206 || p.altStatus === 200);
+          if (winner) {
+            result.audioUrl = winner.alt.url;
+            for (const fmt of (result.formats || [])) {
+              fmt.audioUrl = winner.alt.url;
+              fmt.acodec = String(winner.alt.mimeType || fmt.acodec || '');
+            }
+            return true;
+          }
+        }
+        console.warn(`[FAST_SOLVER] ${clientCfg.key} rejected by short-VOD audio byte-0 probe (HTTP 403, dur=${dur}s)`);
+        return false;
+      }
       return true;
     }
 
-    const headers = this._probeHeadersForClient(clientCfg, cookieHeader);
     const vPos = computeLateProbeByte(vClen, dur);
     const aPos = computeLateProbeByte(aClen, dur);
 

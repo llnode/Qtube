@@ -87,7 +87,10 @@ export function buildUpstreamHeaders(targetUrl, cookieHeader) {
   const isVisionOs = hasYouTubeClientTag(targetUrl, 'VISIONOS');
   const isIosStream = hasYouTubeClientTag(targetUrl, 'IOS');
   const isAndroidVr = hasYouTubeClientTag(targetUrl, 'ANDROID_VR');
-  const isTvStream = hasYouTubeClientTag(targetUrl, 'TVHTML5');
+  const isAndroidMusic = hasYouTubeClientTag(targetUrl, 'ANDROID_MUSIC');
+  const isAndroid = hasYouTubeClientTag(targetUrl, 'ANDROID');
+  const isMweb = hasYouTubeClientTag(targetUrl, 'MWEB');
+  const isTvStream = hasYouTubeClientTag(targetUrl, 'TVHTML5') || hasYouTubeClientTag(targetUrl, 'TVHTML5_SIMPLY_EMBEDDED_PLAYER');
   if (isVisionOs) {
     // VISIONOS 1.02 uses Safari/visionOS UA and must NOT receive Web Cookie / Origin / Referer.
     return {
@@ -109,6 +112,29 @@ export function buildUpstreamHeaders(targetUrl, cookieHeader) {
       'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
       'Accept': '*/*',
       'Accept-Encoding': 'identity'
+    };
+  }
+  if (isAndroidMusic) {
+    return {
+      'User-Agent': 'com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14; gzip)',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+  }
+  if (isAndroid) {
+    return {
+      'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; gzip)',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity'
+    };
+  }
+  if (isMweb) {
+    return {
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36',
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity',
+      'Origin': 'https://m.youtube.com',
+      'Referer': 'https://m.youtube.com/'
     };
   }
   if (isTvStream) {
@@ -133,13 +159,21 @@ export function buildUpstreamHeaders(targetUrl, cookieHeader) {
 
 function parseClientRange(rangeHeader) {
   if (!rangeHeader) return null;
-  const m = /^bytes=(\d+)-(\d*)$/i.exec(String(rangeHeader).trim());
+  const trimmed = String(rangeHeader).trim();
+  const suffix = /^bytes=-(\d+)$/i.exec(trimmed);
+  if (suffix) {
+    const length = Number(suffix[1]);
+    if (!Number.isFinite(length) || length < 0) return null;
+    if (length === 0) return { start: 0, end: null, suffixLength: 0, invalid: true };
+    return { start: 0, end: null, suffixLength: length, invalid: false };
+  }
+  const m = /^bytes=(\d+)-(\d*)$/i.exec(trimmed);
   if (!m) return null;
   const start = Number(m[1]);
   const end = m[2] ? Number(m[2]) : null;
   if (!Number.isFinite(start) || start < 0) return null;
   if (end !== null && (!Number.isFinite(end) || end < start)) return null;
-  return { start, end };
+  return { start, end, suffixLength: 0 };
 }
 
 function parseTotalFromContentRange(cr) {
@@ -716,9 +750,23 @@ function delayMs(ms) {
  * stall watchdogs so libmpv/ffmpeg NEVER freezes when Google drops an idle or paused connection.
  */
 async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetchImpl = fetch) {
-  const clientRange = parseClientRange(req.headers.range);
-  const start = clientRange ? clientRange.start : 0;
+  const rawRange = parseClientRange(req.headers.range);
+  if (rawRange && rawRange.invalid) {
+    res.writeHead(416, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end();
+    return;
+  }
   let totalSize = parseClenFromUrl(targetUrl);
+  let clientRange = rawRange;
+  if (rawRange && rawRange.suffixLength > 0) {
+    if (totalSize > 0) {
+      const len = Math.min(totalSize, rawRange.suffixLength);
+      clientRange = { start: Math.max(0, totalSize - len), end: totalSize - 1, suffixLength: 0 };
+    } else {
+      clientRange = null;
+    }
+  }
+  const start = clientRange ? clientRange.start : 0;
 
   let clientClosed = false;
   let activeUpstreamCtrl = null;
@@ -737,7 +785,7 @@ async function handleChunkedVideoPlayback(req, res, targetUrl, baseHeaders, fetc
   if (!headValid && cacheKey && start < WARM_HEAD_BYTES && warmingPromises.has(cacheKey) && !clientClosed) {
     const inFlightWarm = warmingPromises.get(cacheKey);
     if (inFlightWarm) {
-      await Promise.race([inFlightWarm.catch(() => false), delayMs(1500)]);
+      await Promise.race([inFlightWarm.catch(() => false), delayMs(2500)]);
       if (!clientClosed && !res.destroyed) {
         cachedHead = headCache.get(cacheKey);
         headValid = Boolean(cachedHead && (Date.now() - cachedHead.at < HEAD_CACHE_TTL_MS));

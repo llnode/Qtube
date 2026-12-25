@@ -363,6 +363,60 @@ export function computeResizedFeedCardWidth(
   return undefined;
 }
 
+export type FullscreenOrientationKind =
+  'unchanged' |
+  'landscape' |
+  'auto_rotation_landscape' |
+  'portrait';
+
+export interface FullscreenOrientationInput {
+  deviceType: string;
+  isExternalDisplay: boolean;
+  isFoldableExpanded: boolean;
+  windowWidthVp: number;
+  windowHeightVp: number;
+  isShortsPortrait: boolean;
+  manualOverride?: BigScreenOverride;
+}
+
+const FOLDABLE_OR_LARGE_MIN_SHORT_SIDE_VP = 600;
+const FOLDABLE_OR_LARGE_MIN_WIDTH_VP = 640;
+const FOLDABLE_OR_LARGE_MIN_HEIGHT_VP = 500;
+
+/**
+ * Resolves whether entering Watch fullscreen should lock/rotate window orientation.
+ * - External projected displays (SuperLauncher / HiCar) keep explicit LANDSCAPE.
+ * - TV and car remain unchanged.
+ * - Tablets, 2in1 PCs, unfolded foldables (e.g. Mate X8), and large near-square windows
+ *   stay unchanged so fullscreen goes immersive without jarring forced rotation.
+ * - Regular/folded portrait phones keep portrait for vertical Shorts and auto-rotation
+ *   landscape for regular/horizontal videos.
+ */
+export function resolveFullscreenOrientation(input: FullscreenOrientationInput): FullscreenOrientationKind {
+  const device = input.deviceType || 'phone';
+  if (device === 'tv' || device === 'car') {
+    return 'unchanged';
+  }
+  if (input.isExternalDisplay) {
+    return 'landscape';
+  }
+  if (input.manualOverride === 'landscape') {
+    return 'auto_rotation_landscape';
+  }
+  const w = Number.isFinite(input.windowWidthVp) && input.windowWidthVp > 0 ? input.windowWidthVp : 0;
+  const h = Number.isFinite(input.windowHeightVp) && input.windowHeightVp > 0 ? input.windowHeightVp : 0;
+  const minSide = w > 0 && h > 0 ? Math.min(w, h) : 0;
+  const isLargeWindow = minSide >= FOLDABLE_OR_LARGE_MIN_SHORT_SIDE_VP ||
+    (w >= FOLDABLE_OR_LARGE_MIN_WIDTH_VP && h >= FOLDABLE_OR_LARGE_MIN_HEIGHT_VP);
+  if (device === 'tablet' || device === '2in1' || input.isFoldableExpanded || isLargeWindow) {
+    return 'unchanged';
+  }
+  if (input.isShortsPortrait) {
+    return 'portrait';
+  }
+  return 'auto_rotation_landscape';
+}
+
 export function parseContinuePayload(params?: Record<string, Object>): ContinueWatchPayload | undefined {
   if (!params) {
     return undefined;

@@ -1017,6 +1017,7 @@ export class LocalInnerTubeClient {
   private static homeLabelsByLocale: Map<string, TimedLabels> = new Map();
   private static shortsFeedCache: Map<string, TimedShortsResult> = new Map();
   private static shortsInFlight: Map<string, Promise<BridgeShortsPageResult>> = new Map();
+  private static shortsCancelGens: Map<string, number> = new Map();
   private static searchFeedCache: Map<string, TimedBrowseSnapshot> = new Map();
   private static browseCache: Map<string, TimedBrowseSnapshot> = new Map();
   private static browseInFlight: Map<string, Promise<BrowseSnapshot>> = new Map();
@@ -1238,7 +1239,8 @@ export class LocalInnerTubeClient {
     bodyFields: Record<string, Object>,
     hl: string,
     gl: string,
-    timeoutMs: number = 14000
+    timeoutMs: number = 14000,
+    maxAttemptsOverride?: number
   ): Promise<JsonObj> {
     const cookie = LocalInnerTubeClient.syncCookieScope();
     let visitorData = LocalYouTubeVisitor.peek();
@@ -1293,7 +1295,9 @@ export class LocalInnerTubeClient {
     }
 
     const bodyStr = JSON.stringify(payload);
-    const maxAttempts = isRetryableInnerTubeReadEndpoint(endpoint) ? 2 : 1;
+    const maxAttempts = maxAttemptsOverride !== undefined
+      ? Math.max(1, maxAttemptsOverride)
+      : (isRetryableInnerTubeReadEndpoint(endpoint) ? 2 : 1);
     let lastErr: Error = new Error('InnerTube ' + endpoint + ' failed');
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
@@ -1712,7 +1716,7 @@ export class LocalInnerTubeClient {
         { at: Date.now(), data: result },
         MAX_FEED_CACHE_ENTRIES
       );
-      LocalStreamSolver.prefetchIds(orderedCards.map(c => c.id), 4, 2, 512 * 1024);
+      LocalStreamSolver.prefetchIds(orderedCards.map(c => c.id), 2, 1, 256 * 1024);
     }
 
     hilog.warn(0, TAG, 'Local home chip=%{public}s refresh=%{public}s more=%{public}s cont=%{public}s cards=%{public}d chips=%{public}d signedIn=%{public}s',
@@ -1759,13 +1763,21 @@ export class LocalInnerTubeClient {
     seedParams: string,
     reset: boolean,
     targetCount: number,
-    seen: Set<string>
+    seen: Set<string>,
+    deadlineMs: number = 0,
+    cancelGen: number = -1
   ): Promise<ReelSequenceResult> {
-    const key = 'reel|' + hl + '|' + gl;
+    const scopeKey = hl + '|' + gl;
+    const key = 'reel|' + scopeKey;
     const collected: HomeCard[] = [];
     const savedTok = reset ? undefined : LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.shortsReelContinuations, key);
     let contToken = savedTok?.token ?? '';
     let hasMore = false;
+    const isStopped = (): boolean => (cancelGen >= 0 && cancelGen !== (LocalInnerTubeClient.shortsCancelGens.get(scopeKey) ?? 0));
+    const remainingBudget = (capMs: number): number => {
+      if (deadlineMs <= 0) return capMs;
+      return Math.min(capMs, deadlineMs - Date.now());
+    };
 
     const extractReelEndpoint = (cmd: JsonObj | undefined): JsonObj | undefined => {
       if (!cmd) return undefined;
@@ -1843,6 +1855,9 @@ export class LocalInnerTubeClient {
     try {
       const hadSavedToken = contToken.length > 0;
       const runSeedInit = async (allowSavedSeed: boolean): Promise<string> => {
+        if (isStopped() || remainingBudget(6000) < 1500) {
+          return '';
+        }
         const savedSeed = allowSavedSeed ? (seedParams || LocalInnerTubeClient.shortsSeedParams.get(key) || '') : '';
         const initBody: Record<string, Object> = {};
         if (savedSeed) {
@@ -1853,17 +1868,31 @@ export class LocalInnerTubeClient {
         }
         let initResp: JsonObj | undefined = undefined;
         try {
-          initResp = await LocalInnerTubeClient.postInnerTube('reel/reel_watch_sequence', initBody, hl, gl, 8000);
+          initResp = await LocalInnerTubeClient.postInnerTube(
+            'reel/reel_watch_sequence',
+            initBody,
+            hl,
+            gl,
+            Math.max(2000, remainingBudget(6000)),
+            1
+          );
         } catch (_) {
           initResp = undefined;
         }
         let nextTok = collectEntries(initResp);
-        if ((!nextTok || collected.length === 0) && savedSeed) {
+        if ((!nextTok || collected.length === 0) && savedSeed && !isStopped() && remainingBudget(6000) >= 2000) {
           const seedlessBody: Record<string, Object> = {};
           seedlessBody['inputType'] = 'REEL_WATCH_INPUT_TYPE_SEEDLESS';
           seedlessBody['sequenceParams'] = 'CA8%3D';
           try {
-            initResp = await LocalInnerTubeClient.postInnerTube('reel/reel_watch_sequence', seedlessBody, hl, gl, 8000);
+            initResp = await LocalInnerTubeClient.postInnerTube(
+              'reel/reel_watch_sequence',
+              seedlessBody,
+              hl,
+              gl,
+              Math.max(2000, remainingBudget(6000)),
+              1
+            );
           } catch (_) {
             initResp = undefined;
           }
@@ -1877,9 +1906,19 @@ export class LocalInnerTubeClient {
       }
 
       for (let step = 0; step < 3 && collected.length < targetCount && contToken; step++) {
+        if (isStopped() || remainingBudget(6000) < 1500) {
+          break;
+        }
         const contBody: Record<string, Object> = {};
         contBody['continuation'] = contToken;
-        const resp = await LocalInnerTubeClient.postInnerTube('reel/reel_watch_sequence', contBody, hl, gl, 8000);
+        const resp = await LocalInnerTubeClient.postInnerTube(
+          'reel/reel_watch_sequence',
+          contBody,
+          hl,
+          gl,
+          Math.max(2000, remainingBudget(6000)),
+          1
+        );
         const nextTok = collectEntries(resp);
         if (!nextTok || nextTok === contToken) {
           contToken = '';
@@ -1888,13 +1927,20 @@ export class LocalInnerTubeClient {
         contToken = nextTok;
       }
       // If a stale continuation token yielded 0 cards, discard it and bootstrap a fresh seedless sequence once.
-      if (collected.length === 0 && hadSavedToken) {
+      if (collected.length === 0 && hadSavedToken && !isStopped() && remainingBudget(6000) >= 2000) {
         LocalInnerTubeClient.shortsReelContinuations.delete(key);
         contToken = await runSeedInit(false);
-        if (collected.length < targetCount && contToken) {
+        if (collected.length < targetCount && contToken && !isStopped() && remainingBudget(6000) >= 2000) {
           const contBody: Record<string, Object> = {};
           contBody['continuation'] = contToken;
-          const resp = await LocalInnerTubeClient.postInnerTube('reel/reel_watch_sequence', contBody, hl, gl, 8000);
+          const resp = await LocalInnerTubeClient.postInnerTube(
+            'reel/reel_watch_sequence',
+            contBody,
+            hl,
+            gl,
+            Math.max(2000, remainingBudget(6000)),
+            1
+          );
           const nextTok = collectEntries(resp);
           contToken = nextTok && nextTok !== contToken ? nextTok : '';
         }
@@ -1914,7 +1960,7 @@ export class LocalInnerTubeClient {
       hilog.warn(0, TAG, 'Local shorts reel_watch_sequence error: %{public}s', String((err as Error)?.message || err));
     }
 
-    if (collected.length > 0) {
+    if (collected.length > 0 && !isStopped() && (deadlineMs <= 0 || deadlineMs - Date.now() >= 2000)) {
       await LocalInnerTubeClient.hydrateShortsOembed(collected);
     }
     return { cards: collected, hasMore };
@@ -1961,6 +2007,15 @@ export class LocalInnerTubeClient {
     const signedIn = isSignedInYouTubeCookie(cookie);
     const key = hl + '|' + gl;
     const seedKey = 'reel|' + hl + '|' + gl;
+    const prevGen = LocalInnerTubeClient.shortsCancelGens.get(key) ?? 0;
+    const cancelGen = refresh ? prevGen + 1 : prevGen;
+    if (refresh) {
+      LocalInnerTubeClient.shortsCancelGens.set(key, cancelGen);
+    }
+    const budgetMs = more ? 9000 : 11000;
+    const deadlineMs = Date.now() + budgetMs;
+    const isStopped = (): boolean => cancelGen !== (LocalInnerTubeClient.shortsCancelGens.get(key) ?? 0);
+    const remainingBudget = (capMs: number): number => Math.min(capMs, deadlineMs - Date.now());
 
     const collected: HomeCard[] = [];
     const seen = new Set<string>();
@@ -2000,6 +2055,9 @@ export class LocalInnerTubeClient {
     if (!more) {
       let nextCont = '';
       for (let round = 0; round < 2 && collected.length < 16; round++) {
+        if (isStopped() || remainingBudget(7000) < 1800) {
+          break;
+        }
         const body: Record<string, Object> = {};
         if (nextCont) {
           body['continuation'] = nextCont;
@@ -2007,7 +2065,14 @@ export class LocalInnerTubeClient {
           body['browseId'] = 'FEwhat_to_watch';
         }
         try {
-          const data = await LocalInnerTubeClient.postInnerTube('browse', body, hl, gl, 12000);
+          const data = await LocalInnerTubeClient.postInnerTube(
+            'browse',
+            body,
+            hl,
+            gl,
+            Math.max(2000, remainingBudget(7000)),
+            1
+          );
           const batch: HomeCard[] = [];
           const batchSeen = new Set<string>();
           const conts: string[] = [];
@@ -2028,9 +2093,16 @@ export class LocalInnerTubeClient {
         }
       }
 
-      if (signedIn && collected.length < 16) {
+      if (signedIn && collected.length < 16 && !isStopped() && remainingBudget(6000) >= 3000) {
         try {
-          const subData = await LocalInnerTubeClient.postInnerTube('browse', { 'browseId': 'FEsubscriptions' }, hl, gl, 12000);
+          const subData = await LocalInnerTubeClient.postInnerTube(
+            'browse',
+            { 'browseId': 'FEsubscriptions' },
+            hl,
+            gl,
+            Math.max(2000, remainingBudget(6000)),
+            1
+          );
           const subBatch: HomeCard[] = [];
           const subSeen = new Set<string>();
           collectRawVideoCards(subData, subSeen, subBatch, {
@@ -2062,14 +2134,16 @@ export class LocalInnerTubeClient {
     //    use YouTube's real `/youtubei/v1/reel/reel_watch_sequence` personalized queue instead of
     //    generic hashtag search fallback queries (which caused unrelated ad/clickbait Shorts).
     let reelHasMore = false;
-    if (more || collected.length < 24) {
+    if ((more || collected.length < 24) && !isStopped() && remainingBudget(6000) >= 1500) {
       const seq = await LocalInnerTubeClient.fetchShortsReelSequence(
         hl,
         gl,
         seedParamsOut.length > 0 ? seedParamsOut[0] : '',
         refresh && !more,
         more ? 20 : Math.max(16, 28 - collected.length),
-        seen
+        seen,
+        deadlineMs,
+        cancelGen
       );
       addCards(seq.cards);
       reelHasMore = seq.hasMore;
@@ -2077,10 +2151,13 @@ export class LocalInnerTubeClient {
 
     // 3. Fallback when reel_watch_sequence returns empty/few items on `more=true`:
     //    pull additional personalized Shorts shelves from persisted Home continuations instead of returning count=0.
-    if (more && collected.length < 6) {
+    if (more && collected.length < 6 && !isStopped() && remainingBudget(6000) >= 1800) {
       const savedHome = LocalInnerTubeClient.getFreshToken(LocalInnerTubeClient.shortsContinuations, key);
       let cont = savedHome?.token ?? '';
       for (let round = 0; round < 3 && collected.length < 12; round++) {
+        if (isStopped() || remainingBudget(6000) < 1800) {
+          break;
+        }
         const body: Record<string, Object> = {};
         if (cont) {
           body['continuation'] = cont;
@@ -2090,7 +2167,14 @@ export class LocalInnerTubeClient {
           break;
         }
         try {
-          const data = await LocalInnerTubeClient.postInnerTube('browse', body, hl, gl, 10000);
+          const data = await LocalInnerTubeClient.postInnerTube(
+            'browse',
+            body,
+            hl,
+            gl,
+            Math.max(2000, remainingBudget(6000)),
+            1
+          );
           const batch: HomeCard[] = [];
           const batchSeen = new Set<string>();
           const conts: string[] = [];
@@ -2123,6 +2207,15 @@ export class LocalInnerTubeClient {
       } else {
         LocalInnerTubeClient.shortsContinuations.delete(key);
       }
+    }
+
+    // If superseded by a newer refresh for the same locale, return immediately without polluting caches.
+    if (isStopped()) {
+      return {
+        cards: collected,
+        hasMore: false,
+        personalized: signedIn
+      };
     }
 
     // Soft deduplication matching cloud `youtubeEngine.mjs` (never starves page to empty)

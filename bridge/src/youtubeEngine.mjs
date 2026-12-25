@@ -3393,7 +3393,12 @@ export class YouTubeEngine {
       }
 
       // 3. Last-resort fallback: serialized yt-dlp (max 1 concurrent subprocess so traffic never starves CPU)
+      const ytDlpDeadline = Date.now() + 14_000;
       const runYtDlp = (useCookies) => this._withYtDlpLock(async () => {
+        const remainingMs = ytDlpDeadline - Date.now();
+        if (remainingMs < 2_500) {
+          throw new Error('yt_dlp_timeout');
+        }
         const args = [
           '--js-runtimes', 'node',
           '--dump-single-json',
@@ -3414,7 +3419,7 @@ export class YouTubeEngine {
         }
         args.push(`https://www.youtube.com/watch?v=${id}`);
         try {
-          return await this._spawnYtDlpJson(args, 10_000, 16 * 1024 * 1024);
+          return await this._spawnYtDlpJson(args, Math.min(10_000, remainingMs), 16 * 1024 * 1024);
         } finally {
           if (tmpCookiePath) {
             try { fs.unlinkSync(tmpCookiePath); } catch (_) {}
@@ -3465,8 +3470,14 @@ export class YouTubeEngine {
         const h = Number(f.height);
         const isHls = f.protocol === 'm3u8_native' || f.url.includes('hls_playlist') || f.url.includes('.m3u8');
         const isAvc = /avc1|h264/i.test(String(f.vcodec));
-        const hlsBonus = (isHls && bestHlsAudio) ? 50000 : 0;
-        const score = hlsBonus + (isAvc ? 10000 : 0) + Number(f.fps || 30) * 10 + Number(f.tbr || 0) / 1000;
+        const isVp9 = /vp9|vp09/i.test(String(f.vcodec));
+        const isHdr = /vp09\.02|av01\.\d+\.\d+[mMhH]\.10|hdr/i.test(String(f.vcodec)) || /smpte|arib|bt2020|hlg/i.test(String(f.dynamic_range || ''));
+        // Prefer progressive/DASH MP4 over separate HLS VOD playlists (which add manifest indirection
+        // and hurt start/seek latency); keep HLS VOD strictly as fallback when no non-HLS stream exists.
+        const nonHlsBonus = !isHls ? 50000 : 0;
+        const codecBonus = isAvc ? 10000 : (isVp9 ? 5000 : 0);
+        const hdrPenalty = isHdr ? -5000 : 0;
+        const score = nonHlsBonus + codecBonus + hdrPenalty + Number(f.fps || 30) * 10 + Number(f.tbr || 0) / 1000;
         const prev = videoByHeight.get(h);
         if (!prev || score > prev.score) {
           videoByHeight.set(h, { format: f, score, isHls });
@@ -3496,7 +3507,10 @@ export class YouTubeEngine {
         };
       });
 
-      const chosen = qualityList.find(q => q.height <= cappedHeight) || qualityList[qualityList.length - 1] || null;
+      const chosen = qualityList.find(q => {
+        const effectiveDim = (q.width > 0 && q.height > 0) ? Math.min(q.width, q.height) : q.height;
+        return effectiveDim <= cappedHeight;
+      }) || qualityList[qualityList.length - 1] || null;
       const isLive = Boolean(info.is_live);
       const hlsUrl = isLive
         ? (info.manifest_url || formats.find(f => f?.url && /m3u8/.test(String(f.protocol || f.url)))?.url || '')

@@ -648,7 +648,7 @@ test('Tablet/PC Shorts layout: Qwitter-width icon-only left rail + docked right 
   assert.equal(watchBugfixSrc.includes('if (this.firstPartySource && this.embedDenied)'), false);
   assert.ok(watchBugfixSrc.includes('!this.embedDenied && !this.embeddingBlocked'));
   assert.ok(watchBugfixSrc.includes('fetchStreamManifest(id, preferredHeight, false, false)'));
-  assert.ok(watchBugfixSrc.includes('this.initialVideo.shorts ? 10000 : 16000'));
+  assert.ok(watchBugfixSrc.includes('this.initialVideo.shorts ? 8000 : 10000'));
 
   const deploySrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'VpsDeployService.ets'), 'utf8');
   const serverSrc = fs.readFileSync(path.join(ROOT, 'bridge/src/server.mjs'), 'utf8');

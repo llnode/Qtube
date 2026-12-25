@@ -1,5 +1,6 @@
 import { url as arkUrl } from '@kit.ArkTS';
 import { connection } from '@kit.NetworkKit';
+import { i18n } from '@kit.LocalizationKit';
 
 export interface SettingChoice {
   value: string;
@@ -14,6 +15,8 @@ export const HIDE_SUB_SHORTS_KEY = 'qtubeHideSubShorts';
 export const HOME_HIDE_WATCHED_KEY = 'qtubeHomeHideWatched';
 export const SYNC_YT_HISTORY_KEY = 'qtubeSyncYtHistory';
 export const AUTOPLAY_NEXT_KEY = 'qtubeAutoplayNext';
+export const MINI_PLAYER_ENABLED_KEY = 'qtubeMiniPlayerEnabled';
+export const AUTO_TRANSLATE_CAPTIONS_KEY = 'qtubeAutoTranslateCaptions';
 export type GlassIntensity = 'strong' | 'balanced' | 'subtle' | 'off';
 export const GLASS_INTENSITY_KEY = 'qtubeGlassIntensity';
 export const DEFAULT_GLASS_INTENSITY: GlassIntensity = 'balanced';
@@ -79,14 +82,22 @@ export const CONTENT_LANGUAGES: SettingChoice[] = [
   { value: 'tr', label: 'Türkçe' }, { value: 'ar', label: 'العربية' }
 ];
 export const CONTENT_REGIONS: SettingChoice[] = [
-  { value: '', label: '默认' },
+  { value: '', label: '跟随系统' },
   { value: 'HK', label: '中国香港' },
   { value: 'TW', label: '中国台湾' },
   { value: 'US', label: '美国' },
-  { value: 'GB', label: '英国' },
   { value: 'JP', label: '日本' },
   { value: 'KR', label: '韩国' },
-  { value: 'SG', label: '新加坡' }
+  { value: 'GB', label: '英国' },
+  { value: 'DE', label: '德国' },
+  { value: 'FR', label: '法国' },
+  { value: 'IN', label: '印度' },
+  { value: 'SG', label: '新加坡' },
+  { value: 'AU', label: '澳大利亚' },
+  { value: 'CA', label: '加拿大' },
+  { value: 'CN', label: '中国' },
+  { value: 'MO', label: '中国澳门' },
+  { value: 'DK', label: '丹麦' }
 ];
 
 export function qualityChoiceToMaxHeight(choice: string, fallbackHeight: number = 1080): number {
@@ -178,6 +189,25 @@ function readAppStorageString(key: string): string {
   }
 }
 
+export function resolveSystemContentRegion(): string {
+  try {
+    const raw = (i18n.System.getSystemRegion() || '').trim().toUpperCase();
+    // Preserve prior US fallback when system region is CN (explicit CN stays selectable in CONTENT_REGIONS).
+    if (/^[A-Z]{2}$/.test(raw) && raw !== 'CN') {
+      return raw;
+    }
+  } catch (_) {}
+  return 'US';
+}
+
+export function effectiveContentRegion(): string {
+  const explicit = readAppStorageString('qtubeContentRegion').trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(explicit)) {
+    return explicit;
+  }
+  return resolveSystemContentRegion();
+}
+
 export function effectiveYouTubeLanguage(): string {
   const explicit = readAppStorageString('qtubeContentLanguage');
   if (explicit) {
@@ -189,13 +219,13 @@ export function effectiveYouTubeLanguage(): string {
 
 export function youtubeLocaleParams(): string {
   const language = effectiveYouTubeLanguage();
-  const region = readAppStorageString('qtubeContentRegion');
+  const explicitRegion = readAppStorageString('qtubeContentRegion');
   const query: string[] = [];
   if (language) {
     query.push('hl=' + encodeURIComponent(language));
   }
-  if (region) {
-    query.push('gl=' + encodeURIComponent(region));
+  if (explicitRegion) {
+    query.push('gl=' + encodeURIComponent(explicitRegion));
   }
   return query.join('&');
 }

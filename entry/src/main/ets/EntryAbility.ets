@@ -6,7 +6,13 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { QmartBugSdk } from '@qmart/bug-sdk';
-import { AUTOPLAY_NEXT_KEY, DEFAULT_GLASS_INTENSITY, GLASS_INTENSITY_KEY } from './player/PlaybackPreferences';
+import {
+  AUTO_TRANSLATE_CAPTIONS_KEY,
+  AUTOPLAY_NEXT_KEY,
+  DEFAULT_GLASS_INTENSITY,
+  GLASS_INTENSITY_KEY,
+  MINI_PLAYER_ENABLED_KEY
+} from './player/PlaybackPreferences';
 import { initializeUiLanguage, resolveSystemUiLocale, updateSystemUiLanguage } from './i18n/UiLanguage';
 import { OnboardingPreferences } from './legal/OnboardingPreferences';
 import {
@@ -53,6 +59,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
     AppStorage.setOrCreate(AUTOPLAY_NEXT_KEY, true);
+    AppStorage.setOrCreate(MINI_PLAYER_ENABLED_KEY, true);
+    AppStorage.setOrCreate(AUTO_TRANSLATE_CAPTIONS_KEY, false);
     AppStorage.setOrCreate(GLASS_INTENSITY_KEY, DEFAULT_GLASS_INTENSITY);
     this.syncResolvedDark();
     try {
@@ -86,6 +94,8 @@ export default class EntryAbility extends UIAbility {
         'qidSignedIn': AppStorage.get<boolean>(QID_SIGNED_IN_KEY) === true,
         'bigScreenLandscape': AppStorage.get<boolean>('qtubeBigScreenLandscape') === true,
         'autoplayNext': AppStorage.get<boolean>(AUTOPLAY_NEXT_KEY) !== false,
+        'miniPlayerEnabled': AppStorage.get<boolean>(MINI_PLAYER_ENABLED_KEY) !== false,
+        'autoTranslateCaptions': AppStorage.get<boolean>(AUTO_TRANSLATE_CAPTIONS_KEY) === true,
         'glassIntensity': AppStorage.get<string>(GLASS_INTENSITY_KEY) ?? DEFAULT_GLASS_INTENSITY
       })
     });

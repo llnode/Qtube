@@ -599,6 +599,8 @@ bool ProcessEventLocked(Player& player, const mpv_event* event)
                  text.find("Failed to create ohcodec") != std::string::npos ||
                  text.find("Failed to init ohcodec") != std::string::npos ||
                  text.find("Failed to alloc ohcodec") != std::string::npos ||
+                 text.find("Failed to configure ohcodec") != std::string::npos ||
+                 text.find("ohcodec decode failed") != std::string::npos ||
                  text.find("Invalid width/height") != std::string::npos)) {
                 player.hwdecFallbackTriggered = true;
                 const char* noHwdec = "no";
@@ -1007,23 +1009,31 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "demuxer-lavf-analyzeduration", "0.5");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
     } else if (isBridgeUrl || isLocalProxyUrl || isDirectYouTube) {
-        const bool isProxyLiveHls = url.find("&hls=1") != std::string::npos ||
+        const bool isVodMasterHls = url.find("/master.m3u8") != std::string::npos;
+        const bool isProxyHls = isVodMasterHls ||
+            url.find("&hls=1") != std::string::npos ||
             url.find("hls_variant") != std::string::npos ||
             url.find("hls_playlist") != std::string::npos ||
             url.find("yt_live_broadcast") != std::string::npos ||
             url.find(".m3u8") != std::string::npos;
+        const bool isProxyLiveHls = isProxyHls && !isVodMasterHls;
         mpv.option(handle, "cache", "yes");
         mpv.option(handle, "cache-secs", "10");
         mpv.option(handle, "demuxer-readahead-secs", "8");
         mpv.option(handle, "demuxer-max-bytes", "16MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "4MiB");
-        mpv.option(handle, "demuxer-lavf-probesize", isProxyLiveHls ? "1048576" : "262144");
-        mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyLiveHls ? "1.5" : "0.5");
+        mpv.option(handle, "demuxer-lavf-probesize", isProxyHls ? "1048576" : "262144");
+        mpv.option(handle, "demuxer-lavf-analyzeduration", isProxyHls ? "1.5" : "0.5");
         if (isProxyLiveHls) {
             mpv.option(handle, "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
             mpv.option(handle, "demuxer-lavf-o",
                 "live_start_index=-3,allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
+        } else if (isVodMasterHls) {
+            mpv.option(handle, "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
+            mpv.option(handle, "demuxer-lavf-o",
+                "allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0");
         } else {
             mpv.option(handle, "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
@@ -1521,8 +1531,32 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     if (!isNativeStream && (!isLocalFile || (!audioUrl.empty() && !IsNativeStreamUrl(audioUrl) &&
         !IsPrivateShortsCache(audioUrl) && !IsPrivateDownload(audioUrl)))) {
         const char* lavfReconnect = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2";
+        const char* netTimeout = "20";
         mpv.property(player.handle, 0, "stream-lavf-o", MPV_FORMAT_STRING, &lavfReconnect);
+        mpv.property(player.handle, 0, "network-timeout", MPV_FORMAT_STRING, &netTimeout);
+    } else {
+        const char* emptyOpt = "";
+        mpv.property(player.handle, 0, "stream-lavf-o", MPV_FORMAT_STRING, &emptyOpt);
     }
+    const bool replaceVodMasterHls = (isBridgeUrl || url.rfind("http://127.0.0.1:", 0) == 0) &&
+        url.find("/master.m3u8") != std::string::npos;
+    const bool replaceProxyHls = (isBridgeUrl || isDirectYouTube || url.rfind("http://127.0.0.1:", 0) == 0) &&
+        (replaceVodMasterHls ||
+         url.find("&hls=1") != std::string::npos ||
+         url.find("hls_variant") != std::string::npos ||
+         url.find("hls_playlist") != std::string::npos ||
+         url.find("yt_live_broadcast") != std::string::npos ||
+         url.find(".m3u8") != std::string::npos);
+    const char* nextProbe = replaceProxyHls ? "1048576" : "262144";
+    const char* nextAnalyze = replaceProxyHls ? "1.5" : (isLocalFile ? "0.3" : "0.5");
+    const char* nextDemuxOpt = replaceVodMasterHls
+        ? "allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0"
+        : (replaceProxyHls
+            ? "live_start_index=-3,allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0"
+            : "");
+    mpv.property(player.handle, 0, "demuxer-lavf-probesize", MPV_FORMAT_STRING, &nextProbe);
+    mpv.property(player.handle, 0, "demuxer-lavf-analyzeduration", MPV_FORMAT_STRING, &nextAnalyze);
+    mpv.property(player.handle, 0, "demuxer-lavf-o", MPV_FORMAT_STRING, &nextDemuxOpt);
     bool hadSw4kCap = false;
     bool hadHwdecFallback = false;
     {

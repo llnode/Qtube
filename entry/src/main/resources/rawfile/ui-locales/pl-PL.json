@@ -830,5 +830,18 @@
   "需要配图、投票、测验或定时发布？": "Need images, polls, quizzes, or scheduling?",
   "打开 YouTube 网页版发帖（支持配图 / 投票）": "Open YouTube Web Post (Images / Polls)",
   "最近观看": "Recently Watched",
-  "全部历史": "All History"
+  "全部历史": "All History",
+  "小窗播放（悬浮窗）": "Miniodtwarzacz (pływające okno)",
+  "返回或下拉退出播放器时最小化为应用内小窗；关闭后直接退出播放。": "Minimalizuj do miniodtwarzacza po cofnięciu lub przeciągnięciu w dół. Wyłącz, aby zamykać od razu.",
+  "系统画中画暂不可用": "Systemowy obraz w obrazie jest niedostępny",
+  "自动翻译字幕": "Automatycznie tłumacz napisy",
+  "播放时自动匹配或使用 YouTube 字幕翻译跟随界面语言。": "Automatycznie dobiera lub tłumaczy napisy YouTube na język aplikacji.",
+  "德国": "Niemcy",
+  "法国": "Francja",
+  "印度": "Indie",
+  "澳大利亚": "Australia",
+  "加拿大": "Kanada",
+  "中国": "Chiny",
+  "中国澳门": "Makau, Chiny",
+  "丹麦": "Dania"
 }

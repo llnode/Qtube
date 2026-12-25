@@ -2,6 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { buffer } from '@kit.ArkTS';
 import { WEB_CLIENT_VERSION, WEB_UA, YT_ORIGIN } from './LocalApiHelpers';
+import { HttpPool } from './HttpPool';
 
 const VISITOR_DATA_TTL_MS = 25 * 60 * 1000;
 
@@ -106,66 +107,62 @@ export class LocalYouTubeVisitor {
       return await LocalYouTubeVisitor.inFlight;
     }
     const task = (async (): Promise<string> => {
-      const client = http.createHttp();
       try {
-        try {
-          const resp = await client.request(YT_ORIGIN + '/sw.js_data', {
-            method: http.RequestMethod.GET,
-            header: { 'User-Agent': WEB_UA },
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 5000,
-            readTimeout: 6000
-          });
-          if (resp.responseCode === 200 && typeof resp.result === 'string') {
-            const m = /"(Cg[a-zA-Z0-9_%-]{20,})"/.exec(resp.result);
-            if (m && m[1]) {
-              LocalYouTubeVisitor.visitorData = m[1];
-              LocalYouTubeVisitor.visitorDataAt = Date.now();
-              return m[1];
-            }
+        const resp = await HttpPool.requestText(
+          'youtube',
+          YT_ORIGIN + '/sw.js_data',
+          http.RequestMethod.GET,
+          { 'User-Agent': WEB_UA },
+          undefined,
+          4000,
+          5000
+        );
+        if (resp.status === 200 && resp.body) {
+          const m = /"(Cg[a-zA-Z0-9_%-]{20,})"/.exec(resp.body);
+          if (m && m[1]) {
+            LocalYouTubeVisitor.visitorData = m[1];
+            LocalYouTubeVisitor.visitorDataAt = Date.now();
+            return m[1];
           }
-        } catch (_) {}
+        }
+      } catch (_) {}
 
-        try {
-          const headers: Record<string, string> = {};
-          headers['Content-Type'] = 'application/json';
-          headers['User-Agent'] = WEB_UA;
-          headers['X-YouTube-Client-Name'] = '1';
-          headers['X-YouTube-Client-Version'] = WEB_CLIENT_VERSION;
-          const clientObj: Record<string, Object> = {};
-          clientObj['clientName'] = 'WEB';
-          clientObj['clientVersion'] = WEB_CLIENT_VERSION;
-          clientObj['hl'] = 'en';
-          clientObj['gl'] = 'US';
-          const ctxObj: Record<string, Object> = {};
-          ctxObj['client'] = clientObj;
-          const payloadObj: Record<string, Object> = {};
-          payloadObj['context'] = ctxObj;
-          const payload = JSON.stringify(payloadObj);
-          const resp2 = await client.request(YT_ORIGIN + '/youtubei/v1/visitor_id?prettyPrint=false', {
-            method: http.RequestMethod.POST,
-            header: headers,
-            extraData: payload,
-            expectDataType: http.HttpDataType.STRING,
-            usingCache: false,
-            connectTimeout: 5000,
-            readTimeout: 6000
-          });
-          if (resp2.responseCode === 200 && typeof resp2.result === 'string') {
-            const parsed = JSON.parse(resp2.result) as Record<string, Object | null | undefined>;
-            const rc = parsed['responseContext'] as Record<string, Object | null | undefined> | undefined;
-            const vd = typeof rc?.['visitorData'] === 'string' ? (rc['visitorData'] as string).trim() : '';
-            if (vd) {
-              LocalYouTubeVisitor.visitorData = vd;
-              LocalYouTubeVisitor.visitorDataAt = Date.now();
-              return vd;
-            }
+      try {
+        const headers: Record<string, string> = {};
+        headers['Content-Type'] = 'application/json';
+        headers['User-Agent'] = WEB_UA;
+        headers['X-YouTube-Client-Name'] = '1';
+        headers['X-YouTube-Client-Version'] = WEB_CLIENT_VERSION;
+        const clientObj: Record<string, Object> = {};
+        clientObj['clientName'] = 'WEB';
+        clientObj['clientVersion'] = WEB_CLIENT_VERSION;
+        clientObj['hl'] = 'en';
+        clientObj['gl'] = 'US';
+        const ctxObj: Record<string, Object> = {};
+        ctxObj['client'] = clientObj;
+        const payloadObj: Record<string, Object> = {};
+        payloadObj['context'] = ctxObj;
+        const payload = JSON.stringify(payloadObj);
+        const resp2 = await HttpPool.requestText(
+          'youtube',
+          YT_ORIGIN + '/youtubei/v1/visitor_id?prettyPrint=false',
+          http.RequestMethod.POST,
+          headers,
+          payload,
+          4000,
+          5000
+        );
+        if (resp2.status === 200 && resp2.body) {
+          const parsed = JSON.parse(resp2.body) as Record<string, Object | null | undefined>;
+          const rc = parsed['responseContext'] as Record<string, Object | null | undefined> | undefined;
+          const vd = typeof rc?.['visitorData'] === 'string' ? (rc['visitorData'] as string).trim() : '';
+          if (vd) {
+            LocalYouTubeVisitor.visitorData = vd;
+            LocalYouTubeVisitor.visitorDataAt = Date.now();
+            return vd;
           }
-        } catch (_) {}
-      } finally {
-        client.destroy();
-      }
+        }
+      } catch (_) {}
       return LocalYouTubeVisitor.visitorData;
     })();
     LocalYouTubeVisitor.inFlight = task;

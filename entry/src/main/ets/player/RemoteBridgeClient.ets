@@ -16,7 +16,7 @@ import {
 import { LocalInnerTubeClient } from './LocalInnerTubeClient';
 import { LocalStreamSolver } from './LocalStreamSolver';
 import { LocalCaptionClient } from './LocalCaptionClient';
-import { effectiveYouTubeLanguage, resolvePreferredPlaybackHeight } from './PlaybackPreferences';
+import { effectiveContentRegion, effectiveYouTubeLanguage, resolvePreferredPlaybackHeight } from './PlaybackPreferences';
 import { QtubeQidService } from '../qid/QtubeQidService';
 
 type JsonObj = Record<string, Object | null | undefined>;
@@ -28,7 +28,7 @@ export interface BridgeLocale {
 
 export function parseBridgeLocale(query: string): BridgeLocale {
   let hl = effectiveYouTubeLanguage();
-  let gl = 'US';
+  let gl = effectiveContentRegion();
   const parts = (query || '').split('&');
   for (let i = 0; i < parts.length; i++) {
     const eq = parts[i].indexOf('=');
@@ -290,6 +290,7 @@ export interface BridgeStreamFormat {
   label: string;
   videoUrl: string;
   audioUrl: string;
+  isHls?: boolean;
   vcodec: string;
   acodec: string;
 }
@@ -303,6 +304,8 @@ export interface BridgeStreamManifest {
   hlsUrl: string;
   videoUrl: string;
   audioUrl: string;
+  videoIsHls?: boolean;
+  hlsAudioUrl?: string;
   muxedUrl: string;
   playUrl: string;
   height: number;
@@ -617,6 +620,7 @@ function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig):
         label: asStr(f['label']),
         videoUrl: wrapMedia(asStr(f['videoUrl']), cfg),
         audioUrl: wrapMedia(asStr(f['audioUrl']), cfg),
+        isHls: asBool(f['isHls']),
         vcodec: asStr(f['vcodec']),
         acodec: asStr(f['acodec'])
       });
@@ -631,6 +635,8 @@ function parseStreamManifest(data: JsonObj, videoId: string, cfg: BridgeConfig):
     hlsUrl: wrapMedia(asStr(data['hlsUrl']), cfg),
     videoUrl: wrapMedia(asStr(data['videoUrl']), cfg),
     audioUrl: wrapMedia(asStr(data['audioUrl']), cfg),
+    videoIsHls: asBool(data['videoIsHls']),
+    hlsAudioUrl: wrapMedia(asStr(data['hlsAudioUrl']), cfg),
     muxedUrl: wrapMedia(asStr(data['muxedUrl']), cfg),
     playUrl: wrapMedia(asStr(data['playUrl']), cfg),
     height: asNum(data['height']),

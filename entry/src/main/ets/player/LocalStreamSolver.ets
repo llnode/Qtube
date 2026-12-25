@@ -28,7 +28,7 @@ import { HttpPool } from './HttpPool';
 import { LocalCaptionClient } from './LocalCaptionClient';
 import { LocalMediaProxy } from './LocalMediaProxy';
 import { MpvControlPlayer } from './MpvControlPlayer';
-import { effectiveYouTubeLanguage, resolvePreferredPlaybackHeight } from './PlaybackPreferences';
+import { effectiveContentRegion, effectiveYouTubeLanguage, resolvePreferredPlaybackHeight } from './PlaybackPreferences';
 import playerBridge from 'libqtube_player.so';
 import type { BridgeStreamFormat, BridgeStreamManifest } from './RemoteBridgeClient';
 
@@ -48,8 +48,8 @@ const RESOLVE_BUDGET_MS = 14000;
 const MAX_ALT_AUDIO_PROBES = 2;
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_WARM_BYTES = 1024 * 1024;
-const DIRECT_RESOLVE_WARM_BYTES = 512 * 1024;
-const DIRECT_AUDIO_WARM_BYTES = 256 * 1024;
+const DIRECT_RESOLVE_WARM_BYTES = 256 * 1024;
+const DIRECT_AUDIO_WARM_BYTES = 128 * 1024;
 const MAX_WARM_BYTES = 2 * 1024 * 1024;
 const MAX_AUDIO_WARM_BYTES = 384 * 1024;
 
@@ -1487,7 +1487,7 @@ export class LocalStreamSolver {
     }
     // Seed LocalCaptionClient directly from this /player response so captions need 0 extra POSTs.
     try {
-      LocalCaptionClient.seedCatalogFromPlayerJson(videoId, data, effectiveYouTubeLanguage(), 'US');
+      LocalCaptionClient.seedCatalogFromPlayerJson(videoId, data, effectiveYouTubeLanguage(), effectiveContentRegion());
     } catch (_) {}
 
     if (def.needsEjs && ejsState) {

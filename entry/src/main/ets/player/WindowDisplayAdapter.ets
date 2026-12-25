@@ -7,8 +7,10 @@ import {
   DisplayPolicyDecision,
   DisplaySnapshotInfo,
   evaluateDisplayPolicy,
+  FullscreenOrientationKind,
   hasActiveMirrorOrExternalDisplay,
-  isProjectedDisplayName
+  isProjectedDisplayName,
+  resolveFullscreenOrientation
 } from './DisplayLayoutPolicy';
 
 const TAG = 'WindowDisplayAdapter';
@@ -81,6 +83,10 @@ export class WindowDisplayAdapter {
   private static manualOverride: BigScreenOverride = 'auto';
   private static lastExternalOrMirrorActive: boolean = false;
   private static lastExternalDisplayActive: boolean = false;
+  private static foldableExpanded: boolean = false;
+  private static foldListenerAttached: boolean = false;
+  private static lastWindowWidthVp: number = 0;
+  private static lastWindowHeightVp: number = 0;
   private static lastTopologyLog: string = '';
   private static autoMaximizedDisplayIds: Set<number> = new Set();
   private static cacheBustedDisplayIds: Set<number> = new Set();
@@ -120,6 +126,36 @@ export class WindowDisplayAdapter {
 
   static isExternalProjectedDisplay(): boolean {
     return WindowDisplayAdapter.lastExternalDisplayActive;
+  }
+
+  private static readFoldableExpanded(): boolean {
+    try {
+      if (!display.isFoldable()) {
+        return false;
+      }
+      const foldStatus = display.getFoldStatus();
+      return foldStatus === display.FoldStatus.FOLD_STATUS_EXPANDED ||
+        foldStatus === display.FoldStatus.FOLD_STATUS_HALF_FOLDED;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  private static readonly onFoldStatusChanged = (_status: display.FoldStatus): void => {
+    WindowDisplayAdapter.foldableExpanded = WindowDisplayAdapter.readFoldableExpanded();
+    WindowDisplayAdapter.scheduleRefresh(false);
+  };
+
+  static resolveFullscreenOrientation(isShortsPortrait: boolean): FullscreenOrientationKind {
+    return resolveFullscreenOrientation({
+      deviceType: deviceInfo.deviceType,
+      isExternalDisplay: WindowDisplayAdapter.lastExternalDisplayActive,
+      isFoldableExpanded: WindowDisplayAdapter.foldableExpanded || WindowDisplayAdapter.readFoldableExpanded(),
+      windowWidthVp: WindowDisplayAdapter.lastWindowWidthVp,
+      windowHeightVp: WindowDisplayAdapter.lastWindowHeightVp,
+      isShortsPortrait,
+      manualOverride: WindowDisplayAdapter.manualOverride
+    });
   }
 
   private static clearRetryTimer(): void {
@@ -223,6 +259,16 @@ export class WindowDisplayAdapter {
     } catch (_) {
       hilog.warn(0x0, TAG, 'system display listener unavailable');
     }
+    try {
+      if (display.isFoldable()) {
+        WindowDisplayAdapter.foldableExpanded = WindowDisplayAdapter.readFoldableExpanded();
+        display.on('foldStatusChange', WindowDisplayAdapter.onFoldStatusChanged);
+        WindowDisplayAdapter.foldListenerAttached = true;
+      }
+    } catch (_) {
+      WindowDisplayAdapter.foldableExpanded = false;
+      WindowDisplayAdapter.foldListenerAttached = false;
+    }
 
     const initial = WindowDisplayAdapter.refreshChain
       .then(() => WindowDisplayAdapter.refresh(true))
@@ -243,6 +289,10 @@ export class WindowDisplayAdapter {
       try { display.off('add', WindowDisplayAdapter.onSystemDisplayChanged); } catch (_) {}
       try { display.off('remove', WindowDisplayAdapter.onSystemDisplayRemoved); } catch (_) {}
       try { display.off('change', WindowDisplayAdapter.onSystemDisplayChanged); } catch (_) {}
+      if (WindowDisplayAdapter.foldListenerAttached) {
+        try { display.off('foldStatusChange', WindowDisplayAdapter.onFoldStatusChanged); } catch (_) {}
+        WindowDisplayAdapter.foldListenerAttached = false;
+      }
     }
     WindowDisplayAdapter.clearRetryTimer();
     WindowDisplayAdapter.mainWindow = undefined;
@@ -253,6 +303,9 @@ export class WindowDisplayAdapter {
     WindowDisplayAdapter.manualOverride = 'auto';
     WindowDisplayAdapter.lastExternalOrMirrorActive = false;
     WindowDisplayAdapter.lastExternalDisplayActive = false;
+    WindowDisplayAdapter.foldableExpanded = false;
+    WindowDisplayAdapter.lastWindowWidthVp = 0;
+    WindowDisplayAdapter.lastWindowHeightVp = 0;
     WindowDisplayAdapter.lastTopologyLog = '';
     WindowDisplayAdapter.autoMaximizedDisplayIds.clear();
     WindowDisplayAdapter.cacheBustedDisplayIds.clear();
@@ -376,6 +429,9 @@ export class WindowDisplayAdapter {
     const displayHeightVp = activeDisplay ? activeDisplay.height / density : 0;
     const windowWidthVp = props.windowRect.width > 0 ? props.windowRect.width / density : 0;
     const windowHeightVp = props.windowRect.height > 0 ? props.windowRect.height / density : 0;
+    WindowDisplayAdapter.lastWindowWidthVp = windowWidthVp;
+    WindowDisplayAdapter.lastWindowHeightVp = windowHeightVp;
+    WindowDisplayAdapter.foldableExpanded = WindowDisplayAdapter.readFoldableExpanded();
 
     let windowStatus = window.WindowStatusType.UNDEFINED;
     try {

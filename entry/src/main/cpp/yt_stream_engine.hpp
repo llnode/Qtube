@@ -904,22 +904,23 @@ public:
         // 1. Serve directly from shared RAM head cache (coalescing with any in-flight warm on byte 0)
         if (pos_ == 0 || (headSnapshot_ && pos_ < static_cast<int64_t>(headSnapshot_->size()))) {
             if (!headSnapshot_) {
-                headSnapshot_ = YtStreamRegistry::Instance().WaitOrGetHeadBytes(entry_, 1200);
+                headSnapshot_ = YtStreamRegistry::Instance().WaitOrGetHeadBytes(entry_, 2500);
                 if (totalSize_ <= 0 && entry_->contentLength > 0) {
                     totalSize_ = entry_->contentLength;
                 }
             }
             if (headSnapshot_ && pos_ < static_cast<int64_t>(headSnapshot_->size())) {
                 const int64_t headLen = static_cast<int64_t>(headSnapshot_->size());
-                // Launch chunk N+1 prefetch concurrently while bursting RAM head bytes into FFmpeg.
-                if ((totalSize_ <= 0 || headLen < totalSize_) && !prefetch_) {
-                    StartPrefetch(headLen, false);
-                }
                 const size_t avail = static_cast<size_t>(headLen - pos_);
                 const size_t take = std::min<size_t>(avail, static_cast<size_t>(nbytes));
                 std::memcpy(buf, headSnapshot_->data() + pos_, take);
                 pos_ += static_cast<int64_t>(take);
                 isFirstChunk_ = false;
+                // Defer chunk N+1 prefetch until FFmpeg nears the end of headBytes so initial MP4 moov
+                // probing seeks do not block cancelling a speculative 2 MiB download.
+                if ((totalSize_ <= 0 || headLen < totalSize_) && !prefetch_ && pos_ * 2 >= headLen) {
+                    StartPrefetch(headLen, false);
+                }
                 return static_cast<int64_t>(take);
             }
         }
@@ -978,12 +979,12 @@ private:
     int64_t SelectChunkSize(bool firstChunk) const
     {
         if (isAudio_) {
-            return firstChunk ? 256 * 1024 : 512 * 1024;
+            return firstChunk ? 128 * 1024 : 512 * 1024;
         }
         if (totalSize_ > 0 && totalSize_ <= 2 * 1024 * 1024) {
-            return 512 * 1024;
+            return 256 * 1024;
         }
-        return firstChunk ? 512 * 1024 : 2 * 1024 * 1024;
+        return firstChunk ? 256 * 1024 : 1536 * 1024;
     }
 
     void CancelPrefetchOnly()

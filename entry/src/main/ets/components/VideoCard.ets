@@ -46,7 +46,37 @@ export class HomeCardDataSource implements IDataSource {
       }
       deduped.push(card);
     }
+    const prev = this.items;
     this.items = deduped;
+    if (prev.length === deduped.length) {
+      const changedIndices: number[] = [];
+      for (let i = 0; i < deduped.length; i++) {
+        const a = prev[i];
+        const b = deduped[i];
+        if (a.id !== b.id) {
+          for (const listener of this.listeners) {
+            listener.onDataReloaded();
+          }
+          return;
+        }
+        if (a.title !== b.title || a.author !== b.author || a.avatar !== b.avatar ||
+          a.stats !== b.stats || a.image !== b.image || a.duration !== b.duration ||
+          a.shorts !== b.shorts || a.feedbackToken !== b.feedbackToken ||
+          a.dontRecommendToken !== b.dontRecommendToken) {
+          changedIndices.push(i);
+        }
+      }
+      if (changedIndices.length === 0) {
+        return;
+      }
+      for (let j = 0; j < changedIndices.length; j++) {
+        const idx = changedIndices[j];
+        for (const listener of this.listeners) {
+          listener.onDataChange(idx);
+        }
+      }
+      return;
+    }
     for (const listener of this.listeners) {
       listener.onDataReloaded();
     }

@@ -48,7 +48,8 @@ import { ADVANCE_SHORTS_FEED, decodeShortsCounts, decodeShortsFeed, READ_SHORTS_
 import { WatchPage, WatchNavigation } from './Watch';
 import { DownloadedVideo, DownloadLibrary } from '../player/DownloadLibrary';
 import { HiddenFilterState, PlaybackProgress } from '../player/PlaybackProgress';
-import { AUTOPLAY_NEXT_KEY, SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS, DEFAULT_QUALITY, QUALITY_CHOICES,
+import { AUTO_TRANSLATE_CAPTIONS_KEY, AUTOPLAY_NEXT_KEY, SettingChoice, CONTENT_LANGUAGES, CONTENT_REGIONS,
+  DEFAULT_QUALITY, MINI_PLAYER_ENABLED_KEY, QUALITY_CHOICES,
   NETWORK_QUALITY_CHOICES, QUALITY_WIFI_KEY, QUALITY_CELLULAR_KEY, HIDE_SUB_SHORTS_KEY,
   HOME_HIDE_WATCHED_KEY, SYNC_YT_HISTORY_KEY,
   effectiveYouTubeLanguage, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
@@ -372,6 +373,8 @@ struct Index {
   private homeProgressReadSeq: number = 0;
   @StorageLink('qtubeResumeEnabled') resumeEnabled: boolean = true;
   @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
+  @StorageLink(MINI_PLAYER_ENABLED_KEY) miniPlayerEnabled: boolean = true;
+  @StorageLink(AUTO_TRANSLATE_CAPTIONS_KEY) autoTranslateCaptions: boolean = false;
   @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
   @StorageLink(GLASS_INTENSITY_KEY) glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
   @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
@@ -1144,6 +1147,8 @@ struct Index {
       const syncYtHistory = all['syncYtHistory'] !== undefined ? all['syncYtHistory'] : true;
       const resume = all['resumeEnabled'] !== undefined ? all['resumeEnabled'] : true;
       const autoplayNext = all['autoplayNext'] !== undefined ? all['autoplayNext'] : true;
+      const miniPlayerEnabled = all['miniPlayerEnabled'] !== undefined ? all['miniPlayerEnabled'] : true;
+      const autoTranslateCaptions = all['autoTranslateCaptions'] !== undefined ? all['autoTranslateCaptions'] : false;
       const storedGlassIntensity = all['glassIntensity'] !== undefined ? all['glassIntensity'] : DEFAULT_GLASS_INTENSITY;
       const hardwareDecodeAllowed = deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv';
       const hardwareDecode = all['hardwareDecodeV3'] !== undefined ? all['hardwareDecodeV3'] : true;
@@ -1174,6 +1179,8 @@ struct Index {
       this.syncYtHistory = syncYtHistory !== false;
       this.resumeEnabled = resume !== false;
       this.autoplayNext = autoplayNext !== false;
+      this.miniPlayerEnabled = miniPlayerEnabled !== false;
+      this.autoTranslateCaptions = autoTranslateCaptions === true;
       this.glassIntensity = normalizeGlassIntensity(storedGlassIntensity);
       this.hardwareDecode = hardwareDecodeAllowed && hardwareDecode === true;
       this.bluetoothAutoSync = bluetoothAutoSync !== false;
@@ -1337,6 +1344,45 @@ struct Index {
       return;
     }
     this.resetFeedsForLocaleChange();
+  }
+
+  private activeContentRegionLabel(): string {
+    const label = CONTENT_REGIONS.find(choice => choice.value === this.contentRegion)?.label ?? '跟随系统';
+    return tr(label, this.uiLocale);
+  }
+
+  @Builder
+  contentRegionMenu() {
+    Menu() {
+      ForEach(CONTENT_REGIONS, (choice: SettingChoice) => {
+        MenuItem({ content: tr(choice.label, this.uiLocale) })
+          .selectIcon(true)
+          .selected(this.contentRegion === choice.value)
+          .onClick(() => this.chooseLocale(false, choice.value))
+      }, (choice: SettingChoice) => choice.value || 'system')
+    }
+  }
+
+  @Builder
+  contentRegionPickerRow() {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL, stateEffect: true }) {
+      Row({ space: 12 }) {
+        this.qmartRowIconBadge($r('sys.symbol.translate'))
+        Text(tr('内容地区', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+        Row({ space: 6 }) {
+          Text(this.activeContentRegionLabel())
+            .fontSize(14).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(14).fontColor([MUTED])
+        }.constraintSize({ maxWidth: '55%' }).flexShrink(1)
+      }.width('100%').alignItems(VerticalAlign.Center)
+    }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+      .backgroundColor(SETTINGS_CARD)
+      .borderRadius(18)
+      .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      .accessibilityText(tr('内容地区', this.uiLocale) + ' · ' + this.activeContentRegionLabel())
+      .bindMenu(this.contentRegionMenu())
   }
 
   private chooseLocale(language: boolean, value: string): void {
@@ -2297,6 +2343,12 @@ struct Index {
       }
       this.shortsHasMore = page.hasMore;
       this.shortsBridgeLoadedAt = Date.now();
+      if (refresh) {
+        // Stop pull-to-refresh spinner immediately once the primary page finishes,
+        // letting any wide-screen top-up continue cleanly under the footer loader.
+        this.shortsRefreshing = false;
+        this.shortsListRefreshActive = false;
+      }
       if (cards.length > 0) {
         if (more && !refresh && this.shortsCards.length > 0) {
           const seen = new Set(this.shortsCards.map(c => c.id));
@@ -2380,6 +2432,15 @@ struct Index {
       this.shortsBridgeFallbackWeb = false;
       const ok = await this.loadShortsViaBridge(refresh, more);
       if (ok || this.inBackground || more) {
+        return;
+      }
+      if (refresh && this.shortsCards.length > 0) {
+        // Keep cached Shorts instead of launching a silent 16s hidden WebView fallback spinner.
+        this.shortsRefreshing = false;
+        this.shortsListRefreshActive = false;
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: tr('暂时没有新的 Shorts，请稍后再试', this.uiLocale) });
+        } catch (_) {}
         return;
       }
       this.shortsBridgeFallbackWeb = true;
@@ -5276,12 +5337,7 @@ struct Index {
               })
             }, (choice: SettingChoice) => choice.value)
             Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
-            ForEach(CONTENT_REGIONS, (choice: SettingChoice) => {
-              SettingChoiceButton({
-                label: choice.label, selected: this.contentRegion === choice.value,
-                onSelect: () => this.chooseLocale(false, choice.value)
-              })
-            }, (choice: SettingChoice) => choice.value)
+            this.contentRegionPickerRow()
             if (this.settingsMessage) {
               Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
             }
@@ -5388,6 +5444,32 @@ struct Index {
                   .accessibilityText(tr('自动连播', this.uiLocale)).onChange((enabled: boolean) => {
                     this.autoplayNext = enabled;
                     this.storeSetting('autoplayNext', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.display'))
+                Column({ space: 4 }) {
+                  Text(tr('小窗播放（悬浮窗）', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('返回或下拉退出播放器时最小化为应用内小窗；关闭后直接退出播放。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.miniPlayerEnabled }).selectedColor(this.accent)
+                  .accessibilityText(tr('小窗播放（悬浮窗）', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.miniPlayerEnabled = enabled;
+                    this.storeSetting('miniPlayerEnabled', enabled);
+                  })
+              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+              Row({ space: 12 }) {
+                this.qmartRowIconBadge($r('sys.symbol.translate'))
+                Column({ space: 4 }) {
+                  Text(tr('自动翻译字幕', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
+                  Text(tr('播放时自动匹配或使用 YouTube 字幕翻译跟随界面语言。', this.uiLocale)).fontSize(13).fontColor(MUTED)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.autoTranslateCaptions }).selectedColor(this.accent)
+                  .accessibilityText(tr('自动翻译字幕', this.uiLocale)).onChange((enabled: boolean) => {
+                    this.autoTranslateCaptions = enabled;
+                    this.storeSetting('autoTranslateCaptions', enabled);
                   })
               }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
               if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
@@ -5511,6 +5593,9 @@ struct Index {
             }, (option: SettingChoice) => option.value)
             Text(tr('调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。', this.uiLocale))
               .fontSize(13).fontColor(MUTED)
+
+            Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
+            this.contentRegionPickerRow()
 
             Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
             Row({ space: 9 }) {
@@ -8004,6 +8089,7 @@ struct Index {
           SettingsNavRow({
             symbol: $r('sys.symbol.translate'),
             title: tr('语言与地区', this.uiLocale),
+            detail: this.activeContentRegionLabel(),
             selected: this.isMineSplitTabActive() && this.mineSplitRoot === LOCALE_ROUTE,
             onPress: () => this.openMineL1Route(LOCALE_ROUTE)
           })

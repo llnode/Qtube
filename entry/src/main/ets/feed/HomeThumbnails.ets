@@ -1,6 +1,7 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { HomeCard } from './HomeSnapshot';
+import { HttpPool } from '../player/HttpPool';
 
 const MAX_THUMBNAIL_BYTES = 280000;
 const MAX_CACHED_FILES = 250;
@@ -67,6 +68,16 @@ export class HomeThumbnails {
       for (const name of entries) {
         const full = this.directory + '/' + name;
         if (name.endsWith('.tmp')) {
+          const baseId = name.endsWith('.img.tmp') ? name.slice(0, -8) : '';
+          if (baseId && this.scheduled.has(baseId)) {
+            continue;
+          }
+          try {
+            const st = await fileIo.stat(full);
+            if (Date.now() - st.mtime * 1000 < 60000) {
+              continue;
+            }
+          } catch (_) {}
           await fileIo.unlink(full).catch(() => {});
         } else if (name.endsWith('.img')) {
           imageNames.push(name);
@@ -93,6 +104,10 @@ export class HomeThumbnails {
       }
       hydrated.sort((a, b) => a.mtime - b.mtime);
       for (const item of hydrated) {
+        // Never overwrite an entry that was freshly downloaded while hydrate() was scanning.
+        if (this.knownCached.has(item.id)) {
+          continue;
+        }
         this.knownCached.set(item.id, item.size);
         this.totalCachedBytes += item.size;
       }
@@ -148,10 +163,12 @@ export class HomeThumbnails {
         this.queue.push(card);
       }
     }
+    this.pump();
     this.readyPromise.then(() => this.pump()).catch(() => {});
   }
 
   resume(): void {
+    this.pump();
     this.readyPromise.then(() => this.pump()).catch(() => {});
   }
 
@@ -159,7 +176,7 @@ export class HomeThumbnails {
     if (AppStorage.get<boolean>('qtubeInBackground') === true) {
       return;
     }
-    while (this.active < 3 && this.queue.length > 0) {
+    while (this.active < 6 && this.queue.length > 0) {
       if (AppStorage.get<boolean>('qtubeInBackground') === true) {
         return;
       }
@@ -183,29 +200,30 @@ export class HomeThumbnails {
     if (!/^https:\/\/i[0-9]*\.ytimg\.com\//.test(card.image) || !/^[A-Za-z0-9_-]{11}$/.test(card.id)) {
       return;
     }
-    const client = http.createHttp();
     const dest = this.path(card.id);
     const temp = dest + '.tmp';
     try {
-      const response = await client.request(card.image, {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 3500,
-        readTimeout: 4500,
-        maxLimit: MAX_THUMBNAIL_BYTES,
-        usingCache: false
-      });
-      if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
-        response.result.byteLength < 128 || response.result.byteLength > MAX_THUMBNAIL_BYTES ||
-        !hasValidImageMagic(response.result)) {
+      const response = await HttpPool.requestArrayBuffer(
+        'youtube',
+        card.image,
+        http.RequestMethod.GET,
+        undefined,
+        3500,
+        4500,
+        MAX_THUMBNAIL_BYTES
+      );
+      if (response.status !== 200 || !(response.body instanceof ArrayBuffer) ||
+        response.body.byteLength < 128 || response.body.byteLength > MAX_THUMBNAIL_BYTES ||
+        !hasValidImageMagic(response.body)) {
         this.failedUntil.set(card.id, Date.now() + FAILURE_COOLDOWN_MS);
         return;
       }
-      const expectedBytes = response.result.byteLength;
+      const expectedBytes = response.body.byteLength;
+      await fileIo.mkdir(this.directory, true).catch(() => {});
       const file = await fileIo.open(temp, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
       let written = 0;
       try {
-        written = await fileIo.write(file.fd, response.result);
+        written = await fileIo.write(file.fd, response.body);
       } finally {
         await fileIo.close(file);
       }
@@ -225,8 +243,6 @@ export class HomeThumbnails {
       await fileIo.unlink(temp).catch(() => {});
       this.failedUntil.set(card.id, Date.now() + FAILURE_COOLDOWN_MS);
       // A missing thumbnail can still be fetched through ArkUI when the network returns.
-    } finally {
-      client.destroy();
     }
   }
 }

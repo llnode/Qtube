@@ -151,7 +151,7 @@
   "评论": "Yorumlar",
   "语言与地区": "Dil ve bölge",
   "请再触摸一次视频画面，以开启系统画中画": "Sistem resim içinde resim özelliğini açmak için video ekranına bir kez daha dokunun",
-  "跟随系统": "Sistem temasını izle",
+  "跟随系统": "Sistemi takip et",
   "返回": "Geri",
   "返回应用控件": "Uygulama denetimlerine dön",
   "返回评论": "Yorumlara dön",
@@ -830,5 +830,18 @@
   "需要配图、投票、测验或定时发布？": "Need images, polls, quizzes, or scheduling?",
   "打开 YouTube 网页版发帖（支持配图 / 投票）": "Open YouTube Web Post (Images / Polls)",
   "最近观看": "Recently Watched",
-  "全部历史": "All History"
+  "全部历史": "All History",
+  "小窗播放（悬浮窗）": "Mini oynatıcı (kayan pencere)",
+  "返回或下拉退出播放器时最小化为应用内小窗；关闭后直接退出播放。": "Geri dönüşte veya aşağı kaydırmada uygulama içi mini oynatıcıya küçült. Kapalıysa doğrudan kapatılır.",
+  "系统画中画暂不可用": "Sistem Pencere İçinde Pencere kullanılamıyor",
+  "自动翻译字幕": "Altyazıları otomatik çevir",
+  "播放时自动匹配或使用 YouTube 字幕翻译跟随界面语言。": "Oynatmada YouTube altyazılarını uygulama diline göre otomatik seçer veya çevirir.",
+  "德国": "Almanya",
+  "法国": "Fransa",
+  "印度": "Hindistan",
+  "澳大利亚": "Avustralya",
+  "加拿大": "Kanada",
+  "中国": "Çin",
+  "中国澳门": "Makao, Çin",
+  "丹麦": "Danimarka"
 }

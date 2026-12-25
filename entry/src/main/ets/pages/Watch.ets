@@ -27,7 +27,7 @@ import { util } from '@kit.ArkTS';
 import { VideoDownload } from '../player/VideoDownload';
 import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
-import { AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, SYNC_YT_HISTORY_KEY, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
+import { AUTO_TRANSLATE_CAPTIONS_KEY, AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, MINI_PLAYER_ENABLED_KEY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, SYNC_YT_HISTORY_KEY, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
 import { isHardwareDecodeAllowed, MpvControlPlayer } from '../player/MpvControlPlayer';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
@@ -349,6 +349,13 @@ export struct WatchPage {
   @State availableWidth: number = 0;
   private shortsWindowActive: boolean = false;
   private shortsImmersive?: boolean;
+  private fullscreenLockedOrientation: boolean = false;
+  private activeSurfaceDetached: boolean = false;
+  private surfaceReattachRetries: number = 0;
+  private lastSurfaceReattachAt: number = 0;
+  private autoCaptionAppliedVideoId: string = '';
+  private autoCaptionDismissedVideoId: string = '';
+  private captionUserInteractedVideoId: string = '';
   private nativeCompleted: boolean = false;
   private keepScreenOnActive: boolean = false;
   @State officialControls: boolean = false;
@@ -2662,6 +2669,9 @@ export struct WatchPage {
       let audioUrl = '';
       if (manifest.isLive) {
         primaryUrl = manifest.hlsUrl || manifest.playUrl;
+      } else if (manifest.videoIsHls && manifest.playUrl) {
+        primaryUrl = manifest.playUrl;
+        audioUrl = '';
       } else if (manifest.videoUrl && manifest.audioUrl) {
         primaryUrl = manifest.videoUrl;
         audioUrl = manifest.audioUrl;
@@ -3154,14 +3164,20 @@ export struct WatchPage {
     this.nativeCompleted = false;
     const start = this.isLiveStream ? 0 : Math.max(0, this.playbackTime);
     const id = this.params?.id || '';
+    const gen = this.generation;
     if (id && this.shouldUseBridgeMedia()) {
+      this.stopPlayerPolling();
+      this.closeNativePlayer(this.systemPip && this.nativePip !== undefined);
       this.bridgeFallbackWeb = false;
       this.bridgeManifest = undefined;
       this.activeBridgeVideoUrl = '';
       this.activeBridgeAudioUrl = '';
       this.playerError = '';
-      this.bridgeInitialStartedGen = this.generation;
-      this.openBridgePlayback(this.generation, id, start, undefined, undefined, true).then((ok: boolean) => {
+      this.bridgeInitialStartedGen = gen;
+      this.openBridgePlayback(gen, id, start, undefined, undefined, true).then((ok: boolean) => {
+        if (gen !== this.generation) {
+          return;
+        }
         if (!ok && !this.nativeControl?.isActive()) {
           this.bridgeFallbackWeb = true;
           this.openLink(id, start, true);
@@ -3532,6 +3548,7 @@ export struct WatchPage {
     native.setStartHandler(() => {
       if (generation === this.generation && this.nativeControl === native) {
         this.sourceRenderRetries = 0;
+        this.surfaceReattachRetries = 0;
         this.backgroundSkipFailures = 0;
         this.nativeVisible = true;
         if (this.standby) {
@@ -3544,6 +3561,9 @@ export struct WatchPage {
           this.onPlaybackReady(this.params?.id ?? this.initialVideo.id);
           if (!this.initialVideo.shorts && (!isNativeApiMode() || this.bridgeFallbackWeb)) {
             this.mountDetails();
+          }
+          if (!this.inBackground && !this.minimized) {
+            this.maybeApplyAutoTranslatedCaptions();
           }
         }
         if (this.playbackOpenAt > 0) {
@@ -3702,6 +3722,10 @@ export struct WatchPage {
 
   private finishNativePlayback(native: MpvControlPlayer): void {
     const time = native.currentTime();
+    if (!this.params?.localPath && !this.nativeVisible && !this.playbackStarted) {
+      this.resumeStalledNativePlayback(time);
+      return;
+    }
     const nearEnd = this.duration <= 0 || time + 1.5 >= this.duration ||
       (this.bridgeManifest !== undefined && (time + 3.0 >= this.duration ||
         (this.initialVideo.shorts && time >= this.duration * 0.9)));
@@ -3756,7 +3780,7 @@ export struct WatchPage {
       this.syncSourceWebPower(true);
       return true;
     }
-    const startupGraceMs = this.isLiveStream ? 22000 : (this.initialVideo.shorts ? 10000 : 16000);
+    const startupGraceMs = this.isLiveStream ? 15000 : (this.initialVideo.shorts ? 8000 : 10000);
     if (!this.nativeVisible && native.shouldPlay() && now - this.nativeStartAt >= startupGraceMs) {
       this.resumeStalledNativePlayback(Math.max(this.requestedStart, time));
       return true;
@@ -5267,7 +5291,15 @@ export struct WatchPage {
     }
   }
 
+  private isMiniPlayerEnabled(): boolean {
+    return AppStorage.get<boolean>(MINI_PLAYER_ENABLED_KEY) !== false;
+  }
+
   private openInAppMiniPlayer(): void {
+    if (!this.isMiniPlayerEnabled()) {
+      this.showPipMessage(tr('系统画中画暂不可用', this.uiLocale));
+      return;
+    }
     this.showPipMessage(tr('系统画中画暂不可用，已切换到应用内小窗', this.uiLocale));
     this.minimizePlayer();
   }
@@ -5394,13 +5426,25 @@ export struct WatchPage {
     const immerseShort = !entered && this.shortsWindowActive && !this.systemPip &&
       !this.hasDockedShortsComments() && this.shortsFitsWindow();
     this.shortsImmersive = immerseShort;
-    const landscapeFullscreen = WindowDisplayAdapter.isExternalProjectedDisplay()
-      ? window.Orientation.LANDSCAPE
-      : window.Orientation.AUTO_ROTATION_LANDSCAPE;
-    const orientation = entered ?
-      (this.initialVideo.shorts && this.videoAspect < 1 && !WindowDisplayAdapter.isExternalProjectedDisplay()
-        ? window.Orientation.PORTRAIT : landscapeFullscreen) :
-      WindowDisplayAdapter.preferredBrowseOrientation();
+    let orientation: window.Orientation | undefined = undefined;
+    if (entered) {
+      const decision = WindowDisplayAdapter.resolveFullscreenOrientation(
+        Boolean(this.initialVideo.shorts && this.videoAspect < 1)
+      );
+      if (decision === 'landscape') {
+        orientation = window.Orientation.LANDSCAPE;
+      } else if (decision === 'auto_rotation_landscape') {
+        orientation = window.Orientation.AUTO_ROTATION_LANDSCAPE;
+      } else if (decision === 'portrait') {
+        orientation = window.Orientation.PORTRAIT;
+      }
+      this.fullscreenLockedOrientation = orientation !== undefined;
+    } else {
+      orientation = this.fullscreenLockedOrientation
+        ? WindowDisplayAdapter.preferredBrowseOrientation()
+        : undefined;
+      this.fullscreenLockedOrientation = false;
+    }
     this.navigation.applyWindowMode(context, entered || immerseShort, orientation, entered);
   }
 
@@ -5514,7 +5558,8 @@ export struct WatchPage {
       this.closeComments();
       return true;
     }
-    if (!TELEVISION && !this.initialVideo.shorts && !this.playerError && !this.embeddingBlocked) {
+    if (!TELEVISION && !this.initialVideo.shorts && !this.playerError && !this.embeddingBlocked &&
+      this.isMiniPlayerEnabled()) {
       this.minimizePlayer();
       return true;
     }
@@ -5534,8 +5579,10 @@ export struct WatchPage {
           this.nativeFullscreen = false;
           this.setFullscreen(false);
         }
-      } else {
+      } else if (this.isMiniPlayerEnabled()) {
         this.minimizePlayer();
+      } else {
+        this.onClose();
       }
     } else if (this.minimized) {
       this.setMinimizedAnimated(false);
@@ -6008,6 +6055,31 @@ export struct WatchPage {
       .alignItems(VerticalAlign.Bottom).hitTestBehavior(HitTestMode.Transparent)
   }
 
+  private reopenAfterSurfaceRecreate(): boolean {
+    if (this.inBackground || this.standby || this.systemPip || !this.nativeControl?.isActive()) {
+      return false;
+    }
+    const now = Date.now();
+    if (this.surfaceReattachRetries >= 2 || now - this.lastSurfaceReattachAt < 500) {
+      return false;
+    }
+    this.surfaceReattachRetries++;
+    this.lastSurfaceReattachAt = now;
+    if (this.params?.localPath) {
+      const resumeAt = Math.max(0, this.playbackTime);
+      this.stopPlayerPolling();
+      this.closeNativePlayer();
+      this.requestedStart = resumeAt;
+      this.openInitialVideo();
+      return true;
+    }
+    if (this.params?.id) {
+      this.retryCurrentVideo();
+      return true;
+    }
+    return false;
+  }
+
   @Builder
   nativeVideoLayer(alternate: boolean) {
     XComponent({ id: 'qtube-native-video-' + this.watchOwnerId + (alternate ? '-alternate' : ''),
@@ -6015,8 +6087,18 @@ export struct WatchPage {
       .onLoad(() => {
         if (alternate) {
           this.alternateSurfaceId = this.alternateSurface.getXComponentSurfaceId();
+          if (this.activeSurfaceDetached && this.alternateSurfaceActive) {
+            this.activeSurfaceDetached = false;
+            this.reopenAfterSurfaceRecreate();
+          }
         } else {
           this.nativeSurfaceId = this.nativeSurface.getXComponentSurfaceId();
+          if (this.activeSurfaceDetached && !this.alternateSurfaceActive) {
+            this.activeSurfaceDetached = false;
+            if (this.reopenAfterSurfaceRecreate()) {
+              return;
+            }
+          }
           if (this.params?.localPath) {
             this.openInitialVideo();
           } else if (this.shouldUseBridgeMedia() && !this.bridgeFallbackWeb && !this.nativeControl?.isActive() &&
@@ -6030,6 +6112,7 @@ export struct WatchPage {
         if (alternate) {
           this.alternateSurfaceId = '';
           if (this.alternateSurfaceActive && this.nativeControl instanceof MpvControlPlayer) {
+            this.activeSurfaceDetached = true;
             this.nativeControl.detachSurface();
           }
           if (this.qualityCandidate instanceof MpvControlPlayer) {
@@ -6038,6 +6121,7 @@ export struct WatchPage {
         } else {
           this.nativeSurfaceId = '';
           if (!this.alternateSurfaceActive && this.nativeControl instanceof MpvControlPlayer) {
+            this.activeSurfaceDetached = true;
             this.nativeControl.detachSurface();
           }
         }
@@ -6218,8 +6302,7 @@ export struct WatchPage {
           LoadingProgress().width(36).height(36).color(SURFACE).zIndex(3)
             .accessibilityText(tr('正在缓冲视频', this.uiLocale))
         }
-        if (this.playerError && !this.minimized && !this.standby &&
-          (this.embeddingBlocked || this.initialVideo.shorts || this.params?.localPath || this.fullscreen)) {
+        if (this.playerError && !this.minimized && !this.standby) {
           Column({ space: 8 }) {
             Text(this.playerError).fontSize(14).fontColor(SURFACE).textAlign(TextAlign.Center)
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center }) {
@@ -6805,6 +6888,9 @@ export struct WatchPage {
     this.activeCaptionTlang = '';
     this.activeCaptionLabel = '';
     this.captionCues = [];
+    this.autoCaptionAppliedVideoId = '';
+    this.autoCaptionDismissedVideoId = '';
+    this.captionUserInteractedVideoId = '';
     if (clearOverlay) {
       this.activeCaptionText = '';
     }
@@ -6821,8 +6907,80 @@ export struct WatchPage {
     this.captionCuesLoading = false;
     this.captionError = '';
     this.captionMenuView = 'tracks';
+    this.autoCaptionDismissedVideoId = this.params?.id || '';
+    this.captionUserInteractedVideoId = this.params?.id || '';
     this.menu = '';
     this.showVideoControls();
+  }
+
+  private preferredAutoTranslateLangCode(): string {
+    const raw = (this.uiLocale || 'en').trim().toLowerCase();
+    if (raw.startsWith('zh-hant') || raw === 'zh-tw' || raw === 'zh-hk' || raw === 'zh-mo') {
+      return 'zh-Hant';
+    }
+    if (raw.startsWith('zh')) {
+      return 'zh-Hans';
+    }
+    const dash = raw.indexOf('-');
+    return dash > 0 ? raw.slice(0, dash) : (raw || 'en');
+  }
+
+  private matchesTargetCaptionLang(trackLang: string, targetCode: string): boolean {
+    const a = (trackLang || '').trim().toLowerCase().replace(/_/g, '-');
+    const b = (targetCode || '').trim().toLowerCase().replace(/_/g, '-');
+    if (!a || !b) {
+      return false;
+    }
+    if (b === 'zh-hans') {
+      return a === 'zh-hans' || a === 'zh-cn' || a === 'zh-sg' || a === 'zh';
+    }
+    if (b === 'zh-hant') {
+      return a === 'zh-hant' || a === 'zh-tw' || a === 'zh-hk' || a === 'zh-mo';
+    }
+    return a === b || a.startsWith(b + '-');
+  }
+
+  private async maybeApplyAutoTranslatedCaptions(): Promise<void> {
+    if (AppStorage.get<boolean>(AUTO_TRANSLATE_CAPTIONS_KEY) !== true) {
+      return;
+    }
+    const id = this.params?.id || '';
+    if (!id || this.params?.localPath || !this.usesNativeCaptionOverlay() ||
+      this.activeCaptionVssId || this.autoCaptionAppliedVideoId === id ||
+      this.autoCaptionDismissedVideoId === id || this.captionUserInteractedVideoId === id) {
+      return;
+    }
+    await this.loadCaptionTracks(false);
+    if (this.params?.id !== id || this.inBackground || this.minimized ||
+      this.activeCaptionVssId || this.autoCaptionDismissedVideoId === id ||
+      this.captionUserInteractedVideoId === id) {
+      return;
+    }
+    if (!this.captionTracksLoaded || this.captionTracksVideoId !== id) {
+      return;
+    }
+    this.autoCaptionAppliedVideoId = id;
+    if (this.captionTracks.length === 0) {
+      return;
+    }
+    const targetCode = this.preferredAutoTranslateLangCode();
+    const directMatch =
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => !t.isAuto && this.matchesTargetCaptionLang(t.langCode, targetCode)) ??
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => this.matchesTargetCaptionLang(t.langCode, targetCode));
+    if (directMatch) {
+      await this.selectNativeCaptionTrack(directMatch, '', '', true);
+      return;
+    }
+    const translatable =
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => !t.isAuto && t.isTranslatable) ??
+      this.captionTracks.find((t: BridgeCaptionTrack): boolean => t.isTranslatable);
+    if (!translatable) {
+      return;
+    }
+    const langInfo = this.orderedTranslationLanguages().find(
+      (l: BridgeCaptionTranslationLang): boolean => this.matchesTargetCaptionLang(l.langCode, targetCode)
+    );
+    await this.selectNativeCaptionTrack(translatable, langInfo?.langCode || targetCode, langInfo?.name || targetCode, true);
   }
 
   private async loadCaptionTracks(force: boolean = false): Promise<void> {
@@ -6868,16 +7026,24 @@ export struct WatchPage {
     }
   }
 
-  private async selectNativeCaptionTrack(track: BridgeCaptionTrack, tlang: string = '', tlangName: string = ''): Promise<void> {
+  private async selectNativeCaptionTrack(
+    track: BridgeCaptionTrack,
+    tlang: string = '',
+    tlangName: string = '',
+    silentToast: boolean = false
+  ): Promise<void> {
     const id = this.params?.id || '';
     if (!id) {
       return;
     }
     // Never reload or pause active native/cloud playback when choosing or translating subtitles.
     const seq = ++this.captionRequestSeq;
-    this.menu = '';
-    this.captionMenuView = 'tracks';
-    this.showVideoControls();
+    if (!silentToast) {
+      this.captionUserInteractedVideoId = id;
+      this.menu = '';
+      this.captionMenuView = 'tracks';
+      this.showVideoControls();
+    }
     this.captionCuesLoading = true;
     this.captionError = '';
     this.captionUpgradeNeeded = false;
@@ -6899,25 +7065,31 @@ export struct WatchPage {
         this.activeCaptionVssId = '';
         this.activeCaptionTlang = '';
         this.activeCaptionLabel = '';
-        this.showPipMessage(tr('qCloud 服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「qCloud」热更新）', this.uiLocale));
+        if (!silentToast) {
+          this.showPipMessage(tr('qCloud 服务端需升级至 v1.3.9 以启用字幕（前往「我的」→「qCloud」热更新）', this.uiLocale));
+        }
         return;
       }
       if (res.cues.length === 0) {
         this.activeCaptionVssId = '';
         this.activeCaptionTlang = '';
         this.activeCaptionLabel = '';
-        this.captionError = tr('该字幕轨暂无内容', this.uiLocale);
-        this.showPipMessage(this.captionError);
+        if (!silentToast) {
+          this.captionError = tr('该字幕轨暂无内容', this.uiLocale);
+          this.showPipMessage(this.captionError);
+        }
         return;
       }
       this.captionCues = res.cues;
       this.updateActiveCaptionAtCurrentTime();
       this.ensureCaptionSyncTimer();
-      this.showPipMessage(
-        tlang
-          ? trf('自动翻译 · {0}', [tlangName || tlang], this.uiLocale)
-          : trf('字幕 · {0}', [track.name], this.uiLocale)
-      );
+      if (!silentToast) {
+        this.showPipMessage(
+          tlang
+            ? trf('自动翻译 · {0}', [tlangName || tlang], this.uiLocale)
+            : trf('字幕 · {0}', [track.name], this.uiLocale)
+        );
+      }
     } catch (err) {
       if (seq !== this.captionRequestSeq || this.params?.id !== id) {
         return;
@@ -6926,10 +7098,12 @@ export struct WatchPage {
       this.activeCaptionVssId = '';
       this.activeCaptionTlang = '';
       this.activeCaptionLabel = '';
-      this.captionError = tlang
-        ? tr('自动翻译字幕加载失败，请重试', this.uiLocale)
-        : tr('字幕加载失败，请重试', this.uiLocale);
-      this.showPipMessage(this.captionError);
+      if (!silentToast) {
+        this.captionError = tlang
+          ? tr('自动翻译字幕加载失败，请重试', this.uiLocale)
+          : tr('字幕加载失败，请重试', this.uiLocale);
+        this.showPipMessage(this.captionError);
+      }
       hilog.warn(0x0, TAG, 'Failed to fetch caption cues for %{public}s: %{public}s', id, String((err as Error)?.message || err));
     }
   }
@@ -7098,14 +7272,27 @@ export struct WatchPage {
         this.requestedQuality = value;
         const pos = Math.max(0, native.currentTime());
         this.requestedStart = pos;
-        const audio = chosenFmt.audioUrl || this.bridgeManifest.audioUrl;
+        let nextVideoUrl = chosenFmt.videoUrl;
+        let audio = chosenFmt.audioUrl || this.bridgeManifest.audioUrl;
+        if (this.bridgeManifest.videoIsHls || chosenFmt.isHls) {
+          audio = '';
+          const masterBase = this.bridgeManifest.playUrl || '';
+          if (masterBase.includes('/master.m3u8')) {
+            nextVideoUrl = /([?&]maxHeight=)\d+/.test(masterBase)
+              ? masterBase.replace(/([?&]maxHeight=)\d+/, '$1' + chosenFmt.height.toString())
+              : masterBase + (masterBase.includes('?') ? '&' : '?') + 'maxHeight=' + chosenFmt.height.toString();
+          } else {
+            this.showPipMessage(tr('片源未能切换到所选画质，已恢复原画质', this.uiLocale));
+            return;
+          }
+        }
         // Seamless in-place switch on the existing libmpv instance & Vulkan surface (zero black flash!).
-        let ok = native.replaceMedia(chosenFmt.videoUrl, audio, pos);
+        let ok = native.replaceMedia(nextVideoUrl, audio, pos);
         if (!ok) {
-          ok = this.startSurfacePlayback(this.generation, chosenFmt.videoUrl, undefined, audio);
+          ok = this.startSurfacePlayback(this.generation, nextVideoUrl, undefined, audio);
         }
         if (ok) {
-          this.activeBridgeVideoUrl = chosenFmt.videoUrl;
+          this.activeBridgeVideoUrl = nextVideoUrl;
           this.activeBridgeAudioUrl = audio;
           this.nativeVideoHeight = chosenFmt.height;
           this.showPipMessage(tr('当前画质 · ', this.uiLocale) + (chosenFmt.label || (chosenFmt.height.toString() + 'p')));
