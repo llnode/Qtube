@@ -611,11 +611,16 @@ export struct WatchPage {
     return !this.params?.localPath && isNativeApiMode();
   }
 
+  private needsPortraitTopBarSpacer(): boolean {
+    return !IS_PC_DEVICE && !this.fullscreen && !this.minimized && !this.initialVideo.shorts &&
+      this.topInset > 0;
+  }
+
   private effectiveTopOverlayY(baseFullscreenY: number, baseNormalY: number): number {
     if (IS_PC_DEVICE) {
       return baseNormalY;
     }
-    if (this.topInset > 0) {
+    if (this.topInset > 0 && !this.needsPortraitTopBarSpacer()) {
       return this.topInset + 6;
     }
     return this.fullscreen ? baseFullscreenY : baseNormalY;
@@ -6627,7 +6632,7 @@ export struct WatchPage {
         Row() {
           this.playbackProgress()
         }.height(36).width('94%').constraintSize({ maxWidth: 540 })
-          .margin({ bottom: this.fullscreen ? 20 : Math.max(1, this.navigationInset) })
+          .margin({ bottom: this.fullscreen ? 20 : (this.initialVideo.shorts ? Math.max(1, this.navigationInset) : 1) })
           .transition(TransitionEffect.OPACITY).zIndex(3)
           .onTouch((event: TouchEvent) => {
             if (event.type === TouchType.Down) {
@@ -8373,13 +8378,20 @@ export struct WatchPage {
       Row() {
         Scroll() {
           Column() {
+            if (this.needsPortraitTopBarSpacer()) {
+              Row()
+                .width('100%')
+                .height(this.topInset)
+                .backgroundColor(BACKGROUND)
+            }
             this.playback()
             if (!this.fullscreen && !this.minimized && !this.initialVideo.shorts) {
               if (this.params?.localPath) {
                 Column({ space: 8 }) {
                   Text(this.title).fontSize(17).fontColor(INK).fontWeight(FontWeight.Bold)
                   Text(this.channel).fontSize(13).fontColor(SECONDARY)
-                }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+                }.width('100%').alignItems(HorizontalAlign.Start)
+                  .padding({ left: 16, right: 16, top: 16, bottom: 16 + this.navigationInset })
               } else if (this.liveChatOpen) {
                 this.liveChatPanel()
               } else if (this.commentsOpen && !this.hasDockedWatchComments()) {

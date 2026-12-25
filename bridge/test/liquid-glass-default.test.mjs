@@ -100,7 +100,7 @@ test('Liquid Glass is always enabled by default with zero hardware/API probes or
 test('SystemGlass modifiers apply local fallback without affecting other controls when runtime throws', () => {
   const glass = read('entry/src/main/ets/components/SystemGlass.ets');
   assert.match(glass, /try \{\s*instance\.systemMaterial\(material\);\s*applied = true;\s*\} catch \(_\)/);
-  assert.match(glass, /if \(applied\) \{\s*instance\.backgroundColor\(Color\.Transparent\);\s*\} else \{\s*if \(emptyMat\) \{\s*try \{\s*instance\.systemMaterial\(emptyMat\);\s*\} catch \(_\) \{\}\s*\}/);
+  assert.match(glass, /if \(!applied\) \{\s*if \(emptyMat\) \{\s*try \{\s*instance\.systemMaterial\(emptyMat\);\s*\} catch \(_\) \{\}\s*\}/);
   // Ensure no module-level mutable boolean kill switch exists
   assert.ok(!/let\s+\w*(disabled|failed|fallback)\w*\s*[:=]/i.test(stripComments(glass)));
 });
@@ -127,8 +127,11 @@ test('Player Liquid Glass stays pure transparent with ULTRA_THIN default and no 
   assert.ok(!fnBody.includes('ImmersiveStyle.REGULAR'));
   assert.ok(!fnBody.includes('ImmersiveStyle.THICK'));
 
-  // Hitting ImmersiveMaterial keeps backgroundColor strictly transparent
-  assert.match(glass, /if \(applied\) \{\s*instance\.backgroundColor\(Color\.Transparent\);\s*\}/);
+  // Never call instance.backgroundColor(...) on the applied branch (ArkUI systemMaterial manages its own layer, matching Qgram)
+  const applyFn = glass.match(/function applyGlassWithLocalFallback[\s\S]*?\n\}/);
+  assert.ok(applyFn, 'applyGlassWithLocalFallback must exist');
+  assert.ok(!/if\s*\(applied\)\s*\{[\s\S]*?backgroundColor/.test(applyFn[0]),
+    'applyGlassWithLocalFallback must not call backgroundColor when ImmersiveMaterial applied');
   // SystemGlassModifier border width matches Qgram 0.75vp
   assert.match(glass, /class SystemGlassModifier[\s\S]*?instance\.border\(\{\s*width:\s*0\.75,\s*color:\s*this\.borderColor\s*\}\);/);
 
@@ -142,4 +145,23 @@ test('Player Liquid Glass stays pure transparent with ULTRA_THIN default and no 
   assert.ok(watch.includes('.width(68).height(68).borderRadius(34).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)'));
   assert.ok(watch.includes('.width(32).height(32).borderRadius(16).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)'));
   assert.ok(watch.includes('.height(42).borderRadius(21).backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)'));
+});
+
+test('Portrait Watch extends top/bottom safe areas cleanly with seamless dark status bar and edge-to-edge bottom list', () => {
+  const index = stripComments(read('entry/src/main/ets/pages/Index.ets'));
+  const watch = stripComments(read('entry/src/main/ets/pages/Watch.ets'));
+
+  // Index extends TOP for portrait Watch and BOTTOM for all active Watch pages
+  assert.ok(index.includes('private extendsWatchTop(): boolean'));
+  assert.ok(index.includes('private extendsWatchBottom(): boolean'));
+  assert.ok(index.includes('if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop())'));
+  assert.ok(index.includes('if (this.extendsFeedBottom() || this.extendsWatchBottom() || this.isShortsSideRailMode())'));
+  assert.ok(index.includes("statusBarColor: '#00000000'"));
+  assert.ok(index.includes("navigationBarColor: '#00000000'"));
+  assert.ok(index.includes('this.extendsWatchBottom() || this.isShortsSideRailMode()'));
+
+  // Watch renders black status-bar backdrop above portrait video without double-offsetting controls or lifting portrait seekbar
+  assert.ok(watch.includes('private needsPortraitTopBarSpacer(): boolean'));
+  assert.ok(watch.includes('if (this.topInset > 0 && !this.needsPortraitTopBarSpacer())'));
+  assert.ok(watch.includes('.margin({ bottom: this.fullscreen ? 20 : (this.initialVideo.shorts ? Math.max(1, this.navigationInset) : 1) })'));
 });

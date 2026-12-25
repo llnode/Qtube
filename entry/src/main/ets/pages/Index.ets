@@ -25,6 +25,7 @@ import {
   shouldUseSideRail
 } from '../player/DisplayLayoutPolicy';
 import { DEFAULT_BROWSER_URL, displayHostFromUrl, resolveSafeBrowserUrl } from '../player/PlayerGesturePolicy';
+import { WindowDisplayAdapter } from '../player/WindowDisplayAdapter';
 import { webview } from '@kit.ArkWeb';
 import { SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
 import { AbilityConstant, bundleManager, common, ConfigurationConstant, Want } from '@kit.AbilityKit';
@@ -399,7 +400,7 @@ struct Index {
   @State tvHomeColumns: number = TV_DEFAULT_HOME_COLUMNS;
   private homePinchScale: number = 1;
   private homeLastPinchAt: number = 0;
-  @StorageProp('qtubeWatchFullscreen') watchFullscreen: boolean = false;
+  @StorageProp('qtubeWatchFullscreen') @Watch('syncSystemBarColors') watchFullscreen: boolean = false;
   @State feedTopInset: number = 0;
   @State liveTopInset: number = 0;
   @StorageProp('qtubeWindowLayoutFullScreen') windowLayoutFullScreen: boolean = false;
@@ -429,7 +430,7 @@ struct Index {
   @State homeNotice: string = '';
   @State homePaging: boolean = false;
   @State retryMore: boolean = false;
-  @State watchParams: WatchParams | undefined = undefined;
+  @State @Watch('syncSystemBarColors') watchParams: WatchParams | undefined = undefined;
   @State watchSurfaceKey: string = '';
   private watchSurfaceSeq: number = 0;
   private shortsSessionSeq: number = 0;
@@ -456,8 +457,8 @@ struct Index {
   @State browserCanGoForward: boolean = false;
   @State watchHistory: WatchParams[] = [];
   @State watchHistoryIndex: number = -1;
-  @State watchMinimized: boolean = false;
-  @State watchSystemPip: boolean = false;
+  @State @Watch('syncSystemBarColors') watchMinimized: boolean = false;
+  @State @Watch('syncSystemBarColors') watchSystemPip: boolean = false;
   @State watchAspect: number = 16 / 9;
   @State miniOffsetX: number = 0;
   @State miniOffsetY: number = 0;
@@ -596,7 +597,7 @@ struct Index {
   @State qidCloudConnectBusy: boolean = false;
   @StorageProp(ONBOARDING_COMPLETED_KEY) onboardingCompleted: boolean = false;
   @StorageProp(LEGAL_ACCEPTED_KEY) legalAccepted: boolean = false;
-  @StorageProp('qtubeResolvedDark') resolvedDark: boolean = false;
+  @StorageProp('qtubeResolvedDark') @Watch('syncSystemBarColors') resolvedDark: boolean = false;
   @State bugReporterOpen: boolean = false;
   @State onboardingLegalAgreed: boolean = false;
   private qidPollTimer: number = -1;
@@ -665,6 +666,7 @@ struct Index {
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
         this.updateFeedBottomInset();
+        this.syncSystemBarColors();
         try {
           mainWindow.on('avoidAreaChange', this.onAvoidAreaChange);
         } catch (_) {}
@@ -1087,12 +1089,46 @@ struct Index {
     AppStorage.setOrCreate('statusBarInset', this.feedTopInset);
   }
 
+  private isActiveWatchOverlay(): boolean {
+    return Boolean(this.watchParams) && !this.watchMinimized && !this.watchSystemPip;
+  }
+
+  private extendsWatchTop(): boolean {
+    return !IS_PC_DEVICE && this.isActiveWatchOverlay() && !this.watchFullscreen &&
+      !this.watchParams?.shorts && !(this.viewportWidth >= 600 && this.viewportWidth > this.viewportHeight);
+  }
+
+  private extendsWatchBottom(): boolean {
+    return this.isActiveWatchOverlay();
+  }
+
+  private syncSystemBarColors(): void {
+    const win = this.mainWindow;
+    if (!win || IS_PC_DEVICE || TELEVISION) {
+      return;
+    }
+    const darkStatus = this.extendsWatchTop() || this.isShortsSideRailMode() ||
+      (this.isActiveWatchOverlay() && Boolean(this.watchParams?.shorts));
+    const statusContent = (darkStatus || this.resolvedDark) ? '#FFFFFF' : '#18181B';
+    const navContent = this.resolvedDark ? '#F5F7FA' : '#18181B';
+    WindowDisplayAdapter.runWindowTransition(async () => {
+      try {
+        await win.setWindowSystemBarProperties({
+          statusBarColor: '#00000000',
+          navigationBarColor: '#00000000',
+          statusBarContentColor: statusContent,
+          navigationBarContentColor: navContent
+        });
+      } catch (_) {}
+    });
+  }
+
   private contentIgnoreSafeAreaEdges(): LayoutSafeAreaEdge[] {
     const edges: LayoutSafeAreaEdge[] = [];
-    if (IS_PC_DEVICE || this.isShortsSideRailMode()) {
+    if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop()) {
       edges.push(LayoutSafeAreaEdge.TOP);
     }
-    if (this.extendsFeedBottom() || this.extendsLandscapeVideoBottom() || this.isShortsSideRailMode()) {
+    if (this.extendsFeedBottom() || this.extendsWatchBottom() || this.isShortsSideRailMode()) {
       edges.push(LayoutSafeAreaEdge.BOTTOM);
     }
     return edges;
@@ -1102,11 +1138,6 @@ struct Index {
     // Keep bottom safe-area extension invariant across pushed NavDestination routes (e.g. Search)
     // so popping back never clips the Home feed behind a dark bottom bar mask.
     return !this.watchParams || this.watchMinimized || this.watchSystemPip;
-  }
-
-  private extendsLandscapeVideoBottom(): boolean {
-    return !!this.watchParams && !this.watchParams.shorts && !this.watchMinimized && !this.watchSystemPip &&
-      this.viewportWidth >= 600 && this.viewportHeight > 0 && this.viewportWidth > this.viewportHeight;
   }
 
   private feedTabInset(): number {
@@ -9234,6 +9265,7 @@ struct Index {
           this.viewportHeight = nextH;
         }
         this.syncMineSplitForViewportChange();
+        this.syncSystemBarColors();
         this.miniOffsetX = this.clampMiniOffsetX(this.miniOffsetX);
         this.miniOffsetY = this.clampMiniOffsetY(this.miniOffsetY);
       })
@@ -9247,8 +9279,8 @@ struct Index {
       shortsDesktopLayout: this.isShortsSideRailMode(),
       minimized: this.$watchMinimized,
       systemPip: this.$watchSystemPip,
-      topInset: IS_PC_DEVICE ? 0 : (this.isShortsSideRailMode() ? this.feedTopInset : (this.windowLayoutFullScreen ? this.liveTopInset : 0)),
-      navigationInset: (this.extendsLandscapeVideoBottom() || this.isShortsSideRailMode()) ? this.feedBottomInset : 0,
+      topInset: IS_PC_DEVICE ? 0 : ((this.isShortsSideRailMode() || this.extendsWatchTop()) ? this.feedTopInset : (this.windowLayoutFullScreen ? this.liveTopInset : 0)),
+      navigationInset: (this.extendsWatchBottom() || this.isShortsSideRailMode()) ? this.feedBottomInset : 0,
       standby: !this.isActiveSlot(slotKey),
       shortResume: this.shortProgressCache.get(params.id),
       onShortProgress: (id: string, seconds: number, duration?: number, completed?: boolean, explicit?: boolean) => {

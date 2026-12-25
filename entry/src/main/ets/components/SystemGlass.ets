@@ -102,9 +102,7 @@ function applyGlassWithLocalFallback(
       // Local fallback only; never globally disable Tabs.barFloatingStyle or other glass controls.
     }
   }
-  if (applied) {
-    instance.backgroundColor(Color.Transparent);
-  } else {
+  if (!applied) {
     if (emptyMat) {
       try {
         instance.systemMaterial(emptyMat);
