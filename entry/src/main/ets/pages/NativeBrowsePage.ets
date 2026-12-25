@@ -813,25 +813,17 @@ export struct NativeBrowsePage {
                   .backgroundColor('#1AEF4444').borderRadius(8)
               }
             }.width('100%')
-            Text(this.snapshot?.signedIn
-              ? (this.snapshot.subtitle || tr('已登录 YouTube', this.uiLocale))
-              : tr('登录后同步播放记录、订阅与互动', this.uiLocale))
-              .fontSize(12).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.snapshot?.signedIn && this.snapshot.subtitle) {
+              Text(this.snapshot.subtitle)
+                .fontSize(12).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           if (this.snapshot?.signedIn) {
-            Row({ space: 6 }) {
-              if (!this.isCompactMineSidebar()) {
-                Button(tr('频道', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                  .height(32).fontSize(12).fontColor(TEXT).backgroundColor($r('app.color.page_raised'))
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => this.openProfile())
-              }
-              Button(tr('退出登录', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-                .height(32).fontSize(12).fontColor('#D93025').backgroundColor($r('app.color.page_raised'))
-                .padding({ left: 10, right: 10 })
-                .accessibilityText(tr('退出 YouTube 账号', this.uiLocale))
-                .onClick(() => this.onSignOut())
-            }
+            Button(tr('退出登录', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+              .height(32).fontSize(12).fontColor('#D93025').backgroundColor($r('app.color.page_raised'))
+              .padding({ left: 10, right: 10 })
+              .accessibilityText(tr('退出 YouTube 账号', this.uiLocale))
+              .onClick(() => this.onSignOut())
           } else {
             Button(tr('登录', this.uiLocale), { type: ButtonType.Capsule })
               .height(32).fontSize(12.5).fontColor(Color.White).backgroundColor(this.accent)

@@ -206,7 +206,7 @@ export struct CloudNotificationsSheet {
               .alignItems(HorizontalAlign.Center)
 
               Column({ space: 2 }) {
-                Text(tr('qCloud 云端通知服务', this.uiLocale))
+                Text('qCloud')
                   .fontSize(15)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(INK)
@@ -251,12 +251,6 @@ export struct CloudNotificationsSheet {
                   .fontSize(17)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(INK)
-                Text(tr('配置并启用 qCloud 私有云并同步 YouTube 登录态后，即可实时获取频道更新、评论回复与互动通知。', this.uiLocale))
-                  .fontSize(13.5)
-                  .lineHeight(20)
-                  .fontColor(MUTED)
-                  .textAlign(TextAlign.Center)
-                  .constraintSize({ maxWidth: 420 })
                 Button(tr('前往配置 qCloud', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
                   .height(40)
                   .padding({ left: 20, right: 20 })
@@ -312,12 +306,6 @@ export struct CloudNotificationsSheet {
                   .fontSize(16.5)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(INK)
-                Text(tr('请先在 qCloud 设置中上传本机 YouTube 登录凭据，即可拉取你的云端通知。', this.uiLocale))
-                  .fontSize(13.5)
-                  .lineHeight(20)
-                  .fontColor(MUTED)
-                  .textAlign(TextAlign.Center)
-                  .constraintSize({ maxWidth: 420 })
                 Button(tr('前往 qCloud 同步凭据', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
                   .height(40)
                   .padding({ left: 20, right: 20 })
@@ -363,12 +351,6 @@ export struct CloudNotificationsSheet {
                   .fontSize(15.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(INK)
-                if (!this.loading) {
-                  Text(tr('订阅频道的新视频、评论回复与频道互动会在此显示。', this.uiLocale))
-                    .fontSize(13)
-                    .fontColor(MUTED)
-                    .textAlign(TextAlign.Center)
-                }
               }
               .width('100%')
               .padding({ left: 24, right: 24, top: 56, bottom: 40 })

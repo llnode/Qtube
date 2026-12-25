@@ -5425,8 +5425,9 @@ struct Index {
                 onSelect: () => this.chooseLocale(true, choice.value)
               })
             }, (choice: SettingChoice) => choice.value)
-            Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 12 })
-            this.contentRegionPickerRow()
+            Column() {
+              this.contentRegionPickerRow()
+            }.width('100%').margin({ top: 12 })
             if (this.settingsMessage) {
               Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
             }
@@ -5468,124 +5469,97 @@ struct Index {
                 }
               })
             }, (choice: SettingChoice) => 'cell:' + choice.value)
-            Text(tr('按当前网络自动选择默认清晰度（无法识别网络时回退通用默认）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-            Text(tr('实际清晰度取决于片源与网络。', this.uiLocale)).fontSize(13).fontColor(MUTED)
             Column({ space: 0 }) {
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.arrow_clockwise'))
-                Column({ space: 4 }) {
-                  Text(tr('首页隐藏已看视频', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('刷新首页时自动过滤已看与近期刷过的视频，并自动补拉新内容。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('首页隐藏已看视频', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.homeHideWatched }).selectedColor(this.accent)
                   .accessibilityText(tr('首页隐藏已看视频', this.uiLocale)).onChange((enabled: boolean) => {
                     this.homeHideWatched = enabled;
                     this.storeSetting('homeHideWatched', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.clock'))
-                Column({ space: 4 }) {
-                  Text(tr('同步 YouTube 观看历史', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('登录态播放时向 YouTube 上报观看进度，帮助推荐算法持续更新。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('同步 YouTube 观看历史', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.syncYtHistory }).selectedColor(this.accent)
                   .accessibilityText(tr('同步 YouTube 观看历史', this.uiLocale)).onChange((enabled: boolean) => {
                     this.syncYtHistory = enabled;
                     this.storeSetting('syncYtHistory', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.play_circle'))
-                Column({ space: 4 }) {
-                  Text(tr('在订阅页隐藏 Shorts', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('开启后订阅页将过滤 Shorts 短视频。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('在订阅页隐藏 Shorts', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.hideSubShorts }).selectedColor(this.accent)
                   .accessibilityText(tr('在订阅页隐藏 Shorts', this.uiLocale)).onChange((enabled: boolean) => {
                     this.hideSubShorts = enabled;
                     this.storeSetting('hideSubShorts', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.clock'))
-                Column({ space: 4 }) {
-                  Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('再次打开同一条视频时，从上次的进度继续。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('断点续播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.resumeEnabled }).selectedColor(this.accent)
                   .accessibilityText(tr('断点续播', this.uiLocale)).onChange((enabled: boolean) => {
                     this.resumeEnabled = enabled;
                     this.storeSetting('resumeEnabled', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.forward_end_fill'))
-                Column({ space: 4 }) {
-                  Text(tr('自动连播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('视频播放结束时自动播放下一条（含后台播放）。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('自动连播', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.autoplayNext }).selectedColor(this.accent)
                   .accessibilityText(tr('自动连播', this.uiLocale)).onChange((enabled: boolean) => {
                     this.autoplayNext = enabled;
                     this.storeSetting('autoplayNext', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.display'))
-                Column({ space: 4 }) {
-                  Text(tr('小窗播放（悬浮窗）', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('返回或下拉退出播放器时最小化为应用内小窗；关闭后直接退出播放。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('小窗播放（悬浮窗）', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.miniPlayerEnabled }).selectedColor(this.accent)
                   .accessibilityText(tr('小窗播放（悬浮窗）', this.uiLocale)).onChange((enabled: boolean) => {
                     this.miniPlayerEnabled = enabled;
                     this.storeSetting('miniPlayerEnabled', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.translate'))
-                Column({ space: 4 }) {
-                  Text(tr('自动翻译字幕', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                  Text(tr('播放时自动匹配或使用 YouTube 字幕翻译跟随界面语言。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Text(tr('自动翻译字幕', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.autoTranslateCaptions }).selectedColor(this.accent)
                   .accessibilityText(tr('自动翻译字幕', this.uiLocale)).onChange((enabled: boolean) => {
                     this.autoTranslateCaptions = enabled;
                     this.storeSetting('autoTranslateCaptions', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               if (deviceInfo.deviceType !== '2in1' && deviceInfo.deviceType !== 'tv') {
                 Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
                 Row({ space: 12 }) {
                   this.qmartRowIconBadge($r('sys.symbol.display'))
-                  Column({ space: 4 }) {
-                    Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-                    Text(tr('关闭后改用软件解码，可缓解部分视频花屏。', this.uiLocale)).fontSize(13).fontColor(MUTED)
-                  }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                  Text(tr('硬件解码', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
                   Toggle({ type: ToggleType.Switch, isOn: this.hardwareDecode }).selectedColor(this.accent)
                     .accessibilityText(tr('硬件解码', this.uiLocale)).onChange((enabled: boolean) => {
                       this.hardwareDecode = enabled;
                       this.storeSetting('hardwareDecodeV4', enabled);
                     })
-                }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+                }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
               }
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Row({ space: 12 }) {
                 this.qmartRowIconBadge($r('sys.symbol.bluetooth'))
-                Column({ space: 4 }) {
+                Column({ space: 2 }) {
                   Text(tr('蓝牙音画自动同步', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
                   Text(
-                    tr('自动补偿蓝牙与星闪耳机延迟', this.uiLocale) + ' · ' +
-                    tr('当前输出', this.uiLocale) + '：' + this.audioOutputRouteLabel() +
-                    (this.audioAutoDelayMs !== 0 ? (' (' + this.formatAudioDelayMs(this.audioAutoDelayMs) + ')') : '')
-                  ).fontSize(13).fontColor(MUTED)
+                    this.audioOutputRouteLabel() +
+                    (this.audioAutoDelayMs !== 0 ? (' · ' + this.formatAudioDelayMs(this.audioAutoDelayMs)) : '')
+                  ).fontSize(12.5).fontColor(MUTED)
                 }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.bluetoothAutoSync }).selectedColor(this.accent)
                   .accessibilityText(tr('蓝牙音画自动同步', this.uiLocale)).onChange((enabled: boolean) => {
@@ -5593,17 +5567,16 @@ struct Index {
                     AudioSyncManager.refreshSettings(enabled, this.audioDelayMs);
                     this.storeSetting('bluetoothAutoSync', enabled);
                   })
-              }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+              }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 }).alignItems(VerticalAlign.Center)
               Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
               Column({ space: 10 }) {
                 Row({ space: 12 }) {
                   this.qmartRowIconBadge($r('sys.symbol.waveform'))
-                  Column({ space: 4 }) {
+                  Column({ space: 2 }) {
                     Text(tr('音画同步微调', this.uiLocale)).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
                     Text(
-                      tr('声音慢往负值调，声音快往正值调', this.uiLocale) + ' · ' +
                       tr('当前生效', this.uiLocale) + ' ' + this.formatAudioDelayMs(this.audioEffectiveDelayMs)
-                    ).fontSize(13).fontColor(MUTED)
+                    ).fontSize(12.5).fontColor(MUTED)
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                   if (this.audioDelayMs !== 0) {
                     Button(tr('重置', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
@@ -5680,11 +5653,6 @@ struct Index {
                 onSelect: () => this.chooseGlassIntensity(option.value as GlassIntensity)
               })
             }, (option: SettingChoice) => option.value)
-            Text(tr('调节浮层与控制栏的磨砂通透度；减弱或关闭可提升浅色及亮色画面下的可读性。', this.uiLocale))
-              .fontSize(13).fontColor(MUTED)
-
-            Text(tr('内容地区', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
-            this.contentRegionPickerRow()
 
             Text(tr('底栏高度', this.uiLocale)).fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).margin({ top: 9 })
             Row({ space: 9 }) {
@@ -5732,8 +5700,6 @@ struct Index {
               Text(tr(this.appIconNoticeKey, this.uiLocale)).fontColor(this.accent).fontSize(12).lineHeight(18)
                 .padding({ left: 4, right: 4 })
             }
-            Text(tr('选择你喜欢的应用图标，将同步切换系统桌面、任务栏与应用内图标。', this.uiLocale))
-              .fontSize(12).fontColor(MUTED).lineHeight(18).padding({ left: 4, right: 4 })
           }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
             .padding({ left: 16, right: 16, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
         }.width('100%').alignItems(HorizontalAlign.Center)
@@ -5864,17 +5830,7 @@ struct Index {
           .width(64).height(64).borderRadius(16).objectFit(ImageFit.Cover).clip(true).draggable(false)
         Text('Qtube')
           .fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK)
-        Text(tr('选择左侧设置项查看详情', this.uiLocale))
-          .fontSize(14).fontColor(MUTED).textAlign(TextAlign.Center)
-        if (this.appVersion) {
-          Text('v' + this.appVersion)
-            .fontSize(12).fontColor(MUTED)
-        }
       }
-      .padding({ left: 28, right: 28, top: 24, bottom: 24 })
-      .borderRadius(22)
-      .backgroundColor($r('app.color.settings_group_surface'))
-      .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
       .alignItems(HorizontalAlign.Center)
     }.width('100%').height('100%').backgroundColor(SETTINGS_BG)
   }
@@ -7246,25 +7202,18 @@ struct Index {
   appIconPreviewCard() {
     Row({ space: 14 }) {
       Image(appIconResource(this.appIconId))
-        .width(64).height(64).borderRadius(16).objectFit(ImageFit.Cover).clip(true).draggable(false)
-      Column({ space: 4 }) {
-        Text(tr('当前应用图标', this.uiLocale)).fontSize(12).fontColor(MUTED)
-        Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
-          .fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1)
-        Text(this.appIconId === DEFAULT_APP_ICON_ID
-          ? this.l10n('深色默认 · 柔弧枕屏叠卡', 'Default Dark · Pillow Stack')
-          : '#' + findAppIconById(this.appIconId).index.toString().padStart(2, '0') + ' · ' +
-            tr(findAppIconById(this.appIconId).badgeKey, this.uiLocale))
-          .fontSize(12).fontColor(MUTED).maxLines(1)
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        .width(56).height(56).borderRadius(14).objectFit(ImageFit.Cover).clip(true).draggable(false)
+      Text(appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale))
+        .fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).maxLines(1).layoutWeight(1)
       if (this.appIconId !== DEFAULT_APP_ICON_ID) {
         Button(this.l10n('恢复默认', 'Default'), { type: ButtonType.Capsule })
           .height(32).padding({ left: 12, right: 12 }).fontSize(12).fontWeight(FontWeight.Medium)
           .fontColor(INK).backgroundColor(LIGHT)
           .onClick(() => this.chooseAppIcon(DEFAULT_APP_ICON_ID))
       }
-    }.width('100%').padding(14).borderRadius(18).backgroundColor($r('app.color.settings_group_surface'))
+    }.width('100%').padding(16).borderRadius(22).backgroundColor($r('app.color.settings_group_surface'))
       .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+      .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -7298,16 +7247,6 @@ struct Index {
         (this.appIconId === option.id ? tr('，已选中', this.uiLocale) : ''))
       .accessibilitySelected(this.appIconId === option.id)
       .onClick(() => this.chooseAppIcon(option.id))
-  }
-
-  @Builder
-  qmartSectionLabel(title: string) {
-    Text(title)
-      .fontSize(12.5)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(MUTED)
-      .width('100%')
-      .padding({ left: 10, right: 10, top: 4, bottom: 2 })
   }
 
   @Builder
@@ -7355,7 +7294,7 @@ struct Index {
           Row({ space: 6 }) {
             Text(this.qidSignedIn
               ? (this.qidName || this.qidEmail || 'QID')
-              : this.l10n('QID 统一通行证', 'QID Passport'))
+              : this.l10n('QID 通行证', 'QID Passport'))
               .fontSize(18).fontWeight(FontWeight.Bold).fontColor(INK)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             if (this.qidSignedIn) {
@@ -7365,11 +7304,11 @@ struct Index {
                 .backgroundColor('#1A0A59F7').borderRadius(8)
             }
           }
-          Text(this.qidSignedIn
-            ? (this.qidEmail || this.l10n('已通过 QID 统一认证', 'Signed in via QID'))
-            : this.l10n('统一身份通行证 · 跨端同步配置与加密凭据', 'Unified QID Passport · Sync encrypted config & credentials'))
-            .fontSize(12.5).fontColor(MUTED)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.qidSignedIn && this.qidEmail && this.qidName) {
+            Text(this.qidEmail)
+              .fontSize(12.5).fontColor(MUTED)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
         if (this.qidSignedIn) {
@@ -7424,12 +7363,8 @@ struct Index {
       Column({ space: 0 }) {
         Row({ space: 12 }) {
           this.qmartRowIconBadge($r('sys.symbol.cloud'))
-          Column({ space: 2 }) {
-            Text(this.l10n('启用 qCloud 双引擎', 'Enable qCloud Dual-Engine'))
-              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
-            Text(this.l10n('首页、Shorts、播放、点赞与评论统一走 qCloud', 'Route feeds, playback, likes & comments via qCloud'))
-              .fontSize(12).fontColor(MUTED).maxLines(2)
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Text(this.l10n('启用 qCloud', 'Enable qCloud'))
+            .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.bridgeEnabled }).selectedColor(this.accent)
             .onChange((enabled: boolean) => {
               if (enabled && isClientTerminalToken(this.bridgeToken) && !this.qidSignedIn) {
@@ -7443,7 +7378,7 @@ struct Index {
               this.bridgeEnabled = enabled;
               this.saveBridgeSettings();
             })
-        }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
 
         Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
@@ -7472,10 +7407,9 @@ struct Index {
           }.width('100%')
 
           if (this.bridgeVault) {
-            Text((this.bridgeVault.qidBound
+            Text(this.bridgeVault.qidBound
               ? (this.l10n('已绑定 QID：', 'Bound QID: ') + (this.bridgeVault.qidName || this.bridgeVault.qidEmail || this.bridgeVault.qidSub))
-              : this.l10n('尚未绑定 QID', 'QID not bound yet')) +
-              ' · ' + this.l10n('支持双向同步与实时交互', 'Bidirectional sync & API ready'))
+              : this.l10n('尚未绑定 QID', 'QID not bound yet'))
               .fontSize(12).fontColor(MUTED).lineHeight(17).width('100%')
           }
 
@@ -7508,7 +7442,7 @@ struct Index {
             Row({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.link')).fontSize(18).fontColor([INK])
               Column({ space: 2 }) {
-                Text(this.l10n('打开 qCloud Web 管理后台（QID 登录）', 'Open qCloud Web Admin Console'))
+                Text(this.l10n('打开 qCloud Web 管理后台', 'Open qCloud Web Console'))
                   .fontSize(12.5).fontWeight(FontWeight.Medium).fontColor(INK)
                 Text(this.resolveWebHubUrl())
                   .fontSize(11.5).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -7539,12 +7473,10 @@ struct Index {
                   (this.remoteApiVersion || '?') + ' → v' + BUNDLED_BRIDGE_API_VERSION +
                   this.l10n('）', ')'))
                   .fontSize(12.5).fontWeight(FontWeight.Bold).fontColor('#D97706')
-                Text(this.apiUpgrading
-                  ? (this.apiUpgradeStage || this.l10n('正在热更新 qCloud 服务端…', 'Upgrading qCloud server...'))
-                  : (this.bridgeOtaCapable
-                    ? this.l10n('支持免 SSH qCloud 热更新，点击 2 秒完成无损升级', 'Zero-SSH qCloud OTA ready — tap to upgrade in ~2s')
-                    : this.l10n('点击前往热更新页面完成升级', 'Tap to open OTA upgrade settings')))
-                  .fontSize(11.5).fontColor(MUTED)
+                if (this.apiUpgrading) {
+                  Text(this.apiUpgradeStage || this.l10n('正在热更新 qCloud 服务端…', 'Upgrading qCloud server...'))
+                    .fontSize(11.5).fontColor(MUTED)
+                }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
               Button(this.apiUpgrading
@@ -7573,90 +7505,68 @@ struct Index {
       .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // Card 2: L3 Subpages (Connection, Tokens, Media, OTA)
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(this.l10n('配置与管理', 'Configuration'))
-        Column({ space: 0 }) {
-          SettingsNavRow({
-            symbol: $r('sys.symbol.link'),
-            title: this.l10n('连接与凭据同步', 'Connection & Credential Sync'),
-            subtitle: normalizeBridgeUrl(this.bridgeUrl)
-              ? (normalizeBridgeUrl(this.bridgeUrl).replace(/^https?:\/\//, '') +
-                (this.bridgeToken.trim().length >= 16
-                  ? this.l10n(' · 已配置令牌', ' · Token saved')
-                  : this.l10n(' · 未填令牌', ' · No token')))
-              : this.l10n('配置节点地址、访问令牌及上传/拉取登录态', 'Configure URL, token & sync YouTube credentials'),
-            onPress: () => this.pushRoute(BRIDGE_CONNECTION_ROUTE)
-          })
+      Column({ space: 0 }) {
+        SettingsNavRow({
+          symbol: $r('sys.symbol.link'),
+          title: this.l10n('连接与凭据同步', 'Connection & Credential Sync'),
+          detail: (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16)
+            ? this.l10n('已配置', 'Configured')
+            : this.l10n('未配置', 'Unset'),
+          detailHexColor: (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16) ? '#10B981' : '',
+          onPress: () => this.pushRoute(BRIDGE_CONNECTION_ROUTE)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          SettingsNavRow({
-            symbol: $r('sys.symbol.lock'),
-            title: this.l10n('多终端访问令牌', 'Multi-Device Access Tokens'),
-            subtitle: !normalizeBridgeUrl(this.bridgeUrl) || this.bridgeToken.trim().length < 16
-              ? this.l10n('先配置节点后可为其他终端签发子令牌', 'Configure node first to issue terminal tokens')
-              : (isClientTerminalToken(this.bridgeToken) || this.bridgeTokenRole === 'client'
-                ? this.l10n('当前使用终端子令牌（仅主令牌可管理）', 'Using terminal token (admin token required)')
-                : this.l10n('签发或撤销绑定同一 QID 的其他终端令牌', 'Issue or revoke QID-bound terminal tokens')),
-            detail: !normalizeBridgeUrl(this.bridgeUrl) || this.bridgeToken.trim().length < 16
-              ? ''
-              : (isClientTerminalToken(this.bridgeToken) || this.bridgeTokenRole === 'client'
-                ? this.l10n('终端', 'Client')
-                : Math.max(this.bridgeClientTokenCount, this.clientTokens.length).toString()),
-            onPress: () => this.pushRoute(BRIDGE_TOKENS_ROUTE)
-          })
+        SettingsNavRow({
+          symbol: $r('sys.symbol.lock'),
+          title: this.l10n('多终端访问令牌', 'Multi-Device Access Tokens'),
+          detail: !normalizeBridgeUrl(this.bridgeUrl) || this.bridgeToken.trim().length < 16
+            ? ''
+            : (isClientTerminalToken(this.bridgeToken) || this.bridgeTokenRole === 'client'
+              ? this.l10n('终端', 'Client')
+              : Math.max(this.bridgeClientTokenCount, this.clientTokens.length).toString()),
+          onPress: () => this.pushRoute(BRIDGE_TOKENS_ROUTE)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          SettingsNavRow({
-            symbol: $r('sys.symbol.play_circle'),
-            title: this.l10n('媒体传输与画质上限', 'Media Relay & Max Quality'),
-            subtitle: this.bridgeProxyMedia
-              ? this.l10n('视频与封面通过 qCloud 中继传输', 'Proxy video & thumbnail streams via qCloud')
-              : this.l10n('仅控制面走 qCloud，媒体直连加载', 'Control-plane only; media loads directly'),
-            detail: (this.bridgeProxyMedia ? this.l10n('中继', 'Proxy') : this.l10n('直连', 'Direct')) +
-              ' · ' + this.bridgeMaxHeight.toString() + 'p',
-            onPress: () => this.pushRoute(BRIDGE_MEDIA_ROUTE)
-          })
+        SettingsNavRow({
+          symbol: $r('sys.symbol.play_circle'),
+          title: this.l10n('媒体传输与画质上限', 'Media Relay & Max Quality'),
+          detail: (this.bridgeProxyMedia ? this.l10n('中继', 'Proxy') : this.l10n('直连', 'Direct')) +
+            ' · ' + this.bridgeMaxHeight.toString() + 'p',
+          onPress: () => this.pushRoute(BRIDGE_MEDIA_ROUTE)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          SettingsNavRow({
-            symbol: $r('sys.symbol.arrow_clockwise'),
-            title: this.l10n('服务端热更新（OTA）', 'Server Hot Update (OTA)'),
-            subtitle: this.bridgeOtaCapable
-              ? this.l10n('免 SSH 热更新已就绪 · 内置 v', 'Zero-SSH OTA ready · Bundled v') + BUNDLED_BRIDGE_API_VERSION
-              : this.l10n('内置服务端 v', 'Bundled v') + BUNDLED_BRIDGE_API_VERSION +
-                (this.remoteApiVersion ? (' / ' + this.l10n('远端 v', 'Remote v') + this.remoteApiVersion) : ''),
-            detail: this.hasBridgeApiUpdate()
-              ? (this.l10n('可升级 v', 'Update v') + BUNDLED_BRIDGE_API_VERSION)
-              : (this.remoteApiVersion ? ('v' + this.remoteApiVersion) : ''),
-            detailHexColor: this.hasBridgeApiUpdate() ? '#D97706' : '',
-            onPress: () => this.pushRoute(BRIDGE_OTA_ROUTE)
-          })
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+        SettingsNavRow({
+          symbol: $r('sys.symbol.arrow_clockwise'),
+          title: this.l10n('服务端热更新（OTA）', 'Server Hot Update (OTA)'),
+          detail: this.hasBridgeApiUpdate()
+            ? (this.l10n('可升级 v', 'Update v') + BUNDLED_BRIDGE_API_VERSION)
+            : (this.remoteApiVersion ? ('v' + this.remoteApiVersion) : ''),
+          detailHexColor: this.hasBridgeApiUpdate() ? '#D97706' : '',
+          onPress: () => this.pushRoute(BRIDGE_OTA_ROUTE)
+        })
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // Card 3: Guided Deployment Wizard
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(this.l10n('快速部署', 'Deployment'))
-        Column({ space: 0 }) {
-          SettingsNavRow({
-            symbol: $r('sys.symbol.paperplane'),
-            title: this.l10n('一键部署 qCloud', 'Guided qCloud Deployment'),
-            subtitle: this.qidSignedIn && this.qidCloudServer
-              ? trf('使用 QID 已托管服务器（{0}）一键部署',
-                [this.qidCloudServer.domain || this.qidCloudServer.sshHost], this.uiLocale)
-              : this.l10n('自动安装环境、检测 DNS、签发 HTTPS 证书并拉取密钥',
-                'Auto-installs service, checks DNS, issues HTTPS cert & pulls token'),
-            onPress: () => this.pushRoute(VPS_INSTALLER_ROUTE)
-          })
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      Column({ space: 0 }) {
+        SettingsNavRow({
+          symbol: $r('sys.symbol.paperplane'),
+          title: this.l10n('一键部署 qCloud', 'Guided qCloud Deployment'),
+          detail: this.qidSignedIn && this.qidCloudServer
+            ? (this.qidCloudServer.domain || this.qidCloudServer.sshHost)
+            : '',
+          onPress: () => this.pushRoute(VPS_INSTALLER_ROUTE)
+        })
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
     }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
       .padding({ left: 16, right: 16, top: 12, bottom: 28 + this.pushedRouteBottomPadding() })
   }
@@ -7665,86 +7575,79 @@ struct Index {
   qCloudConnectionContent() {
     Column({ space: 14 }) {
       // Section 1: QID Binding & Bidirectional Credential Sync (NO duplicate QID hero card)
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(this.l10n('凭据同步', 'Credential Sync'))
-        Column({ space: 0 }) {
-          if (!this.qidSignedIn) {
-            SettingsNavRow({
-              symbol: $r('sys.symbol.person'),
-              title: this.l10n('未登录 QID · 前往「设置 → QID」登录', 'Not signed in · Go to Settings → QID'),
-              subtitle: this.l10n('登录 QID 后可从 qCloud 一键拉取令牌与 YouTube 登录态', 'Sign in to QID to pull tokens and YouTube session from qCloud'),
-              onPress: () => this.navigateToL1Qid()
-            })
-          } else {
-            Row({ space: 12 }) {
-              this.qmartRowIconBadge($r('sys.symbol.checkmark_shield'))
-              Column({ space: 2 }) {
-                Text(this.l10n('QID 已登录：', 'QID: ') + (this.qidName || this.qidEmail || 'QID'))
-                  .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).maxLines(1)
-                Text(this.bridgeVault?.qidBound
-                  ? this.l10n('已绑定当前 qCloud 节点 · 可在多端拉取凭据直接使用', 'Bound to qCloud node · Ready to pull on any device')
-                  : this.l10n('上传凭据或点击绑定，即可将当前 qCloud 关联到你的 QID', 'Upload credentials or bind to associate this qCloud node with QID'))
-                  .fontSize(12).fontColor(MUTED).maxLines(2)
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16 && !this.bridgeVault?.qidBound) {
-                Button(this.l10n('绑定', 'Bind'), { type: ButtonType.Capsule })
-                  .height(34).fontSize(12.5).backgroundColor(this.accent).fontColor(SURFACE)
-                  .enabled(!this.bridgeBusy)
-                  .onClick(() => { this.bindQidToCurrentBridge(); })
-              }
-            }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
-          }
+      Column({ space: 0 }) {
+        if (!this.qidSignedIn) {
+          SettingsNavRow({
+            symbol: $r('sys.symbol.person'),
+            title: this.l10n('未登录 QID · 前往「设置 → QID」登录', 'Not signed in · Go to Settings → QID'),
+            onPress: () => this.navigateToL1Qid()
+          })
+        } else {
+          Row({ space: 12 }) {
+            this.qmartRowIconBadge($r('sys.symbol.checkmark_shield'))
+            Column({ space: 2 }) {
+              Text(this.l10n('QID 已登录：', 'QID: ') + (this.qidName || this.qidEmail || 'QID'))
+                .fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).maxLines(1)
+              Text(this.bridgeVault?.qidBound
+                ? this.l10n('已绑定', 'Bound')
+                : this.l10n('尚未绑定 QID', 'QID not bound yet'))
+                .fontSize(12).fontColor(this.bridgeVault?.qidBound ? '#10B981' : MUTED).maxLines(1)
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            if (normalizeBridgeUrl(this.bridgeUrl) && this.bridgeToken.trim().length >= 16 && !this.bridgeVault?.qidBound) {
+              Button(this.l10n('绑定', 'Bind'), { type: ButtonType.Capsule })
+                .height(34).fontSize(12.5).backgroundColor(this.accent).fontColor(SURFACE)
+                .enabled(!this.bridgeBusy)
+                .onClick(() => { this.bindQidToCurrentBridge(); })
+            }
+          }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 }).alignItems(VerticalAlign.Center)
+        }
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          Row({ space: 10 }) {
-            Button(this.l10n('上传本地登录凭据', 'Upload Local Login'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-              .height(38).layoutWeight(1).fontSize(13).fontWeight(FontWeight.Medium)
-              .backgroundColor(LIGHT).fontColor(INK)
-              .enabled(!this.bridgeBusy)
-              .onClick(() => { this.uploadLocalCredentialsToBridge(false); })
-            Button(this.l10n('从云端拉取凭据', 'Pull From qCloud'), { type: ButtonType.Capsule })
-              .height(38).layoutWeight(1).fontSize(13).fontWeight(FontWeight.Medium)
-              .backgroundColor(this.accent).fontColor(SURFACE)
-              .enabled(!this.bridgeBusy)
-              .onClick(() => { this.pullCredentialsFromBridge(false); })
-          }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: this.qidSyncNotice ? 10 : 14 })
+        Row({ space: 10 }) {
+          Button(this.l10n('上传本地登录凭据', 'Upload Local Login'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(38).layoutWeight(1).fontSize(13).fontWeight(FontWeight.Medium)
+            .backgroundColor(LIGHT).fontColor(INK)
+            .enabled(!this.bridgeBusy)
+            .onClick(() => { this.uploadLocalCredentialsToBridge(false); })
+          Button(this.l10n('从云端拉取凭据', 'Pull From qCloud'), { type: ButtonType.Capsule })
+            .height(38).layoutWeight(1).fontSize(13).fontWeight(FontWeight.Medium)
+            .backgroundColor(this.accent).fontColor(SURFACE)
+            .enabled(!this.bridgeBusy)
+            .onClick(() => { this.pullCredentialsFromBridge(false); })
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: this.qidSyncNotice ? 10 : 14 })
 
-          if (this.qidSyncNotice) {
-            Text(this.qidSyncNotice).fontSize(12).fontColor(MUTED).lineHeight(17)
-              .width('100%').padding({ left: 16, right: 16, bottom: 14 })
-          }
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+        if (this.qidSyncNotice) {
+          Text(this.qidSyncNotice).fontSize(12).fontColor(MUTED).lineHeight(17)
+            .width('100%').padding({ left: 16, right: 16, bottom: 14 })
+        }
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // Section 2: Node URL & Access Token Form
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(this.l10n('节点地址与访问令牌', 'Node URL & Access Token'))
-        Column({ space: 8 }) {
-          Text(this.l10n('qCloud 节点地址（支持共享域名 /qtube、根域名或 IP:端口）', 'qCloud URL (Shared Domain /qtube, Root Domain, or IP:Port)'))
-            .fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED)
-          TextInput({ placeholder: tr('https://cloud.yourdomain.com/qtube 或 https://yt.example.com', this.uiLocale), text: this.bridgeUrl })
-            .height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
-            .onChange((val: string) => { this.bridgeUrl = val; })
-          Text(this.l10n('访问令牌（已绑定 QID 时可留空，点上方「从云端拉取凭据」自动获取）', 'Access Token (leave blank if QID-bound and tap Pull From qCloud)'))
-            .fontSize(12).fontColor(MUTED).margin({ top: 4 })
-          TextInput({ placeholder: 'BRIDGE_TOKEN', text: this.bridgeToken })
-            .type(InputType.Password).height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
-            .onChange((val: string) => { this.bridgeToken = val; })
-          Button(this.bridgeBusy ? this.l10n('连接中...', 'Testing...') : this.l10n('保存并测试连接', 'Save & Test Connection'), { type: ButtonType.Capsule })
-            .width('100%').height(40).margin({ top: 6 }).backgroundColor(this.accent).fontColor(SURFACE)
-            .enabled(!this.bridgeBusy)
-            .onClick(() => { this.saveAndTestBridge(); })
-          if (this.bridgeStatusText) {
-            Text(this.bridgeStatusText).fontSize(12.5).fontColor(INK).lineHeight(18).padding({ top: 4 })
-          }
-        }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
-          .borderRadius(22)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      Column({ space: 8 }) {
+        Text(this.l10n('服务地址', 'Server URL'))
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED)
+        TextInput({ placeholder: tr('https://cloud.yourdomain.com/qtube 或 https://yt.example.com', this.uiLocale), text: this.bridgeUrl })
+          .height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+          .onChange((val: string) => { this.bridgeUrl = val; })
+        Text(this.l10n('访问令牌', 'Access Token'))
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED).margin({ top: 4 })
+        TextInput({ placeholder: 'BRIDGE_TOKEN', text: this.bridgeToken })
+          .type(InputType.Password).height(42).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
+          .onChange((val: string) => { this.bridgeToken = val; })
+        Button(this.bridgeBusy ? this.l10n('连接中...', 'Testing...') : this.l10n('保存并测试连接', 'Save & Test Connection'), { type: ButtonType.Capsule })
+          .width('100%').height(40).margin({ top: 6 }).backgroundColor(this.accent).fontColor(SURFACE)
+          .enabled(!this.bridgeBusy)
+          .onClick(() => { this.saveAndTestBridge(); })
+        if (this.bridgeStatusText) {
+          Text(this.bridgeStatusText).fontSize(12.5).fontColor(INK).lineHeight(18).padding({ top: 4 })
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(16)
+        .borderRadius(22)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // Section 3: Live Vault Status
       if (this.bridgeVault) {
@@ -7771,8 +7674,6 @@ struct Index {
               : this.l10n('尚未绑定 QID', 'QID not bound yet'))
               .fontSize(12.5).fontColor(MUTED).layoutWeight(1)
           }.width('100%')
-          Text(this.l10n('双向接口：首页 · Shorts · 评论/回复 · 点赞/点踩 · 订阅 · QID 凭据库', 'Bidirectional API: Home · Shorts · Comments/Replies · Like · Subscribe · QID Vault'))
-            .fontSize(11.5).fontColor(MUTED).lineHeight(17)
         }.width('100%').padding(16).borderRadius(22)
           .backgroundColor($r('app.color.settings_group_surface'))
           .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
@@ -7785,16 +7686,10 @@ struct Index {
   qCloudTokensContent() {
     Column({ space: 14 }) {
       Column({ space: 10 }) {
-        Text(this.l10n(
-          '生成的新令牌强制绑定当前 QID：另一台 Qtube 终端必须登录同一个 QID 账号才能验证成功；支持随时单独撤销，不影响本机使用。',
-          'Issued tokens are strictly bound to your current QID: another Qtube terminal must sign in to the exact same QID to activate and connect. Revoke any terminal independently without affecting this device.'
-        )).fontSize(12.5).lineHeight(18).fontColor(MUTED).width('100%')
-
         if (!normalizeBridgeUrl(this.bridgeUrl) || this.bridgeToken.trim().length < 16) {
           SettingsNavRow({
             symbol: $r('sys.symbol.link'),
             title: this.l10n('请先配置 qCloud 地址与主访问令牌', 'Configure qCloud URL & Admin Token First'),
-            subtitle: this.l10n('前往「连接与凭据同步」完成节点连接', 'Open Connection & Credential Sync to configure'),
             onPress: () => {
               this.replaceCurrentRoute(BRIDGE_CONNECTION_ROUTE);
             }
@@ -7808,7 +7703,6 @@ struct Index {
           SettingsNavRow({
             symbol: $r('sys.symbol.person'),
             title: this.l10n('未登录 QID · 前往「设置 → QID」登录', 'Not signed in · Go to Settings → QID'),
-            subtitle: this.l10n('仅同一 QID 可签发并验证多终端令牌', 'Same QID is required to issue and verify terminal tokens'),
             onPress: () => this.navigateToL1Qid()
           })
         } else if (this.bridgeVault && !this.bridgeVault.qidBound) {
@@ -7819,7 +7713,7 @@ struct Index {
         } else {
           Row({ space: 8 }) {
             TextInput({
-              placeholder: this.l10n('终端备注（如 MatePad / 备用机，可选）', 'Terminal label (e.g. MatePad, optional)'),
+              placeholder: this.l10n('终端备注（可选）', 'Label (optional)'),
               text: this.clientTokenLabelDraft
             })
               .layoutWeight(1).height(40).fontSize(13.5).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
@@ -7950,18 +7844,14 @@ struct Index {
       Column({ space: 0 }) {
         Row({ space: 12 }) {
           this.qmartRowIconBadge($r('sys.symbol.play_circle'))
-          Column({ space: 2 }) {
-            Text(this.l10n('通过 qCloud 中继视频与封面流', 'Proxy Video & Thumbnail Streams'))
-              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
-            Text(this.l10n('开启后免直连限制、秒开不卡顿；关闭则仅走控制面', 'Avoids direct IP throttling for instant playback'))
-              .fontSize(12).fontColor(MUTED).maxLines(2)
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Text(this.l10n('通过 qCloud 中继视频与封面流', 'Proxy Video & Thumbnail Streams'))
+            .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.bridgeProxyMedia }).selectedColor(this.accent)
             .onChange((enabled: boolean) => {
               this.bridgeProxyMedia = enabled;
               this.saveBridgeSettings();
             })
-        }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 })
+        }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
 
         Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
@@ -7998,27 +7888,20 @@ struct Index {
         Row({ space: 12 }) {
           this.qmartRowIconBadge($r('sys.symbol.arrow_clockwise'))
           Column({ space: 2 }) {
-            Text(this.l10n('qCloud 服务端热更新（OTA）', 'qCloud Server Hot Update (OTA)'))
-              .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
-            Text(this.bridgeOtaCapable
-              ? (trf('✓ 免 SSH 热更新已就绪 · 内置 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale) +
-                (this.remoteApiVersion ? (' / ' + trf('当前 v{0}', [this.remoteApiVersion], this.uiLocale)) : ''))
-              : (this.hasAnySavedSshInfo()
-                ? (trf('已保存 SSH（{0}@{1}）· 内置 v{2}', [this.savedSshUser || 'root', this.savedSshHost, BUNDLED_BRIDGE_API_VERSION], this.uiLocale) +
-                  (this.remoteApiVersion ? (' / ' + trf('当前 v{0}', [this.remoteApiVersion], this.uiLocale)) : ''))
-                : (trf('未开启免 SSH 热更 · 内置服务端 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale) +
-                  (this.remoteApiVersion ? (' / ' + trf('当前 v{0}', [this.remoteApiVersion], this.uiLocale)) : ''))))
-              .fontSize(12)
-              .fontColor(this.hasBridgeApiUpdate() ? '#D97706' : (this.bridgeOtaCapable ? '#10B981' : MUTED))
+            Text(this.remoteApiVersion
+              ? trf('当前 v{0} · 内置 v{1}', [this.remoteApiVersion, BUNDLED_BRIDGE_API_VERSION], this.uiLocale)
+              : trf('内置 v{0}', [BUNDLED_BRIDGE_API_VERSION], this.uiLocale))
+              .fontSize(15).fontWeight(FontWeight.Bold)
+              .fontColor(this.hasBridgeApiUpdate() ? '#D97706' : INK)
+            if (this.bridgeOtaCapable) {
+              Text(this.l10n('免 SSH 热更', 'Zero-SSH OTA'))
+                .fontSize(12).fontColor('#10B981')
+            } else if (this.hasAnySavedSshInfo()) {
+              Text(`${this.savedSshUser || 'root'}@${this.savedSshHost}`)
+                .fontSize(12).fontColor(MUTED)
+            }
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        }.width('100%')
-
-        Text(this.bridgeOtaCapable
-          ? this.l10n('当前节点已启用免 SSH qCloud 热更新（OTA）：App 更新后打开会自动通过加密接口上传新版升级包、语法校验并 2 秒无感热重启（异常 8 秒内自动回滚），无需保存 SSH 密码。',
-            'Zero-SSH qCloud OTA is active: when Qtube updates, it uploads, verifies, and hot-reloads in ~2s (auto-rollbacks on crash) with no SSH password required.')
-          : this.l10n('App 更新后打开时会自动检查 qCloud 服务端版本：在下方填写一次 SSH 升级至 v1.3.0+ 后即可永久开启免 SSH 热更新（无损保留 Token、YouTube 登录态、QID 保险库与 HTTPS 证书）。',
-            'On launch, Qtube checks your qCloud server version. Enter SSH below once to upgrade to v1.3.0+ and unlock permanent Zero-SSH OTA without data loss.'))
-          .fontSize(12.5).lineHeight(18).fontColor(MUTED).width('100%')
+        }.width('100%').alignItems(VerticalAlign.Center)
 
         if (this.apiUpgrading && this.apiUpgradeStage) {
           Row({ space: 8 }) {
@@ -8054,7 +7937,7 @@ struct Index {
         }.width('100%')
 
         if (this.showSshEditor || !this.bridgeOtaCapable) {
-          TextInput({ text: this.draftSshHost, placeholder: this.l10n('服务器 IP 或 IP:端口（如 203.0.113.10）', 'Server IP or IP:Port') })
+          TextInput({ text: this.draftSshHost, placeholder: this.l10n('服务器 IP 或 IP:端口', 'Server IP or IP:Port') })
             .width('100%').height(40).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
             .onChange((val: string) => { this.draftSshHost = val; })
 
@@ -8062,7 +7945,7 @@ struct Index {
             TextInput({ text: this.draftSshUser, placeholder: 'root' })
               .layoutWeight(1).height(40).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
               .onChange((val: string) => { this.draftSshUser = val; })
-            TextInput({ text: this.draftSshPassword, placeholder: this.l10n('SSH 密码（仅存本机）', 'SSH Password (local)') })
+            TextInput({ text: this.draftSshPassword, placeholder: this.l10n('SSH 密码', 'SSH Password') })
               .type(InputType.Password)
               .layoutWeight(1.4).height(40).fontColor(INK).backgroundColor(LIGHT).borderRadius(12)
               .onChange((val: string) => { this.draftSshPassword = val; })
@@ -8128,153 +8011,135 @@ struct Index {
       this.qmartQidHeroCard()
 
       // 3. qCloud Group (single authoritative L1 entry -> L2/L3 hierarchy)
-      Column({ space: 6 }) {
-        this.qmartSectionLabel('qCloud')
-        Column({ space: 0 }) {
-          SettingsNavRow({
-            symbol: $r('sys.symbol.cloud'),
-            title: this.l10n('qCloud 私有云', 'qCloud'),
-            subtitle: this.bridgeEnabled && isBridgeActiveNow()
-              ? ((this.bridgeUrl.startsWith('https://') ? 'HTTPS · ' : '') + this.bridgeUrl.replace(/^https?:\/\//, '') + ' · ' + this.bridgeMaxHeight.toString() + 'p')
-              : this.l10n('私有云同步、QID 凭据与一键部署', 'Private cloud sync, QID vault & guided setup'),
-            detail: this.hasBridgeApiUpdate()
-              ? (this.l10n('可升级 v', 'Update v') + BUNDLED_BRIDGE_API_VERSION)
-              : (this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('在线', 'Online') : this.l10n('未启用', 'Off')),
-            detailHexColor: this.hasBridgeApiUpdate()
-              ? '#D97706'
-              : (this.bridgeEnabled && isBridgeActiveNow() ? '#10B981' : ''),
-            selected: this.isMineSplitTabActive() && this.mineSplitRoot === BRIDGE_ROUTE,
-            onPress: () => this.openMineL1Route(BRIDGE_ROUTE)
-          })
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+      Column({ space: 0 }) {
+        SettingsNavRow({
+          symbol: $r('sys.symbol.cloud'),
+          title: 'qCloud',
+          subtitle: normalizeBridgeUrl(this.bridgeUrl)
+            ? normalizeBridgeUrl(this.bridgeUrl).replace(/^https?:\/\//, '')
+            : '',
+          detail: this.hasBridgeApiUpdate()
+            ? (this.l10n('可升级 v', 'Update v') + BUNDLED_BRIDGE_API_VERSION)
+            : (this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('在线', 'Online') : this.l10n('未启用', 'Off')),
+          detailHexColor: this.hasBridgeApiUpdate()
+            ? '#D97706'
+            : (this.bridgeEnabled && isBridgeActiveNow() ? '#10B981' : ''),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === BRIDGE_ROUTE,
+          onPress: () => this.openMineL1Route(BRIDGE_ROUTE)
+        })
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // 4. Personalization Group
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(tr('个性化', this.uiLocale))
-        Column({ space: 0 }) {
-          SettingsNavRow({
-            symbol: $r('sys.symbol.square_grid_2x2'),
-            title: tr('应用图标', this.uiLocale),
-            detail: appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale),
-            selected: this.isMineSplitTabActive() && this.mineSplitRoot === APP_ICON_ROUTE,
-            onPress: () => this.openMineL1Route(APP_ICON_ROUTE)
-          })
+      Column({ space: 0 }) {
+        SettingsNavRow({
+          symbol: $r('sys.symbol.square_grid_2x2'),
+          title: tr('应用图标', this.uiLocale),
+          detail: appIconDisplayName(findAppIconById(this.appIconId), this.uiLocale),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === APP_ICON_ROUTE,
+          onPress: () => this.openMineL1Route(APP_ICON_ROUTE)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          SettingsNavRow({
-            symbol: $r('sys.symbol.paintpalette'),
-            title: tr('外观', this.uiLocale),
-            detail: tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale),
-            selected: this.isMineSplitTabActive() && this.mineSplitRoot === APPEARANCE_ROUTE,
-            onPress: () => this.openMineL1Route(APPEARANCE_ROUTE)
-          })
+        SettingsNavRow({
+          symbol: $r('sys.symbol.paintpalette'),
+          title: tr('外观', this.uiLocale),
+          detail: tr(COLOR_MODES.find(choice => choice.value === this.colorMode)?.label ?? '', this.uiLocale),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === APPEARANCE_ROUTE,
+          onPress: () => this.openMineL1Route(APPEARANCE_ROUTE)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          SettingsNavRow({
-            symbol: $r('sys.symbol.translate'),
-            title: tr('语言与地区', this.uiLocale),
-            detail: this.activeContentRegionLabel(),
-            selected: this.isMineSplitTabActive() && this.mineSplitRoot === LOCALE_ROUTE,
-            onPress: () => this.openMineL1Route(LOCALE_ROUTE)
-          })
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+        SettingsNavRow({
+          symbol: $r('sys.symbol.translate'),
+          title: tr('语言与地区', this.uiLocale),
+          detail: this.activeContentRegionLabel(),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === LOCALE_ROUTE,
+          onPress: () => this.openMineL1Route(LOCALE_ROUTE)
+        })
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // 5. Playback & Cache Management Group
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(tr('播放', this.uiLocale))
-        Column({ space: 0 }) {
-          SettingsNavRow({
-            symbol: $r('sys.symbol.play_circle'),
-            title: tr('播放设置', this.uiLocale),
-            detail: tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale),
-            selected: this.isMineSplitTabActive() && this.mineSplitRoot === PLAYBACK_ROUTE,
-            onPress: () => this.openMineL1Route(PLAYBACK_ROUTE)
-          })
+      Column({ space: 0 }) {
+        SettingsNavRow({
+          symbol: $r('sys.symbol.play_circle'),
+          title: tr('播放设置', this.uiLocale),
+          detail: tr(QUALITY_CHOICES.find(choice => choice.value === this.quality)?.label ?? '', this.uiLocale),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === PLAYBACK_ROUTE,
+          onPress: () => this.openMineL1Route(PLAYBACK_ROUTE)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          SettingsNavRow({
-            symbol: $r('sys.symbol.website'),
-            title: tr('网页版 / 浏览器验证', this.uiLocale),
-            subtitle: tr('在内置浏览器中打开 YouTube，手动登录或完成人机验证', this.uiLocale),
-            selected: this.isMineSplitTabActive() && this.mineSplitRoot === BROWSER_ROUTE,
-            onPress: () => this.openYouTubeBrowser(DEFAULT_BROWSER_URL, '', false, true)
-          })
+        SettingsNavRow({
+          symbol: $r('sys.symbol.website'),
+          title: tr('网页版 / 浏览器验证', this.uiLocale),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === BROWSER_ROUTE,
+          onPress: () => this.openYouTubeBrowser(DEFAULT_BROWSER_URL, '', false, true)
+        })
 
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
 
-          Row({ space: 12 }) {
-            this.qmartRowIconBadge($r('sys.symbol.trash'))
-            Column({ space: 2 }) {
-              Text(this.l10n('缓存管理', 'Cache Management'))
-                .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK)
-              Text(this.l10n('清理本地首页与推荐缓存并重新同步', 'Clear local feed cache and refresh'))
-                .fontSize(11.5).fontColor(MUTED).maxLines(1)
-            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Button(this.cacheClearBusy ? '...' : this.l10n('清理', 'Clear'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-              .height(32).fontSize(12.5).fontColor(INK).backgroundColor(LIGHT)
-              .padding({ left: 12, right: 12 })
-              .enabled(!this.cacheClearBusy)
-              .onClick(() => { this.clearLocalHomeCache(); })
-          }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 })
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+        Row({ space: 12 }) {
+          this.qmartRowIconBadge($r('sys.symbol.trash'))
+          Text(this.l10n('缓存管理', 'Cache Management'))
+            .fontSize(15.5).fontWeight(FontWeight.Medium).fontColor(INK).layoutWeight(1)
+          Button(this.cacheClearBusy ? '...' : this.l10n('清理', 'Clear'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+            .height(32).fontSize(12.5).fontColor(INK).backgroundColor(LIGHT)
+            .padding({ left: 12, right: 12 })
+            .enabled(!this.cacheClearBusy)
+            .onClick(() => { this.clearLocalHomeCache(); })
+        }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16, top: 12, bottom: 12 }).alignItems(VerticalAlign.Center)
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
 
       // 6. App Info & Feedback Group
-      Column({ space: 6 }) {
-        this.qmartSectionLabel(tr('应用信息', this.uiLocale))
-        Column({ space: 0 }) {
-          SettingsNavRow({
-            symbol: $r('sys.symbol.questionmark_circle'),
-            title: tr('问题与故障反馈', this.uiLocale),
-            onPress: () => {
-              QmartBugSdk.addBreadcrumb('ui', 'Open bug reporter');
-              this.bugReporterOpen = true;
-            }
-          })
-
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-
-          SettingsNavRow({
-            symbol: $r('sys.symbol.lock'),
-            title: qtubeLegalTitle('privacy', this.uiLocale),
-            onPress: () => this.openLegalDocument('privacy')
-          })
-
-          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-
-          SettingsNavRow({
-            symbol: $r('sys.symbol.doc_plaintext'),
-            title: qtubeLegalTitle('terms', this.uiLocale),
-            onPress: () => this.openLegalDocument('terms')
-          })
-
-          if (this.appVersion) {
-            Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
-
-            SettingsNavRow({
-              symbol: $r('sys.symbol.info_circle'),
-              title: tr('应用版本', this.uiLocale),
-              detail: this.appVersion + ' · ' +
-                (this.bridgeEnabled && isBridgeActiveNow() ? this.l10n('qCloud 双引擎', 'qCloud Dual-Engine') : this.l10n('本地引擎', 'Local')),
-              showChevron: false,
-              onPress: () => {}
-            })
+      Column({ space: 0 }) {
+        SettingsNavRow({
+          symbol: $r('sys.symbol.questionmark_circle'),
+          title: tr('问题与故障反馈', this.uiLocale),
+          onPress: () => {
+            QmartBugSdk.addBreadcrumb('ui', 'Open bug reporter');
+            this.bugReporterOpen = true;
           }
-        }.width('100%').borderRadius(22).clip(true)
-          .backgroundColor($r('app.color.settings_group_surface'))
-          .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
-      }.width('100%').alignItems(HorizontalAlign.Start)
+        })
+
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+
+        SettingsNavRow({
+          symbol: $r('sys.symbol.lock'),
+          title: qtubeLegalTitle('privacy', this.uiLocale),
+          onPress: () => this.openLegalDocument('privacy')
+        })
+
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+
+        SettingsNavRow({
+          symbol: $r('sys.symbol.doc_plaintext'),
+          title: qtubeLegalTitle('terms', this.uiLocale),
+          onPress: () => this.openLegalDocument('terms')
+        })
+
+        if (this.appVersion) {
+          Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+
+          SettingsNavRow({
+            symbol: $r('sys.symbol.info_circle'),
+            title: tr('应用版本', this.uiLocale),
+            detail: this.appVersion,
+            showChevron: false,
+            onPress: () => {}
+          })
+        }
+      }.width('100%').borderRadius(22).clip(true)
+        .backgroundColor($r('app.color.settings_group_surface'))
+        .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
