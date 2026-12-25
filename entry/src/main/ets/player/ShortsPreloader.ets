@@ -37,9 +37,11 @@ const VALID_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 export class ShortsPreloader {
   private static cacheDir: string = '';
   private static activeVideoId: string = '';
+  private static recentProtectedIds: string[] = [];
   private static paused: boolean = false;
   private static generation: number = 0;
   private static windowSeq: number = 0;
+  private static dlSeq: number = 0;
   private static activeById: Map<string, ActiveDownload> = new Map();
   private static currentWindowIds: Set<string> = new Set();
   private static pendingDiskIds: string[] = [];
@@ -89,16 +91,16 @@ export class ShortsPreloader {
       const isCellular = bearers.includes(connection.NetBearType.BEARER_CELLULAR);
 
       if (isWifiOrEth || (isNotMetered && !isCellular)) {
-        // Wi-Fi / Ethernet: lean 4-Short RAM-warm window (512 KiB head) keeps swipe startup ~150-200ms
-        // without evicting Home VOD heads or spiking ArkTS/GPU memory during rapid Shorts browsing.
+        // Wi-Fi / Ethernet: keep manifestWindow at 4 for lean memory while caching 3 full 1080p Shorts
+        // (up to 12 MiB each, 80 MiB total cap) with 1 MiB VPS RAM head warm for instant swipe/replay.
         return {
           tier: 'wifi',
           manifestWindow: 4,
-          diskWindow: 2,
-          warmBytes: 512 * 1024,
-          maxDiskFileBytes: 6 * 1024 * 1024,
-          concurrency: 1,
-          diskCacheCapBytes: 40 * 1024 * 1024
+          diskWindow: 3,
+          warmBytes: 1024 * 1024,
+          maxDiskFileBytes: 12 * 1024 * 1024,
+          concurrency: 2,
+          diskCacheCapBytes: 80 * 1024 * 1024
         };
       }
       if (isCellular && downKbps > 0 && downKbps < 20000) {
@@ -113,26 +115,26 @@ export class ShortsPreloader {
           diskCacheCapBytes: 24 * 1024 * 1024
         };
       }
-      // Fast 5G/4G cellular: conservative 2-Short disk window (~12 MiB) to avoid burning metered cellular data
+      // Fast 5G/4G cellular: moderate 2-Short disk window (up to 8 MiB each, 36 MiB cap) for 1080p replay
       return {
         tier: 'cellular-fast',
         manifestWindow: 3,
         diskWindow: 2,
-        warmBytes: 384 * 1024,
-        maxDiskFileBytes: 5 * 1024 * 1024,
+        warmBytes: 512 * 1024,
+        maxDiskFileBytes: 8 * 1024 * 1024,
         concurrency: 1,
-        diskCacheCapBytes: 24 * 1024 * 1024
+        diskCacheCapBytes: 36 * 1024 * 1024
       };
     } catch (_) {
       // Conservative fallback when network capability probe is unavailable
       return {
         tier: 'default',
         manifestWindow: 4,
-        diskWindow: 2,
-        warmBytes: 512 * 1024,
-        maxDiskFileBytes: 6 * 1024 * 1024,
+        diskWindow: 3,
+        warmBytes: 768 * 1024,
+        maxDiskFileBytes: 10 * 1024 * 1024,
         concurrency: 1,
-        diskCacheCapBytes: 32 * 1024 * 1024
+        diskCacheCapBytes: 64 * 1024 * 1024
       };
     }
   }
@@ -172,6 +174,13 @@ export class ShortsPreloader {
       return;
     }
     ShortsPreloader.activeVideoId = activeVideoId;
+    if (VALID_ID_RE.test(activeVideoId)) {
+      ShortsPreloader.recentProtectedIds = ShortsPreloader.recentProtectedIds.filter(id => id !== activeVideoId);
+      ShortsPreloader.recentProtectedIds.push(activeVideoId);
+      if (ShortsPreloader.recentProtectedIds.length > 3) {
+        ShortsPreloader.recentProtectedIds.shift();
+      }
+    }
     // Remove from pending disk queue and abort any in-flight background download for activeVideoId
     // so active playback never competes with its own background disk prefetch.
     ShortsPreloader.pendingDiskIds = ShortsPreloader.pendingDiskIds.filter(id => id !== activeVideoId);
@@ -224,6 +233,7 @@ export class ShortsPreloader {
   static clearAll(): void {
     ShortsPreloader.pauseAll();
     ShortsPreloader.pendingManifestMap.clear();
+    ShortsPreloader.recentProtectedIds = [];
     ShortsPreloader.lastRequestedSignature = '';
     if (!ShortsPreloader.cacheDir) {
       return;
@@ -437,6 +447,9 @@ export class ShortsPreloader {
       const aPath = ShortsPreloader.audioPathFor(vid);
       const vOk = await ShortsPreloader.streamUrlToFile(primaryUrl, vPath, profile.maxDiskFileBytes, dl, gen);
       if (!vOk || dl.aborted || ShortsPreloader.paused || gen !== ShortsPreloader.generation) {
+        if (vOk && audioUrl) {
+          try { await fs.unlink(vPath); } catch (_) {}
+        }
         return;
       }
       if (audioUrl) {
@@ -450,7 +463,9 @@ export class ShortsPreloader {
       ShortsPreloader.evictDiskCacheIfNeeded(profile.diskCacheCapBytes, vid);
       hilog.info(0x0, 'QtubeShortsPreload', 'Cached Short locally id=%{public}s audio=%{public}s', vid, audioUrl ? '1' : '0');
     } finally {
-      ShortsPreloader.activeById.delete(vid);
+      if (ShortsPreloader.activeById.get(vid) === dl) {
+        ShortsPreloader.activeById.delete(vid);
+      }
     }
   }
 
@@ -470,7 +485,7 @@ export class ShortsPreloader {
       }
     } catch (_) {}
 
-    const partPath = destPath + '.part';
+    const partPath = destPath + '.' + (++ShortsPreloader.dlSeq).toString() + '.part';
     let fd: fs.File | undefined = undefined;
     const client = http.createHttp();
     dl.clients.push(client);
@@ -612,6 +627,7 @@ export class ShortsPreloader {
       }
       entries.sort((a: DiskFileEntry, b: DiskFileEntry) => a.mtime - b.mtime);
       const keepPrefix = ShortsPreloader.cacheDir + '/' + protectId + '.';
+      // Pass 1: evict oldest non-protected entries first.
       for (let i = 0; i < entries.length && total > capBytes; i++) {
         const entryPath = entries[i].path;
         if (protectId && entryPath.startsWith(keepPrefix)) {
@@ -620,7 +636,30 @@ export class ShortsPreloader {
         const slashIdx = entryPath.lastIndexOf('/');
         const baseName = slashIdx >= 0 ? entryPath.slice(slashIdx + 1) : entryPath;
         const vidKey = baseName.length >= 11 ? baseName.slice(0, 11) : '';
-        if (vidKey && (ShortsPreloader.currentWindowIds.has(vidKey) || vidKey === ShortsPreloader.activeVideoId)) {
+        if (vidKey && (ShortsPreloader.currentWindowIds.has(vidKey) || vidKey === ShortsPreloader.activeVideoId ||
+          ShortsPreloader.recentProtectedIds.includes(vidKey))) {
+          continue;
+        }
+        try {
+          fs.unlinkSync(entryPath);
+          total -= entries[i].size;
+          entries[i].size = 0;
+        } catch (_) {}
+      }
+      // Pass 2: if protected swipe-back entries alone exceed diskCacheCapBytes, evict oldest recent-protected
+      // entries (still keeping protectId and activeVideoId intact) so storage stays strictly bounded.
+      for (let i = 0; i < entries.length && total > capBytes; i++) {
+        if (entries[i].size <= 0) {
+          continue;
+        }
+        const entryPath = entries[i].path;
+        if (protectId && entryPath.startsWith(keepPrefix)) {
+          continue;
+        }
+        const slashIdx = entryPath.lastIndexOf('/');
+        const baseName = slashIdx >= 0 ? entryPath.slice(slashIdx + 1) : entryPath;
+        const vidKey = baseName.length >= 11 ? baseName.slice(0, 11) : '';
+        if (vidKey && vidKey === ShortsPreloader.activeVideoId) {
           continue;
         }
         try {

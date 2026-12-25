@@ -40,11 +40,12 @@ const STREAM_CACHE_TTL_MS = 25 * 60 * 1000;
 const LIVE_STREAM_CACHE_TTL_MS = 2 * 60 * 1000;
 const STREAM_CACHE_MAX = 64;
 const CLIENT_COOLDOWN_STEPS_MS: number[] = [60 * 1000, 2 * 60 * 1000, 5 * 60 * 1000];
-const PLAYER_CONNECT_TIMEOUT_MS = 3500;
-const PLAYER_READ_TIMEOUT_MS = 4500;
-const LATE_PROBE_TIMEOUT_MS = 2500;
+const PLAYER_CONNECT_TIMEOUT_MS = 3000;
+const PLAYER_READ_TIMEOUT_MS = 4000;
+const LATE_PROBE_TIMEOUT_MS = 2000;
 const LIVE_PROBE_TIMEOUT_MS = 4500;
-const RESOLVE_BUDGET_MS = 14000;
+const RESOLVE_BUDGET_MS = 9500;
+const SIGNED_IN_RESOLVE_BUDGET_MS = 12000;
 const MAX_ALT_AUDIO_PROBES = 2;
 const PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_WARM_BYTES = 1024 * 1024;
@@ -1575,29 +1576,44 @@ export class LocalStreamSolver {
         return visitorData;
       };
       const baseCandidates = buildLocalSolverClients(signedIn);
-      // Fast-path ordering: if candidate[0] requires EJS and its solver is still cold on disk/network,
-      // promote the first non-EJS client (VISIONOS) ahead of it while warming EJS in background so cold
-      // video playback starts in ~250ms instead of blocking 2-3s on JSVM preprocessing.
-      const candidates: LocalSolverClientDef[] = baseCandidates.slice();
-      if (candidates.length >= 2 && candidates[0].needsEjs) {
-        const firstVariant = candidates[0].playerVariant || 'tv';
-        const warmState = LocalStreamSolver.ejsStates.get(firstVariant);
-        const isWarm = warmState !== undefined && (Date.now() - warmState.savedAt < PLAYER_CACHE_TTL_MS);
-        if (!isWarm) {
-          LocalStreamSolver.ensureEjsReady(firstVariant, false).catch(() => {});
-          const fastIdx = candidates.findIndex(
-            (c: LocalSolverClientDef) => !c.needsEjs && !LocalStreamSolver.isClientCooledDown(c.key)
-          );
-          if (fastIdx > 0) {
-            const fastDef = candidates.splice(fastIdx, 1)[0];
-            candidates.unshift(fastDef);
+      // Fast-path ordering: defer clients requiring a cold EJS player behind fast non-EJS clients
+      // while warming EJS in background so logged-out startup avoids 3-10s stalls on tv-player-ias.js.
+      // When signed in, keep ANDROID_VR behind signed-in EJS clients so Premium/age-gated/members-only
+      // videos still have room to try authenticated clients before the final cookieless fallback.
+      const isEjsWarm = (variant: string): boolean => {
+        const key = variant === 'tcl' ? 'tcl' : 'tv';
+        const st = LocalStreamSolver.ejsStates.get(key) ?? (key === 'tcl' ? LocalStreamSolver.ejsStates.get('tv') : undefined);
+        return st !== undefined && (Date.now() - st.savedAt < PLAYER_CACHE_TTL_MS);
+      };
+      const fastCookieless: LocalSolverClientDef[] = [];
+      const warmEjs: LocalSolverClientDef[] = [];
+      const coldEjs: LocalSolverClientDef[] = [];
+      const tailFallback: LocalSolverClientDef[] = [];
+      let triggeredWarm = false;
+      for (let i = 0; i < baseCandidates.length; i++) {
+        const c = baseCandidates[i];
+        if (c.needsEjs && !isEjsWarm(c.playerVariant || 'tv')) {
+          coldEjs.push(c);
+          if (!triggeredWarm) {
+            triggeredWarm = true;
+            LocalStreamSolver.ensureEjsReady('tv', false).catch(() => {});
           }
+        } else if (c.needsEjs) {
+          warmEjs.push(c);
+        } else if (signedIn && c.key === 'ANDROID_VR') {
+          tailFallback.push(c);
+        } else {
+          fastCookieless.push(c);
         }
       }
+      const candidates: LocalSolverClientDef[] = coldEjs.length > 0 && fastCookieless.length > 0
+        ? fastCookieless.concat(warmEjs, coldEjs, tailFallback)
+        : baseCandidates.slice();
 
       let lastErr = 'No direct stream available';
       const t0 = Date.now();
-      const deadline = t0 + RESOLVE_BUDGET_MS;
+      const budgetMs = signedIn ? SIGNED_IN_RESOLVE_BUDGET_MS : RESOLVE_BUDGET_MS;
+      const deadline = t0 + budgetMs;
       const ejsFailedVariants = new Set<string>();
       let triedCookieless = false;
       for (let i = 0; i < candidates.length; i++) {
@@ -1609,7 +1625,7 @@ export class LocalStreamSolver {
           if (!def.useCookie && !def.needsEjs && !triedCookieless) {
             // Allow one fast non-EJS cookieless fallback even if earlier EJS init ate the budget.
           } else {
-            lastErr = 'resolve budget exhausted (' + RESOLVE_BUDGET_MS.toString() + 'ms)';
+            lastErr = 'resolve budget exhausted (' + budgetMs.toString() + 'ms)';
             break;
           }
         }
@@ -1621,7 +1637,25 @@ export class LocalStreamSolver {
               lastErr = def.key + ': EJS solver unavailable';
               continue;
             }
-            ejsState = await LocalStreamSolver.ensureEjsReady(variant, false);
+            const remainingForEjs = Math.max(0, deadline - Date.now());
+            if (remainingForEjs < 1500) {
+              lastErr = def.key + ': insufficient budget for EJS warmup';
+              continue;
+            }
+            let ejsTimer: number = -1;
+            const timeoutEjs = new Promise<EjsPlayerState | undefined>(resolve => {
+              ejsTimer = setTimeout(() => {
+                ejsTimer = -1;
+                resolve(undefined);
+              }, remainingForEjs);
+            });
+            const ejsPromise = LocalStreamSolver.ensureEjsReady(variant, false).finally(() => {
+              if (ejsTimer >= 0) {
+                clearTimeout(ejsTimer);
+                ejsTimer = -1;
+              }
+            });
+            ejsState = await Promise.race([ejsPromise, timeoutEjs]);
             if (!ejsState) {
               ejsFailedVariants.add(variant);
               lastErr = def.key + ': EJS solver unavailable';

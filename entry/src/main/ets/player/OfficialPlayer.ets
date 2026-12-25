@@ -46,7 +46,7 @@ export function playerPage(id: string, host: string, origin: string, officialCon
   if (startupQuality) {
     flags.push('qtube-start-quality=' + encodeURIComponent(startupQuality));
   }
-  const src = host + '/embed/' + id + '?enablejsapi=1&amp;playsinline=1&amp;origin=' +
+  const src = host + '/embed/' + id + '?enablejsapi=1&amp;playsinline=1&amp;rel=0&amp;modestbranding=1&amp;iv_load_policy=3&amp;origin=' +
     encodeURIComponent(origin) + '&amp;start=' + Math.floor(start).toString() +
     '&amp;autoplay=' + (sourceOnly || autoplay ? '1' : '0') + (sourceOnly ? '&amp;mute=1' : '') +
     '&amp;controls=' + (officialControls ? '1' : '0') +

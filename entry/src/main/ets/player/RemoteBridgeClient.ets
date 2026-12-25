@@ -408,7 +408,14 @@ const COMMENTS_CLIENT_CACHE_TTL_MS = 3 * 60 * 1000;
 const COMMENTS_CLIENT_CACHE_MAX = 80;
 const WATCH_CLIENT_CACHE_TTL_MS = 90 * 1000;
 const WATCH_CLIENT_CACHE_MAX = 24;
+interface CachedShortsPageEntry {
+  at: number;
+  data: BridgeShortsPageResult;
+}
+
 const BROWSE_CLIENT_CACHE_TTL_MS = 60 * 1000;
+const SHORTS_CLIENT_CACHE_TTL_MS = 180 * 1000;
+const SHORTS_CLIENT_CACHE_MAX = 12;
 const BROWSE_CLIENT_CACHE_MAX = 16;
 const VPS_CIRCUIT_FAIL_THRESHOLD = 2;
 const VPS_CIRCUIT_OPEN_MS = 30 * 1000;
@@ -660,6 +667,9 @@ export class RemoteBridgeClient {
   private static watchDetailsInFlight: Map<string, Promise<BridgeWatchDetailsResult>> = new Map();
   private static browseCache: Map<string, CachedBrowseEntry> = new Map();
   private static browseInFlight: Map<string, Promise<BrowseSnapshot>> = new Map();
+  private static shortsFeedCache: Map<string, CachedShortsPageEntry> = new Map();
+  private static shortsFeedInFlight: Map<string, Promise<BridgeShortsPageResult>> = new Map();
+  private static shortsFeedRefreshSeq: number = 0;
   private static vpsConsecutiveFailures: number = 0;
   private static vpsCircuitOpenUntil: number = 0;
 
@@ -757,6 +767,8 @@ export class RemoteBridgeClient {
     RemoteBridgeClient.watchDetailsInFlight.clear();
     RemoteBridgeClient.browseCache.clear();
     RemoteBridgeClient.browseInFlight.clear();
+    RemoteBridgeClient.shortsFeedCache.clear();
+    RemoteBridgeClient.shortsFeedInFlight.clear();
     RemoteBridgeClient.vpsConsecutiveFailures = 0;
     RemoteBridgeClient.vpsCircuitOpenUntil = 0;
     LocalStreamSolver.clearCaches();
@@ -1568,16 +1580,58 @@ export class RemoteBridgeClient {
     if (!isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token) || !RemoteBridgeClient.isBridgeCircuitClosed()) {
       return await LocalInnerTubeClient.fetchShortsFeedPage(hl, gl, refresh, more);
     }
-    const qs = '?hl=' + encodeURIComponent(hl || 'en') +
-      '&gl=' + encodeURIComponent(gl || 'US') +
-      (refresh ? '&refresh=1' : '') +
-      (more ? '&more=1' : '');
-    const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/feed/shorts' + qs, http.RequestMethod.GET, undefined, 20000);
-    return {
-      cards: parseCards(data['cards'], cfg),
-      hasMore: data['hasMore'] !== false,
-      personalized: asBool(data['personalized'])
-    };
+    const safeHl = hl || 'en';
+    const safeGl = gl || 'US';
+    const sKey = cfg.serverUrl + '|' + (cfg.proxyMedia ? '1' : '0') + '|' + safeHl + '|' + safeGl;
+    if (!refresh && !more) {
+      const cached = RemoteBridgeClient.shortsFeedCache.get(sKey);
+      if (cached && Date.now() - cached.at < SHORTS_CLIENT_CACHE_TTL_MS && cached.data.cards.length > 0) {
+        return cached.data;
+      }
+      const pending = RemoteBridgeClient.shortsFeedInFlight.get(sKey);
+      if (pending) {
+        return await pending;
+      }
+    }
+    const reqGen = RemoteBridgeClient.cacheGeneration;
+    if (refresh) {
+      RemoteBridgeClient.shortsFeedRefreshSeq++;
+    }
+    const startRefreshSeq = RemoteBridgeClient.shortsFeedRefreshSeq;
+    const task = (async (): Promise<BridgeShortsPageResult> => {
+      const qs = '?hl=' + encodeURIComponent(safeHl) +
+        '&gl=' + encodeURIComponent(safeGl) +
+        (refresh ? '&refresh=1' : '') +
+        (more ? '&more=1' : '');
+      const data = await RemoteBridgeClient.requestJson(cfg.serverUrl, cfg.token, '/api/v1/feed/shorts' + qs, http.RequestMethod.GET, undefined, 20000);
+      const res: BridgeShortsPageResult = {
+        cards: parseCards(data['cards'], cfg),
+        hasMore: data['hasMore'] !== false,
+        personalized: asBool(data['personalized'])
+      };
+      const canCache = !more && res.cards.length > 0 && reqGen === RemoteBridgeClient.cacheGeneration &&
+        (refresh || startRefreshSeq === RemoteBridgeClient.shortsFeedRefreshSeq);
+      if (canCache) {
+        RemoteBridgeClient.shortsFeedCache.delete(sKey);
+        RemoteBridgeClient.shortsFeedCache.set(sKey, { at: Date.now(), data: res });
+        while (RemoteBridgeClient.shortsFeedCache.size > SHORTS_CLIENT_CACHE_MAX) {
+          const first = RemoteBridgeClient.shortsFeedCache.keys().next();
+          if (first.done) break;
+          RemoteBridgeClient.shortsFeedCache.delete(first.value);
+        }
+      }
+      return res;
+    })();
+    if (!refresh && !more) {
+      RemoteBridgeClient.shortsFeedInFlight.set(sKey, task);
+    }
+    try {
+      return await task;
+    } finally {
+      if (RemoteBridgeClient.shortsFeedInFlight.get(sKey) === task) {
+        RemoteBridgeClient.shortsFeedInFlight.delete(sKey);
+      }
+    }
   }
 
   static async fetchShortsFeed(hl: string, gl: string, refresh: boolean = false, more: boolean = false): Promise<HomeCard[]> {

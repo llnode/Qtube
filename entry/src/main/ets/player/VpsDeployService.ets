@@ -4,7 +4,7 @@ import { tr, trf } from '../i18n/UiLanguage';
 import qtubeSsh, { SshExecResult, SshTestResult } from 'libqtube_ssh.so';
 
 // Must strictly match BRIDGE_VERSION in bridge/src/server.mjs
-export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.24';
+export const BUNDLED_BRIDGE_API_VERSION: string = '1.3.25';
 
 export const QTUBE_APP_SLUG: string = 'qtube';
 export const QTUBE_PATH_PREFIX: string = '/qtube';

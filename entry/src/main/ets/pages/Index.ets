@@ -2367,6 +2367,12 @@ struct Index {
           this.cacheShortsCards();
           this.refreshVisibleCardProgress(cards);
         }
+        // Start warming & disk-caching primary page Shorts right away before any wide-screen top-up fetch.
+        if (!more && !this.inBackground && !this.watchParams?.shorts && this.activeTab === 1) {
+          const windowSize = ShortsPreloader.getProfile().manifestWindow;
+          const initialPreload = this.shortsCards.slice(0, Math.min(6, Math.max(3, windowSize))).map(c => c.id);
+          ShortsPreloader.preloadIds(initialPreload);
+        }
       }
       // On wide/foldable displays (4-8 columns), 8-12 cards fit inside a single viewport without scrolling,
       // preventing onReachEnd from firing. Auto-top-up up to 2 pages so initial grid fills past the fold (>=24 cards).
@@ -2400,7 +2406,7 @@ struct Index {
       this.shortsListLoading = false;
       this.shortsRefreshing = false;
       this.shortsListRefreshActive = false;
-      if (cards.length > 0 && !this.inBackground) {
+      if (cards.length > 0 && !this.inBackground && !this.watchParams?.shorts && this.activeTab === 1) {
         const windowSize = ShortsPreloader.getProfile().manifestWindow;
         const preloadBatch = (more ? cards : this.shortsCards).slice(0, Math.min(6, Math.max(3, windowSize))).map(c => c.id);
         ShortsPreloader.preloadIds(preloadBatch);

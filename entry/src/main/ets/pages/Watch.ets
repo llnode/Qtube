@@ -276,6 +276,9 @@ export struct WatchPage {
   @StorageProp('qtubeBridgeActive') bridgeActive: boolean = false;
   @State private bridgeFallbackWeb: boolean = false;
   @State private apiFallbackWeb: boolean = false;
+  @State private directPlayerLoaded: boolean = false;
+  @State private iframeEndedOrCued: boolean = false;
+  private directPlayerLoadTimer: number = -1;
   @Prop initialVideo: WatchParams;
   @Prop shortsCounts: ShortsCounts | undefined = undefined;
   @Prop @Watch('shortsDesktopLayoutChanged') shortsDesktopLayout: boolean = false;
@@ -1176,6 +1179,7 @@ export struct WatchPage {
 
   aboutToDisappear(): void {
     this.disappeared = true;
+    this.clearDirectPlayerLoadTimer();
     this.releaseNavigationOwnership();
     this.endLongPressSpeed();
     this.finishHorizontalSeek(false);
@@ -3096,6 +3100,9 @@ export struct WatchPage {
     this.lastPollAt = 0;
     this.nativeCompleted = false;
     this.webRecoveryUntil = 0;
+    this.directPlayerLoaded = false;
+    this.iframeEndedOrCued = false;
+    this.clearDirectPlayerLoadTimer();
     this.playbackStarted = false;
     this.backgroundVideoOffAt = 0;
     if (this.isLiveStream) {
@@ -3191,6 +3198,15 @@ export struct WatchPage {
   private loadDirectPlayer(id: string, appOrigin: string, start: number, autoplay: boolean): void {
     this.stopPlayerPolling();
     this.usingDirectPlayer = true;
+    this.directPlayerLoaded = false;
+    this.clearDirectPlayerLoadTimer();
+    const timerGen = this.generation;
+    this.directPlayerLoadTimer = setTimeout(() => {
+      this.directPlayerLoadTimer = -1;
+      if (!this.disappeared && timerGen === this.generation) {
+        this.directPlayerLoaded = true;
+      }
+    }, 4500);
     if (!this.initialVideo.shorts) {
       this.embeddedPlaybackFallback = true;
     }
@@ -3198,11 +3214,13 @@ export struct WatchPage {
     try {
       this.controller.setAudioMuted(false);
       this.backgroundPlayback?.update(autoplay, this.title || 'YouTube');
-      this.controller.loadUrl(this.origin + '/embed/' + id + '?playsinline=1&fs=1&controls=1&start=' +
+      this.controller.loadUrl(this.origin + '/embed/' + id + '?playsinline=1&fs=1&controls=1&rel=0&modestbranding=1&iv_load_policy=3&start=' +
         Math.floor(start).toString() + '&autoplay=' + (autoplay ? '1' : '0') +
         (this.captionsRequested ? '&cc_load_policy=1' : ''),
         [{ headerKey: 'Referer', headerValue: appOrigin }]);
     } catch (_) {
+      this.clearDirectPlayerLoadTimer();
+      this.directPlayerLoaded = true;
       this.isPlaying = false;
       this.backgroundPlayback?.update(false, this.title);
       this.playerError = tr('播放器加载失败，请重试。', this.uiLocale);
@@ -3211,9 +3229,54 @@ export struct WatchPage {
     }
   }
 
+  private clearDirectPlayerLoadTimer(): void {
+    if (this.directPlayerLoadTimer >= 0) {
+      clearTimeout(this.directPlayerLoadTimer);
+      this.directPlayerLoadTimer = -1;
+    }
+  }
+
+  private isAllowedSourceMainFrameUrl(rawUrl: string): boolean {
+    const u = (rawUrl || '').trim();
+    if (!u || u === 'about:blank') {
+      return true;
+    }
+    const low = u.toLowerCase();
+    if (low.startsWith('data:text/html')) {
+      return true;
+    }
+    const hostName = this.getUIContext().getHostContext()?.applicationInfo?.name?.toLowerCase() || 'com.cex.qtube';
+    const appOrigin = 'https://' + hostName;
+    if (low.startsWith(appOrigin + '/') || low === appOrigin) {
+      return true;
+    }
+    if (low.startsWith('https://www.youtube.com/embed/') ||
+      low.startsWith('https://www.youtube-nocookie.com/embed/')) {
+      return true;
+    }
+    return false;
+  }
+
+  private shouldShowLoadingPill(): boolean {
+    if (this.params?.localPath || this.playerError || this.isPaused || this.minimized || this.standby ||
+      this.inBackground || this.showsPauseCover() || this.officialControls) {
+      return false;
+    }
+    if (this.usesNativePlayback()) {
+      return !this.nativeVisible;
+    }
+    return this.usingDirectPlayer ? !this.directPlayerLoaded : (!this.playerReady || (this.isWaitingToPlay && !this.iframeEndedOrCued));
+  }
+
+  private shouldShowLoadingCoverThumb(): boolean {
+    return !this.initialVideo.shorts && !this.params?.localPath && !this.officialControls &&
+      Boolean(this.params?.id) && this.shouldShowLoadingPill();
+  }
+
   private stopPlayerPolling(): void {
     this.generation++;
     this.pollEpoch++;
+    this.clearDirectPlayerLoadTimer();
     if (this.timer >= 0) {
       clearTimeout(this.timer);
       this.timer = -1;
@@ -4125,6 +4188,7 @@ export struct WatchPage {
           this.showVideoControls();
         }
         this.isPaused = webPausePending || sample.state === 2;
+        this.iframeEndedOrCued = sample.state === 0 || sample.state === 5;
         this.isWaitingToPlay = sample.state <= 0 || sample.state === 5;
         if (this.resuming && (this.isPlaying || Date.now() >= this.resumeUntil)) {
           this.resuming = false;
@@ -5186,6 +5250,9 @@ export struct WatchPage {
     this.detailsWebReady = false;
     this.bridgeFallbackWeb = false;
     this.apiFallbackWeb = false;
+    this.iframeEndedOrCued = false;
+    this.directPlayerLoaded = false;
+    this.clearDirectPlayerLoadTimer();
     this.detailsLoadedId = '';
     this.detailsRenderRetries = 0;
     this.sourceRenderRetries = 0;
@@ -6249,6 +6316,35 @@ export struct WatchPage {
               WebPowerCoordinator.noteRendererNotResponding(this.controller, this.sourceWebOwner, data);
             }
           })
+          .onLoadIntercept(event => {
+            if (rev !== this.sourceWebRevision) {
+              return false;
+            }
+            const req = event?.data;
+            if (!req || !req.isMainFrame()) {
+              return false;
+            }
+            const reqUrl = req.getRequestUrl() || '';
+            if (this.isAllowedSourceMainFrameUrl(reqUrl)) {
+              return false;
+            }
+            // Block fallback player from navigating into full m.youtube.com / www.youtube.com/watch pages.
+            hilog.warn(0x0, TAG, 'Blocked non-embed main-frame navigation in fallback player: %{public}s',
+              reqUrl.slice(0, 120));
+            return true;
+          })
+          .onPageEnd(event => {
+            if (rev !== this.sourceWebRevision) {
+              return;
+            }
+            const url = (event?.url || '').toLowerCase();
+            if (this.usingDirectPlayer &&
+              (url.startsWith('https://www.youtube.com/embed/') || url.startsWith('https://www.youtube-nocookie.com/embed/')) &&
+              parseVideoId(event?.url || '') === (this.params?.id || '')) {
+              this.clearDirectPlayerLoadTimer();
+              this.directPlayerLoaded = true;
+            }
+          })
           .onErrorReceive(event => {
             if (rev !== this.sourceWebRevision) {
               return;
@@ -6297,10 +6393,28 @@ export struct WatchPage {
             this.nativeVideoLayer(true)
           }
         }
-        if (this.usesNativePlayback() && !this.nativeVisible && !this.playerError && !this.isPaused && !this.minimized &&
-          !this.standby && !this.inBackground) {
-          LoadingProgress().width(36).height(36).color(SURFACE).zIndex(3)
-            .accessibilityText(tr('正在缓冲视频', this.uiLocale))
+        if (this.shouldShowLoadingCoverThumb()) {
+          Image(this.wrapBridgeImage('https://i.ytimg.com/vi/' + (this.params?.id || '') + '/hqdefault.jpg'))
+            .width('100%').height('100%').objectFit(ImageFit.Cover)
+            .draggable(false).sourceSize({ width: 480, height: 270 })
+            .zIndex(2).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+        }
+        if (this.shouldShowLoadingPill()) {
+          Column() {
+            Row({ space: 8 }) {
+              LoadingProgress().width(18).height(18).color(SURFACE)
+              Text(tr('正在缓冲视频', this.uiLocale))
+                .fontSize(13).fontColor(SURFACE).fontWeight(FontWeight.Medium)
+            }
+            .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+            .borderRadius(20)
+            .backgroundColor('#A6000000')
+          }
+          .width('100%').height('100%')
+          .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+          .backgroundColor(this.shouldShowLoadingCoverThumb() || this.initialVideo.shorts ? '#59000000' : Color.Transparent)
+          .zIndex(3).hitTestBehavior(HitTestMode.None)
+          .accessibilityText(tr('正在缓冲视频', this.uiLocale))
         }
         if (this.playerError && !this.minimized && !this.standby) {
           Column({ space: 8 }) {
@@ -6354,8 +6468,7 @@ export struct WatchPage {
         }
         if (!this.minimized && !this.officialControls && !this.usingDirectPlayer && !this.embeddingBlocked &&
           (this.videoControlsVisible || (!this.initialVideo.shorts &&
-            (this.showsPauseCover() || (this.playerReady && this.isPaused) ||
-              (!this.usesNativePlayback() && this.isWaitingToPlay && this.playerReady))))) {
+            (this.showsPauseCover() || (this.playerReady && (this.isPaused || this.iframeEndedOrCued)))))) {
           Navigation()
             .mode(NavigationMode.Stack)
             .titleMode(NavigationTitleMode.Mini)

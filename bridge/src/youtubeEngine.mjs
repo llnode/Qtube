@@ -547,6 +547,8 @@ export class YouTubeEngine {
     this.watchCache = new Map();
     this.watchInFlight = new Map();
     this.homeInFlight = new Map();
+    this.shortsInFlight = new Map();
+    this.sessionEpoch = 0;
     this.commentsCache = new Map();
     this.commentsInFlight = new Map();
     this.streamCache = new Map();
@@ -691,6 +693,8 @@ export class YouTubeEngine {
     }
     this.clients.clear();
     this.feedCache.clear();
+    this.sessionEpoch++;
+    this.shortsInFlight.clear();
     this.homeContinuations.clear();
     this.homeLabelsByLocale.clear();
     this.shortsContinuations.clear();
@@ -718,6 +722,8 @@ export class YouTubeEngine {
     try { if (fs.existsSync(this.cookieTxtPath)) fs.unlinkSync(this.cookieTxtPath); } catch (_) {}
     this.clients.clear();
     this.feedCache.clear();
+    this.sessionEpoch++;
+    this.shortsInFlight.clear();
     this.homeContinuations.clear();
     this.homeLabelsByLocale.clear();
     this.shortsContinuations.clear();
@@ -2157,13 +2163,13 @@ export class YouTubeEngine {
   }
 
   async _hydrateShortsOembed(cards) {
-    const need = cards.filter(c => c?.id && (!c.title || c.title === 'Shorts')).slice(0, 12);
+    const need = cards.filter(c => c?.id && (!c.title || c.title === 'Shorts')).slice(0, 8);
     if (need.length === 0) return;
     await Promise.all(need.map(async (c) => {
       try {
         const resp = await fetch(`https://www.youtube.com/oembed?url=https://www.youtube.com/shorts/${c.id}&format=json`, {
           headers: { 'User-Agent': WEB_UA },
-          signal: AbortSignal.timeout(2_500)
+          signal: AbortSignal.timeout(1_200)
         });
         if (!resp.ok) {
           try { await resp.body?.cancel(); } catch (_) {}
@@ -2180,7 +2186,7 @@ export class YouTubeEngine {
     }));
   }
 
-  async _fetchShortsReelSequence({ hl = 'en', gl = 'US', seedParams = '', reset = false, targetCount = 16, seen = new Set() } = {}) {
+  async _fetchShortsReelSequence({ hl = 'en', gl = 'US', seedParams = '', reset = false, targetCount = 16, seen = new Set(), startEpoch = this.sessionEpoch } = {}) {
     const key = `reel|${hl}|${gl}`;
     const collected = [];
     let state = reset ? null : this._getUnexpired(this.shortsReelContinuations, key, CONTINUATION_TTL_MS);
@@ -2206,7 +2212,7 @@ export class YouTubeEngine {
         const vid = String(ep?.videoId || '').trim();
         if (!VIDEO_ID_RE.test(vid) || seen.has(vid)) continue;
         seen.add(vid);
-        if (ep?.params && !this.shortsSeedParams.get(key)) {
+        if (ep?.params && this.sessionEpoch === startEpoch && !this.shortsSeedParams.get(key)) {
           this.shortsSeedParams.set(key, ep.params);
         }
         const thumb = bestThumb(ep?.thumbnail?.thumbnails || ep?.thumbnail) || `https://i.ytimg.com/vi/${vid}/frame0.jpg`;
@@ -2276,11 +2282,13 @@ export class YouTubeEngine {
           contToken = nextTok && nextTok !== contToken ? nextTok : '';
         }
       }
-      if (contToken && collected.length > 0) {
-        hasMore = true;
-        this._putBounded(this.shortsReelContinuations, key, { token: contToken, at: Date.now() }, MAX_SHORTS_CONTINUATIONS);
-      } else {
-        this.shortsReelContinuations.delete(key);
+      if (this.sessionEpoch === startEpoch) {
+        if (contToken && collected.length > 0) {
+          hasMore = true;
+          this._putBounded(this.shortsReelContinuations, key, { token: contToken, at: Date.now() }, MAX_SHORTS_CONTINUATIONS);
+        } else {
+          this.shortsReelContinuations.delete(key);
+        }
       }
     } catch (err) {
       console.warn('[SHORTS_REEL_SEQ_ERR]', err?.message || err);
@@ -2299,89 +2307,171 @@ export class YouTubeEngine {
     if (!refresh && !more && cached && Date.now() - cached.at < FEED_CACHE_TTL_MS) {
       return { ...cached.data, fromCache: true };
     }
+    if (!refresh && !more && this.shortsInFlight.has(cacheKey)) {
+      return await this.shortsInFlight.get(cacheKey);
+    }
 
-    const yt = await this._getClient(hl, gl);
-    const cards = [];
-    const seen = new Set();
-    const seedHolder = { value: this.shortsSeedParams.get(seedKey) || '' };
-    let feed = null;
-    let reelHasMore = false;
+    const startCookie = this.cookieHeader;
+    const startEpoch = this.sessionEpoch;
+    const startSignedIn = this.signedIn;
+    const runShorts = async () => {
+      const yt = await this._getClient(hl, gl);
+      const cards = [];
+      const seen = new Set();
+      const seedHolder = { value: this.shortsSeedParams.get(seedKey) || '' };
+      let feed = null;
+      let reelHasMore = false;
+      let preReelHasMore = false;
+      let ranParallelReel = false;
 
-    // 1. On initial load or pull-to-refresh, pull personalized Shorts shelves from Home (max 2 folds)
-    //    and Subscriptions, capturing a real reelWatchEndpoint seed for personalized sequence pagination.
-    if (!more) {
-      try {
-        feed = await yt.getHomeFeed();
-        this._collectPersonalizedShortsFromFeed(feed, seen, cards, 28, seedHolder);
-        if (cards.length < 16 && feed?.has_continuation) {
+      // 1. On initial load or pull-to-refresh, fetch Home (+ Subscriptions when signed in) and,
+      //    when a reelWatchEndpoint seed is already cached, fetch reel_watch_sequence concurrently
+      //    to eliminate the multi-round-trip serial waterfall.
+      if (!more) {
+        const canParallelReel = Boolean(seedHolder.value);
+        const homeTask = (async () => {
+          const homeCards = [];
+          const homeSeen = new Set();
+          let localFeed = null;
           try {
-            const page2 = await feed.getContinuation();
-            if (page2) {
-              feed = page2;
-              this._collectPersonalizedShortsFromFeed(feed, seen, cards, 28, seedHolder);
+            localFeed = await yt.getHomeFeed();
+            this._collectPersonalizedShortsFromFeed(localFeed, homeSeen, homeCards, 28, seedHolder);
+            if (!canParallelReel && homeCards.length < 8 && !seedHolder.value && localFeed?.has_continuation) {
+              try {
+                const page2 = await localFeed.getContinuation();
+                if (page2) {
+                  localFeed = page2;
+                  this._collectPersonalizedShortsFromFeed(localFeed, homeSeen, homeCards, 28, seedHolder);
+                }
+              } catch (_) {}
             }
           } catch (_) {}
+          return { cards: homeCards, feed: localFeed };
+        })();
+
+        const subTask = startSignedIn
+          ? (async () => {
+              const subCards = [];
+              const subSeen = new Set();
+              try {
+                const sub = await yt.getSubscriptionsFeed();
+                this._collectPersonalizedShortsFromFeed(sub, subSeen, subCards, 28, seedHolder);
+              } catch (_) {}
+              return subCards;
+            })()
+          : Promise.resolve([]);
+
+        const parallelReelTask = canParallelReel
+          ? this._fetchShortsReelSequence({
+              hl,
+              gl,
+              seedParams: seedHolder.value,
+              reset: Boolean(refresh),
+              targetCount: 20,
+              seen: new Set(),
+              startEpoch
+            }).catch(() => ({ cards: [], hasMore: false }))
+          : Promise.resolve(null);
+
+        const [homeRes, subCards, preReel] = await Promise.all([homeTask, subTask, parallelReelTask]);
+        feed = homeRes.feed;
+        for (const c of homeRes.cards) {
+          if (cards.length < 28 && !seen.has(c.id)) {
+            seen.add(c.id);
+            cards.push(c);
+          }
         }
-      } catch (_) {}
-
-      if (this.signedIn && cards.length < 16) {
-        try {
-          const sub = await yt.getSubscriptionsFeed();
-          this._collectPersonalizedShortsFromFeed(sub, seen, cards, 28, seedHolder);
-        } catch (_) {}
+        if (cards.length < 24) {
+          for (const c of subCards) {
+            if (cards.length < 28 && !seen.has(c.id)) {
+              seen.add(c.id);
+              cards.push(c);
+            }
+          }
+        }
+        if (seedHolder.value && this.sessionEpoch === startEpoch) {
+          this.shortsSeedParams.set(seedKey, seedHolder.value);
+        }
+        if (preReel) {
+          ranParallelReel = true;
+          preReelHasMore = Boolean(preReel.hasMore);
+          for (const c of preReel.cards) {
+            if (cards.length < 28 && !seen.has(c.id)) {
+              seen.add(c.id);
+              cards.push(c);
+            }
+          }
+          reelHasMore = preReelHasMore;
+        }
       }
-      if (seedHolder.value) {
-        this.shortsSeedParams.set(seedKey, seedHolder.value);
-      }
-    }
 
-    // 2. For infinite swipe pagination (`more=true`) or when Home/Subscriptions shelves have < 24 Shorts,
-    //    use YouTube's real `/youtubei/v1/reel/reel_watch_sequence` personalized sequence instead of
-    //    generic hashtag search fallback queries (which caused unrelated ad/clickbait Shorts).
-    if (more || cards.length < 24) {
-      const seq = await this._fetchShortsReelSequence({
-        hl,
-        gl,
-        seedParams: seedHolder.value,
-        reset: Boolean(refresh && !more),
-        targetCount: more ? 20 : Math.max(16, 28 - cards.length),
-        seen
-      });
-      for (const c of seq.cards) {
-        cards.push(c);
+      // 2. For infinite swipe pagination (`more=true`), cold start without a pre-seeded reel fetch,
+      //    or a heavily overlapping parallel refresh that still yielded < 16 unique Shorts while more exist,
+      //    use YouTube's real `/youtubei/v1/reel/reel_watch_sequence` personalized sequence.
+      if (this.sessionEpoch === startEpoch && (more || (cards.length < 24 && (!ranParallelReel || (preReelHasMore && cards.length < 16))))) {
+        const seq = await this._fetchShortsReelSequence({
+          hl,
+          gl,
+          seedParams: seedHolder.value,
+          reset: Boolean(refresh && !more && !ranParallelReel),
+          targetCount: more ? 20 : Math.max(16, 28 - cards.length),
+          seen,
+          startEpoch
+        });
+        for (const c of seq.cards) {
+          if (more || cards.length < 28) {
+            cards.push(c);
+          }
+        }
+        reelHasMore = seq.hasMore;
       }
-      reelHasMore = seq.hasMore;
-    }
 
-    let finalCards = cards;
-    if ((refresh || more) && this.recentShortsIds.size > 0) {
-      const freshOnly = cards.filter(c => !this.recentShortsIds.has(c.id));
-      if (freshOnly.length >= 6) {
-        finalCards = freshOnly;
-      } else if (freshOnly.length > 0) {
-        finalCards = freshOnly.concat(cards.filter(c => this.recentShortsIds.has(c.id)));
+      let finalCards = cards;
+      if ((refresh || more) && this.sessionEpoch === startEpoch && this.recentShortsIds.size > 0) {
+        const freshOnly = cards.filter(c => !this.recentShortsIds.has(c.id));
+        if (freshOnly.length >= 6) {
+          finalCards = freshOnly;
+        } else if (freshOnly.length > 0) {
+          finalCards = freshOnly.concat(cards.filter(c => this.recentShortsIds.has(c.id)));
+        }
       }
-    }
-    for (const c of finalCards) {
-      this.recentShortsIds.add(c.id);
-    }
-    while (this.recentShortsIds.size > 200) {
-      const oldest = this.recentShortsIds.values().next().value;
-      this.recentShortsIds.delete(oldest);
-    }
+      const sameSession = this.sessionEpoch === startEpoch && this.cookieHeader === startCookie;
+      if (sameSession) {
+        for (const c of finalCards) {
+          this.recentShortsIds.add(c.id);
+        }
+        while (this.recentShortsIds.size > 200) {
+          const oldest = this.recentShortsIds.values().next().value;
+          this.recentShortsIds.delete(oldest);
+        }
+      }
 
-    const data = {
-      cards: finalCards.map(c => ({ ...c, shorts: true, duration: 'Shorts' })),
-      hasMore: reelHasMore || Boolean(feed?.has_continuation) || finalCards.length >= 6,
-      personalized: this.signedIn,
-      updatedAt: Date.now()
+      const data = {
+        cards: finalCards.map(c => ({ ...c, shorts: true, duration: 'Shorts' })),
+        hasMore: reelHasMore || Boolean(feed?.has_continuation) || finalCards.length >= 6,
+        personalized: startSignedIn,
+        updatedAt: Date.now()
+      };
+      if (!more && sameSession) {
+        this.feedCache.set(cacheKey, { at: Date.now(), data });
+        this._trimCache(this.feedCache);
+      }
+      if (sameSession) {
+        this._prefetchStreams(finalCards, 10, 8, 1024 * 1024);
+      }
+      return { ...data, fromCache: false };
     };
-    if (!more) {
-      this.feedCache.set(cacheKey, { at: Date.now(), data });
-      this._trimCache(this.feedCache);
+
+    if (!refresh && !more) {
+      const p = runShorts().finally(() => {
+        if (this.shortsInFlight.get(cacheKey) === p) {
+          this.shortsInFlight.delete(cacheKey);
+        }
+      });
+      this.shortsInFlight.set(cacheKey, p);
+      return await p;
     }
-    this._prefetchStreams(finalCards, 10, 8, 1024 * 1024);
-    return { ...data, fromCache: false };
+    return await runShorts();
   }
 
   async suggest({ q = '', hl = 'en', gl = 'US' } = {}) {
