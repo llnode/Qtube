@@ -116,10 +116,15 @@ struct Player {
     int surfaceWidth = 0;
     int surfaceHeight = 0;
     bool hdrOutput = false;
+    bool hdrSource = false;
+    std::string srcGamma;
     bool hardwareDecodeRequested = false;
     bool hwdecFallbackTriggered = false;
+    bool swFramedropApplied = false;
     std::string hwdecCurrent;
     bool sw4kFpsCapped = false;
+    double dropSampleStartPos = -1.0;
+    int64_t dropSampleBaseline = 0;
 
     // Dedicated C++ event wakeup loop & coalesced ArkTS push notification
     std::atomic<bool> stopping {false};
@@ -479,6 +484,79 @@ const char* HwDecCodecsWhitelist()
     return list.c_str();
 }
 
+void ApplySwDecodeFallbackLocked(Player& player, const char* reason)
+{
+    if (!player.handle) {
+        return;
+    }
+    player.hwdecFallbackTriggered = true;
+    player.swFramedropApplied = true;
+    const char* noHwdec = "no";
+    const char* swFramedrop = "decoder+vo";
+    mpv.property(player.handle, 0, "hwdec", MPV_FORMAT_STRING, &noHwdec);
+    mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &swFramedrop);
+    OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag,
+        "Switching from ohcodec-copy to software decode (%{public}s)", reason ? reason : "fallback");
+}
+
+void MaybeSyncDecodePipelineLocked(Player& player, const char* triggerReason)
+{
+    if (!player.handle) {
+        return;
+    }
+    const bool usingOhcodec = player.hwdecCurrent.rfind("ohcodec", 0) == 0;
+    // Ensure software-decoded streams (VP9/AV1/etc., skipped by h264,hevc hwdec whitelist)
+    // always allow decoder+vo framedrop instead of remaining stuck at framedrop=vo.
+    if (player.hwdecCurrent == "no" && !player.swFramedropApplied) {
+        player.swFramedropApplied = true;
+        const char* swFramedrop = "decoder+vo";
+        mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &swFramedrop);
+    } else if (usingOhcodec && player.swFramedropApplied && !player.hwdecFallbackTriggered) {
+        player.swFramedropApplied = false;
+        const char* hwFramedrop = "vo";
+        mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &hwFramedrop);
+    }
+    const bool is4k = player.width >= 2000 || player.height >= 2000 || player.displayHeight >= 2000;
+    if (player.hdrSource && !player.hwdecFallbackTriggered && (usingOhcodec || player.hardwareDecodeRequested)) {
+        ApplySwDecodeFallbackLocked(player, triggerReason ? triggerReason : "hdr-source");
+        return;
+    }
+    if (is4k && !player.hwdecFallbackTriggered && usingOhcodec) {
+        ApplySwDecodeFallbackLocked(player, triggerReason ? triggerReason : "4k-copy-bottleneck");
+    }
+}
+
+void MaybeAdaptOnFrameDropsLocked(Player& player)
+{
+    if (!player.handle || !player.started || player.paused || player.seeking || player.position < 0.8) {
+        return;
+    }
+    const int64_t totalDrops = player.droppedFrames + player.decoderDroppedFrames;
+    if (player.dropSampleStartPos < 0.0 || player.position < player.dropSampleStartPos) {
+        player.dropSampleStartPos = player.position;
+        player.dropSampleBaseline = totalDrops;
+        return;
+    }
+    const double elapsed = player.position - player.dropSampleStartPos;
+    if (elapsed < 2.2) {
+        return;
+    }
+    const int64_t deltaDrops = std::max<int64_t>(0, totalDrops - player.dropSampleBaseline);
+    player.dropSampleStartPos = player.position;
+    player.dropSampleBaseline = totalDrops;
+    // Ignore long/seek-discontinuous windows; require sustained >= 5 drops/sec over the sample window.
+    if (elapsed > 8.0) {
+        return;
+    }
+
+    const bool usingOhcodec = player.hwdecCurrent.rfind("ohcodec", 0) == 0;
+    const double dropsPerSec = static_cast<double>(deltaDrops) / elapsed;
+    if (player.hardwareDecodeRequested && !player.hwdecFallbackTriggered && usingOhcodec &&
+        deltaDrops >= 14 && dropsPerSec >= 5.0) {
+        ApplySwDecodeFallbackLocked(player, "high-hwdec-frame-drops");
+    }
+}
+
 void MaybeSync4kSwFpsCapLocked(Player& player)
 {
     if (!player.handle) {
@@ -529,10 +607,12 @@ bool ReadPropertyLocked(Player& player, const mpv_event_property* property, uint
         return changed;
     } else if (id == 4 && property->format == MPV_FORMAT_INT64) {
         player.droppedFrames = *static_cast<int64_t*>(property->data);
+        MaybeAdaptOnFrameDropsLocked(player);
     } else if (id == 5 && property->format == MPV_FORMAT_STRING) {
         const auto* mode = *static_cast<char**>(property->data);
         player.hwdecCurrent = mode ? mode : "";
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Decoder %{public}s", mode ? mode : "unknown");
+        MaybeSyncDecodePipelineLocked(player, "hwdec");
         MaybeSync4kSwFpsCapLocked(player);
     } else if (id == 6 && property->format == MPV_FORMAT_INT64) {
         const int64_t next = *static_cast<int64_t*>(property->data);
@@ -540,20 +620,24 @@ bool ReadPropertyLocked(Player& player, const mpv_event_property* property, uint
         player.height = next;
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video height %{public}lld px",
             static_cast<long long>(player.height));
+        MaybeSyncDecodePipelineLocked(player, "height");
         MaybeSync4kSwFpsCapLocked(player);
         return changed;
     } else if (id == 7 && property->format == MPV_FORMAT_INT64) {
         const int64_t next = *static_cast<int64_t*>(property->data);
         const bool changed = next != player.width;
         player.width = next;
+        MaybeSyncDecodePipelineLocked(player, "width");
         return changed;
     } else if (id == 8 && property->format == MPV_FORMAT_INT64) {
         const int64_t next = *static_cast<int64_t*>(property->data);
         const bool changed = next != player.displayHeight;
         player.displayHeight = next;
+        MaybeSyncDecodePipelineLocked(player, "dheight");
         return changed;
     } else if (id == 11 && property->format == MPV_FORMAT_INT64) {
         player.decoderDroppedFrames = *static_cast<int64_t*>(property->data);
+        MaybeAdaptOnFrameDropsLocked(player);
     } else if (id == 12 && property->format == MPV_FORMAT_INT64) {
         OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Audio output %{public}lld Hz",
             static_cast<long long>(*static_cast<int64_t*>(property->data)));
@@ -569,8 +653,15 @@ bool ReadPropertyLocked(Player& player, const mpv_event_property* property, uint
         }
     } else if ((id == 9 || id == 10) && property->format == MPV_FORMAT_STRING) {
         const char* transfer = *static_cast<char**>(property->data);
-        if (id == 10) {
-            player.hdrOutput = transfer && (std::string(transfer) == "pq" || std::string(transfer) == "hlg");
+        const std::string t = transfer ? std::string(transfer) : std::string();
+        if (id == 9) {
+            player.srcGamma = t;
+            player.hdrSource = (t == "pq" || t == "hlg" || t == "dolbyvision");
+            if (player.hdrSource) {
+                MaybeSyncDecodePipelineLocked(player, "hdr-gamma");
+            }
+        } else if (id == 10) {
+            player.hdrOutput = (t == "pq" || t == "hlg");
         }
         if (transfer) {
             OH_LOG_Print(LOG_APP, LOG_INFO, kLogDomain, kLogTag, "Video %{public}s transfer %{public}s",
@@ -603,6 +694,7 @@ bool ProcessEventLocked(Player& player, const mpv_event* event)
                  text.find("ohcodec decode failed") != std::string::npos ||
                  text.find("Invalid width/height") != std::string::npos)) {
                 player.hwdecFallbackTriggered = true;
+                player.swFramedropApplied = true;
                 const char* noHwdec = "no";
                 const char* swFramedrop = "decoder+vo";
                 mpv.property(player.handle, 0, "hwdec", MPV_FORMAT_STRING, &noHwdec);
@@ -643,12 +735,14 @@ bool ProcessEventLocked(Player& player, const mpv_event* event)
     }
     if (event->event_id == MPV_EVENT_SEEK) {
         player.lastTimePos = -1;
+        player.dropSampleStartPos = -1.0;
         return false;
     }
     if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
         if (!player.replacingMedia) {
             const bool firstStart = !player.started;
             player.started = true;
+            player.dropSampleStartPos = -1.0;
             if (firstStart && player.videoOutputEnabled && player.surfaceWidth > 0 && player.surfaceHeight > 0) {
                 const auto size = std::to_string(player.surfaceWidth) + "x" + std::to_string(player.surfaceHeight);
                 const char* value = size.c_str();
@@ -1001,8 +1095,9 @@ napi_value Create(napi_env env, napi_callback_info info)
         }
     } else if (isNativeStream) {
         mpv.option(handle, "cache", "yes");
-        mpv.option(handle, "cache-secs", "10");
-        mpv.option(handle, "demuxer-readahead-secs", "8");
+        mpv.option(handle, "cache-pause-initial", "no");
+        mpv.option(handle, "cache-secs", "14");
+        mpv.option(handle, "demuxer-readahead-secs", "10");
         mpv.option(handle, "demuxer-max-bytes", "16MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "4MiB");
         mpv.option(handle, "demuxer-lavf-probesize", "262144");
@@ -1018,8 +1113,9 @@ napi_value Create(napi_env env, napi_callback_info info)
             url.find(".m3u8") != std::string::npos;
         const bool isProxyLiveHls = isProxyHls && !isVodMasterHls;
         mpv.option(handle, "cache", "yes");
-        mpv.option(handle, "cache-secs", "10");
-        mpv.option(handle, "demuxer-readahead-secs", "8");
+        mpv.option(handle, "cache-pause-initial", "no");
+        mpv.option(handle, "cache-secs", "14");
+        mpv.option(handle, "demuxer-readahead-secs", "10");
         mpv.option(handle, "demuxer-max-bytes", "16MiB");
         mpv.option(handle, "demuxer-max-back-bytes", "4MiB");
         mpv.option(handle, "demuxer-lavf-probesize", isProxyHls ? "1048576" : "262144");
@@ -1155,6 +1251,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     player->audioDelay = audioDelay;
     player->hardwareDecodeRequested = hardwareDecode;
     player->hwdecFallbackTriggered = false;
+    player->swFramedropApplied = !hardwareDecode;
     player->sw4kFpsCapped = (outputFrameRateLimit == 30);
     if (!audioOptionAttached && audioUrlAllowed) {
         player->pendingAudioUrl = audioUrl;
@@ -1557,8 +1654,23 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     mpv.property(player.handle, 0, "demuxer-lavf-probesize", MPV_FORMAT_STRING, &nextProbe);
     mpv.property(player.handle, 0, "demuxer-lavf-analyzeduration", MPV_FORMAT_STRING, &nextAnalyze);
     mpv.property(player.handle, 0, "demuxer-lavf-o", MPV_FORMAT_STRING, &nextDemuxOpt);
+    // Keep demuxer cache sizing aligned when reusing a player across local Shorts cache and network streams.
+    const bool replaceNetwork = !isLocalFile || (!audioUrl.empty() && !IsPrivateShortsCache(audioUrl) && !IsPrivateDownload(audioUrl));
+    const char* nextCache = replaceNetwork ? "yes" : "auto";
+    const char* nextCachePauseInit = "no";
+    const char* nextCacheSecs = replaceNetwork ? "14" : "10";
+    const char* nextReadahead = replaceNetwork ? "10" : "8";
+    const char* nextMaxBytes = replaceNetwork ? "16MiB" : "4MiB";
+    const char* nextBackBytes = replaceNetwork ? "4MiB" : "2MiB";
+    mpv.property(player.handle, 0, "cache", MPV_FORMAT_STRING, &nextCache);
+    mpv.property(player.handle, 0, "cache-pause-initial", MPV_FORMAT_STRING, &nextCachePauseInit);
+    mpv.property(player.handle, 0, "cache-secs", MPV_FORMAT_STRING, &nextCacheSecs);
+    mpv.property(player.handle, 0, "demuxer-readahead-secs", MPV_FORMAT_STRING, &nextReadahead);
+    mpv.property(player.handle, 0, "demuxer-max-bytes", MPV_FORMAT_STRING, &nextMaxBytes);
+    mpv.property(player.handle, 0, "demuxer-max-back-bytes", MPV_FORMAT_STRING, &nextBackBytes);
     bool hadSw4kCap = false;
     bool hadHwdecFallback = false;
+    bool hadSwFramedrop = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
         player.started = false;
@@ -1571,12 +1683,18 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         player.seekRestartSeen = false;
         player.droppedFrames = 0;
         player.decoderDroppedFrames = 0;
+        player.dropSampleStartPos = -1.0;
+        player.dropSampleBaseline = 0;
         player.height = 0;
         player.width = 0;
         player.displayHeight = 0;
         player.hdrOutput = false;
+        player.hdrSource = false;
+        player.srcGamma.clear();
         hadHwdecFallback = player.hardwareDecodeRequested && player.hwdecFallbackTriggered;
         player.hwdecFallbackTriggered = false;
+        hadSwFramedrop = player.hardwareDecodeRequested && player.swFramedropApplied;
+        player.swFramedropApplied = !player.hardwareDecodeRequested;
         player.hwdecCurrent.clear();
         hadSw4kCap = player.sw4kFpsCapped;
         player.sw4kFpsCapped = false;
@@ -1587,6 +1705,9 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
         const char* hwCopy = "ohcodec-copy";
         const char* hwFramedrop = "vo";
         mpv.property(player.handle, 0, "hwdec", MPV_FORMAT_STRING, &hwCopy);
+        mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &hwFramedrop);
+    } else if (hadSwFramedrop) {
+        const char* hwFramedrop = "vo";
         mpv.property(player.handle, 0, "framedrop", MPV_FORMAT_STRING, &hwFramedrop);
     }
     if (hadSw4kCap) {

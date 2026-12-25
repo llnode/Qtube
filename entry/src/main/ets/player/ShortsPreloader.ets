@@ -284,7 +284,7 @@ export class ShortsPreloader {
   }
 
   static preloadIds(rawIds: string[], skipActiveId: string = ''): void {
-    if (ShortsPreloader.paused || !isNativeApiMode()) {
+    if (ShortsPreloader.paused || !isNativeApiMode() || AppStorage.get<boolean>('qtubeVodPlaybackActive') === true) {
       return;
     }
     const profile = ShortsPreloader.getProfile();

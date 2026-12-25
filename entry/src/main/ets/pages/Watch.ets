@@ -3275,7 +3275,7 @@ export struct WatchPage {
     return false;
   }
 
-  private shouldShowLoadingPill(): boolean {
+  private shouldShowLoadingIndicator(): boolean {
     if (this.params?.localPath || this.playerError || this.isPaused || this.minimized || this.standby ||
       this.inBackground || this.showsPauseCover() || this.officialControls) {
       return false;
@@ -3284,11 +3284,6 @@ export struct WatchPage {
       return !this.nativeVisible;
     }
     return this.usingDirectPlayer ? !this.directPlayerLoaded : (!this.playerReady || (this.isWaitingToPlay && !this.iframeEndedOrCued));
-  }
-
-  private shouldShowLoadingCoverThumb(): boolean {
-    return !this.initialVideo.shorts && !this.params?.localPath && !this.officialControls &&
-      Boolean(this.params?.id) && this.shouldShowLoadingPill();
   }
 
   private stopPlayerPolling(): void {
@@ -6411,28 +6406,10 @@ export struct WatchPage {
             this.nativeVideoLayer(true)
           }
         }
-        if (this.shouldShowLoadingCoverThumb()) {
-          Image(this.wrapBridgeImage('https://i.ytimg.com/vi/' + (this.params?.id || '') + '/hqdefault.jpg'))
-            .width('100%').height('100%').objectFit(ImageFit.Cover)
-            .draggable(false).sourceSize({ width: 480, height: 270 })
-            .zIndex(2).hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
-        }
-        if (this.shouldShowLoadingPill()) {
-          Column() {
-            Row({ space: 8 }) {
-              LoadingProgress().width(18).height(18).color(SURFACE)
-              Text(tr('正在缓冲视频', this.uiLocale))
-                .fontSize(13).fontColor(SURFACE).fontWeight(FontWeight.Medium)
-            }
-            .padding({ left: 14, right: 14, top: 8, bottom: 8 })
-            .borderRadius(20)
-            .backgroundColor('#A6000000')
-          }
-          .width('100%').height('100%')
-          .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
-          .backgroundColor(this.shouldShowLoadingCoverThumb() || this.initialVideo.shorts ? '#59000000' : Color.Transparent)
-          .zIndex(3).hitTestBehavior(HitTestMode.None)
-          .accessibilityText(tr('正在缓冲视频', this.uiLocale))
+        if (this.shouldShowLoadingIndicator()) {
+          LoadingProgress().width(36).height(36).color(SURFACE)
+            .zIndex(3).hitTestBehavior(HitTestMode.None)
+            .accessibilityText(tr('正在缓冲视频', this.uiLocale))
         }
         if (this.playerError && !this.minimized && !this.standby) {
           Column({ space: 8 }) {

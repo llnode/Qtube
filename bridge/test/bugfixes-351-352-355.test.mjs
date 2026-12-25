@@ -203,7 +203,7 @@ test('BUG-000352 & BUG-000355: fast cold-EJS deferral, loading cover guards, and
   assert.match(watch, /private isAllowedSourceMainFrameUrl\(rawUrl: string\): boolean/);
   assert.match(watch, /parseVideoId\(event\?\.url \|\| ''\) === \(this\.params\?\.id \|\| ''\)/);
   assert.match(watch, /rel=0&modestbranding=1&iv_load_policy=3/);
-  assert.match(watch, /private shouldShowLoadingPill\(\): boolean \{\s*if \(this\.params\?\.localPath/);
+  assert.match(watch, /private shouldShowLoadingIndicator\(\): boolean \{\s*if \(this\.params\?\.localPath/);
   assert.match(watch, /this\.iframeEndedOrCued = sample\.state === 0 \|\| sample\.state === 5;/);
   assert.match(watch, /this\.isPaused \|\| this\.iframeEndedOrCued/);
   assert.match(watch, /this\.clearDirectPlayerLoadTimer\(\);/);

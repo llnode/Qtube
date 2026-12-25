@@ -806,13 +806,20 @@ private:
     }
 };
 
+struct PrefetchState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    ChunkFetchResult result;
+};
+
 struct PrefetchSlot {
     int64_t start = -1;
     int64_t end = -1;
     std::shared_ptr<std::atomic<bool>> cancelFlag;
     std::shared_ptr<std::mutex> reqMutex;
     std::shared_ptr<Rcp_Request*> activeReq;
-    std::future<ChunkFetchResult> future;
+    std::shared_ptr<PrefetchState> state;
 };
 
 class YtStreamReader {
@@ -832,13 +839,22 @@ public:
     void Cancel()
     {
         cancelled_.store(true, std::memory_order_release);
+        std::shared_ptr<PrefetchSlot> waiting;
+        std::shared_ptr<PrefetchSlot> pf;
         {
             std::lock_guard<std::mutex> lock(activeReqMutex_);
             if (activeReq_) {
                 YtStreamRegistry::Instance().CancelActiveRequest(activeReq_);
             }
+            waiting = waitingSlot_;
+            pf = prefetch_;
         }
-        CancelPrefetchOnly();
+        if (waiting) {
+            CancelSlot(waiting.get());
+        }
+        if (pf && pf.get() != waiting.get()) {
+            CancelSlot(pf.get());
+        }
     }
 
     int64_t Size()
@@ -877,10 +893,15 @@ public:
             offset = totalSize_;
         }
         pos_ = offset;
-        // Keep curData if new offset is already inside buffered window; otherwise drop prefetch.
-        if (offset < curStart_ || offset >= curStart_ + static_cast<int64_t>(curData_.size())) {
-            if (prefetch_ && (offset < prefetch_->start || offset > prefetch_->end)) {
+        // Keep curData if new offset is already inside buffered window; otherwise drop stale prefetch
+        // non-blockingly and reset first-chunk sizing so post-seek resume bursts a fast 256 KiB chunk.
+        const bool inCur = offset >= curStart_ && offset < curStart_ + static_cast<int64_t>(curData_.size());
+        if (!inCur) {
+            auto pf = PeekPrefetch();
+            const bool inPrefetch = pf && offset >= pf->start && offset <= pf->end;
+            if (!inPrefetch) {
                 DropPrefetch();
+                isFirstChunk_ = true;
             }
         }
         return pos_;
@@ -917,8 +938,8 @@ public:
                 pos_ += static_cast<int64_t>(take);
                 isFirstChunk_ = false;
                 // Defer chunk N+1 prefetch until FFmpeg nears the end of headBytes so initial MP4 moov
-                // probing seeks do not block cancelling a speculative 2 MiB download.
-                if ((totalSize_ <= 0 || headLen < totalSize_) && !prefetch_ && pos_ * 2 >= headLen) {
+                // probing seeks do not waste a speculative download.
+                if ((totalSize_ <= 0 || headLen < totalSize_) && !HasPrefetch() && pos_ * 2 >= headLen) {
                     StartPrefetch(headLen, false);
                 }
                 return static_cast<int64_t>(take);
@@ -927,14 +948,17 @@ public:
 
         // 2. Serve from active chunk buffer
         if (pos_ >= curStart_ && pos_ < curStart_ + static_cast<int64_t>(curData_.size())) {
+            const int64_t curLen = static_cast<int64_t>(curData_.size());
             const size_t off = static_cast<size_t>(pos_ - curStart_);
             const size_t avail = curData_.size() - off;
             const size_t take = std::min<size_t>(avail, static_cast<size_t>(nbytes));
             std::memcpy(buf, curData_.data() + off, take);
             pos_ += static_cast<int64_t>(take);
-            // Launch steady-state N+1 prefetch when entering current chunk
-            const int64_t nextPos = curStart_ + static_cast<int64_t>(curData_.size());
-            if (!prefetch_ && (totalSize_ <= 0 || nextPos < totalSize_)) {
+            // Defer chunk-1 prefetch on byte-0 chunk until halfway through so MP4 moov probing seeks
+            // do not collide with speculative downloads; pipeline immediately during steady-state playback.
+            const int64_t nextPos = curStart_ + curLen;
+            const bool readyToPrefetch = curStart_ > 0 || ((pos_ - curStart_) * 2 >= curLen);
+            if (readyToPrefetch && !HasPrefetch() && (totalSize_ <= 0 || nextPos < totalSize_)) {
                 StartPrefetch(nextPos, false);
             }
             return static_cast<int64_t>(take);
@@ -947,13 +971,15 @@ public:
         if (curData_.empty()) {
             return 0;
         }
+        const int64_t curLen = static_cast<int64_t>(curData_.size());
         const size_t off = static_cast<size_t>(pos_ - curStart_);
         const size_t avail = curData_.size() - off;
         const size_t take = std::min<size_t>(avail, static_cast<size_t>(nbytes));
         std::memcpy(buf, curData_.data() + off, take);
         pos_ += static_cast<int64_t>(take);
-        const int64_t nextPos = curStart_ + static_cast<int64_t>(curData_.size());
-        if (!prefetch_ && (totalSize_ <= 0 || nextPos < totalSize_)) {
+        const int64_t nextPos = curStart_ + curLen;
+        const bool readyToPrefetch = curStart_ > 0 || ((pos_ - curStart_) * 2 >= curLen);
+        if (readyToPrefetch && !HasPrefetch() && (totalSize_ <= 0 || nextPos < totalSize_)) {
             StartPrefetch(nextPos, false);
         }
         return static_cast<int64_t>(take);
@@ -970,11 +996,12 @@ private:
     int64_t curStart_ = 0;
     std::vector<uint8_t> curData_;
 
-    std::unique_ptr<PrefetchSlot> prefetch_;
+    std::shared_ptr<PrefetchSlot> prefetch_;
 
     std::atomic<bool> cancelled_ {false};
     std::mutex activeReqMutex_;
     Rcp_Request* activeReq_ = nullptr;
+    std::shared_ptr<PrefetchSlot> waitingSlot_;
 
     int64_t SelectChunkSize(bool firstChunk) const
     {
@@ -987,38 +1014,57 @@ private:
         return firstChunk ? 256 * 1024 : 1536 * 1024;
     }
 
-    void CancelPrefetchOnly()
+    static void CancelSlot(PrefetchSlot* slot)
     {
-        if (!prefetch_) {
+        if (!slot) {
             return;
         }
-        if (prefetch_->cancelFlag) {
-            prefetch_->cancelFlag->store(true, std::memory_order_release);
+        if (slot->cancelFlag) {
+            slot->cancelFlag->store(true, std::memory_order_release);
         }
-        if (prefetch_->reqMutex && prefetch_->activeReq) {
-            std::lock_guard<std::mutex> lock(*prefetch_->reqMutex);
-            if (*prefetch_->activeReq) {
-                YtStreamRegistry::Instance().CancelActiveRequest(*prefetch_->activeReq);
+        if (slot->reqMutex && slot->activeReq) {
+            std::lock_guard<std::mutex> lock(*slot->reqMutex);
+            if (*slot->activeReq) {
+                YtStreamRegistry::Instance().CancelActiveRequest(*slot->activeReq);
             }
+        }
+        if (slot->state) {
+            {
+                std::lock_guard<std::mutex> lock(slot->state->mutex);
+            }
+            slot->state->cv.notify_all();
         }
     }
 
+    std::shared_ptr<PrefetchSlot> PeekPrefetch()
+    {
+        std::lock_guard<std::mutex> lock(activeReqMutex_);
+        return prefetch_;
+    }
+
+    bool HasPrefetch()
+    {
+        std::lock_guard<std::mutex> lock(activeReqMutex_);
+        return prefetch_ != nullptr;
+    }
+
+    std::shared_ptr<PrefetchSlot> TakePrefetch()
+    {
+        std::lock_guard<std::mutex> lock(activeReqMutex_);
+        return std::move(prefetch_);
+    }
+
+    // Strictly non-blocking cancel & detach: never blocks libmpv's demuxer thread waiting for a
+    // cancelled background RCP transfer to unwind.
     void DropPrefetch()
     {
-        CancelPrefetchOnly();
-        if (prefetch_) {
-            if (prefetch_->future.valid()) {
-                try {
-                    prefetch_->future.wait();
-                } catch (...) {}
-            }
-            prefetch_.reset();
-        }
+        auto slot = TakePrefetch();
+        CancelSlot(slot.get());
     }
 
     void StartPrefetch(int64_t startPos, bool firstChunk)
     {
-        if (cancelled_.load(std::memory_order_acquire) || prefetch_) {
+        if (cancelled_.load(std::memory_order_acquire) || HasPrefetch()) {
             return;
         }
         if (totalSize_ > 0 && startPos >= totalSize_) {
@@ -1032,22 +1078,40 @@ private:
             return;
         }
 
-        auto slot = std::make_unique<PrefetchSlot>();
+        auto slot = std::make_shared<PrefetchSlot>();
         slot->start = startPos;
         slot->end = endPos;
         slot->cancelFlag = std::make_shared<std::atomic<bool>>(false);
         slot->reqMutex = std::make_shared<std::mutex>();
         slot->activeReq = std::make_shared<Rcp_Request*>(nullptr);
+        slot->state = std::make_shared<PrefetchState>();
+
+        {
+            std::lock_guard<std::mutex> lock(activeReqMutex_);
+            if (cancelled_.load(std::memory_order_acquire) || prefetch_) {
+                return;
+            }
+            prefetch_ = slot;
+        }
 
         auto entry = entry_;
         auto cFlag = slot->cancelFlag;
         auto rMtx = slot->reqMutex;
         auto aReq = slot->activeReq;
-        slot->future = std::async(std::launch::async, [entry, startPos, endPos, cFlag, rMtx, aReq]() {
-            return YtStreamRegistry::Instance().FetchRangeSync(
-                entry, startPos, endPos, cFlag.get(), rMtx.get(), aReq.get());
-        });
-        prefetch_ = std::move(slot);
+        auto state = slot->state;
+        std::thread([entry, startPos, endPos, cFlag, rMtx, aReq, state]() {
+            ChunkFetchResult res {};
+            try {
+                res = YtStreamRegistry::Instance().FetchRangeSync(
+                    entry, startPos, endPos, cFlag.get(), rMtx.get(), aReq.get());
+            } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->result = std::move(res);
+                state->done = true;
+            }
+            state->cv.notify_all();
+        }).detach();
     }
 
     bool ValidateChunkResult(const ChunkFetchResult& res, int64_t reqStart) const
@@ -1079,11 +1143,50 @@ private:
         }
 
         // Consume matching pipelined chunk if available (0ms wait when already completed!)
-        if (prefetch_ && startPos >= prefetch_->start && startPos <= prefetch_->end) {
-            auto slot = std::move(prefetch_);
+        // and immediately pipeline chunk N+1 over HTTP/2+3 BEFORE waiting on chunk N so high-RTT
+        // links keep 2 chunks in flight concurrently without inter-chunk RTT stalls.
+        auto pf = PeekPrefetch();
+        if (pf && startPos >= pf->start && startPos <= pf->end) {
+            auto slot = TakePrefetch();
+            if (!slot) {
+                slot = std::move(pf);
+            }
+            if (slot->start > 0 && (totalSize_ <= 0 || slot->end + 1 < totalSize_)) {
+                StartPrefetch(slot->end + 1, false);
+            }
             ChunkFetchResult res {};
-            if (slot->future.valid()) {
-                res = slot->future.get();
+            if (slot->state) {
+                {
+                    std::lock_guard<std::mutex> lock(activeReqMutex_);
+                    waitingSlot_ = slot;
+                }
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    {
+                        std::lock_guard<std::mutex> lock(activeReqMutex_);
+                        waitingSlot_.reset();
+                    }
+                    CancelSlot(slot.get());
+                    DropPrefetch();
+                    return false;
+                }
+                {
+                    std::unique_lock<std::mutex> lock(slot->state->mutex);
+                    slot->state->cv.wait(lock, [&] {
+                        return slot->state->done || cancelled_.load(std::memory_order_acquire);
+                    });
+                    if (slot->state->done) {
+                        res = std::move(slot->state->result);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(activeReqMutex_);
+                    waitingSlot_.reset();
+                }
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    CancelSlot(slot.get());
+                    DropPrefetch();
+                    return false;
+                }
             }
             if (!cancelled_.load(std::memory_order_acquire) && ValidateChunkResult(res, slot->start)) {
                 if (res.totalSize > 0 && totalSize_ <= 0) {
@@ -1096,6 +1199,8 @@ private:
                 if (startPos < curStart_ + static_cast<int64_t>(curData_.size())) {
                     return true;
                 }
+            } else {
+                DropPrefetch();
             }
         } else {
             DropPrefetch();

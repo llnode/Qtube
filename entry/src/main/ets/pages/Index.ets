@@ -862,7 +862,9 @@ struct Index {
         return;
       }
       this.thumbnails?.resume();
-      ShortsPreloader.resume();
+      if (!this.watchParams || this.watchParams.shorts) {
+        ShortsPreloader.resume();
+      }
       if (isBridgeActiveNow() && Date.now() - this.bridgeApiLastCheckAt > 5 * 60 * 1000) {
         this.checkBridgeApiUpdateNow(true).catch(() => {});
       }
@@ -2198,11 +2200,12 @@ struct Index {
 
   private showShort(item: WatchParams, index: number, prefetch: boolean): void {
     this.clearShortsSlideTimer();
+    AppStorage.setOrCreate('qtubeVodPlaybackActive', false);
+    ShortsPreloader.resume();
     const isLocallyCached = Boolean(ShortsPreloader.getReadyLocalFiles(item.id, false));
-    const hasWarmManifest = Boolean(RemoteBridgeClient.getCachedStreamManifest(item.id));
-    // If opening an uncached Short (e.g. cold 1st Short), yield competing background downloads
-    // so 100% of phone & VPS bandwidth serves the active Short first; watchPlaybackReady() resumes sliding preload on frame 1.
-    ShortsPreloader.prioritize(item.id, !isLocallyCached && !hasWarmManifest);
+    // Yield competing background Shorts disk downloads whenever the active Short is not cached locally
+    // on flash so 100% of phone & VPS bandwidth serves the active Short first; watchPlaybackReady() resumes on frame 1.
+    ShortsPreloader.prioritize(item.id, !isLocallyCached);
     this.shortProgressCache.getAndTouch(item.id);
     const current = this.watchParams?.shorts ? this.watchParams : undefined;
     const prevKey = this.watchSurfaceKey;
@@ -2220,7 +2223,7 @@ struct Index {
     this.shortsSliding = false;
     this.shortsDragging = false;
     this.shortsDragOffset = 0;
-    if (isLocallyCached || hasWarmManifest || this.inBackground || this.watchSystemPip) {
+    if (isLocallyCached || this.inBackground || this.watchSystemPip) {
       this.preloadUpcomingShorts();
     }
     if (prefetch) {
@@ -3523,6 +3526,13 @@ struct Index {
     if (this.watchParams?.shorts && !params.shorts) {
       this.resetShortsRuntime();
     }
+    if (!params.shorts) {
+      AppStorage.setOrCreate('qtubeVodPlaybackActive', true);
+      ShortsPreloader.pauseAll();
+    } else {
+      AppStorage.setOrCreate('qtubeVodPlaybackActive', false);
+      ShortsPreloader.resume();
+    }
     if (!params.shorts && !fromHistory) {
       const nextHistory = [...this.watchHistory.slice(0, this.watchHistoryIndex + 1), params];
       this.watchHistory = nextHistory.length > MAX_WATCH_HISTORY ?
@@ -3610,6 +3620,10 @@ struct Index {
       this.shortReadyId = '';
     }
     this.watchParams = undefined;
+    AppStorage.setOrCreate('qtubeVodPlaybackActive', false);
+    if (!this.inBackground) {
+      ShortsPreloader.resume();
+    }
     AppStorage.setOrCreate('qtubeContinueVideoId', '');
     AppStorage.setOrCreate('qtubeContinuePosition', 0);
     this.syncContinueAvailability(false);
