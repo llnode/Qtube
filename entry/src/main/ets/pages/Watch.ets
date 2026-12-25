@@ -478,7 +478,7 @@ export struct WatchPage {
   private static buildPlayerGlassModifier(rawIntensity: string): SystemGlassModifier {
     const intensity = normalizeGlassIntensity(rawIntensity);
     return new SystemGlassModifier(
-      createPlayerGlassMaterial(intensity),
+      intensity === 'off' ? undefined : () => createPlayerGlassMaterial(intensity),
       playerGlassFallbackColor(intensity),
       VIDEO_CONTROL_BORDER
     );

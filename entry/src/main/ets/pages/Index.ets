@@ -627,7 +627,7 @@ struct Index {
   private tabMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
 
   private resolveTabMaterial(): uiMaterial.ImmersiveMaterial | undefined {
-    if (!this.tabMaterial && SUPPORTS_FLOATING_TABS) {
+    if (!this.tabMaterial) {
       this.tabMaterial = createFloatingTabMaterial();
     }
     return this.tabMaterial;

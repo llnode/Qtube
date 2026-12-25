@@ -1,5 +1,4 @@
 import { uiMaterial } from '@kit.ArkUI';
-import { deviceInfo } from '@kit.BasicServicesKit';
 import {
   DEFAULT_GLASS_INTENSITY,
   GLASS_INTENSITY_CHOICES,
@@ -16,33 +15,25 @@ export {
   normalizeGlassIntensity
 };
 
-// Static SDK gate for API 26+ floating Tabs and ImmersiveMaterial (never depends on early AceContainer init).
-export const SUPPORTS_FLOATING_TABS: boolean = deviceInfo.sdkApiVersion >= 26;
-
-let cachedImmersiveGlass: boolean = false;
+// Always default-enabled on HarmonyOS; never gate on sdkApiVersion or isImmersiveMaterialSupported(),
+// which can falsely return false on supported HarmonyOS 6/7 devices. Only actual runtime exceptions
+// during ImmersiveMaterial construction/application trigger local fallback.
+export const SUPPORTS_FLOATING_TABS: boolean = true;
+export const HAS_SYSTEM_GLASS: boolean = true;
 
 export function hasSystemGlass(): boolean {
-  if (cachedImmersiveGlass) {
-    return true;
-  }
-  if (deviceInfo.sdkApiVersion < 26) {
-    return false;
-  }
+  return true;
+}
+
+export function emptySystemMaterial(): uiMaterial.Material | undefined {
   try {
-    if (uiMaterial.isImmersiveMaterialSupported()) {
-      cachedImmersiveGlass = true;
-      return true;
-    }
+    return uiMaterial.Material.empty;
   } catch (_) {
-    // Ignore early-init errors before AceContainer is active; callers may retry during UI build.
+    return undefined;
   }
-  return false;
 }
 
 export function createFloatingTabMaterial(): uiMaterial.ImmersiveMaterial | undefined {
-  if (!SUPPORTS_FLOATING_TABS) {
-    return undefined;
-  }
   try {
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.THIN,
@@ -58,11 +49,11 @@ export function createFloatingTabMaterial(): uiMaterial.ImmersiveMaterial | unde
 
 let cachedHeaderGlassMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
 let cachedVideoGlassMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
+let cachedPlayerGlassStrong: uiMaterial.ImmersiveMaterial | undefined = undefined;
+let cachedPlayerGlassBalanced: uiMaterial.ImmersiveMaterial | undefined = undefined;
+let cachedPlayerGlassSubtle: uiMaterial.ImmersiveMaterial | undefined = undefined;
 
 export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
-  if (!hasSystemGlass()) {
-    return undefined;
-  }
   if (!cachedHeaderGlassMaterial) {
     try {
       cachedHeaderGlassMaterial = new uiMaterial.ImmersiveMaterial({
@@ -80,9 +71,6 @@ export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | unde
 }
 
 export function createVideoGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
-  if (!hasSystemGlass()) {
-    return undefined;
-  }
   if (!cachedVideoGlassMaterial) {
     try {
       cachedVideoGlassMaterial = new uiMaterial.ImmersiveMaterial({
@@ -99,42 +87,73 @@ export function createVideoGlassMaterial(): uiMaterial.ImmersiveMaterial | undef
   return cachedVideoGlassMaterial;
 }
 
+function applyGlassWithLocalFallback(
+  instance: CommonAttribute,
+  material: SystemUiMaterial | undefined,
+  fallback: ResourceColor | undefined
+): void {
+  let applied = false;
+  const emptyMat = emptySystemMaterial();
+  if (material && material !== emptyMat) {
+    try {
+      instance.systemMaterial(material);
+      applied = true;
+    } catch (_) {
+      // Local fallback only; never globally disable Tabs.barFloatingStyle or other glass controls.
+    }
+  }
+  if (!applied) {
+    if (emptyMat) {
+      try {
+        instance.systemMaterial(emptyMat);
+      } catch (_) {}
+    }
+    if (fallback !== undefined) {
+      instance.backgroundColor(fallback);
+    }
+  }
+}
+
 export class HeaderGlassModifier implements AttributeModifier<CommonAttribute> {
+  private materialGetter?: () => uiMaterial.ImmersiveMaterial | undefined;
   private fallback: ResourceColor;
   private borderColor: ResourceColor;
 
-  constructor(fallback: ResourceColor, borderColor: ResourceColor) {
+  constructor(
+    fallback: ResourceColor,
+    borderColor: ResourceColor,
+    materialGetter?: () => uiMaterial.ImmersiveMaterial | undefined
+  ) {
+    this.materialGetter = materialGetter;
     this.fallback = fallback;
     this.borderColor = borderColor;
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
-    const mat = createHeaderGlassMaterial();
-    if (mat) {
-      instance.systemMaterial(mat);
-    } else {
-      instance.backgroundColor(this.fallback);
-    }
+    const mat = this.materialGetter ? this.materialGetter() : createHeaderGlassMaterial();
+    applyGlassWithLocalFallback(instance, mat, this.fallback);
     instance.border({ width: 0.75, color: this.borderColor });
   }
 }
 
 export class VideoGlassModifier implements AttributeModifier<CommonAttribute> {
+  private materialGetter?: () => uiMaterial.ImmersiveMaterial | undefined;
   private fallback: ResourceColor;
   private borderColor: ResourceColor;
 
-  constructor(fallback: ResourceColor = '#5C14171A', borderColor: ResourceColor = '#2EFFFFFF') {
+  constructor(
+    fallback: ResourceColor = '#5C14171A',
+    borderColor: ResourceColor = '#2EFFFFFF',
+    materialGetter?: () => uiMaterial.ImmersiveMaterial | undefined
+  ) {
+    this.materialGetter = materialGetter;
     this.fallback = fallback;
     this.borderColor = borderColor;
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
-    const mat = createVideoGlassMaterial();
-    if (mat) {
-      instance.systemMaterial(mat);
-    } else {
-      instance.backgroundColor(this.fallback);
-    }
+    const mat = this.materialGetter ? this.materialGetter() : createVideoGlassMaterial();
+    applyGlassWithLocalFallback(instance, mat, this.fallback);
     instance.border({ width: 0.75, color: this.borderColor });
   }
 }
@@ -153,50 +172,63 @@ export function playerGlassFallbackColor(intensity: GlassIntensity): ResourceCol
 }
 
 export function createPlayerGlassMaterial(intensity: GlassIntensity): SystemUiMaterial | undefined {
-  if (!hasSystemGlass()) {
+  if (intensity === 'off') {
+    return emptySystemMaterial();
+  }
+  if (intensity === 'strong' && cachedPlayerGlassStrong) {
+    return cachedPlayerGlassStrong;
+  }
+  if (intensity === 'subtle' && cachedPlayerGlassSubtle) {
+    return cachedPlayerGlassSubtle;
+  }
+  if (intensity === 'balanced' && cachedPlayerGlassBalanced) {
+    return cachedPlayerGlassBalanced;
+  }
+  try {
+    const style = intensity === 'strong'
+      ? uiMaterial.ImmersiveStyle.THIN
+      : (intensity === 'subtle' ? uiMaterial.ImmersiveStyle.THICK : uiMaterial.ImmersiveStyle.REGULAR);
+    const materialColor = intensity === 'strong'
+      ? '#8C141416'
+      : (intensity === 'subtle' ? '#BF141416' : '#A6141416');
+    const mat = new uiMaterial.ImmersiveMaterial({
+      style,
+      materialColor,
+      colorInvert: false,
+      applyShadow: false,
+      interactive: false
+    });
+    if (intensity === 'strong') {
+      cachedPlayerGlassStrong = mat;
+    } else if (intensity === 'subtle') {
+      cachedPlayerGlassSubtle = mat;
+    } else {
+      cachedPlayerGlassBalanced = mat;
+    }
+    return mat;
+  } catch (_) {
     return undefined;
   }
-  if (intensity === 'off') {
-    return uiMaterial.Material.empty;
-  }
-  const style = intensity === 'strong'
-    ? uiMaterial.ImmersiveStyle.THIN
-    : (intensity === 'subtle' ? uiMaterial.ImmersiveStyle.THICK : uiMaterial.ImmersiveStyle.REGULAR);
-  const materialColor = intensity === 'strong'
-    ? '#8C141416'
-    : (intensity === 'subtle' ? '#BF141416' : '#A6141416');
-  return new uiMaterial.ImmersiveMaterial({
-    style,
-    materialColor,
-    colorInvert: false,
-    applyShadow: false,
-    interactive: false
-  });
 }
 
 export class SystemGlassModifier implements AttributeModifier<CommonAttribute> {
-  private material?: SystemUiMaterial;
+  private materialGetter?: () => SystemUiMaterial | undefined;
   private fallback?: ResourceColor;
   private borderColor?: ResourceColor;
 
-  constructor(material?: SystemUiMaterial, fallback?: ResourceColor, borderColor?: ResourceColor) {
-    this.material = material;
+  constructor(
+    materialGetter?: () => SystemUiMaterial | undefined,
+    fallback?: ResourceColor,
+    borderColor?: ResourceColor
+  ) {
+    this.materialGetter = materialGetter;
     this.fallback = fallback;
     this.borderColor = borderColor;
   }
 
   applyNormalAttribute(instance: CommonAttribute): void {
-    const supported = hasSystemGlass();
-    if (supported && this.material && this.material !== uiMaterial.Material.empty) {
-      instance.systemMaterial(this.material);
-    } else {
-      if (supported && this.material === uiMaterial.Material.empty) {
-        instance.systemMaterial(uiMaterial.Material.empty);
-      }
-      if (this.fallback !== undefined) {
-        instance.backgroundColor(this.fallback);
-      }
-    }
+    const mat = this.materialGetter ? this.materialGetter() : undefined;
+    applyGlassWithLocalFallback(instance, mat, this.fallback);
     if (this.borderColor !== undefined) {
       instance.border({ width: 0.6, color: this.borderColor });
     }
