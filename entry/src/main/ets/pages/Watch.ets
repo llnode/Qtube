@@ -81,8 +81,7 @@ import { decodePlayer, playerPage, PlayerState, READ_PLAYER } from '../player/Of
 
 const TAG = 'VideoLink';
 const BACKGROUND = '#000000';
-const VIDEO_CONTROL_FALLBACK = '#A6141416';
-const VIDEO_CONTROL_BORDER = '#29FFFFFF';
+const VIDEO_CONTROL_BORDER = '#2EFFFFFF';
 const TELEVISION = deviceInfo.deviceType === 'tv';
 const IS_PC_DEVICE: boolean = ((deviceInfo.deviceType || '').toLowerCase() === '2in1' ||
   (deviceInfo.deviceType || '').toLowerCase() === 'pc');
@@ -5988,7 +5987,7 @@ export struct WatchPage {
     Row({ space: 8 }) {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([SURFACE])
-      }.width(36).height(36).backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)
+      }.width(36).height(36).borderRadius(18).backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)
         .accessibilityText(this.fullscreen
           ? tr('退出全屏', this.uiLocale)
           : ((!TELEVISION && !this.initialVideo.shorts && !this.playerError && !this.embeddingBlocked)
@@ -5998,7 +5997,7 @@ export struct WatchPage {
       Blank()
       if (this.officialControls && !this.usingDirectPlayer) {
         Button(tr('返回应用控件', this.uiLocale), { type: ButtonType.Capsule })
-          .height(34).fontSize(12).fontColor(SURFACE)
+          .height(34).borderRadius(17).fontSize(12).fontColor(SURFACE)
           .backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)
           .onClick(() => this.switchPlayerControls(false))
       } else if (!this.usingDirectPlayer && this.videoControlsVisible) {
@@ -6015,7 +6014,7 @@ export struct WatchPage {
     Row({ space: 63 }) {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.backward_end_fill')).fontSize(22).fontColor([SURFACE])
-      }.width(49).height(49).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
+      }.width(49).height(49).borderRadius(24.5).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
         .enabled(this.hasPreviousVideo).accessibilityText(tr('上一条', this.uiLocale)).onClick(() => this.onPreviousVideo())
       Button({ type: ButtonType.Circle }) {
         if (this.isPlaying) {
@@ -6023,11 +6022,11 @@ export struct WatchPage {
         } else {
           SymbolGlyph($r('sys.symbol.play_fill')).fontSize(32).fontColor([SURFACE])
         }
-      }.width(68).height(68).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
+      }.width(68).height(68).borderRadius(34).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
         .accessibilityText(this.isPlaying ? tr('暂停播放', this.uiLocale) : tr('继续播放', this.uiLocale)).onClick(() => this.togglePlayback())
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.forward_end_fill')).fontSize(22).fontColor([SURFACE])
-      }.width(49).height(49).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
+      }.width(49).height(49).borderRadius(24.5).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
         .enabled(this.hasNextVideo())
         .accessibilityText(tr('下一条', this.uiLocale)).onClick(() => this.openNextVideo())
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
@@ -6038,7 +6037,7 @@ export struct WatchPage {
     Row() {
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.xmark')).fontSize(15).fontColor([SURFACE])
-      }.width(32).height(32).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
+      }.width(32).height(32).borderRadius(16).backgroundColor(Color.Transparent).attributeModifier(this.playGlassModifier)
         .accessibilityText(tr('关闭', this.uiLocale)).onClick(() => this.onClose())
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
@@ -6437,31 +6436,19 @@ export struct WatchPage {
             .draggable(false).sourceSize({ width: 320, height: 180 })
             .onClick(() => this.toggleVideoControls())
         }
-        if (!this.minimized && !this.officialControls && !this.usingDirectPlayer &&
-          (this.videoControlsVisible || this.playerError)) {
+        if (!this.minimized && !this.officialControls && !this.usingDirectPlayer && this.videoControlsVisible) {
           Column() {
             Row()
               .width('100%')
-              .height(76)
+              .height(this.initialVideo.shorts ? 140 : 84)
               .linearGradient({
-                direction: GradientDirection.Bottom,
-                colors: [['#80000000', 0.0], ['#38000000', 0.55], ['#00000000', 1.0]]
+                direction: GradientDirection.Top,
+                colors: [['#94000000', 0.0], ['#48000000', 0.55], ['#00000000', 1.0]]
               })
-            if (this.videoControlsVisible) {
-              Row()
-                .width('100%')
-                .height(this.initialVideo.shorts ? 140 : 84)
-                .linearGradient({
-                  direction: GradientDirection.Top,
-                  colors: [['#94000000', 0.0], ['#48000000', 0.55], ['#00000000', 1.0]]
-                })
-            } else {
-              Blank()
-            }
           }
           .width('100%')
           .height('100%')
-          .justifyContent(FlexAlign.SpaceBetween)
+          .justifyContent(FlexAlign.End)
           .hitTestBehavior(HitTestMode.None)
           .accessibilityLevel('no')
           .zIndex(2)

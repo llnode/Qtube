@@ -102,7 +102,9 @@ function applyGlassWithLocalFallback(
       // Local fallback only; never globally disable Tabs.barFloatingStyle or other glass controls.
     }
   }
-  if (!applied) {
+  if (applied) {
+    instance.backgroundColor(Color.Transparent);
+  } else {
     if (emptyMat) {
       try {
         instance.systemMaterial(emptyMat);
@@ -162,13 +164,7 @@ export function playerGlassFallbackColor(intensity: GlassIntensity): ResourceCol
   if (intensity === 'off') {
     return '#CC161618';
   }
-  if (intensity === 'subtle') {
-    return '#BF141416';
-  }
-  if (intensity === 'strong') {
-    return '#94141416';
-  }
-  return '#A6141416';
+  return '#5C14171A';
 }
 
 export function createPlayerGlassMaterial(intensity: GlassIntensity): SystemUiMaterial | undefined {
@@ -185,15 +181,12 @@ export function createPlayerGlassMaterial(intensity: GlassIntensity): SystemUiMa
     return cachedPlayerGlassBalanced;
   }
   try {
-    const style = intensity === 'strong'
+    const style = intensity === 'subtle'
       ? uiMaterial.ImmersiveStyle.THIN
-      : (intensity === 'subtle' ? uiMaterial.ImmersiveStyle.THICK : uiMaterial.ImmersiveStyle.REGULAR);
-    const materialColor = intensity === 'strong'
-      ? '#8C141416'
-      : (intensity === 'subtle' ? '#BF141416' : '#A6141416');
+      : uiMaterial.ImmersiveStyle.ULTRA_THIN;
     const mat = new uiMaterial.ImmersiveMaterial({
       style,
-      materialColor,
+      materialColor: Color.Transparent,
       colorInvert: false,
       applyShadow: false,
       interactive: false
@@ -230,7 +223,7 @@ export class SystemGlassModifier implements AttributeModifier<CommonAttribute> {
     const mat = this.materialGetter ? this.materialGetter() : undefined;
     applyGlassWithLocalFallback(instance, mat, this.fallback);
     if (this.borderColor !== undefined) {
-      instance.border({ width: 0.6, color: this.borderColor });
+      instance.border({ width: 0.75, color: this.borderColor });
     }
   }
 }
