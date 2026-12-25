@@ -689,7 +689,7 @@ test('Tablet/PC Shorts layout: Qwitter-width icon-only left rail + docked right 
   assert.ok(indexSrc.includes('isShortsSideRailMode()'));
   assert.ok(indexSrc.includes('this.sideRail(true)'));
   assert.ok(indexSrc.includes('shortsDesktopLayout: this.isShortsSideRailMode()'));
-  assert.ok(indexSrc.includes('if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop())'));
+  assert.ok(indexSrc.includes('if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop() || !IS_PC_DEVICE)'));
   assert.ok(indexSrc.includes('this.isShortsSideRailMode()) {\n      edges.push(LayoutSafeAreaEdge.BOTTOM)'));
   assert.ok(indexSrc.includes('homeCategoryPillGroup()'));
   assert.ok(indexSrc.includes('buildHomeChipsPopup()'));

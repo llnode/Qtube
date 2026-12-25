@@ -401,7 +401,7 @@ struct Index {
   private homePinchScale: number = 1;
   private homeLastPinchAt: number = 0;
   @StorageProp('qtubeWatchFullscreen') @Watch('syncSystemBarColors') watchFullscreen: boolean = false;
-  @State feedTopInset: number = 0;
+  @State feedTopInset: number = IS_PC_DEVICE ? 0 : (AppStorage.get<number>('statusBarInset') ?? 0);
   @State liveTopInset: number = 0;
   @StorageProp('qtubeWindowLayoutFullScreen') windowLayoutFullScreen: boolean = false;
   @State feedBottomInset: number = 0;
@@ -665,6 +665,15 @@ struct Index {
       }
       window.getLastWindow(context).then(mainWindow => {
         this.mainWindow = mainWindow;
+        this.watchNavigation.resolveSystemBarProps = () => this.desiredSystemBarProperties();
+        if (!IS_PC_DEVICE && !TELEVISION) {
+          try {
+            mainWindow.setWindowLayoutFullScreen(true).then(() => {
+              this.updateFeedBottomInset();
+              this.syncSystemBarColors();
+            }).catch(() => {});
+          } catch (_) {}
+        }
         this.updateFeedBottomInset();
         this.syncSystemBarColors();
         try {
@@ -1062,7 +1071,8 @@ struct Index {
     const system = systemArea.bottomRect.height;
     const gesture = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR).bottomRect.height;
     const cutout = this.mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
-    const rawTopVp = IS_PC_DEVICE ? 0 : this.getUIContext().px2vp(Math.max(systemArea.topRect.height, cutout.topRect.height));
+    const cutoutTopPx = cutout.topRect.height > 0 ? (cutout.topRect.top + cutout.topRect.height) : 0;
+    const rawTopVp = IS_PC_DEVICE ? 0 : this.getUIContext().px2vp(Math.max(systemArea.topRect.height, cutoutTopPx));
     if (rawTopVp > 0) {
       this.lastKnownTopInset = rawTopVp;
     }
@@ -1089,6 +1099,28 @@ struct Index {
     AppStorage.setOrCreate('statusBarInset', this.feedTopInset);
   }
 
+  private topSafeInset(): number {
+    return IS_PC_DEVICE ? 0 : this.feedTopInset;
+  }
+
+  private statusBlurRadius(): number {
+    if (IS_PC_DEVICE || this.feedTopInset <= 0) {
+      return 0;
+    }
+    return 28;
+  }
+
+  private statusBlurOptions(): LinearGradientBlurOptions {
+    const vh = this.viewportHeight > 0 ? this.viewportHeight : 850;
+    const inset = Math.max(0, this.feedTopInset);
+    const plateau = Math.min(0.35, Math.max(0, (inset + 2) / vh));
+    const end = Math.min(0.45, (inset + 26) / vh);
+    return {
+      direction: GradientDirection.Bottom,
+      fractionStops: [[1, 0], [1, plateau], [0.58, (plateau + end) / 2], [0, end], [0, 1]]
+    };
+  }
+
   private isActiveWatchOverlay(): boolean {
     return Boolean(this.watchParams) && !this.watchMinimized && !this.watchSystemPip;
   }
@@ -1102,30 +1134,35 @@ struct Index {
     return this.isActiveWatchOverlay();
   }
 
+  private desiredSystemBarProperties(): window.SystemBarProperties {
+    const darkStatus = this.extendsWatchTop() || this.isShortsSideRailMode() ||
+      (this.isActiveWatchOverlay() && Boolean(this.watchParams?.shorts));
+    const statusContent = (darkStatus || this.resolvedDark) ? '#FFFFFF' : '#18181B';
+    const navContent = this.resolvedDark ? '#F5F7FA' : '#18181B';
+    return {
+      statusBarColor: '#00000000',
+      navigationBarColor: '#00000000',
+      statusBarContentColor: statusContent,
+      navigationBarContentColor: navContent
+    };
+  }
+
   private syncSystemBarColors(): void {
     const win = this.mainWindow;
     if (!win || IS_PC_DEVICE || TELEVISION) {
       return;
     }
-    const darkStatus = this.extendsWatchTop() || this.isShortsSideRailMode() ||
-      (this.isActiveWatchOverlay() && Boolean(this.watchParams?.shorts));
-    const statusContent = (darkStatus || this.resolvedDark) ? '#FFFFFF' : '#18181B';
-    const navContent = this.resolvedDark ? '#F5F7FA' : '#18181B';
+    const props = this.desiredSystemBarProperties();
     WindowDisplayAdapter.runWindowTransition(async () => {
       try {
-        await win.setWindowSystemBarProperties({
-          statusBarColor: '#00000000',
-          navigationBarColor: '#00000000',
-          statusBarContentColor: statusContent,
-          navigationBarContentColor: navContent
-        });
+        await win.setWindowSystemBarProperties(props);
       } catch (_) {}
     });
   }
 
   private contentIgnoreSafeAreaEdges(): LayoutSafeAreaEdge[] {
     const edges: LayoutSafeAreaEdge[] = [];
-    if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop()) {
+    if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop() || !IS_PC_DEVICE) {
       edges.push(LayoutSafeAreaEdge.TOP);
     }
     if (this.extendsFeedBottom() || this.extendsWatchBottom() || this.isShortsSideRailMode()) {
@@ -2260,7 +2297,7 @@ struct Index {
               LoadingProgress().width(28).height(28).color(this.accent).margin({ top: 18 })
             }
           }.width('100%').height('100%').justifyContent(FlexAlign.Start).alignItems(HorizontalAlign.Center)
-            .padding({ top: this.headerBarHeight() + 16, bottom: this.feedBottomReserve(20) })
+            .padding({ top: this.topSafeInset() + this.headerBarHeight() + 16, bottom: this.feedBottomReserve(20) })
         } else {
           Grid(this.shortsScroller) {
             LazyForEach(this.shortsDataSource, (card: HomeCard) => {
@@ -2283,8 +2320,9 @@ struct Index {
           }.columnsTemplate('1fr '.repeat(this.shortsColumnCount()).trim())
             .columnsGap(SHORTS_GRID_GAP).rowsGap(14).cachedCount(2)
             .width('100%').height('100%')
-            .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: this.headerBarHeight() + 6, bottom: this.feedBottomReserve(24) })
+            .padding({ left: SHORTS_GRID_INSET, right: SHORTS_GRID_INSET, top: this.topSafeInset() + this.headerBarHeight() + 6, bottom: this.feedBottomReserve(24) })
             .scrollBar(BarState.Off)
+            .linearGradientBlur(this.statusBlurRadius(), this.statusBlurOptions())
             .onReachEnd(() => {
               if (isNativeApiMode() && !this.shortsBridgeFallbackWeb) {
                 if (this.shortsCards.length > 0 && this.shortsHasMore) {
@@ -4854,8 +4892,8 @@ struct Index {
           .height(32).padding({ left: 12, right: 12 }).fontSize(12.5).fontWeight(FontWeight.Medium)
           .backgroundColor(this.accent).fontColor(SURFACE)
           .onClick(() => { this.finishBrowserSession(true); })
-      }.width('100%').height(50)
-        .padding({ left: 8, right: 10 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0) })
+      }.width('100%').height(50 + this.topSafeInset())
+        .padding({ top: this.topSafeInset(), left: 8, right: 10 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0) })
         .alignItems(VerticalAlign.Center)
         .backgroundColor($r('app.color.page_surface'))
       if (this.browserLoading) {
@@ -5185,11 +5223,11 @@ struct Index {
         .layoutWeight(1)
     }
     .width('100%')
-    .height(IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 54)
+    .height(IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : (54 + this.topSafeInset()))
     .padding({
       left: 12,
       right: 12 + this.feedCutoutRight + (IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0),
-      top: IS_PC_DEVICE ? 0 : 4,
+      top: IS_PC_DEVICE ? 0 : (this.topSafeInset() + 4),
       bottom: IS_PC_DEVICE ? 0 : 4
     })
     .alignItems(VerticalAlign.Center)
@@ -5864,7 +5902,7 @@ struct Index {
           section: 'mine',
           viewportWidth: this.resolvedMineSidebarWidth(),
           activeMineRoute: this.mineSplitRoot,
-          topPadding: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 12,
+          topPadding: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : (this.topSafeInset() + 12),
           bottomPadding: this.feedBottomReserve(20),
           onVideo: card => this.openHomeCard(card),
           onBrowse: (path, title) => this.openMineL1Browse(path, title),
@@ -7185,7 +7223,7 @@ struct Index {
         .shadow({ radius: 14, color: '#26000000', offsetY: 4 })
       }
       .width('100%')
-      .padding({ left: 12, right: 12, top: IS_PC_DEVICE ? 62 : 58 })
+      .padding({ left: 12, right: 12, top: IS_PC_DEVICE ? 62 : (this.topSafeInset() + 58) })
       .hitTestBehavior(HitTestMode.Transparent)
     }
   }
@@ -8383,14 +8421,14 @@ struct Index {
               .padding({ left: 10, right: 10 })
               .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
             this.homeRetryButton()
-          }.width('100%').padding({ top: this.headerBarHeight() + 4, left: 14, right: 14, bottom: 5 })
+          }.width('100%').padding({ top: this.topSafeInset() + this.headerBarHeight() + 4, left: 14, right: 14, bottom: 5 })
         }
         if (this.homeLoading && this.homeCards.length > 0 && !this.homeRefreshing && !this.inBackground && this.activeTab === 0) {
           Row({ space: 6 }) {
             LoadingProgress().width(16).height(16).color(this.accent)
             Text(tr('正在加载首页', this.uiLocale)).fontSize(12).fontColor(MUTED)
           }.width('100%').justifyContent(FlexAlign.Center).padding({
-            top: (this.homeNotice && this.homeCards.length > 0) ? 2 : this.headerBarHeight() + 4,
+            top: (this.homeNotice && this.homeCards.length > 0) ? 2 : (this.topSafeInset() + this.headerBarHeight() + 4),
             bottom: 4
           })
         }
@@ -8422,7 +8460,7 @@ struct Index {
               .padding({
                 top: ((this.homeNotice && this.homeCards.length > 0) || (this.homeLoading && !this.homeRefreshing && !this.inBackground && this.activeTab === 0))
                   ? 4
-                  : this.headerBarHeight() + 6,
+                  : (this.topSafeInset() + this.headerBarHeight() + 6),
                 left: HOME_GRID_INSET,
                 right: HOME_GRID_INSET + this.feedCutoutRight,
                 bottom: this.feedBottomReserve(16)
@@ -8464,9 +8502,10 @@ struct Index {
                   .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
               }
             }
-          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center).padding({ top: this.headerBarHeight() })
+          }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center).padding({ top: this.topSafeInset() + this.headerBarHeight() })
         }
       }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
+        .linearGradientBlur(this.statusBlurRadius(), this.statusBlurOptions())
       if (this.homePaging || this.retryMore) {
         Column() {
           Blank()
@@ -8738,7 +8777,7 @@ struct Index {
     .width(this.tabletRailOuterWidth())
     .height('100%')
     .padding({
-      top: Math.max(10, this.compactLandscape() ? 6 : 12),
+      top: Math.max(10, this.topSafeInset() + (this.compactLandscape() ? 6 : 12)),
       bottom: Math.max(14, this.feedTabInset() + 10)
     })
     .margin({ left: 10 + this.feedCutoutLeft })
@@ -8881,7 +8920,7 @@ struct Index {
       .onClick(() => this.openSettingsFromRail())
     }.width(this.activeSideRailWidth() + this.feedCutoutLeft).height('100%')
       .padding({
-        top: (inShortsOverlay && !IS_PC_DEVICE) ? this.feedTopInset : 0,
+        top: this.topSafeInset(),
         left: 6 + this.feedCutoutLeft,
         right: 6,
         bottom: (this.compactLandscape() ? 10 : 20) + (inShortsOverlay ? this.feedBottomInset : this.feedTabInset())
@@ -8908,7 +8947,7 @@ struct Index {
                 section: this.activeTab === 2 ? 'subscriptions' : 'mine',
                 viewportWidth: this.contentViewportWidth(),
                 includeMineSettings: !this.usesSideRail(),
-                topPadding: this.activeTab === 3 ? (IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 12) : (this.headerBarHeight() + 8),
+                topPadding: this.activeTab === 3 ? (IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : (this.topSafeInset() + 12)) : (this.topSafeInset() + this.headerBarHeight() + 8),
                 bottomPadding: this.feedBottomReserve(20),
                 onVideo: card => this.openHomeCard(card),
                 onBrowse: (path, title) => this.openBrowse(path, title),
@@ -8924,7 +8963,7 @@ struct Index {
                   this.storeSetting('hideSubShorts', hide);
                 },
                 mineSettings: () => { this.mineSettings(); }
-              })
+              }).linearGradientBlur(this.statusBlurRadius(), this.statusBlurOptions())
             }, (route: string) => route)
         }
         if (this.activeTab === 1) {
@@ -8947,7 +8986,7 @@ struct Index {
         }
         if (this.notificationsSheetOpen) {
           CloudNotificationsSheet({
-            topInset: IS_PC_DEVICE ? 0 : 0,
+            topInset: this.topSafeInset(),
             bottomInset: this.feedTabInset(),
             hasLeftRail: this.usesSideRail(),
             pcHeaderAvoidRight: IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0,
@@ -8967,7 +9006,7 @@ struct Index {
         }
         if (this.createSheetOpen) {
           YouTubeCreateSheet({
-            topInset: 0,
+            topInset: this.topSafeInset(),
             bottomInset: this.feedTabInset(),
             pcHeaderAvoidRight: IS_PC_DEVICE ? PC_WINDOW_CONTROLS_AVOID_RIGHT : 0,
             onClose: () => { this.createSheetOpen = false; },
@@ -9045,7 +9084,7 @@ struct Index {
         }
       }.width('100%').height('100%')
 
-      // Tiktoq-style floating transparent Navigation().title(...) hosting Liquid Glass header button groups (ZERO top backdrop)
+      // Qwitter-style floating transparent Navigation().title(...) hosting Liquid Glass header button groups below transparent blurred status bar
       if (this.activeTab !== 3 && !this.tabletSettingsOpen && !this.notificationsSheetOpen && !this.createSheetOpen) {
         Navigation()
           .mode(NavigationMode.Stack)
@@ -9055,6 +9094,7 @@ struct Index {
           .title({ builder: this.header, height: this.headerBarHeight() }, { backgroundColor: Color.Transparent })
           .width('100%')
           .height(this.headerBarHeight())
+          .margin({ top: this.topSafeInset() })
           .backgroundColor(Color.Transparent)
           .clip(false)
           .hitTestBehavior(HitTestMode.Transparent)
@@ -9279,7 +9319,7 @@ struct Index {
       shortsDesktopLayout: this.isShortsSideRailMode(),
       minimized: this.$watchMinimized,
       systemPip: this.$watchSystemPip,
-      topInset: IS_PC_DEVICE ? 0 : ((this.isShortsSideRailMode() || this.extendsWatchTop()) ? this.feedTopInset : (this.windowLayoutFullScreen ? this.liveTopInset : 0)),
+      topInset: IS_PC_DEVICE ? 0 : ((this.isShortsSideRailMode() || !this.watchFullscreen) ? this.feedTopInset : (this.windowLayoutFullScreen ? this.liveTopInset : 0)),
       navigationInset: (this.extendsWatchBottom() || this.isShortsSideRailMode()) ? this.feedBottomInset : 0,
       standby: !this.isActiveSlot(slotKey),
       shortResume: this.shortProgressCache.get(params.id),
@@ -9361,8 +9401,8 @@ struct Index {
           pending: this.qidPollHandle !== undefined,
           status: this.qidSyncNotice,
           agreed: this.onboardingLegalAgreed,
-          topInset: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : 0,
-          bottomInset: 0,
+          topInset: IS_PC_DEVICE ? PC_TITLE_BAR_HEIGHT : this.feedTopInset,
+          bottomInset: this.feedBottomInset,
           onQidLogin: () => { this.beginOnboardingQidLogin(); },
           onRefreshPoll: () => { this.pollQidLoginOnce(0); },
           onCancelPoll: () => { this.stopQidPolling(); },
@@ -9373,7 +9413,7 @@ struct Index {
       } else {
         Stack() {}
           .width('100%').height('100%')
-          .backgroundColor(this.isShortsSideRailMode()
+          .backgroundColor((this.isShortsSideRailMode() || this.isActiveWatchOverlay())
             ? '#000000'
             : (this.usesSettingsBackdrop() ? SETTINGS_BG : $r('app.color.page_surface')))
           .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])

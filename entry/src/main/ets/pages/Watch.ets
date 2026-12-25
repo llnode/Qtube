@@ -169,6 +169,7 @@ export class WatchNavigation {
   seekTo: (seconds: number) => void = () => {};
   owner: string = '';
   fullscreen: boolean = false;
+  resolveSystemBarProps?: () => window.SystemBarProperties;
   private keepScreenOnOwner: string = '';
 
   setKeepScreenOn(context: common.Context, owner: string, keepOn: boolean): void {
@@ -196,15 +197,28 @@ export class WatchNavigation {
         hilog.warn(0x0, TAG, 'Fullscreen window lookup unavailable');
         return;
       }
-      try {
-        await mainWindow.setWindowLayoutFullScreen(immersive);
-      } catch (_) {
-        // Not all window modes allow toggling layout fullscreen.
+      if (!IS_PC_DEVICE && !TELEVISION) {
+        try {
+          await mainWindow.setWindowLayoutFullScreen(true);
+        } catch (_) {
+          // Not all window modes allow toggling layout fullscreen.
+        }
+      } else {
+        try {
+          await mainWindow.setWindowLayoutFullScreen(immersive);
+        } catch (_) {
+          // Not all window modes allow toggling layout fullscreen.
+        }
       }
       try {
         await mainWindow.setWindowSystemBarEnable(immersive ? [] : ['status', 'navigation']);
       } catch (_) {
         // System bar visibility can be host-managed on TV/PC/projected displays.
+      }
+      if (!immersive && !IS_PC_DEVICE && !TELEVISION && this.resolveSystemBarProps) {
+        try {
+          await mainWindow.setWindowSystemBarProperties(this.resolveSystemBarProps());
+        } catch (_) {}
       }
       if (!TELEVISION && deviceInfo.deviceType !== 'car' && orientation !== undefined) {
         let status = window.WindowStatusType.UNDEFINED;

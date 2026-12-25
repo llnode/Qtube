@@ -264,6 +264,27 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private configureSystemBars(mainWindow: window.Window | undefined): void {
+    if (!mainWindow || isPcDevice() || deviceInfo.deviceType === 'tv') {
+      return;
+    }
+    try {
+      mainWindow.setWindowLayoutFullScreen(true).then(() => {
+        this.syncStatusBarInset(mainWindow);
+      }).catch(() => {});
+    } catch (_) {}
+    try {
+      const dark = AppStorage.get<boolean>('qtubeResolvedDark') === true;
+      const content = dark ? '#F5F7FA' : '#18181B';
+      mainWindow.setWindowSystemBarProperties({
+        statusBarColor: '#00000000',
+        navigationBarColor: '#00000000',
+        statusBarContentColor: content,
+        navigationBarContentColor: content
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
   private syncStatusBarInset(mainWindow: window.Window | undefined): void {
     if (isPcDevice()) {
       AppStorage.setOrCreate('statusBarInset', 0);
@@ -273,7 +294,10 @@ export default class EntryAbility extends UIAbility {
       return;
     }
     try {
-      const topHeightPx = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height;
+      const systemTopPx = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height;
+      const cutoutTop = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT).topRect;
+      const cutoutTopPx = cutoutTop.height > 0 ? (cutoutTop.top + cutoutTop.height) : 0;
+      const topHeightPx = Math.max(systemTopPx, cutoutTopPx);
       const density = display.getDefaultDisplaySync().densityPixels || 1;
       const topHeightVp = topHeightPx > 0 ? Math.round(topHeightPx / density) : 0;
       AppStorage.setOrCreate('statusBarInset', topHeightVp);
@@ -287,6 +311,7 @@ export default class EntryAbility extends UIAbility {
     try {
       main = await stage.getMainWindow();
       this.applyPcWindowDecor(main);
+      this.configureSystemBars(main);
       this.syncStatusBarInset(main);
     } catch (_) {
       hilog.warn(0x0, 'VideoLink', 'Could not fetch main window before loadContent');
@@ -305,6 +330,7 @@ export default class EntryAbility extends UIAbility {
           main = await stage.getMainWindow();
         }
         this.applyPcWindowDecor(main);
+        this.configureSystemBars(main);
         this.syncStatusBarInset(main);
       } catch (_) {
         this.windowStageLoaded = false;
@@ -316,6 +342,7 @@ export default class EntryAbility extends UIAbility {
         main = await stage.getMainWindow();
       }
       this.applyPcWindowDecor(main);
+      this.configureSystemBars(main);
       this.syncStatusBarInset(main);
       await WindowDisplayAdapter.attach(main);
     } catch (_) {

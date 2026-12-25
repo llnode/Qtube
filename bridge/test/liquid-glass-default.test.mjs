@@ -147,20 +147,33 @@ test('Player Liquid Glass stays pure transparent with ULTRA_THIN default and no 
   assert.ok(watch.includes('.height(42).borderRadius(21).backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)'));
 });
 
-test('Portrait Watch extends top/bottom safe areas cleanly with seamless dark status bar and edge-to-edge bottom list', () => {
+test('Portrait Watch and Home follow Qwitter immersive full-screen edge-to-edge top status bar and bottom list', () => {
+  const entry = stripComments(read('entry/src/main/ets/EntryAbility.ets'));
   const index = stripComments(read('entry/src/main/ets/pages/Index.ets'));
   const watch = stripComments(read('entry/src/main/ets/pages/Watch.ets'));
 
-  // Index extends TOP for portrait Watch and BOTTOM for all active Watch pages
+  // EntryAbility enables full-screen edge-to-edge layout and transparent system bars on startup (Qwitter pattern)
+  assert.ok(entry.includes('mainWindow.setWindowLayoutFullScreen(true)'));
+  assert.ok(entry.includes("statusBarColor: '#00000000'"));
+  assert.ok(entry.includes("navigationBarColor: '#00000000'"));
+  assert.ok(entry.includes('cutoutTop.top + cutoutTop.height'));
+
+  // Index uses Qwitter's GPU linearGradientBlur status bar treatment on Home/Shorts/Subscriptions/Mine and extends top & bottom
+  assert.ok(index.includes('private statusBlurRadius(): number'));
+  assert.ok(index.includes('private statusBlurOptions(): LinearGradientBlurOptions'));
+  assert.ok(index.includes('.linearGradientBlur(this.statusBlurRadius(), this.statusBlurOptions())'));
+  assert.ok(index.includes('.margin({ top: this.topSafeInset() })'));
   assert.ok(index.includes('private extendsWatchTop(): boolean'));
   assert.ok(index.includes('private extendsWatchBottom(): boolean'));
-  assert.ok(index.includes('if (IS_PC_DEVICE || this.isShortsSideRailMode() || this.extendsWatchTop())'));
   assert.ok(index.includes('if (this.extendsFeedBottom() || this.extendsWatchBottom() || this.isShortsSideRailMode())'));
   assert.ok(index.includes("statusBarColor: '#00000000'"));
   assert.ok(index.includes("navigationBarColor: '#00000000'"));
   assert.ok(index.includes('this.extendsWatchBottom() || this.isShortsSideRailMode()'));
 
-  // Watch renders black status-bar backdrop above portrait video without double-offsetting controls or lifting portrait seekbar
+  // Watch keeps setWindowLayoutFullScreen(true) on phones/tablets, re-applies system bar props after restoring bars,
+  // renders black status-bar backdrop above portrait video without double-offsetting controls or lifting portrait seekbar
+  assert.ok(watch.includes('await mainWindow.setWindowLayoutFullScreen(true);'));
+  assert.ok(watch.includes('await mainWindow.setWindowSystemBarProperties(this.resolveSystemBarProps());'));
   assert.ok(watch.includes('private needsPortraitTopBarSpacer(): boolean'));
   assert.ok(watch.includes('if (this.topInset > 0 && !this.needsPortraitTopBarSpacer())'));
   assert.ok(watch.includes('.margin({ bottom: this.fullscreen ? 20 : (this.initialVideo.shorts ? Math.max(1, this.navigationInset) : 1) })'));
