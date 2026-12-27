@@ -569,6 +569,7 @@ struct Index {
   private mainWindow?: window.Window;
   private tabs: TabsController = new TabsController();
   private homeScroller: Scroller = new Scroller();
+  private readonly homeGridOptions: GridLayoutOptions = { regularSize: [1, 1], irregularIndexes: [0] };
   private lastHomeTap: number = 0;
   @StorageProp('qtubeBridgeActive') bridgeActive: boolean = false;
   @State private homeBridgeFallbackWeb: boolean = false;
@@ -8568,6 +8569,10 @@ struct Index {
     }, 0);
   }
 
+  private homeTopSpacerHeight(): number {
+    return Math.max(1, this.topSafeInset() + this.headerBarHeight() + 6 - 19);
+  }
+
   @Builder
   homeFeed() {
     Stack({ alignContent: Alignment.Top }) {
@@ -8636,29 +8641,20 @@ struct Index {
         }, (revision: number) => revision.toString())
       }
       Column() {
-        if (this.homeNotice && this.homeCards.length > 0) {
-          Row({ space: 8 }) {
-            Text(this.homeNotice).fontSize(12).fontColor(MUTED).layoutWeight(1)
-            Button(tr('网页验证', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
-              .height(34).fontSize(12).fontColor(this.accent)
-              .backgroundColor(LIGHT).border({ width: 0.7, color: $r('app.color.glass_outline') })
-              .padding({ left: 10, right: 10 })
-              .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
-            this.homeRetryButton()
-          }.width('100%').padding({ top: this.topSafeInset() + this.headerBarHeight() + 4, left: 14, right: 14, bottom: 5 })
-        }
-        if (this.homeLoading && this.homeCards.length > 0 && !this.homeRefreshing && !this.inBackground && this.activeTab === 0) {
-          Row({ space: 6 }) {
-            LoadingProgress().width(16).height(16).color(this.accent)
-            Text(tr('正在加载首页', this.uiLocale)).fontSize(12).fontColor(MUTED)
-          }.width('100%').justifyContent(FlexAlign.Center).padding({
-            top: (this.homeNotice && this.homeCards.length > 0) ? 2 : (this.topSafeInset() + this.headerBarHeight() + 4),
-            bottom: 4
-          })
-        }
         if (this.homeCards.length > 0) {
           Refresh({ refreshing: $$this.homeRefreshing }) {
-            Grid(this.homeScroller) {
+            Grid(this.homeScroller, this.homeGridOptions) {
+              // Keep top offset inside the regular Grid flow so Row 0 stays anchored below the floating header
+              // across dynamic column counts and Refresh bounces, while still scrolling behind status blur.
+              GridItem() {
+                Row()
+                  .width('100%')
+                  .height(this.homeTopSpacerHeight())
+                  .hitTestBehavior(HitTestMode.None)
+              }
+              .focusable(false)
+              .hitTestBehavior(HitTestMode.None)
+              .accessibilityLevel('no')
               LazyForEach(this.homeDataSource, (card: HomeCard, index: number) => {
                 GridItem() {
                   VideoCardView({
@@ -8682,9 +8678,7 @@ struct Index {
               .width('100%').height('100%')
               .onAppear(() => this.focusTvHomeCard())
               .padding({
-                top: ((this.homeNotice && this.homeCards.length > 0) || (this.homeLoading && !this.homeRefreshing && !this.inBackground && this.activeTab === 0))
-                  ? 4
-                  : (this.topSafeInset() + this.headerBarHeight() + 6),
+                top: 0,
                 left: HOME_GRID_INSET,
                 right: HOME_GRID_INSET + this.feedCutoutRight,
                 bottom: this.feedBottomReserve(16)
@@ -8730,6 +8724,48 @@ struct Index {
         }
       }.width('100%').height('100%').backgroundColor($r('app.color.page_surface'))
         .linearGradientBlur(this.statusBlurRadius(), this.statusBlurOptions())
+      if (this.homeCards.length > 0 && (this.homeNotice || (this.homeLoading && !this.homeRefreshing && !this.inBackground && this.activeTab === 0))) {
+        Column({ space: 6 }) {
+          if (this.homeNotice) {
+            Row({ space: 8 }) {
+              Text(this.homeNotice).fontSize(12).fontColor(MUTED).layoutWeight(1)
+              Button(tr('网页验证', this.uiLocale), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.TEXTUAL })
+                .height(34).fontSize(12).fontColor(this.accent)
+                .backgroundColor(LIGHT).border({ width: 0.7, color: $r('app.color.glass_outline') })
+                .padding({ left: 10, right: 10 })
+                .onClick(() => this.openYouTubeBrowser(DEFAULT_BROWSER_URL))
+              this.homeRetryButton()
+            }
+            .width('100%')
+            .padding({ left: 12, right: 8, top: 6, bottom: 6 })
+            .borderRadius(16)
+            .backgroundColor($r('app.color.settings_group_surface'))
+            .border({ width: 0.7, color: $r('app.color.glass_outline') })
+            .shadow({ radius: 10, color: '#26000000', offsetY: 2 })
+            .hitTestBehavior(HitTestMode.Default)
+          }
+          if (this.homeLoading && !this.homeRefreshing && !this.inBackground && this.activeTab === 0) {
+            Row({ space: 6 }) {
+              LoadingProgress().width(15).height(15).color(this.accent)
+              Text(tr('正在加载首页', this.uiLocale)).fontSize(12).fontColor(MUTED)
+            }
+            .padding({ left: 12, right: 14, top: 6, bottom: 6 })
+            .borderRadius(16)
+            .backgroundColor($r('app.color.settings_group_surface'))
+            .border({ width: 0.7, color: $r('app.color.glass_outline') })
+            .shadow({ radius: 10, color: '#26000000', offsetY: 2 })
+            .hitTestBehavior(HitTestMode.None)
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .padding({
+          top: this.topSafeInset() + this.headerBarHeight() + 4,
+          left: HOME_GRID_INSET,
+          right: HOME_GRID_INSET + this.feedCutoutRight
+        })
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
       if (this.homePaging || this.retryMore) {
         Column() {
           Blank()

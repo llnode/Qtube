@@ -78,7 +78,7 @@ import { ShortsCounts } from '../feed/ShortsFeed';
 import { decodeWatchComments, decodeWatchDetails, readWatchComments, readWatchDetails, readWatchReplies, RelatedVideo,
   postWatchReply, requestWatchComments, toggleWatchAction, watchCommentAction, WatchCommentsPage, WatchDetails, WebComment }
   from '../player/WatchDetails';
-import { PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
+import { EMBED_CLEAN_UI_SCRIPT, PIP_FRAME_SCRIPT, PIP_ORIGINS } from '../player/PictureInPicture';
 import { decodePlayer, playerPage, PlayerState, READ_PLAYER } from '../player/OfficialPlayer';
 
 const TAG = 'VideoLink';
@@ -3312,7 +3312,10 @@ export struct WatchPage {
   private embedPlayerScripts(): ScriptItem[] {
     const quality = AppStorage.get<string>('qtubePlaybackQuality') ?? DEFAULT_QUALITY;
     const playerScript = 'globalThis.qtubePreferredQuality = ' + JSON.stringify(quality) + ';\n' + PIP_FRAME_SCRIPT;
-    return [{ script: playerScript, scriptRules: PIP_ORIGINS }];
+    return [
+      { script: playerScript, scriptRules: PIP_ORIGINS },
+      { script: EMBED_CLEAN_UI_SCRIPT, scriptRules: PIP_ORIGINS }
+    ];
   }
 
   private downloadScripts(): ScriptItem[] {

@@ -1,5 +1,86 @@
 export const PIP_ORIGINS: string[] = ['https://www.youtube.com', 'https://m.youtube.com', 'https://www.youtube-nocookie.com'];
 
+/**
+ * Minimal CSS cleanup injected strictly inside YouTube /embed/ pages (both top-level
+ * usingDirectPlayer and iframe officialControls) to hide pause "More videos" shelves,
+ * endscreen recommendation cards, info-card teasers, paid-content banners, watermark
+ * logos, and non-video overlay banner ads while preserving all playback controls,
+ * captions, and ad-skip buttons.
+ */
+export const EMBED_CLEAN_UI_SCRIPT = `
+(() => {
+  if (!location.pathname.startsWith('/embed/')) return;
+  const styleId = 'qtube-embed-clean-style';
+  const css = [
+    '.ytp-pause-overlay',
+    '.ytp-pause-overlay-container',
+    '.ytp-scroll-min',
+    '.ytp-expand-pause-overlay',
+    '.ytp-fullscreen-grid',
+    '.ytp-fullscreen-grid-hover-overlay',
+    '.ytp-fullscreen-grid-stills-container',
+    '.ytp-fullscreen-grid-expand-button',
+    '.ytp-endscreen-content',
+    '.html5-endscreen',
+    '.ytp-videowall-still',
+    '.ytp-ce-element',
+    '.ytp-ce-covering-overlay',
+    '.ytp-cards-teaser',
+    '.ytp-cards-button',
+    '.ytp-cards-button-title',
+    '.ytp-suggested-action',
+    '.ytp-suggested-action-badge',
+    '.ytp-paid-content-overlay',
+    '.ytp-impression-link',
+    '.ytp-watermark',
+    '.ytp-youtube-button',
+    '.ytp-ad-overlay-container',
+    '.ytp-ad-image-overlay',
+    '.ytp-ad-text-overlay',
+    '.ytm-paid-content-overlay',
+    '.ytm-pause-overlay',
+    '.ytm-endscreen-content',
+    'ytm-endscreen-renderer',
+    'ytm-companion-ad-renderer',
+    'ytm-promoted-sparkles-web-renderer'
+  ].join(',') + '{display:none!important;visibility:hidden!important;pointer-events:none!important;}';
+  let timer = 0;
+  const stop = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = 0;
+    }
+  };
+  const inject = () => {
+    if (document.getElementById(styleId)) {
+      stop();
+      return true;
+    }
+    const root = document.head || document.documentElement;
+    if (!root) return false;
+    const style = document.createElement('style');
+    style.id = styleId;
+    style.textContent = css;
+    root.appendChild(style);
+    stop();
+    return true;
+  };
+  if (!inject()) {
+    document.addEventListener('DOMContentLoaded', () => {
+      inject();
+      stop();
+    }, { once: true });
+    let tries = 0;
+    timer = setInterval(() => {
+      tries++;
+      if (inject() || tries >= 20) {
+        stop();
+      }
+    }, 100);
+  }
+})();
+`;
+
 export const PIP_FRAME_SCRIPT = `
 (() => {
   const host = 'https://com.cex.qtube';
