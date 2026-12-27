@@ -79,6 +79,23 @@ import {
 import { ShortsPreloader } from '../player/ShortsPreloader';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
 import {
+  DEFAULT_OPENAI_BASE_PLACEHOLDER,
+  DEFAULT_OPENAI_MODEL_PLACEHOLDER,
+  TRANSLATION_TARGET_LANGUAGES,
+  TranslationConfig,
+  TranslationLanguageOption,
+  TranslationProvider,
+  translationProviderLabel,
+  validateOpenAiCompletionsUrl
+} from '../player/TranslationConfig';
+import {
+  TRANSLATION_AI_MODEL_KEY,
+  TRANSLATION_PROVIDER_KEY,
+  TRANSLATION_TARGET_KEY,
+  TranslationPreferences,
+  TranslationService
+} from '../player/TranslationService';
+import {
   AUDIO_AUTO_DELAY_MS_KEY,
   AUDIO_DELAY_MS_KEY,
   AUDIO_EFFECTIVE_DELAY_MS_KEY,
@@ -188,6 +205,7 @@ const PROFILE_ROUTE = 'profile';
 const APPEARANCE_ROUTE = 'appearance';
 const APP_ICON_ROUTE = 'app-icon';
 const LOCALE_ROUTE = 'locale';
+const TRANSLATION_ROUTE = 'translation';
 const PLAYBACK_ROUTE = 'playback';
 const BRIDGE_ROUTE = 'bridge';
 const BRIDGE_CONNECTION_ROUTE = 'bridge-connection';
@@ -376,6 +394,17 @@ struct Index {
   @StorageLink(AUTOPLAY_NEXT_KEY) autoplayNext: boolean = true;
   @StorageLink(MINI_PLAYER_ENABLED_KEY) miniPlayerEnabled: boolean = true;
   @StorageLink(AUTO_TRANSLATE_CAPTIONS_KEY) autoTranslateCaptions: boolean = false;
+  @StorageLink(TRANSLATION_PROVIDER_KEY) translationProvider: string = 'google';
+  @StorageLink(TRANSLATION_TARGET_KEY) translationTargetLang: string = 'auto';
+  @StorageLink(TRANSLATION_AI_MODEL_KEY) translationAiModelStored: string = '';
+  @State draftTranslationAiBaseUrl: string = '';
+  @State draftTranslationAiModel: string = '';
+  @State draftTranslationAiApiKey: string = '';
+  @State draftTranslationAiPrompt: string = '';
+  @State translationStatusText: string = '';
+  @State translationStatusError: boolean = false;
+  @State translationTestBusy: boolean = false;
+  @State translationPreviewText: string = '';
   @StorageLink('qtubeHardwareDecode') hardwareDecode: boolean = false;
   @StorageLink(GLASS_INTENSITY_KEY) glassIntensity: GlassIntensity = DEFAULT_GLASS_INTENSITY;
   @StorageLink(BLUETOOTH_AUTO_SYNC_KEY) bluetoothAutoSync: boolean = true;
@@ -1296,6 +1325,8 @@ struct Index {
         this.draftSshHost = bcfg.sshHost || extractHostFromBridgeUrl(bcfg.serverUrl);
         this.draftSshUser = bcfg.sshUser || 'root';
         this.draftSshPassword = bcfg.sshPassword || '';
+        const tcfg = await TranslationPreferences.load(bridgeCtx);
+        this.syncTranslationDraft(tcfg);
         await QtubeQidService.init(bridgeCtx).catch(() => {});
         if (!OnboardingPreferences.isLoaded()) {
           await OnboardingPreferences.load(bridgeCtx).catch(() => {});
@@ -4305,9 +4336,160 @@ struct Index {
     this.activeRouteName = names.length > 0 ? names[names.length - 1] : '';
   }
 
+  private syncTranslationDraft(cfg: TranslationConfig): void {
+    this.draftTranslationAiBaseUrl = cfg.aiBaseUrl;
+    this.draftTranslationAiModel = cfg.aiModel;
+    this.draftTranslationAiApiKey = cfg.aiApiKey;
+    this.draftTranslationAiPrompt = cfg.aiSystemPrompt;
+  }
+
+  private activeTranslationProviderSummary(): string {
+    if (this.translationProvider === 'openai_compatible' && this.translationAiModelStored.trim().length > 0) {
+      return this.translationAiModelStored.trim();
+    }
+    const prov: TranslationProvider = this.translationProvider === 'bing'
+      ? 'bing'
+      : (this.translationProvider === 'openai_compatible' ? 'openai_compatible' : 'google');
+    return tr(translationProviderLabel(prov), this.uiLocale);
+  }
+
+  private async chooseTranslationProvider(provider: TranslationProvider): Promise<void> {
+    this.translationStatusText = '';
+    this.translationStatusError = false;
+    this.translationPreviewText = '';
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!host) {
+      return;
+    }
+    try {
+      const saved = await TranslationPreferences.save(host, { provider });
+      this.syncTranslationDraft(saved);
+    } catch (_) {
+      this.translationStatusError = true;
+      this.translationStatusText = tr('本次设置已生效，暂时无法保存', this.uiLocale);
+    }
+  }
+
+  private async chooseTranslationTarget(targetLang: string): Promise<void> {
+    this.translationStatusText = '';
+    this.translationStatusError = false;
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!host) {
+      return;
+    }
+    try {
+      await TranslationPreferences.save(host, { targetLang });
+    } catch (_) {
+      this.translationStatusError = true;
+      this.translationStatusText = tr('本次设置已生效，暂时无法保存', this.uiLocale);
+    }
+  }
+
+  private async saveTranslationAiConfig(): Promise<void> {
+    this.translationStatusText = '';
+    this.translationStatusError = false;
+    const urlCheck = validateOpenAiCompletionsUrl(this.draftTranslationAiBaseUrl);
+    if (!urlCheck.ok) {
+      this.translationStatusError = true;
+      if (urlCheck.errorCode === 'https_required') {
+        this.translationStatusText = tr('远程 AI API 地址必须使用 HTTPS', this.uiLocale);
+      } else if (urlCheck.errorCode === 'embedded_credentials') {
+        this.translationStatusText = tr('API 地址不可包含账号密码', this.uiLocale);
+      } else {
+        this.translationStatusText = tr('请先填写有效的 API 地址', this.uiLocale);
+      }
+      return;
+    }
+    if (!this.draftTranslationAiModel.trim()) {
+      this.translationStatusError = true;
+      this.translationStatusText = tr('请先填写模型名称', this.uiLocale);
+      return;
+    }
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!host) {
+      return;
+    }
+    try {
+      const saved = await TranslationPreferences.save(host, {
+        provider: 'openai_compatible',
+        aiBaseUrl: this.draftTranslationAiBaseUrl,
+        aiModel: this.draftTranslationAiModel,
+        aiApiKey: this.draftTranslationAiApiKey,
+        aiSystemPrompt: this.draftTranslationAiPrompt
+      });
+      this.syncTranslationDraft(saved);
+      this.translationStatusError = false;
+      this.translationStatusText = tr('翻译配置已保存', this.uiLocale);
+    } catch (_) {
+      this.translationStatusError = true;
+      this.translationStatusText = tr('保存翻译配置失败', this.uiLocale);
+    }
+  }
+
+  private async testTranslationConnection(): Promise<void> {
+    if (this.translationTestBusy) {
+      return;
+    }
+    this.translationTestBusy = true;
+    this.translationStatusError = false;
+    this.translationStatusText = tr('正在测试翻译…', this.uiLocale);
+    this.translationPreviewText = '';
+    const prov: TranslationProvider = this.translationProvider === 'bing'
+      ? 'bing'
+      : (this.translationProvider === 'openai_compatible' ? 'openai_compatible' : 'google');
+    const cfg: TranslationConfig = {
+      provider: prov,
+      targetLang: this.translationTargetLang || 'auto',
+      aiBaseUrl: this.draftTranslationAiBaseUrl.trim(),
+      aiModel: this.draftTranslationAiModel.trim(),
+      aiApiKey: this.draftTranslationAiApiKey.trim(),
+      aiSystemPrompt: this.draftTranslationAiPrompt.trim()
+    };
+    try {
+      const res = await TranslationService.translateWithConfig('Hello, welcome to Qtube!', cfg, this.uiLocale);
+      if (res.ok) {
+        this.translationStatusError = false;
+        this.translationStatusText = tr('测试成功', this.uiLocale) + ' · ' + res.providerLabel;
+        this.translationPreviewText = res.translatedText;
+      } else {
+        this.translationStatusError = true;
+        this.translationStatusText = res.error || tr('翻译失败，请重试', this.uiLocale);
+      }
+    } catch (_) {
+      this.translationStatusError = true;
+      this.translationStatusText = tr('翻译失败，请重试', this.uiLocale);
+    } finally {
+      this.translationTestBusy = false;
+    }
+  }
+
+  @Builder
+  translationProviderCard(provider: TranslationProvider, label: string) {
+    Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL, stateEffect: true }) {
+      Row({ space: 12 }) {
+        SymbolGlyph($r('sys.symbol.translate')).fontSize(18).fontColor([this.translationProvider === provider ? this.accent : MUTED])
+        Text(label)
+          .fontSize(15)
+          .fontWeight(this.translationProvider === provider ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(INK)
+          .layoutWeight(1)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (this.translationProvider === provider) {
+          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor([this.accent])
+        }
+      }.width('100%').padding({ left: 16, right: 16, top: 14, bottom: 14 }).alignItems(VerticalAlign.Center)
+    }
+      .width('100%')
+      .backgroundColor(Color.Transparent)
+      .accessibilitySelected(this.translationProvider === provider)
+      .onClick(() => { this.chooseTranslationProvider(provider); })
+  }
+
   private isSettingsBgRoute(route: string): boolean {
     return route === PROFILE_ROUTE ||
       route === LOCALE_ROUTE ||
+      route === TRANSLATION_ROUTE ||
       route === PLAYBACK_ROUTE ||
       route === APPEARANCE_ROUTE ||
       route === APP_ICON_ROUTE ||
@@ -5193,6 +5375,9 @@ struct Index {
     if (name === LOCALE_ROUTE) {
       return tr('语言与地区', this.uiLocale);
     }
+    if (name === TRANSLATION_ROUTE) {
+      return tr('翻译设置', this.uiLocale);
+    }
     if (name === PLAYBACK_ROUTE) {
       return tr('播放设置', this.uiLocale);
     }
@@ -5438,6 +5623,144 @@ struct Index {
             if (this.settingsMessage) {
               Text(this.settingsMessage).fontColor(MUTED).fontSize(12)
             }
+          }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
+            .padding({ left: 18, right: 18, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
+        }.width('100%').alignItems(HorizontalAlign.Center)
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    } else if (name === TRANSLATION_ROUTE) {
+      Scroll() {
+        Column() {
+          Column({ space: 14 }) {
+            Text(tr('翻译引擎', this.uiLocale)).fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED).margin({ left: 4 })
+            Column({ space: 0 }) {
+              this.translationProviderCard('google', tr('Google 翻译（默认）', this.uiLocale))
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 46, right: 16 })
+              this.translationProviderCard('bing', tr('Microsoft 翻译', this.uiLocale))
+              Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 46, right: 16 })
+              this.translationProviderCard('openai_compatible', tr('自定义 AI 翻译（OpenAI 兼容）', this.uiLocale))
+            }.width('100%').borderRadius(18).clip(true)
+              .backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+
+            if (this.translationProvider === 'openai_compatible') {
+              Column({ space: 12 }) {
+                Column({ space: 6 }) {
+                  Text(tr('API 地址（OpenAI 兼容端点）', this.uiLocale)).fontSize(12.5).fontColor(MUTED)
+                  TextInput({ text: this.draftTranslationAiBaseUrl, placeholder: DEFAULT_OPENAI_BASE_PLACEHOLDER })
+                    .height(44).fontSize(14).fontColor(INK).placeholderColor(MUTED)
+                    .backgroundColor(LIGHT).borderRadius(12)
+                    .onChange((val: string) => { this.draftTranslationAiBaseUrl = val; })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+
+                Column({ space: 6 }) {
+                  Text(tr('模型名称', this.uiLocale)).fontSize(12.5).fontColor(MUTED)
+                  TextInput({ text: this.draftTranslationAiModel, placeholder: DEFAULT_OPENAI_MODEL_PLACEHOLDER })
+                    .height(44).fontSize(14).fontColor(INK).placeholderColor(MUTED)
+                    .backgroundColor(LIGHT).borderRadius(12)
+                    .onChange((val: string) => { this.draftTranslationAiModel = val; })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+
+                Column({ space: 6 }) {
+                  Text('API Key').fontSize(12.5).fontColor(MUTED)
+                  TextInput({ text: this.draftTranslationAiApiKey, placeholder: tr('仅保存在本机，不会上传至 qCloud', this.uiLocale) })
+                    .type(InputType.Password).showPasswordIcon(true)
+                    .height(44).fontSize(14).fontColor(INK).placeholderColor(MUTED)
+                    .backgroundColor(LIGHT).borderRadius(12)
+                    .onChange((val: string) => { this.draftTranslationAiApiKey = val; })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+
+                Column({ space: 6 }) {
+                  Text(tr('自定义系统提示词（可选）', this.uiLocale)).fontSize(12.5).fontColor(MUTED)
+                  TextInput({ text: this.draftTranslationAiPrompt, placeholder: tr('留空则使用默认社交媒体翻译提示词', this.uiLocale) })
+                    .height(44).fontSize(14).fontColor(INK).placeholderColor(MUTED)
+                    .backgroundColor(LIGHT).borderRadius(12)
+                    .onChange((val: string) => { this.draftTranslationAiPrompt = val; })
+                }.width('100%').alignItems(HorizontalAlign.Start)
+
+                Row({ space: 10 }) {
+                  Button(tr('保存配置', this.uiLocale), { type: ButtonType.Capsule, stateEffect: true })
+                    .layoutWeight(1).height(42).fontSize(14).fontWeight(FontWeight.Medium)
+                    .fontColor(SURFACE).backgroundColor(this.accent)
+                    .onClick(() => { this.saveTranslationAiConfig(); })
+                  Button(this.translationTestBusy ? tr('正在测试翻译…', this.uiLocale) : tr('测试翻译', this.uiLocale),
+                    { type: ButtonType.Capsule, stateEffect: true })
+                    .layoutWeight(1).height(42).fontSize(14).fontWeight(FontWeight.Medium)
+                    .fontColor(INK).backgroundColor(LIGHT)
+                    .enabled(!this.translationTestBusy)
+                    .onClick(() => { this.testTranslationConnection(); })
+                }.width('100%').padding({ top: 4 })
+
+                if (this.translationStatusText) {
+                  Text(this.translationStatusText)
+                    .fontSize(12.5)
+                    .fontColor(this.translationStatusError ? '#D93025' : this.accent)
+                }
+                if (this.translationPreviewText) {
+                  Text(this.translationPreviewText)
+                    .fontSize(13)
+                    .fontColor(INK)
+                    .width('100%')
+                    .padding(10)
+                    .borderRadius(10)
+                    .backgroundColor(LIGHT)
+                }
+              }.width('100%').padding(16).borderRadius(18)
+                .backgroundColor($r('app.color.settings_group_surface'))
+                .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+                .alignItems(HorizontalAlign.Start)
+            } else {
+              Row({ space: 10 }) {
+                Button(this.translationTestBusy ? tr('正在测试翻译…', this.uiLocale) : tr('测试翻译', this.uiLocale),
+                  { type: ButtonType.Capsule, stateEffect: true })
+                  .height(38).padding({ left: 18, right: 18 }).fontSize(13.5).fontWeight(FontWeight.Medium)
+                  .fontColor(INK).backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+                  .enabled(!this.translationTestBusy)
+                  .onClick(() => { this.testTranslationConnection(); })
+                if (this.translationStatusText) {
+                  Text(this.translationStatusText)
+                    .fontSize(12.5)
+                    .fontColor(this.translationStatusError ? '#D93025' : this.accent)
+                    .layoutWeight(1)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }.width('100%').alignItems(VerticalAlign.Center)
+              if (this.translationPreviewText) {
+                Text(this.translationPreviewText)
+                  .fontSize(13).fontColor(INK).width('100%').padding(12).borderRadius(14)
+                  .backgroundColor($r('app.color.settings_group_surface'))
+                  .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
+              }
+            }
+
+            Text(tr('目标语言', this.uiLocale)).fontSize(13).fontWeight(FontWeight.Medium).fontColor(MUTED).margin({ left: 4, top: 4 })
+            Column({ space: 0 }) {
+              ForEach(TRANSLATION_TARGET_LANGUAGES, (opt: TranslationLanguageOption, idx: number) => {
+                Column({ space: 0 }) {
+                  if (idx > 0) {
+                    Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 16, right: 16 })
+                  }
+                  Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL, stateEffect: true }) {
+                    Row({ space: 12 }) {
+                      Text(opt.code === 'auto' ? tr(opt.name, this.uiLocale) : opt.name)
+                        .fontSize(15)
+                        .fontWeight(this.translationTargetLang === opt.code ? FontWeight.Medium : FontWeight.Normal)
+                        .fontColor(INK).layoutWeight(1)
+                      if (this.translationTargetLang === opt.code) {
+                        SymbolGlyph($r('sys.symbol.checkmark')).fontSize(16).fontColor([this.accent])
+                      }
+                    }.width('100%').padding({ left: 16, right: 16, top: 13, bottom: 13 }).alignItems(VerticalAlign.Center)
+                  }
+                    .width('100%')
+                    .backgroundColor(Color.Transparent)
+                    .accessibilitySelected(this.translationTargetLang === opt.code)
+                    .onClick(() => { this.chooseTranslationTarget(opt.code); })
+                }
+              }, (opt: TranslationLanguageOption) => opt.code)
+            }.width('100%').borderRadius(18).clip(true)
+              .backgroundColor($r('app.color.settings_group_surface'))
+              .border({ width: 0.5, color: $r('app.color.settings_group_edge') })
           }.width('100%').constraintSize({ maxWidth: 580 }).alignItems(HorizontalAlign.Start)
             .padding({ left: 18, right: 18, top: 14, bottom: 28 + this.pushedRouteBottomPadding() })
         }.width('100%').alignItems(HorizontalAlign.Center)
@@ -8066,6 +8389,21 @@ struct Index {
           detail: this.activeContentRegionLabel(),
           selected: this.isMineSplitTabActive() && this.mineSplitRoot === LOCALE_ROUTE,
           onPress: () => this.openMineL1Route(LOCALE_ROUTE)
+        })
+
+        Divider().strokeWidth(0.5).color($r('app.color.page_rule')).margin({ left: 52, right: 16 })
+
+        SettingsNavRow({
+          symbol: $r('sys.symbol.translate'),
+          title: tr('翻译设置', this.uiLocale),
+          detail: this.activeTranslationProviderSummary(),
+          selected: this.isMineSplitTabActive() && this.mineSplitRoot === TRANSLATION_ROUTE,
+          onPress: () => {
+            this.syncTranslationDraft(TranslationPreferences.get());
+            this.translationStatusText = '';
+            this.translationPreviewText = '';
+            this.openMineL1Route(TRANSLATION_ROUTE);
+          }
         })
       }.width('100%').borderRadius(22).clip(true)
         .backgroundColor($r('app.color.settings_group_surface'))

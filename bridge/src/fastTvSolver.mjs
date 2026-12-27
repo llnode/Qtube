@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { atomicWriteFileSync } from './atomicFile.mjs';
+import { getMemoryBudgetProfile } from './mediaProxy.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -123,15 +124,19 @@ export class FastTvSolver {
     this.clientCooldownStrikes = new Map(); // clientKey -> consecutive failure count
   }
 
-  warmup() {
+  warmup(signedIn = false) {
+    const budget = getMemoryBudgetProfile();
     this._ensureVisitorData(false).catch(() => {});
     this._ensureReady('tv', false).catch((err) => {
       console.error('[FAST_TV_WARMUP_ERR]', err?.message || err);
     });
-    // Prewarm 'tcl' alongside 'tv' so first signed-in playback doesn't stall on cold JS download + sync vm preprocess.
-    this._ensureReady('tcl', false).catch((err) => {
-      console.error('[FAST_TCL_WARMUP_ERR]', err?.message || err);
-    });
+    // On low-memory containers (<=448 MiB / HEAD_CACHE_MAX_MB<=16), only eagerly prewarm 'tcl' when signed in;
+    // otherwise load it lazily on first signed-in resolve to preserve heap headroom.
+    if (signedIn || !budget.lowMemMode) {
+      this._ensureReady('tcl', false).catch((err) => {
+        console.error('[FAST_TCL_WARMUP_ERR]', err?.message || err);
+      });
+    }
   }
 
   isReady() {
@@ -327,10 +332,11 @@ export class FastTvSolver {
     }
     return new Promise((resolveWorker, rejectWorker) => {
       let settled = false;
+      const budget = getMemoryBudgetProfile();
       const worker = new Worker(EJS_PREPROCESS_WORKER_CODE, {
         eval: true,
         workerData: { libPath: paths.libPath, corePath: paths.corePath, playerJs },
-        resourceLimits: { maxOldGenerationSizeMb: 192 }
+        resourceLimits: { maxOldGenerationSizeMb: budget.ejsWorkerHeapMb }
       });
       const finish = (err, val) => {
         if (settled) return;

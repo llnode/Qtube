@@ -30,6 +30,7 @@ import {
   BridgePreferences,
   isBridgeActiveNow
 } from './player/BridgePreferences';
+import { TranslationPreferences } from './player/TranslationService';
 import { QID_SIGNED_IN_KEY, QtubeQidService } from './qid/QtubeQidService';
 import {
   CONTINUE_KEY_KIDS,
@@ -68,6 +69,7 @@ export default class EntryAbility extends UIAbility {
     } catch (_) {}
     AudioSyncManager.init();
     BridgePreferences.load(this.context).catch(() => {});
+    TranslationPreferences.load(this.context).catch(() => {});
     QtubeQidService.init(this.context).catch(() => {});
     QmartBugSdk.init(this.context, {
       endpoint: 'https://mart.qabc.net',

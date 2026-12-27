@@ -44,6 +44,8 @@ import {
   PlaybackStatsReport,
   RemoteBridgeClient
 } from '../player/RemoteBridgeClient';
+import { buildTranslationCacheTag } from '../player/TranslationConfig';
+import { TranslationPreferences, TranslationService } from '../player/TranslationService';
 import {
   buildEmojiPreservingTranslatePayload,
   hasTranslatableCommentText,
@@ -1881,7 +1883,8 @@ export struct WatchPage {
   }
 
   private commentTranslationKey(comment: WebComment): string {
-    const tl = normalizeCommentTranslateTarget(this.uiLocale);
+    const cfg = TranslationPreferences.get();
+    const tl = buildTranslationCacheTag(cfg, this.uiLocale);
     let h = 2166136261;
     const msg = comment.message || '';
     for (let i = 0; i < msg.length; i++) {
@@ -2002,8 +2005,18 @@ export struct WatchPage {
 
       const baseRuns = this.resolvedCommentRuns(comment);
       const payload = buildEmojiPreservingTranslatePayload(comment.message, baseRuns);
-      const res = await RemoteBridgeClient.translateText(payload.templateText || comment.message, targetLang);
+      const res = await TranslationService.translate(payload.templateText || comment.message, this.uiLocale);
       if (generation !== this.commentGeneration) {
+        return;
+      }
+      if (!res.ok) {
+        this.setCommentTranslationState(key, {
+          busy: false,
+          showingTranslated: false,
+          translatedText: '',
+          error: res.error || tr('翻译失败，请重试', this.uiLocale),
+          targetLang: res.targetLang || targetLang
+        });
         return;
       }
       let translatedRuns: MessageRun[] | undefined = undefined;
@@ -2021,7 +2034,7 @@ export struct WatchPage {
         translatedText: displayText,
         translatedRuns,
         error: '',
-        targetLang
+        targetLang: res.targetLang || targetLang
       });
       this.commentCache?.writeTranslation(key, displayText, JSON.stringify(translatedRuns ?? [])).catch(() => {});
     } catch (_) {
@@ -3862,7 +3875,8 @@ export struct WatchPage {
       this.syncSourceWebPower(true);
       return true;
     }
-    const startupGraceMs = this.isLiveStream ? 15000 : (this.initialVideo.shorts ? 8000 : 10000);
+    const bridgeActive = isBridgeActiveNow();
+    const startupGraceMs = this.isLiveStream ? 15000 : (this.initialVideo.shorts ? 8000 : (bridgeActive ? 15000 : 10000));
     if (!this.nativeVisible && native.shouldPlay() && now - this.nativeStartAt >= startupGraceMs) {
       this.resumeStalledNativePlayback(Math.max(this.requestedStart, time));
       return true;
@@ -6010,6 +6024,31 @@ export struct WatchPage {
   }
 
   @Builder
+  videoBackButtonOnly() {
+    Row() {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([SURFACE])
+      }.width(36).height(36).borderRadius(18).backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)
+        .accessibilityText(this.fullscreen
+          ? tr('退出全屏', this.uiLocale)
+          : ((!TELEVISION && !this.initialVideo.shorts && !this.playerError && !this.embeddingBlocked)
+            ? tr('最小化为小窗', this.uiLocale)
+            : tr('返回', this.uiLocale)))
+        .onClick(() => this.handleBack())
+    }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
+  officialControlsPillOnly() {
+    Row() {
+      Button(tr('返回应用控件', this.uiLocale), { type: ButtonType.Capsule })
+        .height(34).borderRadius(17).fontSize(12).fontColor(SURFACE)
+        .backgroundColor(Color.Transparent).attributeModifier(this.transportGlassModifier)
+        .onClick(() => this.switchPlayerControls(false))
+    }.height(36).justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
   videoHeader() {
     Row({ space: 8 }) {
       Button({ type: ButtonType.Circle }) {
@@ -6627,8 +6666,44 @@ export struct WatchPage {
           .title({ builder: this.miniCloseButton, height: 36 }, { backgroundColor: Color.Transparent })
           .width(36).height(36).backgroundColor(Color.Transparent).position({ x: 7, y: 7 }).zIndex(4)
       }
-      if (!this.minimized && (this.videoControlsVisible || this.officialControls || this.usingDirectPlayer ||
-        this.playerError)) {
+      if (!this.minimized && this.usingDirectPlayer) {
+        // Keep only the compact back-button island over the YouTube iframe so top-right volume/CC/settings buttons stay clickable.
+        Row() {
+          Navigation()
+            .mode(NavigationMode.Stack)
+            .titleMode(NavigationTitleMode.Mini)
+            .hideBackButton(true)
+            .hideToolBar(true)
+            .title({ builder: this.videoBackButtonOnly, height: 36 }, { backgroundColor: Color.Transparent })
+            .width(36).height(36).backgroundColor(Color.Transparent)
+        }.width('100%').padding({ left: 20, right: 20 })
+          .justifyContent(FlexAlign.Start)
+          .position({ x: 0, y: this.effectiveTopOverlayY(16, 8) })
+          .hitTestBehavior(HitTestMode.Transparent)
+          .zIndex(3)
+          .transition(TransitionEffect.OPACITY)
+      } else if (!this.minimized && this.officialControls) {
+        // Keep center gap touch-transparent over the embedded iframe while retaining both corner controls.
+        Row() {
+          Navigation()
+            .mode(NavigationMode.Stack)
+            .titleMode(NavigationTitleMode.Mini)
+            .hideBackButton(true)
+            .hideToolBar(true)
+            .title({ builder: this.videoBackButtonOnly, height: 36 }, { backgroundColor: Color.Transparent })
+            .width(36).height(36).backgroundColor(Color.Transparent)
+          this.officialControlsPillOnly()
+        }.width('100%').padding({
+          left: 20,
+          right: (IS_PC_DEVICE && !this.hasDockedComments()) ? (20 + PC_WINDOW_CONTROLS_AVOID_RIGHT) : 20
+        })
+          .justifyContent(FlexAlign.SpaceBetween)
+          .alignItems(VerticalAlign.Center)
+          .position({ x: 0, y: this.effectiveTopOverlayY(16, 8) })
+          .hitTestBehavior(HitTestMode.Transparent)
+          .zIndex(3)
+          .transition(TransitionEffect.OPACITY)
+      } else if (!this.minimized && (this.videoControlsVisible || this.playerError)) {
         Navigation()
           .mode(NavigationMode.Stack)
           .titleMode(NavigationTitleMode.Mini)

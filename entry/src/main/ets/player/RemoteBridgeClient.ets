@@ -2549,16 +2549,30 @@ export class RemoteBridgeClient {
     }
   }
 
-  static async translateText(text: string, targetLang: string, sourceLang: string = 'auto'): Promise<BridgeTextTranslateResult> {
+  static async translateText(
+    text: string,
+    targetLang: string,
+    sourceLang: string = 'auto',
+    provider: string = 'google'
+  ): Promise<BridgeTextTranslateResult> {
+    const cleanProvider = (provider || 'google').trim().toLowerCase();
     const cfg = readBridgeConfigFromStorage();
     if (isBridgeConfigured(cfg.enabled, cfg.serverUrl, cfg.token)) {
       try {
+        const bodyObj: Record<string, string> = {
+          'text': text,
+          'targetLang': targetLang,
+          'sourceLang': sourceLang
+        };
+        if (cleanProvider && cleanProvider !== 'google') {
+          bodyObj['provider'] = cleanProvider;
+        }
         const data = await RemoteBridgeClient.requestJson(
           cfg.serverUrl,
           cfg.token,
           '/api/v1/translate',
           http.RequestMethod.POST,
-          JSON.stringify({ text, targetLang, sourceLang }),
+          JSON.stringify(bodyObj),
           15000
         );
         return {
@@ -2568,10 +2582,13 @@ export class RemoteBridgeClient {
           translatedBy: asStr(data['translatedBy']) || 'google-translate'
         };
       } catch (err) {
-        if (!RemoteBridgeClient.isNotFoundError(err as Error)) {
+        if (cleanProvider === 'google' && !RemoteBridgeClient.isNotFoundError(err as Error)) {
           throw err as Error;
         }
-        // Fallback to direct client translation when remote qCloud is still < v1.3.14
+        if (cleanProvider !== 'google') {
+          throw err as Error;
+        }
+        // Fallback to direct client Google translation when remote qCloud is still < v1.3.14
       }
     }
     const localRes = await LocalCaptionClient.translateText(text, targetLang, sourceLang);

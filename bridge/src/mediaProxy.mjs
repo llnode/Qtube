@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import v8 from 'node:v8';
 import { Readable } from 'node:stream';
 import { buildMediaProxyUrl } from './publicUrl.mjs';
 
@@ -42,6 +44,89 @@ const HEAD_CACHE_TTL_MS = 12 * 60_000;
 const headCache = new Map(); // key -> { at, totalSize, contentType, data: Buffer }
 let headCacheBytes = 0;
 const warmingPromises = new Map(); // key -> Promise<boolean>
+
+function detectContainerMemLimitBytes() {
+  const envLimit = Number(process.env.BRIDGE_MEM_LIMIT_BYTES || 0);
+  if (Number.isFinite(envLimit) && envLimit >= 64 * 1024 * 1024) {
+    return envLimit;
+  }
+  const cgroupPaths = [
+    '/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes'
+  ];
+  for (const p of cgroupPaths) {
+    try {
+      const raw = fs.readFileSync(p, 'utf8').trim();
+      if (!raw || raw === 'max') continue;
+      const val = Number(raw);
+      // Ignore sentinel "unlimited" values (>= 64 GiB)
+      if (Number.isFinite(val) && val >= 64 * 1024 * 1024 && val < 64 * 1024 * 1024 * 1024) {
+        return val;
+      }
+    } catch (_) {}
+  }
+  return 0;
+}
+
+const CONTAINER_MEM_LIMIT_BYTES = detectContainerMemLimitBytes();
+const LOW_MEM_MODE =
+  (CONTAINER_MEM_LIMIT_BYTES > 0 && CONTAINER_MEM_LIMIT_BYTES <= 448 * 1024 * 1024) ||
+  HEAD_CACHE_MAX_MB <= 16;
+
+export function getMemoryBudgetProfile() {
+  const lowMem = LOW_MEM_MODE;
+  return {
+    lowMemMode: lowMem,
+    memLimitMb: CONTAINER_MEM_LIMIT_BYTES > 0 ? Math.round(CONTAINER_MEM_LIMIT_BYTES / (1024 * 1024)) : 0,
+    headCacheMaxMb: HEAD_CACHE_MAX_MB,
+    maxCacheEntries: lowMem ? 64 : 120,
+    maxCaptionCatalogEntries: lowMem ? 40 : 100,
+    maxCaptionCuesEntries: lowMem ? 32 : 64,
+    maxCommentsCacheEntries: lowMem ? 40 : 100,
+    maxInnertubeClients: 2,
+    maxContinuations: lowMem ? 3 : 4,
+    maxCommentActionEntries: lowMem ? 240 : 500,
+    maxVideoCommentParams: lowMem ? 48 : 100,
+    ytDlpMaxBytes: (lowMem ? 8 : 12) * 1024 * 1024,
+    ejsWorkerHeapMb: lowMem ? 128 : 192,
+    shortsPrefetchCount: lowMem ? 4 : 6,
+    shortsWarmCount: lowMem ? 2 : 4,
+    shortsWarmBytes: (lowMem ? 384 : 512) * 1024,
+    homePrefetchCount: lowMem ? 3 : 4,
+    homeWarmCount: lowMem ? 1 : 2,
+    homeWarmBytes: (lowMem ? 384 : 512) * 1024
+  };
+}
+
+export function isMemoryPressureHigh(threshold = 0.75) {
+  const mem = process.memoryUsage();
+  const heap = v8.getHeapStatistics();
+  if (heap.heap_size_limit > 0 && mem.heapUsed >= heap.heap_size_limit * Math.max(0.5, threshold + 0.03)) {
+    return true;
+  }
+  if (CONTAINER_MEM_LIMIT_BYTES > 0 && mem.rss >= CONTAINER_MEM_LIMIT_BYTES * threshold) {
+    return true;
+  }
+  return false;
+}
+
+export function hasHeadCacheHeadroom(bytesNeeded = 0) {
+  return headCacheBytes + Math.max(0, bytesNeeded) <= HEAD_CACHE_MAX_BYTES * 0.85;
+}
+
+export function trimHeadCacheForPressure(keepFraction = 0.5) {
+  let evicted = sweepExpiredHeadCache();
+  const targetBytes = Math.max(0, Math.floor(HEAD_CACHE_MAX_BYTES * Math.max(0, Math.min(1, keepFraction))));
+  while (headCacheBytes > targetBytes && headCache.size > 0) {
+    const oldestKey = headCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = headCache.get(oldestKey);
+    headCacheBytes = Math.max(0, headCacheBytes - (oldest?.data?.length || 0));
+    headCache.delete(oldestKey);
+    evicted++;
+  }
+  return evicted;
+}
 
 const HLS_MICRO_CACHE_TTL_MS = 1_000;
 const HLS_MICRO_CACHE_MAX = 16;
@@ -250,16 +335,25 @@ export function sweepExpiredHeadCache(now = Date.now()) {
 }
 
 export function getHeadCacheStats() {
+  const mem = process.memoryUsage();
+  const heap = v8.getHeapStatistics();
   return {
     headCacheEntries: headCache.size,
     headCacheMb: Math.round((headCacheBytes / (1024 * 1024)) * 10) / 10,
-    headCacheMaxMb: HEAD_CACHE_MAX_MB
+    headCacheMaxMb: HEAD_CACHE_MAX_MB,
+    lowMemMode: LOW_MEM_MODE,
+    memLimitMb: CONTAINER_MEM_LIMIT_BYTES > 0 ? Math.round(CONTAINER_MEM_LIMIT_BYTES / (1024 * 1024)) : 0,
+    heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+    heapLimitMb: Math.round(heap.heap_size_limit / (1024 * 1024))
   };
 }
 
 export async function warmMediaHead(targetUrl, cookieHeader = '', maxBytes = WARM_HEAD_BYTES) {
   if (!targetUrl || !isAllowedMediaUrl(targetUrl)) return false;
   if (!targetUrl.includes('googlevideo.com') || targetUrl.includes('.m3u8') || targetUrl.includes('hls_playlist')) {
+    return false;
+  }
+  if (isMemoryPressureHigh(0.75)) {
     return false;
   }
   const cacheKey = headCacheKeyFor(targetUrl);

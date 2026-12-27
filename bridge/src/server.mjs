@@ -5,7 +5,13 @@ import zlib from 'node:zlib';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { YouTubeEngine } from './youtubeEngine.mjs';
-import { handleMediaProxy, getHeadCacheStats } from './mediaProxy.mjs';
+import {
+  handleMediaProxy,
+  getHeadCacheStats,
+  warmMediaHead,
+  isMemoryPressureHigh,
+  hasHeadCacheHeadroom
+} from './mediaProxy.mjs';
 import { QidVault } from './qidVault.mjs';
 import { ClientTokenStore, MAX_ISSUED_CLIENT_TOKENS } from './tokenStore.mjs';
 import {
@@ -45,7 +51,7 @@ void (async () => {
 })();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const BRIDGE_VERSION = '1.3.25';
+export const BRIDGE_VERSION = '1.3.26';
 const PORT = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 8788;
 const BIND_HOST = process.env.BIND_HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
@@ -1005,19 +1011,23 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...data });
     }
 
-    // Comment / text translation (Google Translate relay for qCloud users)
+    // Comment / text translation (Google / Microsoft Translator relay for qCloud users)
     if (req.method === 'POST' && pathname === '/api/v1/translate') {
       const body = await readJsonBody(req);
       const text = String(body.text || '');
       const targetLang = String(body.targetLang || body.tl || '').trim();
       const sourceLang = String(body.sourceLang || body.sl || 'auto').trim() || 'auto';
+      const provider = String(body.provider || 'google').trim().toLowerCase() || 'google';
       if (!text.trim() || !targetLang) {
         return sendJson(res, 400, { ok: false, error: 'Missing text or targetLang' });
       }
       if (text.length > 5000) {
         return sendJson(res, 400, { ok: false, error: 'Text exceeds maximum length (5000)' });
       }
-      const data = await engine.translateText({ text, targetLang, sourceLang });
+      if (provider !== 'google' && provider !== 'bing' && provider !== 'microsoft') {
+        return sendJson(res, 400, { ok: false, error: 'Unsupported translation provider' });
+      }
+      const data = await engine.translateText({ text, targetLang, sourceLang, provider });
       return sendJson(res, 200, { ok: true, targetLang, ...data });
     }
 
@@ -1179,6 +1189,17 @@ const server = http.createServer(async (req, res) => {
       const origin = proxyOriginFor(req);
       const data = await engine.resolveStream({ id: streamMatch[1], maxHeight, forceRefresh });
       const playUrl = buildStreamPlayUrl(origin, streamMatch[1], data, { maxHeight, token });
+      // Overlap VPS->Google TLS + byte-0 chunk fetch with the JSON response RTT to cut cold qCloud startup latency.
+      // Strictly guarded by memory pressure & head-cache headroom so low-RAM nodes stay safe.
+      if (!data.isLive && !data.fromCache && !isMemoryPressureHigh(0.75) && hasHeadCacheHeadroom(768 * 1024)) {
+        const vTarget = data.videoUrl || data.muxedUrl;
+        const aTarget = data.audioUrl;
+        const cookieHdr = engine.getCookieHeader();
+        setImmediate(() => {
+          if (vTarget) warmMediaHead(vTarget, cookieHdr, 512 * 1024).catch(() => {});
+          if (aTarget) warmMediaHead(aTarget, cookieHdr, 256 * 1024).catch(() => {});
+        });
+      }
       return sendJson(res, 200, { ok: true, ...data, playUrl });
     }
 

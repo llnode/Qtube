@@ -6,13 +6,20 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Innertube, Log } from 'youtubei.js';
 import { atomicWriteFileSync } from './atomicFile.mjs';
-import { warmMediaHead, sweepExpiredHeadCache } from './mediaProxy.mjs';
+import {
+  warmMediaHead,
+  sweepExpiredHeadCache,
+  getMemoryBudgetProfile,
+  isMemoryPressureHigh,
+  trimHeadCacheForPressure
+} from './mediaProxy.mjs';
 import { FastTvSolver, buildFullSapisidAuth, WEB_UA, WEB_CLIENT_VERSION } from './fastTvSolver.mjs';
 import {
   extractCaptionCatalogFromPlayerJson,
   fetchCaptionCatalogFromYouTube,
   fetchCaptionCuesFromTrack,
   translateTextViaGoogle,
+  translateTextViaBing,
   sweepExpiredTranslateCache,
 } from './captions.mjs';
 import {
@@ -37,9 +44,10 @@ const WATCH_CACHE_TTL_MS = 5 * 60_000;
 const COMMENTS_CACHE_TTL_MS = 3 * 60_000;
 const CAPTION_CATALOG_TTL_MS = 15 * 60_000;
 const CAPTION_CUES_TTL_MS = 20 * 60_000;
-const MAX_CAPTION_CATALOG_ENTRIES = 120;
-const MAX_CAPTION_CUES_ENTRIES = 80;
-const MAX_COMMENTS_CACHE_ENTRIES = 120;
+const MEM_BUDGET = getMemoryBudgetProfile();
+const MAX_CAPTION_CATALOG_ENTRIES = MEM_BUDGET.maxCaptionCatalogEntries;
+const MAX_CAPTION_CUES_ENTRIES = MEM_BUDGET.maxCaptionCuesEntries;
+const MAX_COMMENTS_CACHE_ENTRIES = MEM_BUDGET.maxCommentsCacheEntries;
 const COMMENTS_SECTION_PANEL_ID = 'engagement-panel-comments-section';
 
 export function buildInitialCommentsContinuationToken(videoId) {
@@ -60,14 +68,14 @@ export function buildInitialCommentsContinuationToken(videoId) {
 const CONTINUATION_TTL_MS = 15 * 60_000;
 const COMMENT_META_TTL_MS = 30 * 60_000;
 const CACHE_SWEEP_INTERVAL_MS = 2 * 60_000;
-const MAX_CACHE_ENTRIES = 200;
-const MAX_INNERTUBE_CLIENTS = 3;
-const MAX_HOME_CONTINUATIONS = 6;
-const MAX_SHORTS_CONTINUATIONS = 6;
-const MAX_SEARCH_CONTINUATIONS = 6;
-const MAX_BROWSE_CONTINUATIONS = 8;
-const MAX_COMMENT_ACTION_ENTRIES = 600;
-const MAX_VIDEO_COMMENT_PARAMS = 120;
+const MAX_CACHE_ENTRIES = MEM_BUDGET.maxCacheEntries;
+const MAX_INNERTUBE_CLIENTS = MEM_BUDGET.maxInnertubeClients;
+const MAX_HOME_CONTINUATIONS = MEM_BUDGET.maxContinuations;
+const MAX_SHORTS_CONTINUATIONS = MEM_BUDGET.maxContinuations;
+const MAX_SEARCH_CONTINUATIONS = MEM_BUDGET.maxContinuations;
+const MAX_BROWSE_CONTINUATIONS = MEM_BUDGET.maxContinuations;
+const MAX_COMMENT_ACTION_ENTRIES = MEM_BUDGET.maxCommentActionEntries;
+const MAX_VIDEO_COMMENT_PARAMS = MEM_BUDGET.maxVideoCommentParams;
 
 function textOf(node) {
   if (!node) return '';
@@ -575,7 +583,7 @@ export class YouTubeEngine {
     this.ytDlpQueue = Promise.resolve();
     this._loadCookies();
     this._detectYtDlp();
-    this.fastTvSolver.warmup();
+    this.fastTvSolver.warmup(this.signedIn);
     this.sweepTimer = setInterval(() => {
       this.sweepExpiredCaches();
     }, CACHE_SWEEP_INTERVAL_MS);
@@ -647,6 +655,25 @@ export class YouTubeEngine {
       const oldest = this.shortsSeedParams.keys().next().value;
       if (oldest === undefined) break;
       this.shortsSeedParams.delete(oldest);
+    }
+    if (isMemoryPressureHigh(0.8)) {
+      trimHeadCacheForPressure(0.4);
+      const shrinkMap = (map, target) => {
+        while (map && map.size > target) {
+          const oldest = map.keys().next().value;
+          if (oldest === undefined) break;
+          map.delete(oldest);
+        }
+      };
+      shrinkMap(this.feedCache, Math.max(4, Math.floor(MAX_CACHE_ENTRIES * 0.25)));
+      shrinkMap(this.watchCache, Math.max(8, Math.floor(MAX_CACHE_ENTRIES * 0.25)));
+      shrinkMap(this.commentsCache, Math.max(8, Math.floor(MAX_COMMENTS_CACHE_ENTRIES * 0.25)));
+      shrinkMap(this.homeContinuations, 1);
+      shrinkMap(this.shortsContinuations, 1);
+      shrinkMap(this.searchContinuations, 1);
+      shrinkMap(this.browseContinuations, 1);
+      shrinkMap(this.captionCatalogCache, 16);
+      shrinkMap(this.captionCueCache, 12);
     }
     return evicted;
   }
@@ -1781,10 +1808,10 @@ export class YouTubeEngine {
               this.prefetchInFlight.delete(id);
             }
           }
-          if (data && i < warmHeadCount && !data.isLive) {
+          if (data && i < warmHeadCount && !data.isLive && !isMemoryPressureHigh(0.75)) {
             const vTarget = data.videoUrl || data.muxedUrl;
             const aTarget = data.audioUrl;
-            const audioWarmBytes = Math.min(warmBytes, 384 * 1024);
+            const audioWarmBytes = Math.min(warmBytes, 256 * 1024);
             await Promise.all([
               vTarget ? warmMediaHead(vTarget, this.cookieHeader, warmBytes) : Promise.resolve(),
               aTarget ? warmMediaHead(aTarget, this.cookieHeader, audioWarmBytes) : Promise.resolve()
@@ -2146,7 +2173,12 @@ export class YouTubeEngine {
     if (!more) {
       this.feedCache.set(cacheKey, { at: Date.now(), data });
       this._trimCache(this.feedCache);
-      this._prefetchStreams(orderedCards, 4, 2);
+      this._prefetchStreams(
+        orderedCards,
+        MEM_BUDGET.homePrefetchCount,
+        MEM_BUDGET.homeWarmCount,
+        MEM_BUDGET.homeWarmBytes
+      );
     }
     return { ...data, fromCache: false };
     };
@@ -2457,7 +2489,12 @@ export class YouTubeEngine {
         this._trimCache(this.feedCache);
       }
       if (sameSession) {
-        this._prefetchStreams(finalCards, 10, 8, 1024 * 1024);
+        this._prefetchStreams(
+          finalCards,
+          MEM_BUDGET.shortsPrefetchCount,
+          MEM_BUDGET.shortsWarmCount,
+          MEM_BUDGET.shortsWarmBytes
+        );
       }
       return { ...data, fromCache: false };
     };
@@ -3183,7 +3220,11 @@ export class YouTubeEngine {
     return await task;
   }
 
-  async translateText({ text, targetLang, sourceLang = 'auto' }) {
+  async translateText({ text, targetLang, sourceLang = 'auto', provider = 'google' }) {
+    const p = String(provider || 'google').trim().toLowerCase();
+    if (p === 'bing' || p === 'microsoft') {
+      return await translateTextViaBing({ text, sourceLang, targetLang });
+    }
     return await translateTextViaGoogle({ text, sourceLang, targetLang });
   }
 
@@ -3509,7 +3550,7 @@ export class YouTubeEngine {
         }
         args.push(`https://www.youtube.com/watch?v=${id}`);
         try {
-          return await this._spawnYtDlpJson(args, Math.min(10_000, remainingMs), 16 * 1024 * 1024);
+          return await this._spawnYtDlpJson(args, Math.min(10_000, remainingMs), MEM_BUDGET.ytDlpMaxBytes);
         } finally {
           if (tmpCookiePath) {
             try { fs.unlinkSync(tmpCookiePath); } catch (_) {}

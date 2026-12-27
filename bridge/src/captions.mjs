@@ -652,3 +652,280 @@ export async function translateTextViaGoogle({
     translatedBy: 'google-translate',
   };
 }
+
+const ALLOWED_BING_HOSTS = new Set(['bing.com', 'www.bing.com', 'global.bing.com', 'cn.bing.com']);
+const BING_DEFAULT_ORIGIN = 'https://www.bing.com';
+const BING_DEFAULT_PAGE_URL = 'https://www.bing.com/translator';
+const BING_DEFAULT_IID = 'translator.5023';
+const BING_MIN_TTL_MS = 5 * 60_000;
+const BING_MAX_TTL_MS = 45 * 60_000;
+const BING_FALLBACK_TTL_MS = 15 * 60_000;
+const BING_DESKTOP_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
+
+let cachedBingSession = null;
+let bingSessionPromise = null;
+
+function isAllowedBingUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return u.protocol === 'https:' && ALLOWED_BING_HOSTS.has(u.hostname.toLowerCase().replace(/\.+$/, ''));
+  } catch {
+    return false;
+  }
+}
+
+function normalizeBingOrigin(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    const h = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (u.protocol === 'https:' && ALLOWED_BING_HOSTS.has(h)) {
+      return `https://${h}`;
+    }
+  } catch {}
+  return BING_DEFAULT_ORIGIN;
+}
+
+function normalizeBingLang(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const low = clean.toLowerCase();
+  if (low === 'auto' || low === 'auto-detect') return 'auto-detect';
+  if (low === 'zh-cn' || low === 'zh-sg' || low === 'zh-hans' || low === 'zh') return 'zh-Hans';
+  if (low === 'zh-tw' || low === 'zh-hk' || low === 'zh-mo' || low === 'zh-hant') return 'zh-Hant';
+  return clean.split('-')[0].toLowerCase() === 'en' ? 'en' : clean;
+}
+
+function extractSetCookieLines(headers) {
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === 'function') {
+    const list = headers.getSetCookie();
+    if (Array.isArray(list)) return list.map(String);
+  }
+  const raw = typeof headers.get === 'function' ? headers.get('set-cookie') : headers['set-cookie'];
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map(String);
+  return String(raw).split(/\r?\n|,(?=\s*[A-Za-z0-9_.-]+=)/);
+}
+
+function mergeCookieHeader(existing, headers) {
+  const cookies = {};
+  if (existing) {
+    for (const part of String(existing).split(';')) {
+      const p = part.trim();
+      const eq = p.indexOf('=');
+      if (eq > 0) {
+        const k = p.slice(0, eq).trim();
+        const v = p.slice(eq + 1).trim();
+        if (k && v) cookies[k] = v;
+      }
+    }
+  }
+  for (const line of extractSetCookieLines(headers)) {
+    const pair = line.split(';')[0].trim();
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const val = pair.slice(eq + 1).trim();
+    if (!name) continue;
+    if (!val || val === '""' || val.toLowerCase() === 'deleted') {
+      delete cookies[name];
+    } else {
+      cookies[name] = val;
+    }
+  }
+  return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function parseBingSessionHtml(html, origin, nowMs, cookieHeader) {
+  const src = String(html || '');
+  if (src.length < 200) return null;
+  const igMatch = /IG\s*:\s*["']([A-Za-z0-9_-]{16,64})["']/.exec(src);
+  const paramsMatch = /params_AbusePreventionHelper\s*=\s*\[\s*(\d+)\s*,\s*["']([^"']+)["']\s*,\s*(\d+)\s*\]/.exec(src);
+  if (!igMatch?.[1] || !paramsMatch?.[1] || !paramsMatch?.[2]) return null;
+  const iidMatch = /data-iid\s*=\s*["']([A-Za-z0-9._-]+)["']/i.exec(src);
+  const rawTtl = Number(paramsMatch[3]);
+  const ttlMs = Number.isFinite(rawTtl) && rawTtl > 0
+    ? Math.max(BING_MIN_TTL_MS, Math.min(BING_MAX_TTL_MS, Math.floor(rawTtl * 0.85)))
+    : BING_FALLBACK_TTL_MS;
+  return {
+    origin: normalizeBingOrigin(origin),
+    ig: igMatch[1],
+    iid: iidMatch?.[1] || BING_DEFAULT_IID,
+    key: paramsMatch[1],
+    token: paramsMatch[2],
+    expiresAtMs: nowMs + ttlMs,
+    cookieHeader: cookieHeader || '',
+    reqSeq: 0,
+  };
+}
+
+function isBingSessionError(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed.startsWith('{')) return false;
+  try {
+    const obj = JSON.parse(trimmed);
+    if (!obj || typeof obj !== 'object') return false;
+    if (obj.ShowCaptcha === true || obj.showCaptcha === true) return false;
+    const sc = Number(obj.statusCode ?? obj.StatusCode ?? 0);
+    return sc === 205 || sc === 400 || sc === 401 || sc === 403;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchBingSession(failedSession, fetchImpl) {
+  if (cachedBingSession && cachedBingSession !== failedSession && Date.now() < cachedBingSession.expiresAtMs) {
+    return cachedBingSession;
+  }
+  if (bingSessionPromise && !failedSession) {
+    return await bingSessionPromise;
+  }
+  const work = (async () => {
+    let currentUrl = BING_DEFAULT_PAGE_URL;
+    let cookieHeader = '';
+    for (let hop = 0; hop < 3; hop++) {
+      if (!isAllowedBingUrl(currentUrl)) return null;
+      const headers = {
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'User-Agent': BING_DESKTOP_UA,
+      };
+      if (cookieHeader) headers.Cookie = cookieHeader;
+      const resp = await fetchImpl(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+      });
+      cookieHeader = mergeCookieHeader(cookieHeader, resp.headers);
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers?.get?.('location') || '';
+        try { await resp.body?.cancel(); } catch (_) {}
+        if (!loc) return null;
+        let nextUrl = '';
+        try { nextUrl = new URL(loc, currentUrl).toString(); } catch { return null; }
+        if (!isAllowedBingUrl(nextUrl)) return null;
+        currentUrl = nextUrl;
+        continue;
+      }
+      if (!resp.ok) {
+        try { await resp.body?.cancel(); } catch (_) {}
+        return null;
+      }
+      const html = await resp.text();
+      if (html.length > 2 * 1024 * 1024) return null;
+      const session = parseBingSessionHtml(html, currentUrl, Date.now(), cookieHeader);
+      if (session) {
+        cachedBingSession = session;
+        return session;
+      }
+      return null;
+    }
+    return null;
+  })();
+  bingSessionPromise = work;
+  try {
+    return await work;
+  } finally {
+    if (bingSessionPromise === work) {
+      bingSessionPromise = null;
+    }
+  }
+}
+
+export async function translateTextViaBing({
+  text,
+  sourceLang = 'auto',
+  targetLang,
+  fetchImpl = fetch,
+}) {
+  const rawText = String(text || '').slice(0, 4800);
+  const tl = normalizeBingLang(targetLang);
+  const sl = normalizeBingLang(sourceLang) || 'auto-detect';
+  if (!rawText.trim() || !tl) {
+    return { translatedText: rawText, detectedSourceLang: '', translatedBy: 'none' };
+  }
+  const cacheKey = `bing|${sl}|${tl}|${rawText}`;
+  const cached = textTranslateCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < TEXT_TRANSLATE_TTL_MS) {
+    textTranslateCache.delete(cacheKey);
+    textTranslateCache.set(cacheKey, cached);
+    return {
+      translatedText: cached.translatedText,
+      detectedSourceLang: cached.detectedSourceLang,
+      translatedBy: 'microsoft-translate',
+    };
+  }
+  let failedSession = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const session = await fetchBingSession(failedSession, fetchImpl);
+    if (!session) {
+      throw new Error('Microsoft Translator session unavailable');
+    }
+    session.reqSeq = Math.min(999, (session.reqSeq || 0) + 1);
+    const url = `${normalizeBingOrigin(session.origin)}/ttranslatev3?isVertical=1&&IG=${encodeURIComponent(session.ig)}&IID=${encodeURIComponent(session.iid)}.${session.reqSeq}`;
+    const body = `fromLang=${encodeURIComponent(sl)}&to=${encodeURIComponent(tl)}&text=${encodeURIComponent(rawText)}&key=${encodeURIComponent(session.key)}&token=${encodeURIComponent(session.token)}&tryFetchingGenderDebiasedTranslations=true`;
+    const headers = {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      Accept: 'application/json, text/plain, */*',
+      Origin: session.origin,
+      Referer: `${session.origin}/translator`,
+      'User-Agent': BING_DESKTOP_UA,
+    };
+    if (session.cookieHeader) headers.Cookie = session.cookieHeader;
+    const resp = await fetchImpl(url, {
+      method: 'POST',
+      headers,
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(12_000),
+    });
+    session.cookieHeader = mergeCookieHeader(session.cookieHeader, resp.headers);
+    const rawBody = await resp.text();
+    if (resp.ok) {
+      let parsed = null;
+      try { parsed = JSON.parse(rawBody); } catch {}
+      const first = Array.isArray(parsed) ? parsed[0] : null;
+      const tr0 = first && Array.isArray(first.translations) ? first.translations[0] : null;
+      const out = tr0 && typeof tr0.text === 'string' ? tr0.text.trim() : '';
+      const detected = typeof first?.detectedLanguage?.language === 'string' ? first.detectedLanguage.language : '';
+      if (out) {
+        if (textTranslateCache.has(cacheKey)) {
+          textTranslateCache.delete(cacheKey);
+        }
+        textTranslateCache.set(cacheKey, {
+          at: Date.now(),
+          translatedText: out,
+          detectedSourceLang: detected,
+        });
+        while (textTranslateCache.size > MAX_TEXT_TRANSLATE_CACHE) {
+          const oldest = textTranslateCache.keys().next().value;
+          if (oldest === undefined) break;
+          textTranslateCache.delete(oldest);
+        }
+        return {
+          translatedText: out,
+          detectedSourceLang: detected,
+          translatedBy: 'microsoft-translate',
+        };
+      }
+      if (parsed && (parsed.ShowCaptcha === true || parsed.showCaptcha === true)) {
+        throw new Error('Microsoft Translator verification required');
+      }
+      if (attempt === 0 && isBingSessionError(rawBody)) {
+        failedSession = session;
+        if (cachedBingSession === session) cachedBingSession = null;
+        continue;
+      }
+      throw new Error('Microsoft Translator returned empty result');
+    }
+    if (attempt === 0 && (resp.status === 400 || resp.status === 401 || resp.status === 403)) {
+      failedSession = session;
+      if (cachedBingSession === session) cachedBingSession = null;
+      continue;
+    }
+    throw new Error(`Microsoft Translator HTTP ${resp.status}`);
+  }
+  throw new Error('Microsoft Translator failed');
+}
