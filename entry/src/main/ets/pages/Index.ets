@@ -1662,6 +1662,13 @@ struct Index {
     }
   }
 
+  private handleFloatingTabTap(index: number): void {
+    this.homeTabTapped(index);
+    if (this.activeTab !== index) {
+      this.switchTab(index);
+    }
+  }
+
   private scrollHomeToTop(): void {
     try {
       if (this.activeTab === 0 && this.homeCards.length > 0) {
@@ -8947,28 +8954,28 @@ struct Index {
               }
               .layoutWeight(1)
               .height('100%')
-              .onClick(() => this.homeTabTapped(0))
+              .onClick(() => this.handleFloatingTabTap(0))
 
               Row() {
                 this.floatingTabItem(1, $r('sys.symbol.play_circle_fill'), $r('sys.symbol.play_circle_fill'), 'Shorts', false)
               }
               .layoutWeight(1)
               .height('100%')
-              .onClick(() => this.homeTabTapped(1))
+              .onClick(() => this.handleFloatingTabTap(1))
 
               Row() {
                 this.floatingTabItem(2, $r('sys.symbol.square_stack_3d_fill'), $r('sys.symbol.square_stack_3d_fill'), '订阅', true)
               }
               .layoutWeight(1)
               .height('100%')
-              .onClick(() => this.homeTabTapped(2))
+              .onClick(() => this.handleFloatingTabTap(2))
 
               Row() {
                 this.floatingTabItem(3, $r('sys.symbol.person_fill'), $r('sys.symbol.person_fill'), '我的', true)
               }
               .layoutWeight(1)
               .height('100%')
-              .onClick(() => this.homeTabTapped(3))
+              .onClick(() => this.handleFloatingTabTap(3))
             }
             .width(this.floatingPillWidth())
             .height(this.tabHeight)
