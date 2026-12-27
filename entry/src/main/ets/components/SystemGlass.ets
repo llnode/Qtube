@@ -15,14 +15,46 @@ export {
   normalizeGlassIntensity
 };
 
-// Always default-enabled on HarmonyOS; never gate on sdkApiVersion or isImmersiveMaterialSupported(),
-// which can falsely return false on supported HarmonyOS 6/7 devices. Only actual runtime exceptions
-// during ImmersiveMaterial construction/application trigger local fallback.
+// Lazily probe runtime liquid glass support (never at module import time) so supported
+// HarmonyOS 6/7 devices stay 100% enabled while unsupported or SMOOTH-tier low-end phones
+// fall back to high-contrast opaque capsules instead of hollow transparent shells.
 export const SUPPORTS_FLOATING_TABS: boolean = true;
 export const HAS_SYSTEM_GLASS: boolean = true;
 
+let cachedSystemGlassSupported: boolean | undefined = undefined;
+
 export function hasSystemGlass(): boolean {
-  return true;
+  if (cachedSystemGlassSupported !== undefined) {
+    return cachedSystemGlassSupported;
+  }
+  try {
+    const supported = uiMaterial.isImmersiveMaterialSupported();
+    if (!supported) {
+      try {
+        uiMaterial.getGlobalMaterialLevel();
+        cachedSystemGlassSupported = false;
+        return false;
+      } catch (_) {
+        // Early init before AceContainer is ready; fail open and retry on next render.
+        return true;
+      }
+    }
+    try {
+      const info = uiMaterial.getMaterialInfo();
+      if (info && info.state === uiMaterial.MaterialState.DISABLE) {
+        return false;
+      }
+    } catch (_) {}
+    try {
+      if (uiMaterial.getGlobalMaterialLevel() === uiMaterial.MaterialLevel.SMOOTH) {
+        return false;
+      }
+    } catch (_) {}
+    cachedSystemGlassSupported = true;
+    return true;
+  } catch (_) {
+    return true;
+  }
 }
 
 export function emptySystemMaterial(): uiMaterial.Material | undefined {
@@ -34,6 +66,9 @@ export function emptySystemMaterial(): uiMaterial.Material | undefined {
 }
 
 export function createFloatingTabMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+  if (!hasSystemGlass()) {
+    return undefined;
+  }
   try {
     return new uiMaterial.ImmersiveMaterial({
       style: uiMaterial.ImmersiveStyle.THIN,
@@ -54,6 +89,9 @@ let cachedPlayerGlassBalanced: uiMaterial.ImmersiveMaterial | undefined = undefi
 let cachedPlayerGlassSubtle: uiMaterial.ImmersiveMaterial | undefined = undefined;
 
 export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+  if (!hasSystemGlass()) {
+    return undefined;
+  }
   if (!cachedHeaderGlassMaterial) {
     try {
       cachedHeaderGlassMaterial = new uiMaterial.ImmersiveMaterial({
@@ -71,6 +109,9 @@ export function createHeaderGlassMaterial(): uiMaterial.ImmersiveMaterial | unde
 }
 
 export function createVideoGlassMaterial(): uiMaterial.ImmersiveMaterial | undefined {
+  if (!hasSystemGlass()) {
+    return undefined;
+  }
   if (!cachedVideoGlassMaterial) {
     try {
       cachedVideoGlassMaterial = new uiMaterial.ImmersiveMaterial({
@@ -159,14 +200,14 @@ export class VideoGlassModifier implements AttributeModifier<CommonAttribute> {
 }
 
 export function playerGlassFallbackColor(intensity: GlassIntensity): ResourceColor {
-  if (intensity === 'off') {
+  if (intensity === 'off' || !hasSystemGlass()) {
     return '#CC161618';
   }
   return '#5C14171A';
 }
 
 export function createPlayerGlassMaterial(intensity: GlassIntensity): SystemUiMaterial | undefined {
-  if (intensity === 'off') {
+  if (intensity === 'off' || !hasSystemGlass()) {
     return emptySystemMaterial();
   }
   if (intensity === 'strong' && cachedPlayerGlassStrong) {

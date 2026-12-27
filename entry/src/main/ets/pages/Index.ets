@@ -8904,7 +8904,7 @@ struct Index {
           }).width('100%').height('100%').zIndex(5)
         }
         if (!this.usesSideRail()) {
-          if (SUPPORTS_FLOATING_TABS) {
+          if (SUPPORTS_FLOATING_TABS && hasSystemGlass()) {
             Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
               TabContent() {}.hitTestBehavior(HitTestMode.None)
                 .tabBar(this.floatingTabItem(0, $r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'), '首页', true))
@@ -8940,6 +8940,43 @@ struct Index {
             .hitTestBehavior(HitTestMode.Transparent)
             .onTabBarClick(index => this.homeTabTapped(index))
             .onChange(index => this.switchTab(index))
+          } else if (SUPPORTS_FLOATING_TABS) {
+            Row() {
+              Row() {
+                this.floatingTabItem(0, $r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'), '首页', true)
+              }
+              .layoutWeight(1)
+              .height('100%')
+              .onClick(() => this.homeTabTapped(0))
+
+              Row() {
+                this.floatingTabItem(1, $r('sys.symbol.play_circle_fill'), $r('sys.symbol.play_circle_fill'), 'Shorts', false)
+              }
+              .layoutWeight(1)
+              .height('100%')
+              .onClick(() => this.homeTabTapped(1))
+
+              Row() {
+                this.floatingTabItem(2, $r('sys.symbol.square_stack_3d_fill'), $r('sys.symbol.square_stack_3d_fill'), '订阅', true)
+              }
+              .layoutWeight(1)
+              .height('100%')
+              .onClick(() => this.homeTabTapped(2))
+
+              Row() {
+                this.floatingTabItem(3, $r('sys.symbol.person_fill'), $r('sys.symbol.person_fill'), '我的', true)
+              }
+              .layoutWeight(1)
+              .height('100%')
+              .onClick(() => this.homeTabTapped(3))
+            }
+            .width(this.floatingPillWidth())
+            .height(this.tabHeight)
+            .borderRadius(this.tabHeight / 2)
+            .backgroundColor(this.resolvedDark ? '#EB1C1C1E' : '#F2FFFFFF')
+            .border({ width: 0.75, color: this.resolvedDark ? '#2EFFFFFF' : '#1F000000' })
+            .shadow({ radius: 14, color: this.resolvedDark ? '#55000000' : '#1F000000', offsetX: 0, offsetY: 4 })
+            .margin({ bottom: TAB_BOTTOM_MARGIN + this.feedTabInset() })
           } else {
             Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.activeTab }) {
               TabContent() {}.tabBar(this.tabStyle($r('sys.symbol.house_fill'), $r('sys.symbol.house_fill'),
