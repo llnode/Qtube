@@ -37,7 +37,7 @@ export const release: (id: number) => boolean;
 export const setCover: (id: number, enabled: boolean) => boolean;
 export const setZoom: (id: number, zoom: number) => boolean;
 export const setVideoOutput: (id: number, enabled: boolean) => boolean;
-export const seek: (id: number, seconds: number, exact?: boolean) => boolean;
+export const seek: (id: number, seconds: number) => boolean;
 export const replaceMedia: (id: number, url: string, audioUrl: string, startSeconds: number) => boolean;
 export const detachSurface: (id: number) => boolean;
 

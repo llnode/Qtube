@@ -3442,7 +3442,7 @@ export struct WatchPage {
             restoredInPlace = true;
           }
         } else {
-          restoredInPlace = native.seek(seekTarget, false);
+          restoredInPlace = native.seek(seekTarget);
           if (!restoredInPlace && this.activeBridgeVideoUrl) {
             if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, false, false)) {
               this.attachNativeMpvHandlers(this.generation, native, this.initialVideo.shorts ? 'short' : 'video');
@@ -4443,7 +4443,7 @@ export struct WatchPage {
             }
             candidate.setSpeed(targetRate);
             candidate.setPlayingFromSession(true);
-            candidate.seek(Math.max(base, target), true);
+            candidate.seek(Math.max(base, target));
           }
           return;
         }
@@ -4469,7 +4469,7 @@ export struct WatchPage {
               target = Math.min(target, Math.max(base, this.duration - 0.5));
             }
             candidate.setSpeed(targetRate);
-            candidate.seek(Math.max(base, target), true);
+            candidate.seek(Math.max(base, target));
           } else {
             candidate.setSpeed(Math.max(0.25, targetRate * 0.5));
           }
@@ -4481,7 +4481,7 @@ export struct WatchPage {
             target = Math.min(target, Math.max(base, this.duration - 0.5));
           }
           candidate.setSpeed(targetRate);
-          candidate.seek(Math.max(base, target), true);
+          candidate.seek(Math.max(base, target));
         } else {
           // Aggressive catch-up on muted, invisible candidate (closes -0.8s gap in ~0.5s instead of 3.5s).
           const factor = delta < -0.45 ? 2.5 : delta < -0.20 ? 1.85 : 1.4;
@@ -4626,7 +4626,7 @@ export struct WatchPage {
           }
         } else {
           current.setVideoOutput(true);
-          current.seek(fallbackPos, false);
+          current.seek(fallbackPos);
         }
       } else if (this.params?.id) {
         this.openLink(this.params.id, fallbackPos, current.shouldPlay(), false);
@@ -4700,7 +4700,7 @@ export struct WatchPage {
         if (!this.inBackground && !this.nativeControl.isVideoOutputEnabled()) {
           this.nativeControl.setVideoOutput(true);
         }
-        if (this.nativeControl.seek(target, false)) {
+        if (this.nativeControl.seek(target)) {
           if (!this.nativeVisible) {
             this.requestedStart = target;
             this.nativeStartAt = Date.now();
@@ -4749,7 +4749,7 @@ export struct WatchPage {
           this.nativeControl.setVideoOutput(true);
         }
       }
-      if (this.nativeControl.seek(target, false)) {
+      if (this.nativeControl.seek(target)) {
         hilog.info(0x0, TAG, 'Direct native seek to %{public}d ms', Math.round(target * 1000));
         if (!this.nativeVisible) {
           this.requestedStart = target;

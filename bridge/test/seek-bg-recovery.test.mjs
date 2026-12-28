@@ -23,22 +23,25 @@ test('yt_stream_engine.hpp uses ref-counted RcpSessionHolder, tighter timeouts, 
   assert.match(hpp, /std::shared_ptr<RcpSessionHolder> activeSess_;/);
 });
 
-test('mpv_bridge.cpp uses fast keyframe seek on network streams, exact seek for staging, 8s network-timeout, and exposes resetNativeStreamSession', () => {
+test('mpv_bridge.cpp preserves hr-seek=yes and exact absolute seek for separate-audio A/V sync, uses 8s network-timeout, and exposes resetNativeStreamSession', () => {
   const cpp = read('entry/src/main/cpp/mpv_bridge.cpp');
   const dts = read('entry/src/main/cpp/types/libqtube_player/index.d.ts');
   const mpvPlayer = read('entry/src/main/ets/player/MpvControlPlayer.ets');
 
-  assert.match(cpp, /bool isNetworkStream = false;/);
-  assert.match(cpp, /mpv\.option\(handle,\s*"hr-seek",\s*muted \? "yes" : "no"\);/);
+  assert.match(cpp, /\{"hr-seek",\s*"yes"\}/);
+  assert.equal(cpp.includes('"hr-seek", muted ? "yes" : "no"'), false,
+    'Never disable hr-seek on network streams; separate audio-files tracks desync on non-zero start resumes');
+  assert.equal(cpp.includes('absolute+keyframes'), false,
+    'Never use absolute+keyframes on separate audio-files tracks; video snaps to GOP keyframe while audio seeks to exact target');
+  assert.match(cpp, /const char\* command\[\] = \{"seek", target\.c_str\(\), "absolute", nullptr\};/);
   assert.match(cpp, /mpv\.option\(handle,\s*"network-timeout",\s*"8"\);/);
   assert.equal(cpp.includes('"network-timeout", "20"'), false,
     'network-timeout must stay strictly below Watch.ets 12s/15s stall watchdogs');
-  assert.match(cpp, /const char\* mode = \(!exact && networkStream\) \? "absolute\+keyframes" : \(exact \? "absolute\+exact" : "absolute"\);/);
   assert.match(cpp, /napi_value ResetNativeStreamSession\(/);
   assert.match(cpp, /\{"resetNativeStreamSession",\s*nullptr,\s*ResetNativeStreamSession/);
   assert.match(dts, /export const resetNativeStreamSession: \(\) => boolean;/);
-  assert.match(dts, /export const seek: \(id: number, seconds: number, exact\?: boolean\) => boolean;/);
-  assert.match(mpvPlayer, /seek\(seconds: number, exact: boolean = false\): boolean[\s\S]*?bridge\.seek\(this\.id, target, exact\)/);
+  assert.match(dts, /export const seek: \(id: number, seconds: number\) => boolean;/);
+  assert.match(mpvPlayer, /seek\(seconds: number\): boolean[\s\S]*?bridge\.seek\(this\.id, target\)/);
 });
 
 test('HttpPool.ets evicts stale pooled RCP sessions on transport errors and retries fast failures once', () => {
@@ -70,13 +73,11 @@ test('Watch.ets fixes foreground restore stalls, paused in-place restore, seek-v
 
   // stageQuality promotes ready candidate immediately if current player stalled/buffering in background
   assert.match(watch, /if \(!current\.isPlaying\(\) && \(candidate\.isPlaying\(\) \|\| holdingAhead\)\)/);
-  // stageQuality keeps exact seeks for smooth A/V crossfade sync
-  assert.match(watch, /candidate\.seek\(Math\.max\(base, target\), true\);/);
 
   // Bounded foreground restore timeout (3500ms VOD / 2500ms Shorts)
   assert.match(watch, /const restoreTimeout = this\.initialVideo\.shorts \? 2500 : 3500;/);
 
-  // seekPlayback cancels quality/foreground staging and re-enables video output BEFORE issuing fast seek
+  // seekPlayback cancels quality/foreground staging and re-enables video output BEFORE issuing seek
   assert.match(watch, /if \(this\.nativeControl\?\.isActive\(\) && this\.bridgeManifest !== undefined\) \{\s*this\.cancelQualityStage\(\);\s*if \(!this\.inBackground && !this\.nativeControl\.isVideoOutputEnabled\(\)\)/);
-  assert.match(watch, /if \(this\.nativeControl\.seek\(target, false\)\) \{/);
+  assert.match(watch, /if \(this\.nativeControl\.seek\(target\)\) \{/);
 });

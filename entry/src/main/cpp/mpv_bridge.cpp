@@ -98,7 +98,6 @@ struct Player {
     double audioDelay = 0;
     bool started = false;
     bool videoOutputEnabled = true;
-    bool isNetworkStream = false;
     bool paused = false;
     bool buffering = false;
     bool seeking = false;
@@ -1106,7 +1105,6 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "demuxer-max-back-bytes", "4MiB");
         mpv.option(handle, "demuxer-lavf-probesize", "262144");
         mpv.option(handle, "demuxer-lavf-analyzeduration", "0.5");
-        mpv.option(handle, "hr-seek", muted ? "yes" : "no");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
     } else if (isBridgeUrl || isLocalProxyUrl || isDirectYouTube) {
         const bool isVodMasterHls = url.find("/master.m3u8") != std::string::npos;
@@ -1139,7 +1137,6 @@ napi_value Create(napi_env env, napi_callback_info info)
             mpv.option(handle, "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
         }
-        mpv.option(handle, "hr-seek", muted ? "yes" : "no");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
         mpv.option(handle, "network-timeout", "8");
         if (isDirectYouTube) {
@@ -1254,7 +1251,6 @@ napi_value Create(napi_env env, napi_callback_info info)
     player->position = std::max(0.0, offset);
     player->paused = !playing;
     player->videoOutputEnabled = videoOutputEnabled;
-    player->isNetworkStream = isBridgeUrl || isLocalProxyUrl || isNativeStream || isDirectYouTube;
     player->audioDelay = audioDelay;
     player->hardwareDecodeRequested = hardwareDecode;
     player->hwdecFallbackTriggered = false;
@@ -1558,31 +1554,26 @@ napi_value SetVideoOutput(napi_env env, napi_callback_info info)
 
 napi_value Seek(napi_env env, napi_callback_info info)
 {
-    size_t count = 3;
-    napi_value args[3];
+    size_t count = 2;
+    napi_value args[2];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
-    const auto it = players.find(count >= 2 ? Int(env, args[0]) : 0);
+    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
     double seconds = 0;
-    if (it == players.end() || count < 2 || napi_get_value_double(env, args[1], &seconds) != napi_ok ||
+    if (it == players.end() || napi_get_value_double(env, args[1], &seconds) != napi_ok ||
         !std::isfinite(seconds) || seconds < 0) {
         return Boolean(env, false);
     }
-    bool exact = false;
-    if (count >= 3) {
-        napi_get_value_bool(env, args[2], &exact);
-    }
     auto& player = *it->second;
-    bool networkStream = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
         if (player.completed || player.error < 0) {
             return Boolean(env, false);
         }
-        networkStream = player.isNetworkStream;
     }
     const auto target = std::to_string(seconds);
-    const char* mode = (!exact && networkStream) ? "absolute+keyframes" : (exact ? "absolute+exact" : "absolute");
-    const char* command[] = {"seek", target.c_str(), mode, nullptr};
+    // Keep exact hr-seek ("absolute" with hr-seek=yes) so separate external audio-files tracks
+    // stay frame-synchronized with video after seeks and non-zero start resumes.
+    const char* command[] = {"seek", target.c_str(), "absolute", nullptr};
     const uint64_t seekId = ++nextSeekReplyId;
     const int status = mpv.command(player.handle, seekId, command);
     if (status >= 0) {
@@ -1676,8 +1667,6 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     const char* nextReadahead = replaceNetwork ? "10" : "8";
     const char* nextMaxBytes = replaceNetwork ? "16MiB" : "4MiB";
     const char* nextBackBytes = replaceNetwork ? "4MiB" : "2MiB";
-    const char* nextHrSeek = replaceNetwork ? "no" : "yes";
-    mpv.property(player.handle, 0, "hr-seek", MPV_FORMAT_STRING, &nextHrSeek);
     mpv.property(player.handle, 0, "cache", MPV_FORMAT_STRING, &nextCache);
     mpv.property(player.handle, 0, "cache-pause-initial", MPV_FORMAT_STRING, &nextCachePauseInit);
     mpv.property(player.handle, 0, "cache-secs", MPV_FORMAT_STRING, &nextCacheSecs);
@@ -1689,7 +1678,6 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     bool hadSwFramedrop = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
-        player.isNetworkStream = replaceNetwork;
         player.started = false;
         player.replacingMedia = true;
         player.completed = false;
