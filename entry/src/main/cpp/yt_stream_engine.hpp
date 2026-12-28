@@ -284,6 +284,24 @@ inline std::string ExtractGoogleVideoTextRedirect(const char* buf, size_t len)
     return IsAllowedGoogleVideoHttps(candidate) ? candidate : std::string();
 }
 
+struct RcpSessionHolder {
+    Rcp_Session* session = nullptr;
+
+    explicit RcpSessionHolder(Rcp_Session* s) : session(s) {}
+
+    ~RcpSessionHolder()
+    {
+        if (session) {
+            auto& api = GetRcpApi();
+            if (api.closeSession) {
+                Rcp_Session* raw = session;
+                api.closeSession(&raw);
+            }
+            session = nullptr;
+        }
+    }
+};
+
 class YtStreamRegistry {
 public:
     static constexpr size_t kMaxEntries = 512;
@@ -300,45 +318,64 @@ public:
 
     bool IsAvailable()
     {
-        return GetRcpApi().EnsureLoaded() && EnsureSession() != nullptr;
+        return GetRcpApi().EnsureLoaded() && EnsureSessionHolder() != nullptr;
     }
 
-    Rcp_Session* EnsureSession()
+    std::shared_ptr<RcpSessionHolder> EnsureSessionHolder()
     {
         std::lock_guard<std::mutex> lock(sessionMutex_);
-        if (session_) {
-            return session_;
+        if (sessionHolder_ && sessionHolder_->session) {
+            return sessionHolder_;
         }
         auto& api = GetRcpApi();
         if (!api.EnsureLoaded()) {
             return nullptr;
         }
-        std::memset(&reqCfg_, 0, sizeof(reqCfg_));
-        reqCfg_.transferConfiguration.autoRedirect = true;
-        reqCfg_.transferConfiguration.assumesHTTP3Capable = true;
-        reqCfg_.transferConfiguration.timeout.connectMs = 8000;
-        reqCfg_.transferConfiguration.timeout.transferMs = 20000;
-        reqCfg_.proxyConfiguration.proxyType = RCP_PROXY_SYSTEM;
-        reqCfg_.securityConfiguration.remoteValidationType = RCP_REMOTE_VALIDATION_SYSTEM;
+        if (!cfgInitialized_) {
+            std::memset(&reqCfg_, 0, sizeof(reqCfg_));
+            reqCfg_.transferConfiguration.autoRedirect = true;
+            reqCfg_.transferConfiguration.assumesHTTP3Capable = true;
+            reqCfg_.transferConfiguration.timeout.connectMs = 5000;
+            reqCfg_.transferConfiguration.timeout.transferMs = 10000;
+            reqCfg_.proxyConfiguration.proxyType = RCP_PROXY_SYSTEM;
+            reqCfg_.securityConfiguration.remoteValidationType = RCP_REMOTE_VALIDATION_SYSTEM;
 
-        std::memset(&sessCfg_, 0, sizeof(sessCfg_));
-        sessCfg_.type = RCP_SESSION_TYPE_HTTP;
-        sessCfg_.requestConfiguration = &reqCfg_;
-        sessCfg_.connectionConfiguration.maxConnectionsPerHost = 12;
-        sessCfg_.connectionConfiguration.maxTotalConnections = 24;
-        sessCfg_.connectionConfiguration.maxCacheConnections = 16;
+            std::memset(&sessCfg_, 0, sizeof(sessCfg_));
+            sessCfg_.type = RCP_SESSION_TYPE_HTTP;
+            sessCfg_.requestConfiguration = &reqCfg_;
+            sessCfg_.connectionConfiguration.maxConnectionsPerHost = 12;
+            sessCfg_.connectionConfiguration.maxTotalConnections = 24;
+            sessCfg_.connectionConfiguration.maxCacheConnections = 16;
+            cfgInitialized_ = true;
+        }
 
         uint32_t errCode = 0;
-        session_ = api.createSession(&sessCfg_, &errCode);
-        if (!session_ || errCode != 0) {
+        Rcp_Session* raw = api.createSession(&sessCfg_, &errCode);
+        if (!raw || errCode != 0) {
             OH_LOG_Print(LOG_APP, LOG_WARN, kStreamLogDomain, kStreamLogTag,
                 "HMS_Rcp_CreateSession failed err=%{public}u", errCode);
-            session_ = nullptr;
-        } else {
-            OH_LOG_Print(LOG_APP, LOG_INFO, kStreamLogDomain, kStreamLogTag,
-                "HMS_Rcp_CreateSession ready (H2/H3 pooled)");
+            return nullptr;
         }
-        return session_;
+        sessionHolder_ = std::make_shared<RcpSessionHolder>(raw);
+        OH_LOG_Print(LOG_APP, LOG_INFO, kStreamLogDomain, kStreamLogTag,
+            "HMS_Rcp_CreateSession ready (H2/H3 pooled)");
+        return sessionHolder_;
+    }
+
+    void ResetSession(const std::shared_ptr<RcpSessionHolder>& expected = nullptr, const char* reason = nullptr)
+    {
+        std::shared_ptr<RcpSessionHolder> retired;
+        {
+            std::lock_guard<std::mutex> lock(sessionMutex_);
+            if (sessionHolder_ && (!expected || sessionHolder_ == expected)) {
+                retired = std::move(sessionHolder_);
+            }
+        }
+        if (retired) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, kStreamLogDomain, kStreamLogTag,
+                "Rotated pooled RCP stream session (%{public}s)", reason ? reason : "reset");
+        }
+        // `retired` drops outside sessionMutex_, closing Rcp_Session once in-flight fetches finish.
     }
 
     std::string Register(const std::string& url, const std::string& userAgent,
@@ -544,6 +581,7 @@ public:
         std::atomic<bool>* cancelFlag,
         std::mutex* reqMutex,
         Rcp_Request** activeReqSlot = nullptr,
+        std::shared_ptr<RcpSessionHolder>* activeSessSlot = nullptr,
         int redirectDepth = 0)
     {
         ChunkFetchResult out {};
@@ -556,7 +594,8 @@ public:
             return out;
         }
         auto& api = GetRcpApi();
-        Rcp_Session* sess = EnsureSession();
+        auto holder = EnsureSessionHolder();
+        Rcp_Session* sess = holder ? holder->session : nullptr;
         if (!sess) {
             out.errCode = 1007900002;
             return out;
@@ -609,6 +648,9 @@ public:
                 return out;
             }
             *activeReqSlot = req;
+            if (activeSessSlot) {
+                *activeSessSlot = holder;
+            }
         }
 
         if (start == 0) {
@@ -628,6 +670,15 @@ public:
         if (reqMutex && activeReqSlot) {
             std::lock_guard<std::mutex> lock(*reqMutex);
             *activeReqSlot = nullptr;
+            if (activeSessSlot) {
+                activeSessSlot->reset();
+            }
+        }
+
+        if (!resp && errCode != 0 && errCode != 1007900992 &&
+            !(cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+            // Evict potentially poisoned/half-open pooled sockets (e.g. 1007900028 after VPN/background).
+            ResetSession(holder, "transport-error");
         }
 
         std::string textRedirectUrl;
@@ -706,7 +757,7 @@ public:
             OH_LOG_Print(LOG_APP, LOG_INFO, kStreamLogDomain, kStreamLogTag,
                 "ytlocal following text/plain googlevideo redirect hop=%{public}d token=%{public}s",
                 redirectDepth + 1, entry->token.c_str());
-            return FetchRangeSync(entry, start, end, cancelFlag, reqMutex, activeReqSlot, redirectDepth + 1);
+            return FetchRangeSync(entry, start, end, cancelFlag, reqMutex, activeReqSlot, activeSessSlot, redirectDepth + 1);
         }
         if (start == 0 && (out.errCode != 0 || out.statusCode != 206 || out.badContent)) {
             OH_LOG_Print(LOG_APP, LOG_WARN, kStreamLogDomain, kStreamLogTag,
@@ -717,13 +768,14 @@ public:
         return out;
     }
 
-    void CancelActiveRequest(Rcp_Request* req)
+    void CancelActiveRequest(Rcp_Request* req, const std::shared_ptr<RcpSessionHolder>& owner = nullptr)
     {
         if (!req) {
             return;
         }
         auto& api = GetRcpApi();
-        Rcp_Session* sess = EnsureSession();
+        auto holder = owner ? owner : EnsureSessionHolder();
+        Rcp_Session* sess = holder ? holder->session : nullptr;
         if (sess && api.cancelRequest) {
             api.cancelRequest(sess, req);
         }
@@ -749,7 +801,8 @@ private:
     // Persistent configs owned by the immortal singleton so HMS_Rcp_CreateSession never holds dangling stack pointers.
     Rcp_Configuration reqCfg_ {};
     Rcp_SessionConfiguration sessCfg_ {};
-    Rcp_Session* session_ = nullptr;
+    bool cfgInitialized_ = false;
+    std::shared_ptr<RcpSessionHolder> sessionHolder_;
 
     std::mutex mutex_;
     std::condition_variable warmCv_;
@@ -819,6 +872,7 @@ struct PrefetchSlot {
     std::shared_ptr<std::atomic<bool>> cancelFlag;
     std::shared_ptr<std::mutex> reqMutex;
     std::shared_ptr<Rcp_Request*> activeReq;
+    std::shared_ptr<std::shared_ptr<RcpSessionHolder>> activeSess;
     std::shared_ptr<PrefetchState> state;
 };
 
@@ -844,7 +898,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(activeReqMutex_);
             if (activeReq_) {
-                YtStreamRegistry::Instance().CancelActiveRequest(activeReq_);
+                YtStreamRegistry::Instance().CancelActiveRequest(activeReq_, activeSess_);
             }
             waiting = waitingSlot_;
             pf = prefetch_;
@@ -868,7 +922,7 @@ public:
         }
         // Probe first 256 KiB once to learn exact total size and populate headBytes with init + first frames.
         ChunkFetchResult probe = YtStreamRegistry::Instance().FetchRangeSync(
-            entry_, 0, 262143, &cancelled_, &activeReqMutex_, &activeReq_);
+            entry_, 0, 262143, &cancelled_, &activeReqMutex_, &activeReq_, &activeSess_);
         if (!probe.badContent && (probe.statusCode == 206 || probe.statusCode == 200)) {
             if (probe.totalSize > 0) {
                 totalSize_ = probe.totalSize;
@@ -997,6 +1051,7 @@ private:
     std::atomic<bool> cancelled_ {false};
     std::mutex activeReqMutex_;
     Rcp_Request* activeReq_ = nullptr;
+    std::shared_ptr<RcpSessionHolder> activeSess_;
     std::shared_ptr<PrefetchSlot> waitingSlot_;
 
     int64_t SelectChunkSize(bool firstChunk) const
@@ -1021,7 +1076,8 @@ private:
         if (slot->reqMutex && slot->activeReq) {
             std::lock_guard<std::mutex> lock(*slot->reqMutex);
             if (*slot->activeReq) {
-                YtStreamRegistry::Instance().CancelActiveRequest(*slot->activeReq);
+                std::shared_ptr<RcpSessionHolder> owner = slot->activeSess ? *slot->activeSess : nullptr;
+                YtStreamRegistry::Instance().CancelActiveRequest(*slot->activeReq, owner);
             }
         }
         if (slot->state) {
@@ -1080,6 +1136,7 @@ private:
         slot->cancelFlag = std::make_shared<std::atomic<bool>>(false);
         slot->reqMutex = std::make_shared<std::mutex>();
         slot->activeReq = std::make_shared<Rcp_Request*>(nullptr);
+        slot->activeSess = std::make_shared<std::shared_ptr<RcpSessionHolder>>();
         slot->state = std::make_shared<PrefetchState>();
 
         {
@@ -1094,12 +1151,13 @@ private:
         auto cFlag = slot->cancelFlag;
         auto rMtx = slot->reqMutex;
         auto aReq = slot->activeReq;
+        auto aSess = slot->activeSess;
         auto state = slot->state;
-        std::thread([entry, startPos, endPos, cFlag, rMtx, aReq, state]() {
+        std::thread([entry, startPos, endPos, cFlag, rMtx, aReq, aSess, state]() {
             ChunkFetchResult res {};
             try {
                 res = YtStreamRegistry::Instance().FetchRangeSync(
-                    entry, startPos, endPos, cFlag.get(), rMtx.get(), aReq.get());
+                    entry, startPos, endPos, cFlag.get(), rMtx.get(), aReq.get(), aSess.get());
             } catch (...) {}
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
@@ -1212,7 +1270,7 @@ private:
                 return false;
             }
             ChunkFetchResult res = YtStreamRegistry::Instance().FetchRangeSync(
-                entry_, startPos, endPos, &cancelled_, &activeReqMutex_, &activeReq_);
+                entry_, startPos, endPos, &cancelled_, &activeReqMutex_, &activeReq_, &activeSess_);
             if (cancelled_.load(std::memory_order_acquire)) {
                 return false;
             }

@@ -500,12 +500,12 @@ export class MpvControlPlayer {
     }
   }
 
-  seek(seconds: number): boolean {
+  seek(seconds: number, exact: boolean = false): boolean {
     if (this.id <= 0 || !Number.isFinite(seconds)) {
       return false;
     }
     const target = Math.max(0, seconds - this.base);
-    if (!bridge.seek(this.id, target)) {
+    if (!bridge.seek(this.id, target, exact)) {
       return false;
     }
     this.completed = false;

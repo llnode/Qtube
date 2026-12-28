@@ -21,6 +21,7 @@ export const registerNativeStream: (url: string, userAgent: string, contentLengt
 export const hasNativeStream: (uri: string) => boolean;
 export const warmNativeStreamHead: (uri: string, bytes: number) => boolean;
 export const clearNativeStreams: () => boolean;
+export const resetNativeStreamSession: () => boolean;
 export const create: (url: string, surfaceId: string, autoplay: boolean, offset: number, width: number, height: number,
   hardwareDecode: boolean, muted?: boolean, outputFrameRateLimit?: number, shaderCacheDir?: string,
   videoOutputEnabled?: boolean, audioUrl?: string, audioDelay?: number) => number;
@@ -36,7 +37,7 @@ export const release: (id: number) => boolean;
 export const setCover: (id: number, enabled: boolean) => boolean;
 export const setZoom: (id: number, zoom: number) => boolean;
 export const setVideoOutput: (id: number, enabled: boolean) => boolean;
-export const seek: (id: number, seconds: number) => boolean;
+export const seek: (id: number, seconds: number, exact?: boolean) => boolean;
 export const replaceMedia: (id: number, url: string, audioUrl: string, startSeconds: number) => boolean;
 export const detachSurface: (id: number) => boolean;
 

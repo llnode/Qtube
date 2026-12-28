@@ -98,6 +98,7 @@ struct Player {
     double audioDelay = 0;
     bool started = false;
     bool videoOutputEnabled = true;
+    bool isNetworkStream = false;
     bool paused = false;
     bool buffering = false;
     bool seeking = false;
@@ -1105,6 +1106,7 @@ napi_value Create(napi_env env, napi_callback_info info)
         mpv.option(handle, "demuxer-max-back-bytes", "4MiB");
         mpv.option(handle, "demuxer-lavf-probesize", "262144");
         mpv.option(handle, "demuxer-lavf-analyzeduration", "0.5");
+        mpv.option(handle, "hr-seek", muted ? "yes" : "no");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
     } else if (isBridgeUrl || isLocalProxyUrl || isDirectYouTube) {
         const bool isVodMasterHls = url.find("/master.m3u8") != std::string::npos;
@@ -1137,8 +1139,9 @@ napi_value Create(napi_env env, napi_callback_info info)
             mpv.option(handle, "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
         }
+        mpv.option(handle, "hr-seek", muted ? "yes" : "no");
         mpv.option(handle, "hr-seek-demuxer-offset", "0.5");
-        mpv.option(handle, "network-timeout", "20");
+        mpv.option(handle, "network-timeout", "8");
         if (isDirectYouTube) {
             mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(url));
         }
@@ -1152,7 +1155,7 @@ napi_value Create(napi_env env, napi_callback_info info)
             mpv.option(handle, "user-agent", DirectGoogleVideoUserAgent(audioUrl));
             mpv.option(handle, "stream-lavf-o",
                 "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2");
-            mpv.option(handle, "network-timeout", "20");
+            mpv.option(handle, "network-timeout", "8");
         }
     } else {
         mpv.option(handle, "demuxer-max-bytes", "4MiB");
@@ -1251,6 +1254,7 @@ napi_value Create(napi_env env, napi_callback_info info)
     player->position = std::max(0.0, offset);
     player->paused = !playing;
     player->videoOutputEnabled = videoOutputEnabled;
+    player->isNetworkStream = isBridgeUrl || isLocalProxyUrl || isNativeStream || isDirectYouTube;
     player->audioDelay = audioDelay;
     player->hardwareDecodeRequested = hardwareDecode;
     player->hwdecFallbackTriggered = false;
@@ -1554,24 +1558,31 @@ napi_value SetVideoOutput(napi_env env, napi_callback_info info)
 
 napi_value Seek(napi_env env, napi_callback_info info)
 {
-    size_t count = 2;
-    napi_value args[2];
+    size_t count = 3;
+    napi_value args[3];
     napi_get_cb_info(env, info, &count, args, nullptr, nullptr);
-    const auto it = players.find(count == 2 ? Int(env, args[0]) : 0);
+    const auto it = players.find(count >= 2 ? Int(env, args[0]) : 0);
     double seconds = 0;
-    if (it == players.end() || napi_get_value_double(env, args[1], &seconds) != napi_ok ||
+    if (it == players.end() || count < 2 || napi_get_value_double(env, args[1], &seconds) != napi_ok ||
         !std::isfinite(seconds) || seconds < 0) {
         return Boolean(env, false);
     }
+    bool exact = false;
+    if (count >= 3) {
+        napi_get_value_bool(env, args[2], &exact);
+    }
     auto& player = *it->second;
+    bool networkStream = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
         if (player.completed || player.error < 0) {
             return Boolean(env, false);
         }
+        networkStream = player.isNetworkStream;
     }
     const auto target = std::to_string(seconds);
-    const char* command[] = {"seek", target.c_str(), "absolute", nullptr};
+    const char* mode = (!exact && networkStream) ? "absolute+keyframes" : (exact ? "absolute+exact" : "absolute");
+    const char* command[] = {"seek", target.c_str(), mode, nullptr};
     const uint64_t seekId = ++nextSeekReplyId;
     const int status = mpv.command(player.handle, seekId, command);
     if (status >= 0) {
@@ -1631,7 +1642,7 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     if (!isNativeStream && (!isLocalFile || (!audioUrl.empty() && !IsNativeStreamUrl(audioUrl) &&
         !IsPrivateShortsCache(audioUrl) && !IsPrivateDownload(audioUrl)))) {
         const char* lavfReconnect = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=5xx,reconnect_delay_max=2";
-        const char* netTimeout = "20";
+        const char* netTimeout = "8";
         mpv.property(player.handle, 0, "stream-lavf-o", MPV_FORMAT_STRING, &lavfReconnect);
         mpv.property(player.handle, 0, "network-timeout", MPV_FORMAT_STRING, &netTimeout);
     } else {
@@ -1665,6 +1676,8 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     const char* nextReadahead = replaceNetwork ? "10" : "8";
     const char* nextMaxBytes = replaceNetwork ? "16MiB" : "4MiB";
     const char* nextBackBytes = replaceNetwork ? "4MiB" : "2MiB";
+    const char* nextHrSeek = replaceNetwork ? "no" : "yes";
+    mpv.property(player.handle, 0, "hr-seek", MPV_FORMAT_STRING, &nextHrSeek);
     mpv.property(player.handle, 0, "cache", MPV_FORMAT_STRING, &nextCache);
     mpv.property(player.handle, 0, "cache-pause-initial", MPV_FORMAT_STRING, &nextCachePauseInit);
     mpv.property(player.handle, 0, "cache-secs", MPV_FORMAT_STRING, &nextCacheSecs);
@@ -1676,6 +1689,7 @@ napi_value ReplaceMedia(napi_env env, napi_callback_info info)
     bool hadSwFramedrop = false;
     {
         std::lock_guard<std::mutex> lock(player.stateMutex);
+        player.isNetworkStream = replaceNetwork;
         player.started = false;
         player.replacingMedia = true;
         player.completed = false;
@@ -1891,6 +1905,12 @@ napi_value ClearNativeStreams(napi_env env, napi_callback_info)
     return Boolean(env, true);
 }
 
+napi_value ResetNativeStreamSession(napi_env env, napi_callback_info)
+{
+    qtube_stream::YtStreamRegistry::Instance().ResetSession(nullptr, "foreground-reset");
+    return Boolean(env, true);
+}
+
 napi_value Register(napi_env env, napi_value exports)
 {
     napi_property_descriptor bindings[] = {
@@ -1900,6 +1920,7 @@ napi_value Register(napi_env env, napi_value exports)
         {"hasNativeStream", nullptr, HasNativeStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"warmNativeStreamHead", nullptr, WarmNativeStreamHead, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"clearNativeStreams", nullptr, ClearNativeStreams, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"resetNativeStreamSession", nullptr, ResetNativeStreamSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"supportsVideoHardware", nullptr, SupportsVideoHardware, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"create", nullptr, Create, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setEventCallback", nullptr, SetEventCallback, nullptr, nullptr, nullptr, napi_default, nullptr},

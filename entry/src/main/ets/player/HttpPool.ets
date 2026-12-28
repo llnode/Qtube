@@ -89,6 +89,24 @@ function isRcpUnavailableError(err: Object | null | undefined): boolean {
   return code === 801 || code === 1007900993 || code === 1007900002;
 }
 
+function isRcpTransportError(err: Object | null | undefined): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const rec = err as Record<string, Object | undefined>;
+  const code = Number(rec['code'] ?? 0);
+  // 1007900006 DNS, 1007900007 connect, 1007900028 timeout (often stale VPN/NAT socket),
+  // 1007900035 TLS, 1007900052 empty reply, 1007900055 send, 1007900056 recv/reset.
+  if (code === 1007900006 || code === 1007900007 || code === 1007900028 ||
+    code === 1007900035 || code === 1007900052 || code === 1007900055 || code === 1007900056) {
+    return true;
+  }
+  const msg = String(rec['message'] ?? '').toLowerCase();
+  return msg.includes('timeout') || msg.includes('timed out') || msg.includes('reset') ||
+    msg.includes('broken pipe') || msg.includes('could not connect') ||
+    msg.includes('srcipnotequal') || msg.includes('netidchange');
+}
+
 /**
  * Persistent HTTP/2 + HTTP/3 connection pool backed by HarmonyOS Remote Communication Kit (`rcp`),
  * eliminating per-request TCP + TLS handshakes across InnerTube, Stream Solver, Captions, and qCloud Bridge.
@@ -138,18 +156,19 @@ export class HttpPool {
     }
   }
 
-  private static resetSession(kind: HttpPoolKind): void {
+  private static resetSession(kind: HttpPoolKind, expected?: rcp.Session): void {
     const target = kind === 'youtube' ? HttpPool.youtubeSession : HttpPool.bridgeSession;
+    if (!target || (expected !== undefined && target !== expected)) {
+      return;
+    }
     if (kind === 'youtube') {
       HttpPool.youtubeSession = undefined;
     } else {
       HttpPool.bridgeSession = undefined;
     }
-    if (target) {
-      try {
-        target.close();
-      } catch (_) {}
-    }
+    try {
+      target.close();
+    } catch (_) {}
   }
 
   static resetAll(): void {
@@ -167,8 +186,13 @@ export class HttpPool {
     readTimeoutMs: number = 15000,
     maxLimitBytes?: number
   ): Promise<PooledTextResponse> {
-    const session = HttpPool.getSession(kind);
-    if (session) {
+    const hadSession = (kind === 'youtube' ? HttpPool.youtubeSession : HttpPool.bridgeSession) !== undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const session = HttpPool.getSession(kind);
+      if (!session) {
+        break;
+      }
+      const attemptStart = Date.now();
       try {
         const reqCfg: rcp.Configuration = {
           transfer: {
@@ -199,13 +223,21 @@ export class HttpPool {
         };
       } catch (err) {
         if (isRcpUnavailableError(err as Object)) {
-          HttpPool.resetSession(kind);
+          HttpPool.resetSession(kind, session);
           if ((err as Record<string, Object | undefined>)['code'] === 801) {
             HttpPool.rcpDisabled = true;
           }
-        } else {
-          throw err instanceof Error ? err : new Error(String((err as Record<string, Object | undefined>)?.['message'] || err));
+          break;
         }
+        if (isRcpTransportError(err as Object)) {
+          // Immediately evict dead/half-open pooled sockets (e.g. after VPN bounce or backgrounding)
+          // so subsequent calls never reuse the poisoned socket.
+          HttpPool.resetSession(kind, session);
+          if (attempt === 0 && hadSession && (Date.now() - attemptStart) < 2500) {
+            continue;
+          }
+        }
+        throw err instanceof Error ? err : new Error(String((err as Record<string, Object | undefined>)?.['message'] || err));
       }
     }
 
@@ -250,8 +282,13 @@ export class HttpPool {
     readTimeoutMs: number = 10000,
     maxLimitBytes?: number
   ): Promise<PooledBufferResponse> {
-    const session = HttpPool.getSession(kind);
-    if (session) {
+    const hadSession = (kind === 'youtube' ? HttpPool.youtubeSession : HttpPool.bridgeSession) !== undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const session = HttpPool.getSession(kind);
+      if (!session) {
+        break;
+      }
+      const attemptStart = Date.now();
       try {
         const reqCfg: rcp.Configuration = {
           transfer: {
@@ -296,13 +333,19 @@ export class HttpPool {
         };
       } catch (err) {
         if (isRcpUnavailableError(err as Object)) {
-          HttpPool.resetSession(kind);
+          HttpPool.resetSession(kind, session);
           if ((err as Record<string, Object | undefined>)['code'] === 801) {
             HttpPool.rcpDisabled = true;
           }
-        } else {
-          throw err instanceof Error ? err : new Error(String((err as Record<string, Object | undefined>)?.['message'] || err));
+          break;
         }
+        if (isRcpTransportError(err as Object)) {
+          HttpPool.resetSession(kind, session);
+          if (attempt === 0 && hadSession && (Date.now() - attemptStart) < 2500) {
+            continue;
+          }
+        }
+        throw err instanceof Error ? err : new Error(String((err as Record<string, Object | undefined>)?.['message'] || err));
       }
     }
 

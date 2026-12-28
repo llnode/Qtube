@@ -29,7 +29,9 @@ import { PlaybackProgress } from '../player/PlaybackProgress';
 import { HomeCard } from '../feed/HomeSnapshot';
 import { AUTO_TRANSLATE_CAPTIONS_KEY, AUTOPLAY_NEXT_KEY, DEFAULT_QUALITY, MINI_PLAYER_ENABLED_KEY, resolvePreferredPlaybackHeight, SettingChoice, STREAM_QUALITIES, SYNC_YT_HISTORY_KEY, youtubeLocalizedUrl, youtubeLocaleParams } from '../player/PlaybackPreferences';
 import { LocalStreamSolver } from '../player/LocalStreamSolver';
+import playerBridge from 'libqtube_player.so';
 import { isHardwareDecodeAllowed, MpvControlPlayer } from '../player/MpvControlPlayer';
+import { HttpPool } from '../player/HttpPool';
 import { BackgroundPlayback } from '../player/BackgroundPlayback';
 import { buildBridgeMediaProxyUrl, isBridgeActiveNow, isNativeApiMode, readBridgeConfigFromStorage } from '../player/BridgePreferences';
 import {
@@ -3349,6 +3351,12 @@ export struct WatchPage {
     }
     const offMs = this.backgroundVideoOffAt ? Date.now() - this.backgroundVideoOffAt : 0;
     this.backgroundVideoOffAt = 0;
+    if (offMs >= 3000) {
+      HttpPool.resetAll();
+      try {
+        playerBridge.resetNativeStreamSession();
+      } catch (_) {}
+    }
     if (!native.isVideoOutputEnabled()) {
       // If system PiP is active, stream hasn't started yet, or is completing a transition, re-enable video directly.
       if (this.systemPip || !native.isReady() || native.isCompleted()) {
@@ -3412,6 +3420,43 @@ export struct WatchPage {
           this.lastNativeProgress = seekTarget;
           hilog.info(0, 'QtubeStartup', 'Fast Shorts foreground restore in-place at %{public}d ms (seek=%{public}s off=%{public}d ms)',
             Math.round(seekTarget * 1000), shouldSeek ? '1' : '0', offMs);
+          return;
+        }
+      }
+      // When paused, there is no live background audio to preserve via dual-surface staging;
+      // restore video in-place immediately instead of spinning up a second decoder/stream.
+      if (!native.shouldPlay() && !this.isLiveStream && (this.bridgeManifest !== undefined || Boolean(this.params?.localPath))) {
+        const startGen = this.generation;
+        this.cancelQualityStage();
+        native.syncNow();
+        if (this.generation !== startGen || this.nativeControl !== native || !native.isActive() || native.isCompleted()) {
+          return;
+        }
+        const pos = Math.max(0, native.currentTime());
+        const seekTarget = this.duration > 0 ? Math.max(0, Math.min(pos, Math.max(0, this.duration - 0.25))) : pos;
+        native.setVideoOutput(true);
+        let restoredInPlace = false;
+        if (native.isAudioOnlySource() && this.activeBridgeVideoUrl) {
+          if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, false, false)) {
+            this.attachNativeMpvHandlers(this.generation, native, this.initialVideo.shorts ? 'short' : 'video');
+            restoredInPlace = true;
+          }
+        } else {
+          restoredInPlace = native.seek(seekTarget, false);
+          if (!restoredInPlace && this.activeBridgeVideoUrl) {
+            if (native.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl, seekTarget, false, false)) {
+              this.attachNativeMpvHandlers(this.generation, native, this.initialVideo.shorts ? 'short' : 'video');
+              restoredInPlace = true;
+            }
+          }
+        }
+        if (restoredInPlace) {
+          this.applyVideoFraming();
+          this.playbackTime = seekTarget;
+          this.nativeProgressAt = Date.now();
+          this.lastNativeProgress = seekTarget;
+          hilog.info(0, 'QtubeStartup', 'Fast paused foreground restore in-place at %{public}d ms (off=%{public}d ms)',
+            Math.round(seekTarget * 1000), offMs);
           return;
         }
       }
@@ -3900,6 +3945,10 @@ export struct WatchPage {
   private resumeStalledNativePlayback(time: number): void {
     hilog.warn(0x0, 'QtubeNative', 'Native stream stalled at %{public}d of %{public}d',
       Math.floor(time), Math.floor(this.duration));
+    HttpPool.resetAll();
+    try {
+      playerBridge.resetNativeStreamSession();
+    } catch (_) {}
     if (this.bridgeManifest !== undefined && this.params?.id) {
       const vid = this.params.id;
       const resumeAt = this.isLiveStream ? 0 : Math.max(0, time);
@@ -4354,6 +4403,20 @@ export struct WatchPage {
           resolve(candidate);
           return;
         }
+        // If current audio stream stalled/buffering in background while the fresh candidate is already
+        // decoded and ready, promote candidate immediately instead of holding-at-frame until timeout.
+        if (!current.isPlaying() && (candidate.isPlaying() || holdingAhead)) {
+          if (holdingAhead) {
+            holdingAhead = false;
+            candidate.setPlayingFromSession(true);
+          }
+          clearInterval(timer);
+          candidate.setSpeed(targetRate);
+          hilog.info(0, 'QtubeStartup', 'Current player stalled/buffering; promoting ready candidate immediately (delta=%{public}d ms elapsed=%{public}d ms)',
+            Math.round(delta * 1000), Date.now() - startedAt);
+          resolve(candidate);
+          return;
+        }
         // Hold-at-Frame: when candidate opened ahead of current, keep it paused on its decoded frame
         // until current reaches it at full 1x speed, then release and swap with <60ms A/V sync.
         if (holdingAhead) {
@@ -4380,7 +4443,7 @@ export struct WatchPage {
             }
             candidate.setSpeed(targetRate);
             candidate.setPlayingFromSession(true);
-            candidate.seek(Math.max(base, target));
+            candidate.seek(Math.max(base, target), true);
           }
           return;
         }
@@ -4406,7 +4469,7 @@ export struct WatchPage {
               target = Math.min(target, Math.max(base, this.duration - 0.5));
             }
             candidate.setSpeed(targetRate);
-            candidate.seek(Math.max(base, target));
+            candidate.seek(Math.max(base, target), true);
           } else {
             candidate.setSpeed(Math.max(0.25, targetRate * 0.5));
           }
@@ -4418,7 +4481,7 @@ export struct WatchPage {
             target = Math.min(target, Math.max(base, this.duration - 0.5));
           }
           candidate.setSpeed(targetRate);
-          candidate.seek(Math.max(base, target));
+          candidate.seek(Math.max(base, target), true);
         } else {
           // Aggressive catch-up on muted, invisible candidate (closes -0.8s gap in ~0.5s instead of 3.5s).
           const factor = delta < -0.45 ? 2.5 : delta < -0.20 ? 1.85 : 1.4;
@@ -4506,7 +4569,7 @@ export struct WatchPage {
       knownVcodec.includes('vp09.02') || /av01\.\d+\.\d+[mMhH]\.10/.test(knownVcodec);
     const allowHardwareOverride = preEmptSw ? false : undefined;
         const restoreLead = this.initialVideo.shorts ? Math.min(lead, 0.35) : lead;
-        const restoreTimeout = this.initialVideo.shorts ? 2500 : 7500;
+        const restoreTimeout = this.initialVideo.shorts ? 2500 : 3500;
         const restoreTolerance = this.initialVideo.shorts ? 0.2 : 0.1;
         const allowResyncSeek = !this.isLiveStream &&
           (this.bridgeManifest !== undefined || Boolean(this.params?.localPath));
@@ -4547,21 +4610,26 @@ export struct WatchPage {
     }
     if (!restored && generation === this.generation && this.nativeControl === current && current.isActive() &&
       !this.inBackground && !this.standby && !this.systemPip && !current.isVideoOutputEnabled()) {
+      const fallbackPos = Math.max(0, current.currentTime());
       hilog.warn(0x0, 'QtubeNative', 'Seamless foreground restore fallback at %{public}d ms',
-        Math.round(current.currentTime() * 1000));
+        Math.round(fallbackPos * 1000));
+      this.nativeProgressAt = Date.now();
+      this.lastNativeProgress = fallbackPos;
       if (this.params?.localPath) {
-        this.openLocalVideo(current.currentTime(), current.shouldPlay());
+        this.openLocalVideo(fallbackPos, current.shouldPlay());
       } else if (this.bridgeManifest && this.activeBridgeVideoUrl) {
         if (current.isAudioOnlySource()) {
           current.setVideoOutput(true);
-          current.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl,
-            Math.max(0, current.currentTime()), current.shouldPlay(), false);
+          if (current.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl,
+            fallbackPos, current.shouldPlay(), false)) {
+            this.attachNativeMpvHandlers(generation, current, this.initialVideo.shorts ? 'short' : 'video');
+          }
         } else {
           current.setVideoOutput(true);
-          current.seek(Math.max(0, current.currentTime()));
+          current.seek(fallbackPos, false);
         }
       } else if (this.params?.id) {
-        this.openLink(this.params.id, current.currentTime(), current.shouldPlay(), false);
+        this.openLink(this.params.id, fallbackPos, current.shouldPlay(), false);
       }
     }
   }
@@ -4627,14 +4695,25 @@ export struct WatchPage {
       return;
     }
     if (this.params?.localPath) {
-      if (this.nativeControl?.isActive() && !this.nativeCompleted && this.nativeControl.seek(target)) {
+      if (this.nativeControl?.isActive() && !this.nativeCompleted) {
         this.cancelQualityStage();
-        this.playbackTime = target;
-        this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
-        if (this.nativeControl.shouldPlay()) {
-          this.ensurePlaybackPolling();
+        if (!this.inBackground && !this.nativeControl.isVideoOutputEnabled()) {
+          this.nativeControl.setVideoOutput(true);
         }
-        return;
+        if (this.nativeControl.seek(target, false)) {
+          if (!this.nativeVisible) {
+            this.requestedStart = target;
+            this.nativeStartAt = Date.now();
+          }
+          this.playbackTime = target;
+          this.lastNativeProgress = target;
+          this.nativeProgressAt = Date.now();
+          this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
+          if (this.nativeControl.shouldPlay()) {
+            this.ensurePlaybackPolling();
+          }
+          return;
+        }
       }
       this.openLocalVideo(target, !this.isPaused);
       return;
@@ -4644,19 +4723,49 @@ export struct WatchPage {
       this.syncContinueState(target);
       return;
     }
-    if (this.nativeControl?.isActive() && this.bridgeManifest !== undefined && this.nativeControl.seek(target)) {
-      hilog.info(0x0, TAG, 'Direct native seek to %{public}d ms', Math.round(target * 1000));
+    if (this.nativeControl?.isActive() && this.bridgeManifest !== undefined) {
       this.cancelQualityStage();
-      this.playbackTime = target;
-      this.lastNativeProgress = target;
-      this.nativeProgressAt = Date.now();
-      this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
-      this.syncContinueState(target);
-      this.updateActiveCaptionAtTime(target);
-      if (this.nativeControl.shouldPlay()) {
-        this.ensurePlaybackPolling();
+      if (!this.inBackground && !this.nativeControl.isVideoOutputEnabled()) {
+        if (this.nativeControl.isAudioOnlySource() && this.activeBridgeVideoUrl) {
+          this.nativeControl.setVideoOutput(true);
+          if (this.nativeControl.replaceMedia(this.activeBridgeVideoUrl, this.activeBridgeAudioUrl,
+            target, this.nativeControl.shouldPlay(), false)) {
+            this.attachNativeMpvHandlers(this.generation, this.nativeControl, this.initialVideo.shorts ? 'short' : 'video');
+            this.applyVideoFraming();
+            this.requestedStart = target;
+            this.nativeStartAt = Date.now();
+            this.playbackTime = target;
+            this.lastNativeProgress = target;
+            this.nativeProgressAt = Date.now();
+            this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
+            this.syncContinueState(target);
+            this.updateActiveCaptionAtTime(target);
+            if (this.nativeControl.shouldPlay()) {
+              this.ensurePlaybackPolling();
+            }
+            return;
+          }
+        } else {
+          this.nativeControl.setVideoOutput(true);
+        }
       }
-      return;
+      if (this.nativeControl.seek(target, false)) {
+        hilog.info(0x0, TAG, 'Direct native seek to %{public}d ms', Math.round(target * 1000));
+        if (!this.nativeVisible) {
+          this.requestedStart = target;
+          this.nativeStartAt = Date.now();
+        }
+        this.playbackTime = target;
+        this.lastNativeProgress = target;
+        this.nativeProgressAt = Date.now();
+        this.backgroundPlayback?.reportTimeline(target, this.duration, this.rate);
+        this.syncContinueState(target);
+        this.updateActiveCaptionAtTime(target);
+        if (this.nativeControl.shouldPlay()) {
+          this.ensurePlaybackPolling();
+        }
+        return;
+      }
     }
     this.playbackTime = target;
     this.pendingSeekUntil = Date.now() + 1800;

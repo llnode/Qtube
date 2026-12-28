@@ -41,6 +41,7 @@ import {
   parseContinuePayload
 } from './player/DisplayLayoutPolicy';
 import { WebPowerCoordinator } from './player/WebPowerCoordinator';
+import { HttpPool } from './player/HttpPool';
 import { WindowDisplayAdapter } from './player/WindowDisplayAdapter';
 
 const PC_WINDOW_DECOR_HEIGHT = 56;
@@ -53,6 +54,7 @@ function isPcDevice(): boolean {
 export default class EntryAbility extends UIAbility {
   private windowStageLoaded: boolean = false;
   private inConfigUpdate: boolean = false;
+  private lastBackgroundAt: number = 0;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate('qtubeInBackground', false);
@@ -176,6 +178,14 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    const bgDurationMs = this.lastBackgroundAt > 0 ? Date.now() - this.lastBackgroundAt : 0;
+    this.lastBackgroundAt = 0;
+    if (bgDurationMs >= 3000) {
+      HttpPool.resetAll();
+      try {
+        playerBridge.resetNativeStreamSession();
+      } catch (_) {}
+    }
     AppStorage.setOrCreate('qtubeInBackground', false);
     this.syncResolvedDark();
     updateSystemUiLanguage(this.context);
@@ -183,6 +193,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    this.lastBackgroundAt = Date.now();
     const activePlayback = BackgroundPlayback.isActuallyPlaying() || BackgroundPlayback.isFocusHeld() ||
       BackgroundPlayback.isHandoffPreserved() ||
       AppStorage.get<boolean>('qtubePlaybackActive') === true;
