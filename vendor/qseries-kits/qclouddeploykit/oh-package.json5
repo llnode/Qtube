@@ -1,0 +1,12 @@
+{
+  "name": "@qseries/qclouddeploykit",
+  "version": "1.1.0",
+  "description": "First-party-only HarmonyOS NEXT qCloud VPS deployment orchestration, pure deploy policy, and authenticated bridge HTTP client (SSH transport injected via IQCloudSshTransport; zero native .so bundled; explicitly separated from third-party zero-SSH @qmart/qcloud-sdk).",
+  "main": "Index.ets",
+  "author": "Q Studio",
+  "license": "MIT",
+  "dependencies": {
+    "@qseries/qnetworkkit": "file:../qnetworkkit",
+    "@qseries/qaccountkit": "file:../qaccountkit"
+  }
+}

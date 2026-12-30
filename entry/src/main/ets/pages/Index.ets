@@ -35,7 +35,7 @@ import { picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { QmartBugReporterSheet, QmartBugSdk } from '@qmart/bug-sdk';
+import { QBugReporter, QBugReporterSheet } from '@qseries/qdiagnosticskit';
 import { HomeCache } from '../feed/HomeCache';
 import { ADVANCE_HOME_FEED, decodeHomeCards, HOME_DEFAULT, HomeCard, HomeSnapshot, READ_HOME_CARDS } from '../feed/HomeSnapshot';
 import { HomeThumbnails } from '../feed/HomeThumbnails';
@@ -133,8 +133,7 @@ import { WelcomeOnboardingPage } from '../components/WelcomeOnboardingPage';
 import { WelcomePrivacyDialog } from '../components/WelcomePrivacyDialog';
 import { LEGAL_ACCEPTED_KEY, ONBOARDING_COMPLETED_KEY, OnboardingPreferences } from '../legal/OnboardingPreferences';
 import { LegalDocId, qtubeLegalTitle } from '../legal/QtubeLegalDocuments';
-import { QidCloudServerSummary, QidCloudVault } from '../qid/QidCloudVault';
-import { QidNativePollHandle } from '../qid/QidSdk';
+import { QidCloudServerSummary, QidCloudVault, QidNativePollHandle } from '@qseries/qaccountkit';
 import { QID_AVATAR_KEY, QID_EMAIL_KEY, QID_NAME_KEY, QID_SIGNED_IN_KEY, QID_SUB_KEY, QtubeQidService } from '../qid/QtubeQidService';
 import { decodeChips, FeedChip, NO_HOME_RECOMMENDATIONS, PUBLIC_HOME, READ_CHIPS, selectChipScript,
   YOUTUBE_HOME } from '../feed/YouTubeFeed';
@@ -1662,7 +1661,7 @@ struct Index {
     }
     this.homeChipsPopupOpen = false;
     this.activeTab = index;
-    QmartBugSdk.addBreadcrumb('nav', 'Tab ' + index.toString());
+    QBugReporter.addBreadcrumb('nav', 'Tab ' + index.toString());
     if (index === 1) {
       this.loadShortsCache();
       if (isNativeApiMode()) {
@@ -3979,7 +3978,7 @@ struct Index {
   }
 
   private openMineSplitRoot(route: string): void {
-    QmartBugSdk.addBreadcrumb('nav', 'SplitRoot ' + route.split('?')[0]);
+    QBugReporter.addBreadcrumb('nav', 'SplitRoot ' + route.split('?')[0]);
     const prevRoot = this.mineSplitRoot;
     const hadOpen = prevRoot.length > 0;
     if (prevRoot === route) {
@@ -4076,7 +4075,7 @@ struct Index {
   }
 
   private pushRoute(route: string): void {
-    QmartBugSdk.addBreadcrumb('nav', 'Push ' + route.split('?')[0]);
+    QBugReporter.addBreadcrumb('nav', 'Push ' + route.split('?')[0]);
     if (this.isMineSplitTabActive() && this.isMineSplitRoute(route)) {
       if (this.mineSplitRoot.length === 0) {
         this.openMineSplitRoot(route);
@@ -4161,7 +4160,7 @@ struct Index {
     this.createSheetOpen = false;
     this.notificationsSheetOpen = !this.notificationsSheetOpen;
     if (this.notificationsSheetOpen) {
-      QmartBugSdk.addBreadcrumb('nav', 'Open Cloud Notifications');
+      QBugReporter.addBreadcrumb('nav', 'Open Cloud Notifications');
     }
   }
 
@@ -4173,7 +4172,7 @@ struct Index {
     this.notificationsSheetOpen = false;
     this.createSheetOpen = !this.createSheetOpen;
     if (this.createSheetOpen) {
-      QmartBugSdk.addBreadcrumb('nav', 'Open YouTube Create');
+      QBugReporter.addBreadcrumb('nav', 'Open YouTube Create');
     }
   }
 
@@ -4186,7 +4185,7 @@ struct Index {
     this.notificationsSheetOpen = false;
     this.createSheetOpen = false;
     this.tabletSettingsOpen = true;
-    QmartBugSdk.addBreadcrumb('nav', 'Open Tablet Settings');
+    QBugReporter.addBreadcrumb('nav', 'Open Tablet Settings');
     if (initialRoute) {
       this.openMineSplitRoot(initialRoute);
     }
@@ -5335,7 +5334,7 @@ struct Index {
       try {
         this.getUIContext().getPromptAction().showToast({ message: notice });
       } catch (_) {}
-      QmartBugSdk.addBreadcrumb('auth', 'Signed out of YouTube');
+      QBugReporter.addBreadcrumb('auth', 'Signed out of YouTube');
     } finally {
       this.youtubeSignOutBusy = false;
     }
@@ -6472,7 +6471,7 @@ struct Index {
     } catch (err) {
       this.qidBusy = false;
       const errMsg = String((err as Error)?.message || err);
-      QmartBugSdk.recordError(errMsg, 'qid.signIn');
+      QBugReporter.recordError(errMsg, 'qid.signIn');
       this.qidSyncNotice = this.l10n('QID 登录失败：', 'QID sign-in failed: ') + errMsg;
     }
   }
@@ -6611,7 +6610,7 @@ struct Index {
   }
 
   private async onQidAuthSuccess(): Promise<void> {
-    QmartBugSdk.addBreadcrumb('qid', 'QID signed in');
+    QBugReporter.addBreadcrumb('qid', 'QID signed in');
     if (!this.onboardingCompleted) {
       await this.completeOnboarding(true);
     }
@@ -6640,7 +6639,7 @@ struct Index {
   }
 
   private async signOutQid(): Promise<void> {
-    QmartBugSdk.addBreadcrumb('qid', 'QID signed out');
+    QBugReporter.addBreadcrumb('qid', 'QID signed out');
     this.stopQidPolling();
     await QtubeQidService.signOut();
     this.qidCloudServer = null;
@@ -6694,7 +6693,7 @@ struct Index {
       this.qidSyncNotice = msg;
     } catch (err) {
       const errText = String((err as Error)?.message || err);
-      QmartBugSdk.recordError(errText, 'qcloud.bindQid');
+      QBugReporter.recordError(errText, 'qcloud.bindQid');
       if (!silent) {
         const msg = this.l10n('QID 绑定失败：', 'QID bind failed: ') + errText;
         this.bridgeStatusText = msg;
@@ -6749,7 +6748,7 @@ struct Index {
         : this.l10n('凭据已上传，但未识别到有效登录态（请确认已完成 YouTube 登录）。', 'Uploaded, but no signed-in YouTube session detected.');
       this.bridgeStatusText = msg;
       this.qidSyncNotice = msg;
-      QmartBugSdk.addBreadcrumb('qcloud', 'Uploaded local credentials');
+      QBugReporter.addBreadcrumb('qcloud', 'Uploaded local credentials');
       if (silent && res.signedIn) {
         try {
           this.getUIContext().getPromptAction().showToast({ message: msg });
@@ -6757,7 +6756,7 @@ struct Index {
       }
     } catch (err) {
       const errText = String((err as Error)?.message || err);
-      QmartBugSdk.recordError(errText, 'qcloud.uploadCredentials');
+      QBugReporter.recordError(errText, 'qcloud.uploadCredentials');
       const msg = this.l10n('上传凭据失败：', 'Upload failed: ') + errText;
       this.bridgeStatusText = msg;
       this.qidSyncNotice = msg;
@@ -6822,10 +6821,10 @@ struct Index {
       this.bridgeStatusText = msg;
       this.qidSyncNotice = msg;
       this.qidPulledNoticeActive = pulled.signedIn;
-      QmartBugSdk.addBreadcrumb('qcloud', 'Pulled credentials');
+      QBugReporter.addBreadcrumb('qcloud', 'Pulled credentials');
     } catch (err) {
       const errText = String((err as Error)?.message || err);
-      QmartBugSdk.recordError(errText, 'qcloud.pullCredentials');
+      QBugReporter.recordError(errText, 'qcloud.pullCredentials');
       const msg = this.l10n('从 qCloud 拉取失败：', 'qCloud pull failed: ') + errText;
       this.bridgeStatusText = msg;
       this.qidSyncNotice = msg;
@@ -6961,14 +6960,14 @@ struct Index {
       if (this.currentVisibleRouteName() === BRIDGE_TOKENS_ROUTE && this.bridgeTokenRole === 'admin') {
         this.loadBridgeClientTokens(true);
       }
-      QmartBugSdk.addBreadcrumb('qcloud', 'Tested qCloud connection');
+      QBugReporter.addBreadcrumb('qcloud', 'Tested qCloud connection');
     } catch (err) {
       if (isClientTerminalToken(this.bridgeToken)) {
         this.bridgeEnabled = false;
         await this.saveBridgeSettings(false);
       }
       const errText = String((err as Error)?.message || err);
-      QmartBugSdk.recordError(errText, 'qcloud.testConnection');
+      QBugReporter.recordError(errText, 'qcloud.testConnection');
       this.bridgeStatusText = this.l10n('连接失败：', 'Connection failed: ') + errText;
     } finally {
       this.bridgeBusy = false;
@@ -7316,7 +7315,7 @@ struct Index {
     } catch (err) {
       this.bridgeUpgradePhase = 'error';
       const errText = (err as Error)?.message || this.l10n('自动升级 qCloud 服务端发生异常', 'qCloud auto-upgrade exception');
-      QmartBugSdk.recordError(errText, 'qcloud.autoOta');
+      QBugReporter.recordError(errText, 'qcloud.autoOta');
       this.bridgeUpgradeError = errText;
       this.bridgeUpgradeStage = '';
       return false;
@@ -7442,11 +7441,11 @@ struct Index {
         ? (this.l10n('✓ 已通过 qCloud 热更新至 v', '✓ Upgraded via qCloud OTA to v') + newVer)
         : (this.l10n('✓ qCloud 服务端已无损升级至 v', '✓ qCloud server upgraded to v') + newVer);
       this.bridgeUpgradePhase = 'idle';
-      QmartBugSdk.addBreadcrumb('qcloud', 'Upgraded qCloud server to v' + newVer);
+      QBugReporter.addBreadcrumb('qcloud', 'Upgraded qCloud server to v' + newVer);
     } catch (err) {
       this.apiUpgradeOk = false;
       const errText = (err as Error)?.message || this.l10n('升级 qCloud 服务端发生异常', 'qCloud upgrade error');
-      QmartBugSdk.recordError(errText, 'qcloud.manualOta');
+      QBugReporter.recordError(errText, 'qcloud.manualOta');
       this.apiUpgradeNote = errText;
     } finally {
       this.apiUpgrading = false;
@@ -8316,7 +8315,7 @@ struct Index {
   @Builder
   bugReporterSheet() {
     Column() {
-      QmartBugReporterSheet({
+      QBugReporterSheet({
         appDisplayName: 'Qtube',
         darkMode: this.resolvedDark,
         accentColor: this.accent,
@@ -8451,7 +8450,7 @@ struct Index {
           symbol: $r('sys.symbol.questionmark_circle'),
           title: tr('问题与故障反馈', this.uiLocale),
           onPress: () => {
-            QmartBugSdk.addBreadcrumb('ui', 'Open bug reporter');
+            QBugReporter.addBreadcrumb('ui', 'Open bug reporter');
             this.bugReporterOpen = true;
           }
         })
@@ -9727,7 +9726,7 @@ struct Index {
           .bindSheet(
             $$this.bugReporterOpen,
             this.bugReporterSheet(),
-            QmartBugSdk.nativeSheetOptions(
+            QBugReporter.nativeSheetOptions(
               this.resolvedDark,
               IS_PC_DEVICE || this.viewportWidth >= 700,
               () => { this.bugReporterOpen = false; }

@@ -2,6 +2,11 @@
 .idea/
 build/
 oh_modules/
+vendor/qseries-kits/*/build/
+vendor/qseries-kits/*/.cxx/
+vendor/qseries-kits/*/oh_modules/
+vendor/qseries-kits/*/oh-package-lock.json5
+vendor/qseries-kits/*/BuildProfile.ets
 local.properties
 .cxx/
 .DS_Store

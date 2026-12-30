@@ -1,7 +1,13 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { util } from '@kit.ArkTS';
-import { i18n } from '@kit.LocalizationKit';
+import { QidSdk } from '@qseries/qaccountkit';
+import {
+  formatLocalizedString,
+  isRtlLocale as isKitRtlLocale,
+  QRuntimeI18n,
+  QRuntimeI18nConfig,
+  resolveAppLocale
+} from '@qseries/qlocalizationkit';
 import { SettingChoice } from '../player/PlaybackPreferences';
 
 export const UI_LANGUAGES: SettingChoice[] = [
@@ -16,50 +22,6 @@ export const UI_LANGUAGES: SettingChoice[] = [
   { value: 'tr-TR', label: 'Türkçe' }, { value: 'ar-SA', label: 'العربية' }
 ];
 
-let dictionary: Record<string, string> = {};
-let enFallbackDictionary: Record<string, string> = {};
-let enFallbackLoaded: boolean = false;
-let locale = '';
-let choice = 'system';
-let generation = 0;
-let updatingSystemLanguage = false;
-
-export function resolveUiLocale(tag: string): string {
-  const raw = (tag || '').trim();
-  if (!raw) {
-    return 'en-US';
-  }
-  const parts = raw.toLowerCase().replace(/_/g, '-').split('-');
-  if (parts[0] === 'zh') {
-    return parts.includes('hant') || (!parts.includes('hans') &&
-      parts.some(part => ['hk', 'mo', 'tw'].includes(part))) ? 'zh-Hant' : 'zh-Hans';
-  }
-  if (parts[0] === 'en') {
-    return parts.includes('gb') ? 'en-GB' : 'en-US';
-  }
-  if (parts[0] === 'ar') {
-    return 'ar-SA';
-  }
-  return UI_LANGUAGES.find(option => option.value.startsWith(parts[0] + '-'))?.value ?? 'en-US';
-}
-
-export function resolveSystemUiLocale(): string {
-  try {
-    return resolveUiLocale(i18n.System.getSystemLanguage());
-  } catch (_) {
-    return 'en-US';
-  }
-}
-
-export function isRtlLocale(tag?: string): boolean {
-  const target = (tag && tag.length > 0) ? tag : (locale || resolveSystemUiLocale());
-  return resolveUiLocale(target) === 'ar-SA';
-}
-
-export function getActiveUiLocale(): string {
-  return locale || resolveSystemUiLocale();
-}
-
 const ZH_HANS_DISPLAY: Record<string, string> = {
   '订阅频道': '订阅',
   '下载视频': '下载',
@@ -68,72 +30,126 @@ const ZH_HANS_DISPLAY: Record<string, string> = {
   '沉浸光感关闭': '关闭'
 };
 
+const I18N_CONFIG: QRuntimeI18nConfig = {
+  sourceLocale: 'zh-Hans',
+  rawfileDir: 'ui-locales',
+  choiceStorageKey: 'qtubeUiLanguage',
+  localeStorageKey: 'qtubeUiLocale',
+  syncOsLanguage: false,
+  sourceDisplayOverrides: ZH_HANS_DISPLAY,
+  onLocaleChanged: (resolvedLocale: string, _isRtl: boolean): void => {
+    QidSdk.setLocale(resolvedLocale);
+  }
+};
+
+const runtimeI18n: QRuntimeI18n = new QRuntimeI18n(I18N_CONFIG);
+
+let locale: string = '';
+let choice: string = 'system';
+let generation: number = 0;
+let updatingSystemLanguage: boolean = false;
+
+function mapAppLocaleToQtubeLocale(appLocale: string): string {
+  if (appLocale === 'ar') {
+    return 'ar-SA';
+  }
+  if (appLocale === 'es-419') {
+    return 'es-ES';
+  }
+  if (appLocale === 'pt-BR') {
+    return 'pt-PT';
+  }
+  for (let i = 0; i < UI_LANGUAGES.length; i++) {
+    const val = UI_LANGUAGES[i].value;
+    if (val !== 'system' && val === appLocale) {
+      return val;
+    }
+  }
+  return 'en-US';
+}
+
+export function resolveUiLocale(tag: string): string {
+  return mapAppLocaleToQtubeLocale(resolveAppLocale(tag));
+}
+
+export function resolveSystemUiLocale(): string {
+  return mapAppLocaleToQtubeLocale(runtimeI18n.deviceLocale());
+}
+
+export function isRtlLocale(tag?: string): boolean {
+  const target = (tag && tag.length > 0) ? tag : getActiveUiLocale();
+  return isKitRtlLocale(target);
+}
+
+export function getActiveUiLocale(): string {
+  return locale || resolveSystemUiLocale();
+}
+
 export function tr(source: string, _locale: string = ''): string {
-  const effectiveLocale = locale || resolveSystemUiLocale();
-  if (effectiveLocale === 'zh-Hans') {
-    return ZH_HANS_DISPLAY[source] || source;
-  }
-  const hit = dictionary[source];
-  if (hit && hit.length > 0) {
-    return hit;
-  }
-  const fallback = enFallbackDictionary[source];
-  if (fallback && fallback.length > 0) {
-    return fallback;
-  }
-  return source;
+  return runtimeI18n.t(source);
 }
 
 export function trf(source: string, args: string[], _locale: string = ''): string {
-  let text = tr(source, _locale);
-  for (let i = 0; i < args.length; i++) {
-    const token = '{' + i.toString() + '}';
-    text = text.split(token).join(args[i] ?? '');
+  const template = tr(source, _locale);
+  if (args.length === 0) {
+    return template;
   }
-  return text;
+  let extra: Array<string | number> | undefined = undefined;
+  if (args.length > 3) {
+    extra = [];
+    for (let i = 3; i < args.length; i++) {
+      extra.push(args[i] ?? '');
+    }
+  }
+  return formatLocalizedString(
+    template,
+    args[0] ?? '',
+    args.length > 1 ? (args[1] ?? '') : undefined,
+    args.length > 2 ? (args[2] ?? '') : undefined,
+    extra,
+    false
+  );
 }
 
 export async function setUiLanguage(context: common.UIAbilityContext, language: string,
   persist: boolean = false): Promise<void> {
-  const nextLocale = language === 'system' ? resolveSystemUiLocale() : resolveUiLocale(language);
-  if (locale === nextLocale && choice === language && !persist) {
+  const selectedChoice = language === 'system' ? 'system' : resolveUiLocale(language);
+  const nextLocale = selectedChoice === 'system' ? resolveSystemUiLocale() : selectedChoice;
+  if (locale === nextLocale && choice === selectedChoice && !persist) {
     return;
   }
   const revision = ++generation;
-  let next: Record<string, string> = {};
-  if (nextLocale !== 'zh-Hans') {
-    const bytes = await context.resourceManager.getRawFileContent('ui-locales/' + nextLocale + '.json');
-    next = JSON.parse(new util.TextDecoder('utf-8').decodeWithStream(bytes)) as Record<string, string>;
-    if (nextLocale === 'en-US') {
-      enFallbackDictionary = next;
-      enFallbackLoaded = true;
-    } else if (!enFallbackLoaded) {
-      try {
-        const enBytes = await context.resourceManager.getRawFileContent('ui-locales/en-US.json');
-        enFallbackDictionary = JSON.parse(new util.TextDecoder('utf-8').decodeWithStream(enBytes)) as Record<string, string>;
-        enFallbackLoaded = true;
-      } catch (_) {}
-    }
-  }
-  if (revision !== generation) return;
   if (persist) {
     const store = await preferences.getPreferences(context, { name: 'qtube-language' });
-    if (revision !== generation) return;
-    await store.put('language', language);
+    if (revision !== generation) {
+      return;
+    }
+    await store.put('language', selectedChoice);
     await store.flush();
+    if (revision !== generation) {
+      return;
+    }
   }
-  if (revision !== generation) return;
+  runtimeI18n.applyLanguage(
+    context,
+    selectedChoice,
+    false,
+    selectedChoice === 'system' ? nextLocale : undefined,
+    false
+  );
   locale = nextLocale;
-  choice = language;
-  dictionary = next;
-  AppStorage.setOrCreate('qtubeUiLanguage', language);
-  AppStorage.setOrCreate('qtubeUiLocale', nextLocale);
+  choice = selectedChoice;
+  // Preserve Qtube's exact 17-option tags (notably 'ar-SA') in AppStorage so Settings selection matches UI_LANGUAGES.
+  AppStorage.setOrCreate<string>('qtubeUiLanguage', selectedChoice);
+  AppStorage.setOrCreate<string>('qtubeUiLocale', nextLocale);
+  QidSdk.setLocale(nextLocale);
 }
 
 export async function initializeUiLanguage(context: common.UIAbilityContext): Promise<void> {
   const store = await preferences.getPreferences(context, { name: 'qtube-language' });
   const saved = await store.get('language', 'system');
-  const selected = typeof saved === 'string' && UI_LANGUAGES.some(option => option.value === saved) ? saved : 'system';
+  const selected = typeof saved === 'string' &&
+    UI_LANGUAGES.some((option: SettingChoice) => option.value === saved) ? saved : 'system';
   await setUiLanguage(context, selected);
 }
 

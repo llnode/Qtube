@@ -14,7 +14,28 @@
     "srcPath": "./entry",
     "targets": [{ "name": "default", "applyToProducts": ["default"] }]
   }, {
-    "name": "qmart_bug_sdk",
-    "srcPath": "./vendor/qmart-bug-sdk"
+    "name": "qnetworkkit",
+    "srcPath": "./vendor/qseries-kits/qnetworkkit"
+  }, {
+    "name": "qlocalizationkit",
+    "srcPath": "./vendor/qseries-kits/qlocalizationkit"
+  }, {
+    "name": "qdiagnosticskit",
+    "srcPath": "./vendor/qseries-kits/qdiagnosticskit"
+  }, {
+    "name": "qtranslatekit",
+    "srcPath": "./vendor/qseries-kits/qtranslatekit"
+  }, {
+    "name": "qaccountkit",
+    "srcPath": "./vendor/qseries-kits/qaccountkit"
+  }, {
+    "name": "qclouddeploykit",
+    "srcPath": "./vendor/qseries-kits/qclouddeploykit"
+  }, {
+    "name": "quikit",
+    "srcPath": "./vendor/qseries-kits/quikit"
+  }, {
+    "name": "qmediakit",
+    "srcPath": "./vendor/qseries-kits/qmediakit"
   }]
 }

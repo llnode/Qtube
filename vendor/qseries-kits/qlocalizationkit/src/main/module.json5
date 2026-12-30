@@ -1,0 +1,13 @@
+{
+  "module": {
+    "name": "qlocalizationkit",
+    "type": "har",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1",
+      "tv",
+      "car"
+    ]
+  }
+}

@@ -309,11 +309,16 @@ test('Local engine structural parity: zero circular imports, unified dispatch, i
   // A/V sync & local playback stability invariants
   const mpvBridgeSrc = fs.readFileSync(path.join(ROOT, 'entry/src/main/cpp/mpv_bridge.cpp'), 'utf8');
   const audioSyncSrc = fs.readFileSync(path.join(ETS_PLAYER_DIR, 'AudioSyncManager.ets'), 'utf8');
+  const kitAudioSyncSrc = fs.readFileSync(
+    path.join(ROOT, 'vendor/qseries-kits/qmediakit/src/main/ets/sync/QAudioSyncManager.ets'),
+    'utf8'
+  );
   assert.ok(mpvBridgeSrc.includes('"setAudioDelay"'));
   assert.ok(mpvBridgeSrc.includes('"avsync"'));
   assert.ok(mpvBridgeSrc.includes('hardwareDecode ? "vo" : "decoder+vo"'));
   assert.ok(mpvBridgeSrc.includes('{"audio-buffer", "0.2"}'));
-  assert.ok(audioSyncSrc.includes("on('preferOutputDeviceChangeForRendererInfo'"));
+  assert.ok(kitAudioSyncSrc.includes("on('preferOutputDeviceChangeForRendererInfo'"));
+  assert.ok(audioSyncSrc.includes("from '@qseries/qmediakit'") && audioSyncSrc.includes('QAudioSyncManager'));
   assert.ok(streamSrc.includes('verifyPreparedEjsSolver'));
   assert.ok(streamSrc.includes('isPlaybackBusy'));
   assert.ok(streamSrc.includes('EJS solve produced no solution'));
@@ -473,16 +478,22 @@ test('Live HLS path-segment client tags & chronological subscriptions sorting ma
 });
 
 test('PlayerGesturePolicy restricts brightness/volume to outer 25% bands and reserves middle 50% for fullscreen swipe', async () => {
+  const kitPolicyPath = path.join(ROOT, 'vendor/qseries-kits/qmediakit/src/main/ets/policy/QPlayerGesturePolicy.ets');
   const srcPath = path.join(ETS_PLAYER_DIR, 'PlayerGesturePolicy.ets');
-  const rawTs = fs.readFileSync(srcPath, 'utf8');
-  const jsCode = stripTypeScriptTypes(rawTs, { mode: 'strip' });
-  const tmpFile = path.join(os.tmpdir(), `qtube-gesture-policy-${process.pid}-${Date.now()}.mjs`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qtube-gesture-policy-'));
+  const tmpKitFile = path.join(tmpDir, 'QPlayerGesturePolicy.mjs');
+  const tmpFile = path.join(tmpDir, 'PlayerGesturePolicy.mjs');
+  fs.writeFileSync(tmpKitFile, stripTypeScriptTypes(fs.readFileSync(kitPolicyPath, 'utf8'), { mode: 'strip' }), 'utf8');
+  const jsCode = stripTypeScriptTypes(fs.readFileSync(srcPath, 'utf8'), { mode: 'strip' }).replace(
+    /(['"])@qseries\/qmediakit\1/g,
+    JSON.stringify(pathToFileURL(tmpKitFile).href)
+  );
   fs.writeFileSync(tmpFile, jsCode, 'utf8');
   let policy;
   try {
     policy = await import(pathToFileURL(tmpFile).href);
   } finally {
-    try { fs.unlinkSync(tmpFile); } catch (_) {}
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
   }
 
   const W = 400;

@@ -150,10 +150,17 @@ test('Phase 1.2: packed server.mjs bundle shrinks dramatically (<250 KiB vs 860 
 
 test('Phase 1.1: ArkTS + C++ zero-WebView cold start, HttpPool, JSVM auto-shutdown & Vulkan DMA caps', () => {
   const httpPool = readRepo('entry/src/main/ets/player/HttpPool.ets');
-  assert.ok(httpPool.includes("import { rcp } from '@kit.RemoteCommunicationKit'") &&
-    httpPool.includes('assumesHTTP3Capable: true') &&
-    httpPool.includes('maxConnectionsPerHost'),
-    'HttpPool.ets must pool HTTP/2+3 connections via HMS RemoteCommunicationKit');
+  const qHttpPool = readRepo('vendor/qseries-kits/qnetworkkit/src/main/ets/QHttpPool.ets');
+  assert.ok(httpPool.includes("'@qseries/qnetworkkit'") &&
+    httpPool.includes('QHttpPool.configurePool') &&
+    httpPool.includes('assumesHttp3Capable: true') &&
+    httpPool.includes('maxConnectionsPerHost') &&
+    httpPool.includes('retryStaleSocketOnNonIdempotent: true'),
+    'HttpPool.ets must delegate HTTP/2+3 pooling to @qseries/qnetworkkit QHttpPool');
+  assert.ok(qHttpPool.includes("import { rcp } from '@kit.RemoteCommunicationKit'") &&
+    qHttpPool.includes('assumesHTTP3Capable') &&
+    qHttpPool.includes('maxConnectionsPerHost'),
+    'QHttpPool.ets must pool HTTP/2+3 connections via HMS RemoteCommunicationKit');
 
   const qidSvc = readRepo('entry/src/main/ets/qid/QtubeQidService.ets');
   assert.ok(qidSvc.includes('COOKIE_MIRROR_STORE') &&

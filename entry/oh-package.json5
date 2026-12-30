@@ -6,6 +6,13 @@
     "libqtube_player.so": "file:./src/main/cpp/types/libqtube_player",
     "libqtube_live_solver.so": "file:./src/main/cpp/types/libqtube_live_solver",
     "libqtube_ssh.so": "file:./src/main/cpp/types/libqtube_ssh",
-    "@qmart/bug-sdk": "file:../vendor/qmart-bug-sdk"
+    "@qseries/qnetworkkit": "file:../vendor/qseries-kits/qnetworkkit",
+    "@qseries/qlocalizationkit": "file:../vendor/qseries-kits/qlocalizationkit",
+    "@qseries/qdiagnosticskit": "file:../vendor/qseries-kits/qdiagnosticskit",
+    "@qseries/qtranslatekit": "file:../vendor/qseries-kits/qtranslatekit",
+    "@qseries/qaccountkit": "file:../vendor/qseries-kits/qaccountkit",
+    "@qseries/qclouddeploykit": "file:../vendor/qseries-kits/qclouddeploykit",
+    "@qseries/quikit": "file:../vendor/qseries-kits/quikit",
+    "@qseries/qmediakit": "file:../vendor/qseries-kits/qmediakit"
   }
 }

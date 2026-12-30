@@ -1,8 +1,5 @@
-import { bundleManager, common } from '@kit.AbilityKit';
-import { appInfoManager } from '@kit.AppGalleryKit';
-import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
-import { image } from '@kit.ImageKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { common } from '@kit.AbilityKit';
+import { QAppIconApplyResult, QAppIconManager, QAppIconOption } from '@qseries/quikit';
 import { tr } from '../i18n/UiLanguage';
 
 export type AppIconGroupId = '01' | '02' | '03' | '04' | '05' | '06';
@@ -28,7 +25,6 @@ export interface AppIconApplyResult {
 }
 
 export const DEFAULT_APP_ICON_ID: string = 'qtube_default';
-const ERR_NO_ALTERNATE_ICON_ENABLED: number = 17700309;
 
 export const DEFAULT_APP_ICON_OPTION: AppIconOption = {
   id: DEFAULT_APP_ICON_ID,
@@ -98,13 +94,31 @@ export const APP_ICON_CATALOG: AppIconOption[] = [
   { id: 'qtube_06_06', index: 36, nameKey: '纯白极简黑', badgeKey: '极简', group: '06', resource: $r('app.media.app_icon_06_06') }
 ];
 
-let iconApplyQueue: Promise<void> = Promise.resolve();
-
-function enqueueIconOp<T>(op: () => Promise<T>): Promise<T> {
-  const result = iconApplyQueue.then(op, op);
-  iconApplyQueue = result.then(() => undefined, () => undefined);
-  return result;
+function buildQAppIconOptions(): QAppIconOption[] {
+  const options: QAppIconOption[] = [{
+    id: DEFAULT_APP_ICON_ID,
+    alternateIconName: '',
+    mediaResource: DEFAULT_APP_ICON_OPTION.resource
+  }];
+  for (let i = 0; i < APP_ICON_CATALOG.length; i++) {
+    const item = APP_ICON_CATALOG[i];
+    options.push({
+      id: item.id,
+      alternateIconName: item.id,
+      mediaResource: item.resource
+    });
+  }
+  return options;
 }
+
+const QTUBE_APP_ICON_MANAGER: QAppIconManager = new QAppIconManager({
+  logTag: 'VideoLink',
+  defaultSelection: DEFAULT_APP_ICON_ID,
+  defaultLightId: DEFAULT_APP_ICON_ID,
+  defaultDarkId: DEFAULT_APP_ICON_ID,
+  options: buildQAppIconOptions(),
+  resolveMediaResource: (effectiveId: string): Resource => findAppIconById(effectiveId).resource
+});
 
 export function normalizeAppIconId(id?: string): string {
   if (id === DEFAULT_APP_ICON_ID) {
@@ -155,158 +169,32 @@ export function getAppIconRows(group: AppIconGroupId): AppIconOption[][] {
   return rows;
 }
 
-async function readEnabledAlternateIconName(): Promise<string | undefined> {
-  try {
-    const list: bundleManager.AlternateIconInfo[] = await bundleManager.getAlternateIcons();
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].enabled) {
-        return list[i].iconName;
-      }
-    }
-    return '';
-  } catch (_) {
-    return undefined;
-  }
-}
-
-async function applyMissionWindowIconDirect(
-  context: common.UIAbilityContext,
-  safe: string,
-  isStale?: () => boolean
-): Promise<boolean> {
-  if (isStale?.()) {
-    return false;
-  }
-  try {
-    const option = findAppIconById(safe);
-    const bytes = await context.resourceManager.getMediaContent(option.resource.id);
-    if (isStale?.()) {
-      return false;
-    }
-    const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    const source = image.createImageSource(buffer);
-    if (!source) {
-      return false;
-    }
-    let pixelMap: image.PixelMap | undefined;
-    try {
-      pixelMap = await source.createPixelMap();
-      if (isStale?.()) {
-        return false;
-      }
-      await context.setMissionWindowIcon(pixelMap);
-      return true;
-    } finally {
-      if (pixelMap) {
-        await pixelMap.release().catch(() => {});
-      }
-      await source.release().catch(() => {});
-    }
-  } catch (_) {
-    return false;
-  }
-}
-
 export function syncSavedAppIconOnLaunch(
   context: common.UIAbilityContext,
   iconId: string,
   isStale?: () => boolean
 ): Promise<void> {
   const safe = normalizeAppIconId(iconId);
-  return enqueueIconOp(async (): Promise<void> => {
-    if (isStale?.()) {
-      return;
-    }
-    const targetName = safe === DEFAULT_APP_ICON_ID ? '' : safe;
-    const activeName = await readEnabledAlternateIconName();
-    if (isStale?.()) {
-      return;
-    }
-    if (activeName !== undefined && activeName !== targetName) {
-      try {
-        await bundleManager.setAlternateIcon(targetName);
-      } catch (error) {
-        const code = (error as BusinessError | undefined)?.code ?? 0;
-        if (!(code === ERR_NO_ALTERNATE_ICON_ENABLED && safe === DEFAULT_APP_ICON_ID)) {
-          hilog.warn(0x0, 'VideoLink', 'startup setAlternateIcon(%{public}s) failed: code=%{public}d', safe, code);
-        }
-      }
-    }
-    if (isStale?.()) {
-      return;
-    }
-    if (safe !== DEFAULT_APP_ICON_ID) {
-      await applyMissionWindowIconDirect(context, safe, isStale);
-    }
-  });
+  return QTUBE_APP_ICON_MANAGER.syncOnLaunch(context, safe, undefined, isStale, true);
 }
 
-export function applyAppIconSelection(
+export async function applyAppIconSelection(
   context: common.UIAbilityContext,
   iconId: string,
   isStale?: () => boolean
 ): Promise<AppIconApplyResult> {
   const safe = normalizeAppIconId(iconId);
-  return enqueueIconOp(async (): Promise<AppIconApplyResult> => {
-    if (isStale?.()) {
-      return { desktopUpdated: false, missionUpdated: false, agcCode: 0 };
-    }
-    let desktopUpdated = false;
-    let agcCode = 0;
-    const targetName = safe === DEFAULT_APP_ICON_ID ? '' : safe;
-
-    // 1. Primary: HarmonyOS native offline desktop alternate icon switching (`bundleManager.setAlternateIcon`)
-    try {
-      await bundleManager.setAlternateIcon(targetName);
-      desktopUpdated = true;
-    } catch (error) {
-      const code = (error as BusinessError | undefined)?.code ?? 0;
-      if (code === ERR_NO_ALTERNATE_ICON_ENABLED && safe === DEFAULT_APP_ICON_ID) {
-        desktopUpdated = true;
-      } else {
-        agcCode = code;
-        const activeName = await readEnabledAlternateIconName();
-        if (activeName === targetName) {
-          desktopUpdated = true;
-          agcCode = 0;
-        } else {
-          hilog.warn(0x0, 'VideoLink', 'setAlternateIcon(%{public}s) failed: code=%{public}d', safe, code);
-        }
-      }
-    }
-    if (isStale?.()) {
-      return { desktopUpdated, missionUpdated: false, agcCode };
-    }
-
-    // 2. Fallback: AppGallery dynamic icon for older HarmonyOS builds without native alternateIcons
-    if (!desktopUpdated && canIUse('SystemCapability.AppGalleryService.AppInfoManager') && deviceInfo.deviceType !== 'tv') {
-      try {
-        if (safe === DEFAULT_APP_ICON_ID) {
-          await appInfoManager.disableDynamicIcon();
-          desktopUpdated = true;
-        } else {
-          const dynamicIcons = await appInfoManager.queryDynamicIcons();
-          if (isStale?.()) {
-            return { desktopUpdated: false, missionUpdated: false, agcCode };
-          }
-          const index = APP_ICON_CATALOG.findIndex((option: AppIconOption) => option.id === safe);
-          const exact = dynamicIcons.find((item: appInfoManager.DynamicIconInfo) => item.iconId === safe);
-          const targetId = exact ? exact.iconId :
-            (index >= 0 && index < dynamicIcons.length ? dynamicIcons[index].iconId : safe);
-          await appInfoManager.selectDynamicIcon(targetId);
-          desktopUpdated = true;
-        }
-      } catch (error) {
-        const fallbackCode = (error as BusinessError | undefined)?.code ?? 0;
-        if (fallbackCode !== 0) {
-          agcCode = fallbackCode;
-        }
-      }
-    }
-    if (isStale?.()) {
-      return { desktopUpdated, missionUpdated: false, agcCode };
-    }
-    const missionUpdated = await applyMissionWindowIconDirect(context, safe, isStale);
-    return { desktopUpdated, missionUpdated, agcCode };
-  });
+  const catalogIndex = APP_ICON_CATALOG.findIndex((option: AppIconOption) => option.id === safe);
+  const res: QAppIconApplyResult = await QTUBE_APP_ICON_MANAGER.applySelection(
+    context,
+    safe,
+    undefined,
+    isStale,
+    catalogIndex >= 0 ? catalogIndex : undefined
+  );
+  return {
+    desktopUpdated: res.desktopUpdated,
+    missionUpdated: res.missionUpdated,
+    agcCode: res.errorCode
+  };
 }

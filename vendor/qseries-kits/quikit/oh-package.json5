@@ -1,0 +1,11 @@
+{
+  "name": "@qseries/quikit",
+  "version": "1.1.0",
+  "description": "Shared HarmonyOS NEXT (API 24-26+) V1/V2-safe UI Kit for Q-series apps: explicit theme tokens, unified Liquid Glass material & fallback modifiers, responsive layout/split/rail policies, dynamic app icon manager, and atomic ArkUI controls.",
+  "main": "Index.ets",
+  "author": "Q Studio",
+  "license": "MIT",
+  "dependencies": {
+    "@qseries/qlocalizationkit": "file:../qlocalizationkit"
+  }
+}

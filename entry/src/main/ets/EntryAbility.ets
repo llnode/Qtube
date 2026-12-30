@@ -5,7 +5,7 @@ import { display, window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { QmartBugSdk } from '@qmart/bug-sdk';
+import { QBugReporter } from '@qseries/qdiagnosticskit';
 import {
   AUTO_TRANSLATE_CAPTIONS_KEY,
   AUTOPLAY_NEXT_KEY,
@@ -73,7 +73,7 @@ export default class EntryAbility extends UIAbility {
     BridgePreferences.load(this.context).catch(() => {});
     TranslationPreferences.load(this.context).catch(() => {});
     QtubeQidService.init(this.context).catch(() => {});
-    QmartBugSdk.init(this.context, {
+    QBugReporter.init(this.context, {
       endpoint: 'https://mart.qabc.net',
       ingestKey: 'qmb_live_WojYb_d_VW8yHO1Vfk43_eRso1_Rm9Je',
       authTokenProvider: () => QtubeQidService.getBearerToken(),
@@ -103,7 +103,7 @@ export default class EntryAbility extends UIAbility {
         'glassIntensity': AppStorage.get<string>(GLASS_INTENSITY_KEY) ?? DEFAULT_GLASS_INTENSITY
       })
     });
-    QmartBugSdk.addBreadcrumb('app', 'EntryAbility created');
+    QBugReporter.addBreadcrumb('app', 'EntryAbility created');
     this.context.setMissionContinueState(AbilityConstant.ContinueState.INACTIVE).catch(() => {});
     this.sweepStaleRelayDirs();
     const shaderCacheDir = this.context.cacheDir + '/mpv-shaders';

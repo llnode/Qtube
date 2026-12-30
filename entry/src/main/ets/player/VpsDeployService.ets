@@ -1,5 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
+import {
+  compareServerVersions,
+  extractDeployFailureDetail,
+  extractEndpointHost,
+  isServerUpgradeAvailable,
+  shellSingleQuote
+} from '@qseries/qclouddeploykit';
 import { tr, trf } from '../i18n/UiLanguage';
 import qtubeSsh, { SshExecResult, SshTestResult } from 'libqtube_ssh.so';
 
@@ -59,31 +66,14 @@ export interface VpsInstallOutput {
 }
 
 export function compareSemver(a: string, b: string): number {
-  const parse = (raw: string): number[] | null => {
-    const clean = (raw || '').trim().replace(/^v/i, '').split(/[-+]/)[0];
-    if (!/^\d+(?:\.\d+){0,2}$/.test(clean)) return null;
-    const parts = clean.split('.').map((n: string) => Number(n));
-    while (parts.length < 3) parts.push(0);
-    return parts;
-  };
-  const pa = parse(a);
-  const pb = parse(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
-  }
-  return 0;
+  return compareServerVersions(a, b);
 }
 
 export function isBridgeApiUpgradeAvailable(
   remoteVersion: string,
   targetVersion: string = BUNDLED_BRIDGE_API_VERSION
 ): boolean {
-  const cleanRemote = (remoteVersion || '').trim().replace(/^v/i, '');
-  const cleanTarget = (targetVersion || '').trim().replace(/^v/i, '');
-  if (!cleanRemote || !cleanTarget) return false;
-  if (!/^\d+(?:\.\d+){0,2}/.test(cleanRemote) || !/^\d+(?:\.\d+){0,2}/.test(cleanTarget)) return false;
-  return compareSemver(cleanRemote, cleanTarget) < 0;
+  return isServerUpgradeAvailable(remoteVersion, targetVersion);
 }
 
 export function hasSavedVpsSshCredentials(rawHost: string, username: string, password: string): boolean {
@@ -131,15 +121,7 @@ export function normalizeDomainInput(raw: string): string {
 }
 
 export function extractHostFromBridgeUrl(rawUrl: string): string {
-  const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return '';
-  const withoutScheme = trimmed.replace(/^https?:\/\//i, '');
-  const hostPort = withoutScheme.split('/')[0] || '';
-  if (hostPort.startsWith('[')) {
-    const end = hostPort.indexOf(']');
-    return end > 1 ? hostPort.slice(1, end) : '';
-  }
-  return hostPort.split(':')[0].trim();
+  return extractEndpointHost(rawUrl);
 }
 
 export function isIpOnlyBridgeUrl(rawUrl: string): boolean {
@@ -197,11 +179,6 @@ export function buildHubUrlFromBridgeUrl(rawUrl: string): string {
 export function isSharedSubpathBridgeUrl(rawUrl: string): boolean {
   const trimmed = (rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
   return trimmed.startsWith('https://') && trimmed.endsWith(QTUBE_PATH_PREFIX);
-}
-
-function shellSingleQuote(value: string): string {
-  const clean = (value || '').replace(/[\r\n\0]/g, '');
-  return `'${clean.replace(/'/g, "'\\''")}'`;
 }
 
 function normalizePathPrefixInput(raw?: string): string {
@@ -263,22 +240,10 @@ export function buildRemoteDeployCommand(
 
 export function summarizeSshError(execRes: SshExecResult, fallback: string): string {
   const base = (execRes.error || '').trim() || fallback;
-  const rawLines = ((execRes.stderr || '') + '\n' + (execRes.stdout || ''))
-    .split(/\r?\n/)
-    .map((s: string) => s.trim())
-    .filter((s: string) => s.length > 0 && !s.includes('Ignoring unknown extended header keyword'));
-  let bestLine = '';
-  for (let i = rawLines.length - 1; i >= 0; i--) {
-    const line = rawLines[i];
-    if (line.includes('[ERROR]')) {
-      bestLine = line.replace(/^.*\[ERROR\]\s*/, '').trim();
-      break;
-    }
-  }
-  if (!bestLine && rawLines.length > 0) {
-    bestLine = rawLines[rawLines.length - 1];
-  }
-  if (bestLine && !base.includes(bestLine) && !bestLine.startsWith('QTUBE_INSTALL_RESULT=')) {
+  const bestLine = extractDeployFailureDetail(execRes.stderr || '', execRes.stdout || '')
+    .replace(/^.*\[ERROR\]\s*/, '')
+    .trim();
+  if (bestLine && !base.includes(bestLine)) {
     return `${base}：${bestLine.slice(0, 180)}`;
   }
   return base;

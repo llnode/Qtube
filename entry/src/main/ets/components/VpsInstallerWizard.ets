@@ -35,7 +35,8 @@ import {
   QidCloudServerSummary,
   QidCloudVault,
   QidDeployedAppInfo
-} from '../qid/QidCloudVault';
+} from '@qseries/qaccountkit';
+import { redactDeployLogLine } from '@qseries/qclouddeploykit';
 import { QID_ISSUER, QID_SIGNED_IN_KEY, QtubeQidService } from '../qid/QtubeQidService';
 
 const INK = $r('app.color.page_text');
@@ -256,12 +257,12 @@ export struct VpsInstallerWizard {
   }
 
   private appendLog(line: string): void {
-    const clean = (line || '').trim();
-    if (!clean) return;
-    let safeLine = clean;
-    if (clean.startsWith('QTUBE_INSTALL_RESULT=') || clean.startsWith('QCLOUD_GATEWAY_RESULT=')) {
+    const redacted = redactDeployLogLine(line, ['QTUBE_INSTALL_RESULT=', 'QCLOUD_GATEWAY_RESULT=']).trim();
+    if (!redacted) return;
+    let safeLine = redacted;
+    if (redacted === '[qcloud] Installer result received (credentials redacted)') {
       safeLine = '[qtube-installer] ' + tr('已拉取服务端配置与访问密钥', this.uiLocale);
-    } else if (clean.includes('--hub-secret')) {
+    } else if (redacted.includes('--hub-secret')) {
       safeLine = '[qtube-installer] ' + tr('正在应用 qCloud Web 后台 OIDC 认证配置…', this.uiLocale);
     }
     if (safeLine.includes('[STEP]')) {

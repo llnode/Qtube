@@ -5,8 +5,8 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { WebPowerCoordinator } from '../player/WebPowerCoordinator';
-import { QidNativePollHandle, QidSdk, QidSession } from './QidSdk';
-import { decodeJwtPayload } from './QidCrypto';
+import { decodeJwtPayload, QidNativePollHandle, QidSdk, QidSession } from '@qseries/qaccountkit';
+import { getActiveUiLocale } from '../i18n/UiLanguage';
 
 const COOKIE_MIRROR_STORE = 'qtube-yt-cookie-mirror';
 
@@ -143,6 +143,7 @@ export class QtubeQidService {
       })();
       const sdkJob = (async (): Promise<void> => {
         try {
+          QidSdk.setLocale(getActiveUiLocale());
           await QidSdk.init(context, {
             issuer: QID_ISSUER,
             clientId: QID_CLIENT_ID,

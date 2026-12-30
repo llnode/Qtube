@@ -1,0 +1,9 @@
+{
+  "name": "@qseries/qlocalizationkit",
+  "version": "1.1.0",
+  "description": "Shared HarmonyOS NEXT 24-language runtime localization engine, locale normalization policy, RTL helpers, and common UI string pack for Q-series apps and kits.",
+  "main": "Index.ets",
+  "author": "Q Studio",
+  "license": "MIT",
+  "dependencies": {}
+}

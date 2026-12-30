@@ -1,38 +1,28 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import {
+  QOpenAiTranslateOptions,
+  QTranslateClient,
+  QTranslateConfig,
+  validateOpenAiCompletionsUrl as validateKitOpenAiUrl
+} from '@qseries/qtranslatekit';
 import { tr } from '../i18n/UiLanguage';
 import { isBridgeActiveNow } from './BridgePreferences';
 import { RemoteBridgeClient } from './RemoteBridgeClient';
 import {
-  BingTranslatorSession,
-  buildBingTranslateFormBody,
-  buildBingTranslateUrl,
-  buildOpenAiTranslationPayload,
   defaultTranslationConfig,
-  extractBingCookieHeader,
-  isBingCaptchaResponse,
-  isBingSessionErrorResponse,
   maskTranslationSecret,
-  normalizeBingOrigin,
   normalizeTranslationProvider,
   normalizeTranslationTargetPref,
-  parseBingTranslateJson,
-  parseBingTranslatorSessionHtml,
-  parseOpenAiTranslationResponse,
   resolveTranslationTargetCode,
   TranslationConfig,
   TranslationProvider,
-  translationProviderLabel,
-  validateOpenAiCompletionsUrl
+  translationProviderLabel
 } from './TranslationConfig';
 
 const TAG = 'QtubeTranslate';
 const STORE = 'qtube-translation';
-const BING_DEFAULT_PAGE_URL = 'https://www.bing.com/translator';
-const BING_DESKTOP_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36';
 
 export const TRANSLATION_PROVIDER_KEY = 'qtubeTranslationProvider';
 export const TRANSLATION_TARGET_KEY = 'qtubeTranslationTargetLang';
@@ -136,9 +126,6 @@ export class TranslationPreferences {
 }
 
 export class TranslationService {
-  private static bingSession: BingTranslatorSession | null = null;
-  private static bingReqSeq: number = 0;
-
   static activeProviderLabel(cfg: TranslationConfig, uiLocale: string): string {
     if (cfg.provider === 'openai_compatible' && cfg.aiModel.trim().length > 0) {
       return cfg.aiModel.trim();
@@ -146,212 +133,187 @@ export class TranslationService {
     return tr(translationProviderLabel(cfg.provider), uiLocale);
   }
 
-  private static formatHttpError(err: Object, uiLocale: string): string {
+  private static formatErrorMessage(rawMessage: string, provider: TranslationProvider, uiLocale: string): string {
+    const trimmed = (rawMessage || '').trim();
+    const lower = trimmed.toLowerCase();
+    if (lower.includes('2300028') || lower.includes('1007900028') ||
+      lower.includes('timed out') || lower.includes('timeout')) {
+      return tr('连接翻译服务超时', uiLocale);
+    }
+    if (lower.includes('2300006') || lower.includes('2300007') ||
+      lower.includes('2300035') || lower.includes('2300052') ||
+      lower.includes('2300055') || lower.includes('2300056') ||
+      lower.includes('1007900006') || lower.includes('1007900007') ||
+      lower.includes('1007900035') || lower.includes('1007900052') ||
+      lower.includes('1007900055') || lower.includes('1007900056') ||
+      lower.includes('could not connect') || lower.includes('could not resolve') ||
+      lower.includes('connection reset') || lower.includes('broken pipe') ||
+      lower.includes('srcipnotequal') || lower.includes('netidchange')) {
+      return tr('无法连接翻译服务，请检查网络或代理', uiLocale);
+    }
+    if (provider === 'bing') {
+      if (lower.includes('obtain bing translator session')) {
+        return tr('无法获取 Microsoft 翻译凭证', uiLocale);
+      }
+      if (lower.includes('captcha')) {
+        return tr('Microsoft 翻译触发验证，请稍后重试或切换引擎', uiLocale);
+      }
+      const bingHttp = /^Bing Translator HTTP (\d+)$/i.exec(trimmed);
+      if (bingHttp) {
+        return tr('翻译失败，请重试', uiLocale) + ' (HTTP ' + bingHttp[1] + ')';
+      }
+    }
+    if (provider === 'openai_compatible') {
+      if (lower.includes('failed to parse openai-compatible response')) {
+        return tr('AI 翻译返回内容为空，请检查模型名称与端点', uiLocale);
+      }
+      const aiHttp = /^OpenAI-compatible HTTP (\d+)$/i.exec(trimmed);
+      if (aiHttp) {
+        return tr('AI 翻译请求失败', uiLocale) + ' (HTTP ' + aiHttp[1] + ')';
+      }
+    }
+    if (provider === 'google') {
+      const gHttp = /^Google (?:GTX|clients5) HTTP (\d+)$/i.exec(trimmed);
+      if (gHttp) {
+        return tr('翻译失败，请重试', uiLocale) + ' (HTTP ' + gHttp[1] + ')';
+      }
+    }
+    if (trimmed.length > 0) {
+      return maskTranslationSecret(trimmed);
+    }
+    return tr('翻译失败，请重试', uiLocale);
+  }
+
+  private static formatHttpError(err: Object, uiLocale: string, provider: TranslationProvider = 'google'): string {
     const rec = err as Record<string, Object>;
     const code = Number(rec?.['code'] ?? 0);
     const msg = err instanceof Error
       ? err.message
       : (typeof rec?.['message'] === 'string' ? (rec['message'] as string).trim() : '');
-    if (code === 2300028) {
+    if (code === 2300028 || code === 1007900028) {
       return tr('连接翻译服务超时', uiLocale);
     }
-    if (code === 2300006 || code === 2300007) {
+    if (code === 2300006 || code === 2300007 || code === 2300035 ||
+      code === 2300052 || code === 2300055 || code === 2300056 ||
+      code === 1007900006 || code === 1007900007 || code === 1007900035 ||
+      code === 1007900052 || code === 1007900055 || code === 1007900056) {
       return tr('无法连接翻译服务，请检查网络或代理', uiLocale);
     }
-    if (msg) {
-      return maskTranslationSecret(msg);
-    }
-    return tr('翻译失败，请重试', uiLocale);
+    return TranslationService.formatErrorMessage(msg, provider, uiLocale);
   }
 
-  private static extractLocationHeader(headerObj: Object | null | undefined): string {
-    if (!headerObj || typeof headerObj !== 'object') {
-      return '';
-    }
-    const map = headerObj as Record<string, Object | null | undefined>;
-    const keys = Object.keys(map);
-    for (let i = 0; i < keys.length; i++) {
-      if (keys[i].toLowerCase() === 'location') {
-        const val = map[keys[i]];
-        if (typeof val === 'string') return val.trim();
-        if (Array.isArray(val) && val.length > 0 && typeof val[0] === 'string') {
-          return (val[0] as string).trim();
-        }
-      }
-    }
-    return '';
-  }
-
-  private static async fetchBingSession(forceFresh: boolean): Promise<BingTranslatorSession | null> {
-    if (!forceFresh && TranslationService.bingSession && Date.now() < TranslationService.bingSession.expiresAtMs) {
-      return TranslationService.bingSession;
-    }
-    let currentUrl = BING_DEFAULT_PAGE_URL;
-    let cookieHeader = '';
-    for (let hop = 0; hop < 3; hop++) {
-      const client = http.createHttp();
-      try {
-        const reqHeaders: Record<string, string> = {
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-          'User-Agent': BING_DESKTOP_UA
-        };
-        if (cookieHeader) {
-          reqHeaders['Cookie'] = cookieHeader;
-        }
-        const resp = await client.request(currentUrl, {
-          method: http.RequestMethod.GET,
-          header: reqHeaders,
-          expectDataType: http.HttpDataType.STRING,
-          usingCache: false,
-          connectTimeout: 8000,
-          readTimeout: 10000
-        });
-        cookieHeader = extractBingCookieHeader(cookieHeader, resp.header);
-        if (resp.responseCode >= 300 && resp.responseCode < 400) {
-          const loc = TranslationService.extractLocationHeader(resp.header);
-          if (loc) {
-            const next = loc.startsWith('http')
-              ? loc
-              : normalizeBingOrigin(currentUrl) + (loc.startsWith('/') ? '' : '/') + loc;
-            if (!/^https:\/\/(?:www\.|global\.|cn\.)?bing\.com(?:[/:?#]|$)/i.test(next)) {
-              return null;
-            }
-            currentUrl = next;
-            continue;
-          }
-        }
-        const html = typeof resp.result === 'string' ? resp.result : '';
-        if (resp.responseCode >= 200 && resp.responseCode < 300 && html.length > 200) {
-          const session = parseBingTranslatorSessionHtml(html, normalizeBingOrigin(currentUrl), Date.now(), cookieHeader);
-          if (session) {
-            TranslationService.bingSession = session;
-            TranslationService.bingReqSeq = 0;
-            return session;
-          }
-          return null;
-        }
-        return null;
-      } catch (err) {
-        hilog.warn(0x0, TAG, 'Bing session fetch failed: %{public}s',
-          maskTranslationSecret(String((err as Error)?.message || err)));
-        return null;
-      } finally {
-        try { client.destroy(); } catch (_) {}
-      }
-    }
-    return null;
-  }
-
-  private static async translateViaBingDirect(text: string, targetCode: string, uiLocale: string): Promise<TranslationResult> {
+  private static async translateViaBingDirect(
+    text: string,
+    targetCode: string,
+    uiLocale: string,
+    sourceLang: string,
+    bypassCache: boolean
+  ): Promise<TranslationResult> {
     const label = tr(translationProviderLabel('bing'), uiLocale);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const session = await TranslationService.fetchBingSession(attempt > 0);
-      if (!session) {
-        return {
-          ok: false,
-          translatedText: '',
-          provider: 'bing',
-          providerLabel: label,
-          targetLang: targetCode,
-          error: tr('无法获取 Microsoft 翻译凭证', uiLocale)
-        };
-      }
-      TranslationService.bingReqSeq = Math.min(999, TranslationService.bingReqSeq + 1);
-      const url = buildBingTranslateUrl(session, TranslationService.bingReqSeq);
-      const body = buildBingTranslateFormBody(text, targetCode, session);
-      const reqHeaders: Record<string, string> = {
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'Accept': 'application/json, text/plain, */*',
-        'Origin': session.origin,
-        'Referer': session.origin + '/translator',
-        'User-Agent': BING_DESKTOP_UA
-      };
-      if (session.cookieHeader) {
-        reqHeaders['Cookie'] = session.cookieHeader;
-      }
-      const client = http.createHttp();
-      try {
-        const resp = await client.request(url, {
-          method: http.RequestMethod.POST,
-          header: reqHeaders,
-          extraData: body,
-          expectDataType: http.HttpDataType.STRING,
-          usingCache: false,
-          connectTimeout: 8000,
-          readTimeout: 12000
-        });
-        session.cookieHeader = extractBingCookieHeader(session.cookieHeader, resp.header);
-        const rawText = typeof resp.result === 'string' ? resp.result : '';
-        if (resp.responseCode >= 200 && resp.responseCode < 300) {
-          const out = parseBingTranslateJson(rawText);
-          if (out) {
-            return {
-              ok: true,
-              translatedText: out,
-              provider: 'bing',
-              providerLabel: label,
-              targetLang: targetCode,
-              error: ''
-            };
-          }
-          if (isBingCaptchaResponse(rawText)) {
-            return {
-              ok: false,
-              translatedText: '',
-              provider: 'bing',
-              providerLabel: label,
-              targetLang: targetCode,
-              error: tr('Microsoft 翻译触发验证，请稍后重试或切换引擎', uiLocale)
-            };
-          }
-          if (attempt === 0 && isBingSessionErrorResponse(rawText)) {
-            TranslationService.bingSession = null;
-            continue;
-          }
-        } else if (attempt === 0 && (resp.responseCode === 400 || resp.responseCode === 401 || resp.responseCode === 403)) {
-          TranslationService.bingSession = null;
-          continue;
-        }
-        return {
-          ok: false,
-          translatedText: '',
-          provider: 'bing',
-          providerLabel: label,
-          targetLang: targetCode,
-          error: tr('翻译失败，请重试', uiLocale) + ' (HTTP ' + resp.responseCode.toString() + ')'
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          translatedText: '',
-          provider: 'bing',
-          providerLabel: label,
-          targetLang: targetCode,
-          error: TranslationService.formatHttpError(err as Object, uiLocale)
-        };
-      } finally {
-        try { client.destroy(); } catch (_) {}
-      }
-    }
-    return {
-      ok: false,
-      translatedText: '',
-      provider: 'bing',
-      providerLabel: label,
-      targetLang: targetCode,
-      error: tr('翻译失败，请重试', uiLocale)
+    const qCfg: QTranslateConfig = {
+      providers: ['bing'],
+      targetLocale: targetCode,
+      uiLocale: uiLocale,
+      sourceLangHint: sourceLang,
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 12000,
+      bypassCache: bypassCache,
+      manualProbe: true,
+      skipLanguageGuard: false
     };
+    try {
+      const res = await QTranslateClient.shared.translateText(text, qCfg);
+      if (res.ok && res.text.trim().length > 0) {
+        return {
+          ok: true,
+          translatedText: res.text,
+          provider: 'bing',
+          providerLabel: label,
+          targetLang: targetCode,
+          error: ''
+        };
+      }
+      return {
+        ok: false,
+        translatedText: '',
+        provider: 'bing',
+        providerLabel: label,
+        targetLang: targetCode,
+        error: TranslationService.formatErrorMessage(res.error, 'bing', uiLocale)
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        translatedText: '',
+        provider: 'bing',
+        providerLabel: label,
+        targetLang: targetCode,
+        error: TranslationService.formatHttpError(err as Object, uiLocale, 'bing')
+      };
+    }
+  }
+
+  private static async translateViaGoogleDirect(
+    text: string,
+    targetCode: string,
+    uiLocale: string,
+    sourceLang: string,
+    bypassCache: boolean
+  ): Promise<TranslationResult> {
+    const label = tr(translationProviderLabel('google'), uiLocale);
+    const qCfg: QTranslateConfig = {
+      providers: ['google_gtx', 'google_clients5'],
+      targetLocale: targetCode,
+      uiLocale: uiLocale,
+      sourceLangHint: sourceLang,
+      connectTimeoutMs: 8000,
+      readTimeoutMs: 12000,
+      bypassCache: bypassCache,
+      manualProbe: true,
+      skipLanguageGuard: false
+    };
+    try {
+      const res = await QTranslateClient.shared.translateText(text, qCfg);
+      if (res.ok && res.text.trim().length > 0) {
+        return {
+          ok: true,
+          translatedText: res.text,
+          provider: 'google',
+          providerLabel: label,
+          targetLang: targetCode,
+          error: ''
+        };
+      }
+      return {
+        ok: false,
+        translatedText: '',
+        provider: 'google',
+        providerLabel: label,
+        targetLang: targetCode,
+        error: TranslationService.formatErrorMessage(res.error, 'google', uiLocale)
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        translatedText: '',
+        provider: 'google',
+        providerLabel: label,
+        targetLang: targetCode,
+        error: TranslationService.formatHttpError(err as Object, uiLocale, 'google')
+      };
+    }
   }
 
   private static async translateViaOpenAi(
     text: string,
     targetCode: string,
     cfg: TranslationConfig,
-    uiLocale: string
+    uiLocale: string,
+    sourceLang: string,
+    bypassCache: boolean
   ): Promise<TranslationResult> {
     const label = cfg.aiModel.trim() || tr(translationProviderLabel('openai_compatible'), uiLocale);
-    const check = validateOpenAiCompletionsUrl(cfg.aiBaseUrl);
+    const check = validateKitOpenAiUrl(cfg.aiBaseUrl, true);
     if (!check.ok) {
       let msg = tr('请先填写有效的 API 地址', uiLocale);
       if (check.errorCode === 'https_required') {
@@ -378,46 +340,38 @@ export class TranslationService {
         error: tr('请先填写模型名称', uiLocale)
       };
     }
-    const payload = buildOpenAiTranslationPayload(text, targetCode, cfg.aiModel, cfg.aiSystemPrompt);
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
+    const openAiOpts: QOpenAiTranslateOptions = {
+      baseUrl: cfg.aiBaseUrl.trim(),
+      apiKey: cfg.aiApiKey.trim(),
+      model: cfg.aiModel.trim(),
+      systemPrompt: cfg.aiSystemPrompt.trim(),
+      temperature: 0.2,
+      allowLanHttp: true,
+      allowEmptyApiKey: true,
+      plainSingleText: true
     };
-    const key = cfg.aiApiKey.trim();
-    if (key) {
-      headers['Authorization'] = 'Bearer ' + key;
-    }
-    const client = http.createHttp();
+    const qCfg: QTranslateConfig = {
+      providers: ['openai_compatible'],
+      targetLocale: targetCode,
+      uiLocale: uiLocale,
+      sourceLangHint: sourceLang,
+      openai: openAiOpts,
+      openaiConnectTimeoutMs: 10000,
+      openaiReadTimeoutMs: 25000,
+      bypassCache: bypassCache,
+      manualProbe: true,
+      skipLanguageGuard: false
+    };
     try {
-      const resp = await client.request(check.url, {
-        method: http.RequestMethod.POST,
-        header: headers,
-        extraData: JSON.stringify(payload),
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false,
-        connectTimeout: 10000,
-        readTimeout: 25000
-      });
-      const rawBody = typeof resp.result === 'string' ? resp.result : '';
-      if (resp.responseCode >= 200 && resp.responseCode < 300) {
-        const out = parseOpenAiTranslationResponse(rawBody);
-        if (out) {
-          return {
-            ok: true,
-            translatedText: out,
-            provider: 'openai_compatible',
-            providerLabel: label,
-            targetLang: targetCode,
-            error: ''
-          };
-        }
+      const res = await QTranslateClient.shared.translateText(text, qCfg);
+      if (res.ok && res.text.trim().length > 0) {
         return {
-          ok: false,
-          translatedText: '',
+          ok: true,
+          translatedText: res.text,
           provider: 'openai_compatible',
           providerLabel: label,
           targetLang: targetCode,
-          error: tr('AI 翻译返回内容为空，请检查模型名称与端点', uiLocale)
+          error: ''
         };
       }
       return {
@@ -426,7 +380,7 @@ export class TranslationService {
         provider: 'openai_compatible',
         providerLabel: label,
         targetLang: targetCode,
-        error: tr('AI 翻译请求失败', uiLocale) + ' (HTTP ' + resp.responseCode.toString() + ')'
+        error: TranslationService.formatErrorMessage(res.error, 'openai_compatible', uiLocale)
       };
     } catch (err) {
       return {
@@ -435,18 +389,17 @@ export class TranslationService {
         provider: 'openai_compatible',
         providerLabel: label,
         targetLang: targetCode,
-        error: TranslationService.formatHttpError(err as Object, uiLocale)
+        error: TranslationService.formatHttpError(err as Object, uiLocale, 'openai_compatible')
       };
-    } finally {
-      try { client.destroy(); } catch (_) {}
     }
   }
 
-  static async translateWithConfig(
+  private static async runTranslate(
     text: string,
     cfg: TranslationConfig,
     uiLocale: string,
-    sourceLang: string = 'auto'
+    sourceLang: string,
+    bypassCache: boolean
   ): Promise<TranslationResult> {
     const clean = (text || '').trim();
     const targetCode = resolveTranslationTargetCode(cfg.targetLang, uiLocale);
@@ -461,7 +414,7 @@ export class TranslationService {
       };
     }
     if (cfg.provider === 'openai_compatible') {
-      return await TranslationService.translateViaOpenAi(text, targetCode, cfg, uiLocale);
+      return await TranslationService.translateViaOpenAi(text, targetCode, cfg, uiLocale, sourceLang, bypassCache);
     }
     if (cfg.provider === 'bing') {
       if (isBridgeActiveNow()) {
@@ -482,32 +435,44 @@ export class TranslationService {
             maskTranslationSecret(String((err as Error)?.message || err)));
         }
       }
-      return await TranslationService.translateViaBingDirect(text, targetCode, uiLocale);
+      return await TranslationService.translateViaBingDirect(text, targetCode, uiLocale, sourceLang, bypassCache);
     }
-    try {
-      const res = await RemoteBridgeClient.translateText(text, targetCode, sourceLang, 'google');
-      return {
-        ok: true,
-        translatedText: res.translatedText || text,
-        provider: 'google',
-        providerLabel: tr(translationProviderLabel('google'), uiLocale),
-        targetLang: targetCode,
-        error: ''
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        translatedText: '',
-        provider: 'google',
-        providerLabel: tr(translationProviderLabel('google'), uiLocale),
-        targetLang: targetCode,
-        error: TranslationService.formatHttpError(err as Object, uiLocale)
-      };
+    if (isBridgeActiveNow()) {
+      try {
+        const res = await RemoteBridgeClient.translateText(text, targetCode, sourceLang, 'google');
+        return {
+          ok: true,
+          translatedText: res.translatedText || text,
+          provider: 'google',
+          providerLabel: tr(translationProviderLabel('google'), uiLocale),
+          targetLang: targetCode,
+          error: ''
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          translatedText: '',
+          provider: 'google',
+          providerLabel: tr(translationProviderLabel('google'), uiLocale),
+          targetLang: targetCode,
+          error: TranslationService.formatHttpError(err as Object, uiLocale, 'google')
+        };
+      }
     }
+    return await TranslationService.translateViaGoogleDirect(text, targetCode, uiLocale, sourceLang, bypassCache);
+  }
+
+  static async translateWithConfig(
+    text: string,
+    cfg: TranslationConfig,
+    uiLocale: string,
+    sourceLang: string = 'auto'
+  ): Promise<TranslationResult> {
+    return await TranslationService.runTranslate(text, cfg, uiLocale, sourceLang, true);
   }
 
   static async translate(text: string, uiLocale: string, sourceLang: string = 'auto'): Promise<TranslationResult> {
     const cfg = TranslationPreferences.get();
-    return await TranslationService.translateWithConfig(text, cfg, uiLocale, sourceLang);
+    return await TranslationService.runTranslate(text, cfg, uiLocale, sourceLang, false);
   }
 }

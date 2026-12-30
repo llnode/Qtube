@@ -17,9 +17,10 @@ function stripComments(source) {
     .replace(/^\s*\/\/.*$/gm, '');
 }
 
-test('Liquid Glass is always enabled by default with zero hardware/API probes or global kill switches', () => {
+test('Liquid Glass is enabled by default and delegates runtime probes and modifiers to @qseries/quikit', () => {
   const glassRaw = read('entry/src/main/ets/components/SystemGlass.ets');
   const glass = stripComments(glassRaw);
+  const kitGlass = stripComments(read('vendor/qseries-kits/quikit/src/main/ets/QGlassMaterial.ets'));
   const moduleJson = JSON.parse(read('entry/src/main/module.json5'));
   const prefs = read('entry/src/main/ets/player/PlaybackPreferences.ets');
   const index = read('entry/src/main/ets/pages/Index.ets');
@@ -33,7 +34,7 @@ test('Liquid Glass is always enabled by default with zero hardware/API probes or
     'module.json5 must declare ohos.arkui.UIMaterial.state = "enable"'
   );
 
-  // Forbidden probes / gates must never exist in executable code of SystemGlass.ets
+  // SystemGlass.ets must remain a thin facade over @qseries/quikit with no legacy probes or duplicated kill switches
   for (const forbidden of [
     'sdkApiVersion',
     'apiAvailable',
@@ -51,17 +52,27 @@ test('Liquid Glass is always enabled by default with zero hardware/API probes or
     assert.ok(!glass.includes(forbidden), `SystemGlass.ets must not contain ${forbidden}`);
   }
 
-  // Defaults must be unconditionally enabled
+  // Facade defaults and @qseries/quikit delegation
+  assert.ok(glass.includes("from '@qseries/quikit'"));
   assert.ok(glass.includes('export const SUPPORTS_FLOATING_TABS: boolean = true;'));
   assert.ok(glass.includes('export const HAS_SYSTEM_GLASS: boolean = true;'));
-  assert.match(glass, /export function hasSystemGlass\(\): boolean \{\s*return true;\s*\}/);
+  assert.match(glass, /export function hasSystemGlass\(\): boolean \{\s*return isSystemGlassActive\(\);\s*\}/);
+  assert.match(glass, /export function emptySystemMaterial\(\): uiMaterial\.Material \| undefined \{\s*return safeEmptyMaterial\(\);\s*\}/);
+  assert.match(glass, /export function createHeaderGlassMaterial\(\): uiMaterial\.ImmersiveMaterial \| undefined \{\s*return getHeaderGlassMaterial\('thin'\);\s*\}/);
+  assert.match(glass, /export function createVideoGlassMaterial\(\): uiMaterial\.ImmersiveMaterial \| undefined \{\s*return getOverlayGlassMaterial\(\);\s*\}/);
+  assert.match(glass, /getCachedGlassMaterial\('thin',\s*true,\s*true,\s*Color\.Transparent,\s*Color\.White,\s*false\)/);
+  assert.ok(glass.includes('export class HeaderGlassModifier extends QGlassSurfaceModifier'));
+  assert.ok(glass.includes('export class VideoGlassModifier extends QGlassSurfaceModifier'));
+  assert.ok(glass.includes('export class SystemGlassModifier extends QGlassSurfaceModifier'));
 
-  // Lazy getters and local try/catch fallback in modifiers & material constructors
-  assert.ok(glass.includes('private materialGetter?: () => SystemUiMaterial | undefined;'));
-  assert.ok(glass.includes('private materialGetter?: () => uiMaterial.ImmersiveMaterial | undefined;'));
-  assert.ok(glass.includes('instance.systemMaterial(material);'));
-  assert.ok(glass.includes('export function emptySystemMaterial()'));
-  assert.match(glass, /try \{\s*const style = intensity === 'subtle'[\s\S]*?const mat = new uiMaterial\.ImmersiveMaterial\(/);
+  // Delegated @qseries/quikit QGlassMaterial retains graceful low-end fallback & lazy getters
+  assert.ok(kitGlass.includes('private materialGetter?: () => SystemUiMaterial | undefined;'));
+  assert.ok(kitGlass.includes('instance.systemMaterial(mat);'));
+  assert.ok(kitGlass.includes('export function safeEmptyMaterial()'));
+  assert.ok(kitGlass.includes('export function isSystemGlassActive(): boolean'));
+  assert.ok(kitGlass.includes('MaterialState.DISABLE'));
+  assert.ok(kitGlass.includes('MaterialLevel.SMOOTH'));
+  assert.ok(kitGlass.includes('new uiMaterial.ImmersiveMaterial('));
   assert.ok(watch.includes("intensity === 'off' ? undefined : () => createPlayerGlassMaterial(intensity)"));
 
   // No broken gate should exist anywhere in Index.ets / Watch.ets either
@@ -92,21 +103,35 @@ test('Liquid Glass is always enabled by default with zero hardware/API probes or
   assert.ok(index.includes('systemMaterial: this.resolveTabMaterial()'));
   assert.equal((index.match(/\.attributeModifier\(this\.headerGlassModifier\)/g) || []).length, 4);
   assert.equal((index.match(/\.attributeModifier\(darkVideo \? this\.videoGlassModifier : this\.headerGlassModifier\)/g) || []).length, 2);
-  assert.equal((watch.match(/\.attributeModifier\(this\.transportGlassModifier\)/g) || []).length, 3);
+  assert.equal((watch.match(/\.attributeModifier\(this\.transportGlassModifier\)/g) || []).length, 5);
   assert.equal((watch.match(/\.attributeModifier\(this\.playGlassModifier\)/g) || []).length, 4);
   assert.ok(watch.includes("BlurStyle.COMPONENT_ULTRA_THICK"));
 });
 
 test('SystemGlass modifiers apply local fallback without affecting other controls when runtime throws', () => {
-  const glass = read('entry/src/main/ets/components/SystemGlass.ets');
-  assert.match(glass, /try \{\s*instance\.systemMaterial\(material\);\s*applied = true;\s*\} catch \(_\)/);
-  assert.match(glass, /if \(!applied\) \{\s*if \(emptyMat\) \{\s*try \{\s*instance\.systemMaterial\(emptyMat\);\s*\} catch \(_\) \{\}\s*\}/);
-  // Ensure no module-level mutable boolean kill switch exists
-  assert.ok(!/let\s+\w*(disabled|failed|fallback)\w*\s*[:=]/i.test(stripComments(glass)));
+  const glass = stripComments(read('entry/src/main/ets/components/SystemGlass.ets'));
+  const kitGlass = stripComments(read('vendor/qseries-kits/quikit/src/main/ets/QGlassMaterial.ets'));
+
+  // All three modifiers delegate to QGlassSurfaceModifier from @qseries/quikit
+  assert.ok(glass.includes('export class HeaderGlassModifier extends QGlassSurfaceModifier'));
+  assert.ok(glass.includes('export class VideoGlassModifier extends QGlassSurfaceModifier'));
+  assert.ok(glass.includes('export class SystemGlassModifier extends QGlassSurfaceModifier'));
+  // Ensure no module-level mutable boolean kill switch exists in SystemGlass.ets
+  assert.ok(!/let\s+\w*(disabled|failed|fallback)\w*\s*[:=]/i.test(glass));
+
+  // Verify QGlassSurfaceModifier applies local try/catch fallback without mutating global failure state
+  const modMatch = kitGlass.match(/export class QGlassSurfaceModifier[\s\S]*?\n\}/);
+  assert.ok(modMatch, 'QGlassSurfaceModifier must exist in @qseries/quikit');
+  const modBody = modMatch[0];
+  assert.match(modBody, /try \{\s*const mat = this\.materialGetter\(\);\s*if \(mat !== undefined && mat !== safeEmptyMaterial\(\)\) \{\s*instance\.systemMaterial\(mat\);\s*applied = true;\s*\}\s*\} catch \(_\)/);
+  assert.match(modBody, /if \(!applied\) \{\s*if \(this\.applyEmptyOnFallback\) \{\s*const emptyMat = safeEmptyMaterial\(\);\s*if \(emptyMat !== undefined\) \{\s*try \{\s*instance\.systemMaterial\(emptyMat\);\s*\} catch \(_\) \{\}\s*\}\s*\}/);
+  assert.ok(!modBody.includes('reportGlassRuntimeFailure'), 'QGlassSurfaceModifier catch must stay local');
+  assert.ok(!modBody.includes('glassRuntimeFailed = true'), 'QGlassSurfaceModifier catch must not globally disable glass');
 });
 
 test('Player Liquid Glass stays pure transparent with ULTRA_THIN default and no top dark scrim (Qgram parity)', () => {
   const glass = stripComments(read('entry/src/main/ets/components/SystemGlass.ets'));
+  const kitGlass = stripComments(read('vendor/qseries-kits/quikit/src/main/ets/QGlassMaterial.ets'));
   const watch = stripComments(read('entry/src/main/ets/pages/Watch.ets'));
 
   // Zero legacy dark materialColor tints anywhere in SystemGlass.ets or Watch.ets
@@ -115,25 +140,25 @@ test('Player Liquid Glass stays pure transparent with ULTRA_THIN default and no 
     assert.ok(!watch.includes(darkTint), `Watch.ets must not contain dark tint ${darkTint}`);
   }
 
-  // All enabled player glass intensities must use Color.Transparent; default/strong use ULTRA_THIN, subtle uses THIN
+  // All enabled player glass intensities must use Color.Transparent; default/strong use ultra_thin, subtle uses thin
   const fnMatch = glass.match(/export function createPlayerGlassMaterial[\s\S]*?\n\}/);
   assert.ok(fnMatch, 'createPlayerGlassMaterial must exist');
   const fnBody = fnMatch[0];
-  assert.match(fnBody, /const style = intensity === 'subtle'\s*\?\s*uiMaterial\.ImmersiveStyle\.THIN\s*:\s*uiMaterial\.ImmersiveStyle\.ULTRA_THIN;/);
-  assert.match(fnBody, /materialColor:\s*Color\.Transparent/);
-  assert.match(fnBody, /colorInvert:\s*false/);
-  assert.match(fnBody, /applyShadow:\s*false/);
-  assert.match(fnBody, /interactive:\s*false/);
-  assert.ok(!fnBody.includes('ImmersiveStyle.REGULAR'));
-  assert.ok(!fnBody.includes('ImmersiveStyle.THICK'));
+  assert.match(fnBody, /const style:\s*QGlassStyleLevel\s*=\s*intensity === 'subtle'\s*\?\s*'thin'\s*:\s*'ultra_thin';/);
+  assert.match(fnBody, /return getCachedGlassMaterial\(style,\s*false,\s*false,\s*Color\.Transparent,\s*undefined,\s*false\);/);
+  assert.ok(!fnBody.includes("'regular'"));
+  assert.ok(!fnBody.includes("'thick'"));
 
-  // Never call instance.backgroundColor(...) on the applied branch (ArkUI systemMaterial manages its own layer, matching Qgram)
-  const applyFn = glass.match(/function applyGlassWithLocalFallback[\s\S]*?\n\}/);
-  assert.ok(applyFn, 'applyGlassWithLocalFallback must exist');
-  assert.ok(!/if\s*\(applied\)\s*\{[\s\S]*?backgroundColor/.test(applyFn[0]),
-    'applyGlassWithLocalFallback must not call backgroundColor when ImmersiveMaterial applied');
+  // QGlassMaterial maps 'ultra_thin' / 'thin' cleanly and never sets backgroundColor on the applied branch
+  assert.ok(kitGlass.includes("case 'ultra_thin':\n        return uiMaterial.ImmersiveStyle.ULTRA_THIN;"));
+  assert.ok(kitGlass.includes("case 'thin':\n        return uiMaterial.ImmersiveStyle.THIN;"));
+  const modMatch = kitGlass.match(/export class QGlassSurfaceModifier[\s\S]*?\n\}/);
+  assert.ok(modMatch, 'QGlassSurfaceModifier must exist');
+  assert.ok(!/if\s*\(applied\)\s*\{[\s\S]*?backgroundColor/.test(modMatch[0]),
+    'QGlassSurfaceModifier must not call backgroundColor when ImmersiveMaterial applied');
   // SystemGlassModifier border width matches Qgram 0.75vp
-  assert.match(glass, /class SystemGlassModifier[\s\S]*?instance\.border\(\{\s*width:\s*0\.75,\s*color:\s*this\.borderColor\s*\}\);/);
+  assert.match(glass, /class SystemGlassModifier extends QGlassSurfaceModifier[\s\S]*?super\(materialGetter,\s*fallback,\s*borderColor,\s*0\.75,\s*true\);/);
+  assert.ok(modMatch[0].includes('instance.border({ width: this.rimWidth, color: this.rimColor });'));
 
   // Watch.ets matches Qgram #2EFFFFFF rim, explicit circular borderRadius, and zero top dark gradient scrim
   assert.ok(watch.includes("const VIDEO_CONTROL_BORDER = '#2EFFFFFF';"));

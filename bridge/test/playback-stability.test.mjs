@@ -500,9 +500,17 @@ test('BUG-000293/295/306/316 client hardening: double-tap ±10s zone, Shorts sub
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const readRepo = (rel) => readFileSync(join(repoRoot, rel), 'utf8');
 
+  const rawKitPolicy = readRepo('vendor/qseries-kits/qmediakit/src/main/ets/policy/QPlayerGesturePolicy.ets');
   const rawPolicy = readRepo('entry/src/main/ets/player/PlayerGesturePolicy.ets');
-  const tmpPolicy = join(tmpdir(), `qtube-doubletap-${process.pid}-${Date.now()}.mjs`);
-  writeFileSync(tmpPolicy, stripTypeScriptTypes(rawPolicy, { mode: 'strip' }), 'utf8');
+  const tmpPolicyDir = mkdtempSync(join(tmpdir(), 'qtube-doubletap-'));
+  const tmpKitPolicy = join(tmpPolicyDir, 'QPlayerGesturePolicy.mjs');
+  const tmpPolicy = join(tmpPolicyDir, 'PlayerGesturePolicy.mjs');
+  writeFileSync(tmpKitPolicy, stripTypeScriptTypes(rawKitPolicy, { mode: 'strip' }), 'utf8');
+  const strippedPolicy = stripTypeScriptTypes(rawPolicy, { mode: 'strip' }).replace(
+    /(['"])@qseries\/qmediakit\1/g,
+    JSON.stringify(pathToFileURL(tmpKitPolicy).href)
+  );
+  writeFileSync(tmpPolicy, strippedPolicy, 'utf8');
   try {
     const policy = await import(pathToFileURL(tmpPolicy).href);
     assert.equal(policy.DOUBLE_TAP_SEEK_SECONDS, 10);
@@ -514,7 +522,7 @@ test('BUG-000293/295/306/316 client hardening: double-tap ±10s zone, Shorts sub
     assert.equal(policy.classifyDoubleTapSeekZone(80, 400, 10, 240, true, false), 'none');
     assert.equal(policy.classifyDoubleTapSeekZone(320, 400, 230, 240, true, true), 'none');
   } finally {
-    rmSync(tmpPolicy, { force: true });
+    rmSync(tmpPolicyDir, { recursive: true, force: true });
   }
 
   const watchEts = readRepo('entry/src/main/ets/pages/Watch.ets');
@@ -523,7 +531,7 @@ test('BUG-000293/295/306/316 client hardening: double-tap ±10s zone, Shorts sub
   assert.ok(watchEts.includes('this.doubleTapSeekSide') && watchEts.includes('this.clearDoubleTapSeekHud()'));
   assert.ok(watchEts.includes('RemoteBridgeClient.invalidateStreamManifest(vid);'));
 
-  const qidSdk = readRepo('entry/src/main/ets/qid/QidSdk.ets');
+  const qidSdk = readRepo('vendor/qseries-kits/qaccountkit/src/main/ets/QidSdk.ets');
   const qidSvc = readRepo('entry/src/main/ets/qid/QtubeQidService.ets');
   const bridgeClient = readRepo('entry/src/main/ets/player/RemoteBridgeClient.ets');
   assert.ok(qidSdk.includes('forceRefreshSession') && qidSdk.includes('isIdTokenFresh(cur.idToken)'));

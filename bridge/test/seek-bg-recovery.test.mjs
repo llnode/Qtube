@@ -44,14 +44,23 @@ test('mpv_bridge.cpp preserves hr-seek=yes and exact absolute seek for separate-
   assert.match(mpvPlayer, /seek\(seconds: number\): boolean[\s\S]*?bridge\.seek\(this\.id, target\)/);
 });
 
-test('HttpPool.ets evicts stale pooled RCP sessions on transport errors and retries fast failures once', () => {
+test('HttpPool.ets delegates to @qseries/qnetworkkit QHttpPool with stale-socket eviction and non-idempotent retry', () => {
   const pool = read('entry/src/main/ets/player/HttpPool.ets');
+  const qpool = read('vendor/qseries-kits/qnetworkkit/src/main/ets/QHttpPool.ets');
 
-  assert.match(pool, /function isRcpTransportError\(err: Object \| null \| undefined\): boolean/);
-  assert.match(pool, /1007900028/);
-  assert.match(pool, /srcipnotequal/);
-  assert.match(pool, /private static resetSession\(kind: HttpPoolKind, expected\?: rcp\.Session\): void/);
-  assert.match(pool, /if \(isRcpTransportError\(err as Object\)\) \{[\s\S]*?HttpPool\.resetSession\(kind, session\);[\s\S]*?if \(attempt === 0 && hadSession && \(Date\.now\(\) - attemptStart\) < 2500\) \{\s*continue;\s*\}/);
+  assert.match(pool, /from '@qseries\/qnetworkkit'/);
+  assert.match(pool, /QHttpPool\.configurePool\('youtube'/);
+  assert.match(pool, /QHttpPool\.configurePool\('bridge'/);
+  assert.match(pool, /QHttpPool\.resetAll\(\);/);
+  assert.match(pool, /retryStaleSocketOnNonIdempotent:\s*true/);
+  assert.match(pool, /QHttpPool\.requestText\(/);
+  assert.match(pool, /QHttpPool\.requestArrayBuffer\(/);
+
+  assert.match(qpool, /function isRcpTransportError\(err: Object \| null \| undefined\): boolean/);
+  assert.match(qpool, /1007900028/);
+  assert.match(qpool, /srcipnotequal/);
+  assert.match(qpool, /static resetPool\(poolName: string, expected\?: rcp\.Session\): void/);
+  assert.match(qpool, /if \(isRcpTransportError\(err as Object\)\) \{[\s\S]*?QHttpPool\.resetPool\(pool, entry\.session\);[\s\S]*?if \(rcpTry === 0 && allowStaleSocketRetry && hadSession && \(Date\.now\(\) - tryStart\) < 2500\) \{\s*continue;\s*\}/);
 });
 
 test('EntryAbility.ets resets RCP pools on foreground return after background >= 3s before publishing qtubeInBackground=false', () => {
