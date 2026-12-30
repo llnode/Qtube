@@ -1,6 +1,6 @@
 // @qseries/qmediakit — Public API Barrel Export
 
-export const QMEDIAKIT_VERSION: string = '1.1.0';
+export const QMEDIAKIT_VERSION: string = '1.1.1';
 
 // 1. Unified Player Contract & Multi-Backend Controller (V1 + V2 Dual Ergonomics)
 export {

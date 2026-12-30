@@ -1,6 +1,6 @@
 {
   "name": "@qseries/qmediakit",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Shared HarmonyOS NEXT (API 24-26+) multi-backend media engine kit for Q-series audio & video apps: AVPlayer (video + audio-only), pluggable libmpv & native C++ engine adapters, V1/V2 reactive controller, Bluetooth/NearLink A/V sync, audio/video AVSession & background playback with SSRF-safe cover art decoding, loopback Range media proxy, adaptive preloader, subtitles, and C++17 OHAudio/GLES3 helpers.",
   "main": "Index.ets",
   "author": "Q Studio",

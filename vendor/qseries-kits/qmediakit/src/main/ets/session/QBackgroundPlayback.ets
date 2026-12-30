@@ -1195,12 +1195,7 @@ export class QBackgroundPlayback {
     await QBackgroundPlayback.ensureAudioSessionActive();
     if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) return;
     const agent = await QBackgroundPlayback.buildLaunchAgent(this.context);
-    // Start continuous background task in parallel with AVSession activation so rapid
-    // foreground-to-background transitions never get suspended waiting for AVSession IPCs.
-    const continuousTaskPromise = QBackgroundPlayback.startContinuousTask(this.context, agent)
-      .catch((error: BusinessError) => {
-        hilog.warn(DOMAIN, QBackgroundPlayback.logTag, 'Parallel background audio task failed code=%{public}s', String(error.code ?? error));
-      });
+    const isColdSession = !QBackgroundPlayback.sharedSession;
     const sessionReadyPromise = (async (): Promise<void> => {
       if (!QBackgroundPlayback.sharedSession) {
         const session = await avSession.createAVSession(
@@ -1250,10 +1245,38 @@ export class QBackgroundPlayback {
         this.startAsyncCoverDecode(this.artworkUrl);
       }
     })();
-    await Promise.all([continuousTaskPromise, sessionReadyPromise]);
-    if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) return;
-    if (QBackgroundPlayback.activeTaskId === undefined) {
-      await QBackgroundPlayback.startContinuousTask(this.context, agent);
+
+    if (isColdSession) {
+      // Cold AVSession creation: serialize startContinuousTask strictly AFTER initial
+      // activate + publishPlaybackState so HarmonyOS av_session never hits
+      // SetAVPlaybackState syncExecutor timeout under concurrent backgroundTaskManager IPC.
+      await sessionReadyPromise;
+      if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) return;
+      if (QBackgroundPlayback.activeTaskId === undefined) {
+        try {
+          await QBackgroundPlayback.startContinuousTask(this.context, agent);
+        } catch (error) {
+          hilog.warn(DOMAIN, QBackgroundPlayback.logTag, 'Cold background audio task failed code=%{public}s',
+            String((error as BusinessError).code ?? error));
+          if (this.playing && !this.closed && QBackgroundPlayback.activeOwner === this &&
+            QBackgroundPlayback.activeTaskId === undefined) {
+            await QBackgroundPlayback.startContinuousTask(this.context, agent).catch(() => {});
+          }
+        }
+      }
+    } else {
+      // Warm AVSession reuse: launch continuous task in parallel with session refresh so
+      // rapid foreground-to-background transitions never stall waiting for AVSession IPCs.
+      const continuousTaskPromise = QBackgroundPlayback.startContinuousTask(this.context, agent)
+        .catch((error: BusinessError) => {
+          hilog.warn(DOMAIN, QBackgroundPlayback.logTag, 'Parallel background audio task failed code=%{public}s',
+            String(error.code ?? error));
+        });
+      await Promise.all([continuousTaskPromise, sessionReadyPromise]);
+      if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) return;
+      if (QBackgroundPlayback.activeTaskId === undefined) {
+        await QBackgroundPlayback.startContinuousTask(this.context, agent);
+      }
     }
   }
 }

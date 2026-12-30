@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "monorepo": "QSeriesKits",
-  "monorepoCommit": "b7859de5bea7f7f7bc9b7006e6c06e20868b3ba5",
+  "monorepoCommit": "8a6d46d1b2bbb878913e16f1db9fbe0a13773af6",
   "monorepoDirty": false,
-  "syncedAt": "2026-12-30T05:26:23.162214+00:00",
+  "syncedAt": "2026-12-30T05:41:06.660364+00:00",
   "kits": {
     "qnetworkkit": {
       "packageName": "@qseries/qnetworkkit",
@@ -91,9 +91,9 @@
     },
     "qmediakit": {
       "packageName": "@qseries/qmediakit",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "openness": "open_source_split_eval",
-      "sha256": "e5e982385512493e3d89409df4962055e6aa268fdeca6ed77ace228ee4f7e6de",
+      "sha256": "1908a1df8529473690f4a1b39eb19beb874d2e81a600d0ec2cf8e8483383660c",
       "fileCount": 26,
       "dependencies": [
         "qnetworkkit"
