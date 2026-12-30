@@ -14,6 +14,7 @@ export interface QAppIconOption {
   id: string;
   alternateIconName: string; // '' means packaged AppScope default app_icon
   mediaResource?: Resource;
+  fallbackIconIds?: string[];
 }
 
 export interface QAppIconCatalogConfig {
@@ -67,12 +68,15 @@ export function normalizeIconSelection(
   if (raw === 'auto') {
     return 'auto';
   }
-  if (typeof raw === 'string' && raw.length > 0 && findIconOption(raw, config) !== undefined) {
+  if (typeof raw === 'string' && findIconOption(raw, config) !== undefined) {
     return raw;
   }
-  return config.defaultSelection !== undefined && config.defaultSelection.length > 0
-    ? config.defaultSelection
-    : 'auto';
+  if (config.defaultSelection !== undefined) {
+    if (config.defaultSelection.length > 0 || findIconOption('', config) !== undefined) {
+      return config.defaultSelection;
+    }
+  }
+  return 'auto';
 }
 
 export function resolveEffectiveIconId(
@@ -298,6 +302,24 @@ export async function applyLauncherIconDirect(
           if (dynamicIcons[i].iconId === targetName) {
             targetId = dynamicIcons[i].iconId;
             break;
+          }
+        }
+        if (targetId.length === 0) {
+          const opt = findIconOption(effectiveId, config);
+          const fallbackIds = opt !== undefined ? opt.fallbackIconIds : undefined;
+          if (fallbackIds !== undefined && fallbackIds.length > 0) {
+            for (let f = 0; f < fallbackIds.length && targetId.length === 0; f++) {
+              const candidateId = fallbackIds[f];
+              if (candidateId.length === 0) {
+                continue;
+              }
+              for (let i = 0; i < dynamicIcons.length; i++) {
+                if (dynamicIcons[i].iconId === candidateId) {
+                  targetId = dynamicIcons[i].iconId;
+                  break;
+                }
+              }
+            }
           }
         }
         if (targetId.length === 0) {

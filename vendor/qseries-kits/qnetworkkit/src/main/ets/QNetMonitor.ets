@@ -14,7 +14,12 @@ export interface QNetworkStatus {
   netId: number;
 }
 
-export type QNetworkChangeListener = (status: QNetworkStatus) => void;
+export type QNetworkChangeListener = (status: QNetworkStatus, routeChanged?: boolean) => void;
+
+interface QNetStatusSnapshot {
+  status: QNetworkStatus;
+  routeKey: string;
+}
 
 export class QNetMonitor {
   private static netConn?: connection.NetConnection;
@@ -23,11 +28,35 @@ export class QNetMonitor {
   private static started: boolean = false;
   private static lastRouteKey: string = '';
 
-  static getStatus(): QNetworkStatus {
+  private static normalizeBearerKey(bearers: connection.NetBearType[]): string {
+    if (!bearers || bearers.length === 0) {
+      return '';
+    }
+    const nums: number[] = [];
+    for (let i = 0; i < bearers.length; i++) {
+      const val: number = Number(bearers[i]);
+      if (Number.isFinite(val) && !nums.includes(val)) {
+        nums.push(val);
+      }
+    }
+    nums.sort((a: number, b: number): number => a - b);
+    return nums.join(',');
+  }
+
+  private static routeKeyFor(status: QNetworkStatus, bearerKey: string): string {
+    const bearerClass = status.tier === 'wifi' ? 'wifi' : (status.tier === 'offline' ? 'offline' : 'cell');
+    return `${status.connected ? 1 : 0}|${status.netId}|${status.hasVpn ? 1 : 0}|${bearerClass}|${bearerKey}`;
+  }
+
+  private static readStatusSnapshot(): QNetStatusSnapshot {
     try {
       const net = connection.getDefaultNetSync();
       if (!net || net.netId <= 0) {
-        return { connected: false, tier: 'offline', isMetered: false, hasVpn: false, netId: 0 };
+        const offline: QNetworkStatus = { connected: false, tier: 'offline', isMetered: false, hasVpn: false, netId: 0 };
+        return {
+          status: offline,
+          routeKey: QNetMonitor.routeKeyFor(offline, '')
+        };
       }
       const caps = connection.getNetCapabilitiesSync(net);
       const bearers = caps?.bearerTypes ?? [];
@@ -49,21 +78,28 @@ export class QNetMonitor {
         tier = 'cellular-fast';
       }
 
-      return {
+      const status: QNetworkStatus = {
         connected: true,
         tier,
         isMetered: !isUnmetered && isCellular,
         hasVpn,
         netId: net.netId
       };
+      return {
+        status,
+        routeKey: QNetMonitor.routeKeyFor(status, QNetMonitor.normalizeBearerKey(bearers))
+      };
     } catch (_) {
-      return { connected: true, tier: 'default', isMetered: false, hasVpn: false, netId: 0 };
+      const fallback: QNetworkStatus = { connected: true, tier: 'default', isMetered: false, hasVpn: false, netId: 0 };
+      return {
+        status: fallback,
+        routeKey: QNetMonitor.routeKeyFor(fallback, '')
+      };
     }
   }
 
-  private static routeKeyFor(status: QNetworkStatus): string {
-    const bearerClass = status.tier === 'wifi' ? 'wifi' : (status.tier === 'offline' ? 'offline' : 'cell');
-    return `${status.connected ? 1 : 0}|${status.netId}|${status.hasVpn ? 1 : 0}|${bearerClass}`;
+  static getStatus(): QNetworkStatus {
+    return QNetMonitor.readStatusSnapshot().status;
   }
 
   static start(autoResetHttpPool: boolean = true): void {
@@ -72,25 +108,26 @@ export class QNetMonitor {
       return;
     }
     QNetMonitor.started = true;
-    QNetMonitor.lastRouteKey = QNetMonitor.routeKeyFor(QNetMonitor.getStatus());
+    QNetMonitor.lastRouteKey = QNetMonitor.readStatusSnapshot().routeKey;
     try {
       const conn = connection.createNetConnection();
       QNetMonitor.netConn = conn;
-      const notify = (forceReset: boolean): void => {
-        const status = QNetMonitor.getStatus();
-        const nextRouteKey = QNetMonitor.routeKeyFor(status);
-        const routeChanged = nextRouteKey !== QNetMonitor.lastRouteKey;
-        QNetMonitor.lastRouteKey = nextRouteKey;
-        if (QNetMonitor.resetHttpPoolOnChange && (forceReset || routeChanged)) {
+      const notify = (forceRouteChanged: boolean): void => {
+        const snapshot = QNetMonitor.readStatusSnapshot();
+        const status = snapshot.status;
+        const nextRouteKey = snapshot.routeKey;
+        const routeChanged = forceRouteChanged || nextRouteKey !== QNetMonitor.lastRouteKey;
+        QNetMonitor.lastRouteKey = (forceRouteChanged && status.connected) ? '' : nextRouteKey;
+        if (QNetMonitor.resetHttpPoolOnChange && routeChanged) {
           QHttpPool.resetAll();
         }
         QNetMonitor.listeners.forEach((fn: QNetworkChangeListener) => {
           try {
-            fn(status);
+            fn(status, routeChanged);
           } catch (_) {}
         });
       };
-      conn.on('netAvailable', () => notify(true));
+      conn.on('netAvailable', () => notify(false));
       conn.on('netLost', () => notify(true));
       conn.on('netUnavailable', () => notify(true));
       conn.on('netCapabilitiesChange', () => notify(false));
@@ -109,6 +146,7 @@ export class QNetMonitor {
 
   static stop(): void {
     QNetMonitor.started = false;
+    QNetMonitor.lastRouteKey = '';
     const conn = QNetMonitor.netConn;
     QNetMonitor.netConn = undefined;
     if (conn) {

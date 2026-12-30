@@ -1,6 +1,6 @@
 // @qseries/qclouddeploykit — Public API Barrel Export (First-Party Only)
 
-export const QCLOUDDEPLOYKIT_VERSION: string = '1.1.0';
+export const QCLOUDDEPLOYKIT_VERSION: string = '1.4.0';
 
 export {
   QCloudSshTarget,
@@ -8,6 +8,8 @@ export {
   QCloudDeploySpecLike,
   QCloudSpecValidationResult,
   QCloudInstallResult,
+  QParsedHostPort,
+  QDetachedDeploySpec,
   compareServerVersions,
   isServerUpgradeAvailable,
   stripAnsiSequences,
@@ -21,22 +23,34 @@ export {
   validateDeploySpec,
   normalizeEndpointOrigin,
   extractEndpointHost,
+  buildHubUrlFromEndpoint,
+  isIpOnlyEndpoint,
   buildSharedAppEndpoint,
   matchVaultServerForEndpoint,
   mergeOwnerSubs,
   parseInstallOutputJson,
   extractDeployFailureDetail,
   validateDeployTarget,
+  parseHostAndPort,
+  normalizeDomainInput,
+  isLikelyCloudflareIp,
+  sanitizeDetachedJobId,
+  buildDetachedDeployCommand,
+  buildDetachedAttachCommand,
 } from './src/main/ets/QCloudDeployPolicy';
 
 export {
   QCloudSshExecResult,
   QCloudSshUploadResult,
+  QCloudSshConnection,
+  QCloudSshTestResult,
   IQCloudSshTransport,
   QCloudAppDeploySpec,
+  QCloudProbeExistingOptions,
   QCloudReuseOrDeployOptions,
   QCloudDirectProbeResult,
   QCloudDeployOutcome,
+  formatSshDiagnosticError,
   redactDeployLogLine,
   buildDefaultProbeCommand,
   probeExistingOnTarget,

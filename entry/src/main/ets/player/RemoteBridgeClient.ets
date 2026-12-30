@@ -2196,7 +2196,7 @@ export class RemoteBridgeClient {
     }
   }
 
-  static invalidateStreamManifest(videoId: string, _maxHeight?: number): void {
+  static invalidateStreamManifest(videoId: string, reportClientFailure: boolean = false): void {
     if (videoId) {
       const suffix = '|' + videoId;
       const keys = Array.from(RemoteBridgeClient.streamManifestCache.keys());
@@ -2206,7 +2206,11 @@ export class RemoteBridgeClient {
         }
       }
     }
-    LocalStreamSolver.invalidate(videoId);
+    if (reportClientFailure) {
+      LocalStreamSolver.reportStreamFailure(videoId);
+    } else {
+      LocalStreamSolver.invalidate(videoId);
+    }
   }
 
   static async fetchStreamManifest(

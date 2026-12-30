@@ -253,6 +253,7 @@ const PREF_NAME = 'qmart_qid_sdk_store';
 const KEY_SESSION = 'qid_session_json';
 const KEY_ENT_JWT = 'qid_entitlement_jwt';
 const KEY_JWKS = 'qid_jwks_json';
+const KEY_CLIENT_ID = 'qid_client_id';
 const SESSION_HUKS_KEY_ALIAS = 'com.qseries.qid.session.aes256gcm.v1';
 const SESSION_HUKS_AAD = 'qseries-qid-session-v1';
 const SESSION_ENC_PREFIX = 'enc_v1:';
@@ -270,8 +271,10 @@ export class QidSdk {
   private static cfg: QidConfig | null = null;
   private static issuerOrigin: string = 'https://account.qabc.net';
   private static sessionCache: QidSession | null = null;
+  private static savedClientId: string = '';
   private static entitlementJwtCache: string = '';
   private static jwksCache: QidJwk[] = [];
+  private static initPromise: Promise<void> | null = null;
   private static refreshInFlight: Promise<QidSession | null> | null = null;
   private static sessionVault: QHuksSealedVault = new QHuksSealedVault(
     SESSION_HUKS_KEY_ALIAS,
@@ -290,7 +293,44 @@ export class QidSdk {
     QidSdk.appCtx = context.getApplicationContext();
     QidSdk.cfg = config;
     QidSdk.issuerOrigin = candidateIssuer;
-    await QidSdk.loadFromStorage();
+    const p = QidSdk.loadFromStorage();
+    QidSdk.initPromise = p;
+    await p;
+  }
+
+  /**
+   * Awaits any in-flight `QidSdk.init()` storage hydration so fire-and-forget startup
+   * calls in `EntryAbility.onCreate()` never race subsequent session or token reads.
+   */
+  static async waitReady(): Promise<void> {
+    if (QidSdk.initPromise !== null) {
+      try {
+        await QidSdk.initPromise;
+      } catch (_) {}
+    }
+  }
+
+  /**
+   * Returns the persisted `qid_client_id` hydrated by `QidSdk.init()` (or updated on session save).
+   * Allows callers to recover which OAuth `client_id` minted an existing session before refreshing.
+   */
+  static getSavedClientId(): string {
+    return QidSdk.savedClientId;
+  }
+
+  /**
+   * Reads the persisted `'qid_client_id'` directly from `qmart_qid_sdk_store` preferences
+   * BEFORE `QidSdk.init()` is called, so callers can initialize with the matching `clientId`
+   * and avoid `unauthorized_client` session wipes.
+   */
+  static async peekSavedClientId(context: common.Context): Promise<string> {
+    try {
+      const appCtx = context.getApplicationContext();
+      const prefs = await preferences.getPreferences(appCtx, PREF_NAME);
+      return String((await prefs.get(KEY_CLIENT_ID, '')) || '').trim();
+    } catch (_) {
+      return '';
+    }
   }
 
   private static requireConfig(): QidConfig {
@@ -310,6 +350,7 @@ export class QidSdk {
   private static async loadFromStorage(): Promise<void> {
     try {
       const prefs = await QidSdk.getPrefs();
+      QidSdk.savedClientId = String((await prefs.get(KEY_CLIENT_ID, '')) || '').trim();
       const sRaw = String(await prefs.get(KEY_SESSION, ''));
       if (sRaw.startsWith(SESSION_ENC_PREFIX)) {
         const boxJson = sRaw.slice(SESSION_ENC_PREFIX.length);
@@ -343,6 +384,10 @@ export class QidSdk {
 
   private static async saveSession(session: QidSession | null): Promise<void> {
     QidSdk.sessionCache = session;
+    if (!session) {
+      QidSdk.entitlementJwtCache = '';
+      QidSdk.savedClientId = '';
+    }
     try {
       const prefs = await QidSdk.getPrefs();
       if (session) {
@@ -359,12 +404,17 @@ export class QidSdk {
           }
         }
         if (persisted) {
+          const activeClientId = QidSdk.cfg && QidSdk.cfg.clientId ? QidSdk.cfg.clientId.trim() : '';
+          if (activeClientId.length > 0) {
+            QidSdk.savedClientId = activeClientId;
+            await prefs.put(KEY_CLIENT_ID, activeClientId);
+          }
           await prefs.flush();
         }
       } else {
         await prefs.delete(KEY_SESSION);
         await prefs.delete(KEY_ENT_JWT);
-        QidSdk.entitlementJwtCache = '';
+        await prefs.delete(KEY_CLIENT_ID);
         await prefs.flush();
       }
     } catch (_) {}
@@ -668,25 +718,102 @@ export class QidSdk {
     return session;
   }
 
+  private static isJwtShaped(token: string): boolean {
+    const clean = (token || '').trim();
+    return clean.length > 0 && clean.split('.').length === 3;
+  }
+
+  /**
+   * Checks JWT `exp` freshness when `token` is 3-part JWT-shaped.
+   * For opaque non-JWT access tokens, returns `true` so callers rely on `expiresAtMs`.
+   */
+  private static isJwtFresh(token: string, leewaySec: number = 60): boolean {
+    const clean = (token || '').trim();
+    if (clean.length === 0) {
+      return false;
+    }
+    if (!QidSdk.isJwtShaped(clean)) {
+      return true;
+    }
+    const decoded = decodeJwtPayload(clean);
+    if (!decoded || !decoded.payload) {
+      return false;
+    }
+    const rawExp = decoded.payload['exp'];
+    if (typeof rawExp !== 'number') {
+      return false;
+    }
+    const exp = rawExp as number;
+    if (!Number.isFinite(exp) || exp <= 0) {
+      return false;
+    }
+    const safeLeeway = Number.isFinite(leewaySec) && leewaySec >= 0 ? leewaySec : 60;
+    return exp > Math.floor(Date.now() / 1000) + safeLeeway;
+  }
+
   /**
    * Single-flight Bearer token provider.
    * Directly compatible with @qmart/bug-sdk `authTokenProvider: () => QidSdk.getBearerToken()`.
    */
-  static async getBearerToken(): Promise<string | null> {
+  static async getBearerToken(forceRefresh: boolean = false): Promise<string | null> {
+    await QidSdk.waitReady();
     const s = QidSdk.sessionCache;
     if (!s) return null;
-    if (Date.now() < s.expiresAtMs - 60_000) {
+    if (
+      !forceRefresh &&
+      s.accessToken.length > 0 &&
+      Date.now() < s.expiresAtMs - 60_000 &&
+      QidSdk.isJwtFresh(s.accessToken, 60)
+    ) {
       return s.accessToken;
     }
     const refreshed = await QidSdk.refreshSessionSingleFlight();
-    return refreshed ? refreshed.accessToken : null;
+    if (refreshed && refreshed.accessToken.length > 0) {
+      return refreshed.accessToken;
+    }
+    const latest = QidSdk.sessionCache;
+    if (!forceRefresh && latest && latest.accessToken.length > 0) {
+      const stillValid = QidSdk.isJwtShaped(latest.accessToken)
+        ? QidSdk.isJwtFresh(latest.accessToken, 15)
+        : Date.now() < latest.expiresAtMs - 15_000;
+      if (stillValid) {
+        return latest.accessToken;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Single-flight OIDC ID token provider (`aud == clientId`) with automatic refresh when
+   * missing, expiring, or when `forceRefresh` is requested.
+   * Returns `null` when no fresh ID token is available (e.g. expired and evicted on refresh).
+   */
+  static async getIdToken(forceRefresh: boolean = false): Promise<string | null> {
+    await QidSdk.waitReady();
+    const s = QidSdk.sessionCache;
+    if (!s) return null;
+    if (!forceRefresh && s.idToken.length > 0 && QidSdk.isIdTokenFresh(s.idToken, 60)) {
+      return s.idToken;
+    }
+    const refreshed = await QidSdk.refreshSessionSingleFlight();
+    if (refreshed) {
+      if (refreshed.idToken.length > 0 && QidSdk.isIdTokenFresh(refreshed.idToken, 30)) {
+        return refreshed.idToken;
+      }
+      return null;
+    }
+    const latest = QidSdk.sessionCache;
+    if (!forceRefresh && latest && latest.idToken.length > 0 && QidSdk.isIdTokenFresh(latest.idToken, 15)) {
+      return latest.idToken;
+    }
+    return null;
   }
 
   /**
    * Decodes a JWT payload and checks whether its numeric `exp` claim is still valid
-   * with at least a 30-second safety margin.
+   * with at least a `leewaySec`-second safety margin (default 30s).
    */
-  static isIdTokenFresh(rawJwt: string): boolean {
+  static isIdTokenFresh(rawJwt: string, leewaySec: number = 30): boolean {
     if (!rawJwt) {
       return false;
     }
@@ -699,13 +826,15 @@ export class QidSdk {
       return false;
     }
     const exp = rawExp as number;
-    return Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000) + 30;
+    const safeLeeway = Number.isFinite(leewaySec) && leewaySec >= 0 ? leewaySec : 30;
+    return Number.isFinite(exp) && exp > Math.floor(Date.now() / 1000) + safeLeeway;
   }
 
   /**
    * Forces a single-flight OAuth2 refresh regardless of the cached `expiresAtMs`.
    */
   static async forceRefreshSession(): Promise<QidSession | null> {
+    await QidSdk.waitReady();
     return await QidSdk.refreshSessionSingleFlight();
   }
 
@@ -740,12 +869,34 @@ export class QidSdk {
       );
       const tok = tokResp.data;
       if (tokResp.status >= 200 && tokResp.status < 300 && tok.access_token) {
+        const nextIdToken = tok.id_token || (QidSdk.isIdTokenFresh(cur.idToken) ? cur.idToken : '');
+        let nextUser: QidUser = cur.user;
+        if (tok.id_token && (!cur.user.email || !cur.user.name)) {
+          const decoded = decodeJwtPayload(tok.id_token);
+          if (decoded && decoded.payload) {
+            const rawEmail = decoded.payload['email'];
+            const rawName = decoded.payload['name'];
+            const claimEmail = typeof rawEmail === 'string' ? (rawEmail as string).trim() : '';
+            const claimName = typeof rawName === 'string' ? (rawName as string).trim() : '';
+            const resolvedEmail = cur.user.email || (claimEmail.length > 0 ? claimEmail : undefined);
+            const resolvedName = cur.user.name || (claimName.length > 0 ? claimName : undefined);
+            if (resolvedEmail !== cur.user.email || resolvedName !== cur.user.name) {
+              nextUser = {
+                sub: cur.user.sub,
+                name: resolvedName,
+                email: resolvedEmail,
+                email_verified: cur.user.email_verified,
+                picture: cur.user.picture,
+              };
+            }
+          }
+        }
         const next: QidSession = {
           accessToken: tok.access_token,
           refreshToken: tok.refresh_token || cur.refreshToken,
-          idToken: tok.id_token || (QidSdk.isIdTokenFresh(cur.idToken) ? cur.idToken : ''),
+          idToken: nextIdToken,
           expiresAtMs: Date.now() + Math.max(60, Number(tok.expires_in || 900)) * 1000,
-          user: cur.user,
+          user: nextUser,
         };
         await QidSdk.saveSession(next);
         return next;

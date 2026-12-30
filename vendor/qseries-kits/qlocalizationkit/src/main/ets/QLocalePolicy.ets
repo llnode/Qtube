@@ -108,14 +108,22 @@ export function resolveAppLocale(language: string): string {
   return idx >= 0 ? TARGET_LOCALES[idx] : 'en-US';
 }
 
-export function validLanguageChoice(value: string): boolean {
-  const clean = (value || '').trim();
+function isCanonicalLanguageTag(tag: string): boolean {
   for (let i = 0; i < Q_SUPPORTED_LANGUAGES.length; i++) {
-    if (Q_SUPPORTED_LANGUAGES[i].tag === clean) {
+    if (Q_SUPPORTED_LANGUAGES[i].tag === tag) {
       return true;
     }
   }
   return false;
+}
+
+export function validLanguageChoice(value: string): boolean {
+  const clean = (value || '').trim();
+  if (isCanonicalLanguageTag(clean)) {
+    return true;
+  }
+  const lower = clean.replace(/_/g, '-').toLowerCase();
+  return lower === 'ar-sa' || lower === 'tr' || lower === 'tr-tr';
 }
 
 export function normalizeLanguageChoice(raw: string): string {
@@ -123,7 +131,7 @@ export function normalizeLanguageChoice(raw: string): string {
   if (!clean || clean.toLowerCase() === 'system' || clean.toLowerCase() === 'auto') {
     return 'system';
   }
-  if (validLanguageChoice(clean)) {
+  if (isCanonicalLanguageTag(clean)) {
     return clean;
   }
   const lower = clean.replace(/_/g, '-').toLowerCase();
@@ -177,6 +185,137 @@ export function localePackFileCandidates(locale: string): string[] {
   return [resolved];
 }
 
+function normalizeBcp47(tag: string): string {
+  return (tag || '').trim().replace(/_/g, '-').toLowerCase();
+}
+
+function isTraditionalZhParts(parts: string[]): boolean {
+  if (parts.length === 0 || parts[0] !== 'zh') {
+    return false;
+  }
+  if (parts.includes('hant')) {
+    return true;
+  }
+  if (parts.includes('hans')) {
+    return false;
+  }
+  for (let i = 0; i < TRADITIONAL_ZH_REGIONS.length; i++) {
+    if (parts.includes(TRADITIONAL_ZH_REGIONS[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSimplifiedZhParts(parts: string[]): boolean {
+  if (parts.length === 0 || parts[0] !== 'zh') {
+    return false;
+  }
+  if (parts.includes('hans')) {
+    return true;
+  }
+  if (parts.includes('hant')) {
+    return false;
+  }
+  return parts.includes('cn') || parts.includes('sg') || parts.includes('my');
+}
+
+/**
+ * Resolves a target locale tag against the device's supported OS system languages
+ * (e.g. `i18n.System.getSystemLanguages()`) before calling `ApplicationContext.setLanguage()`.
+ * - Exact case-insensitive match returns the matched OS entry.
+ * - `zh-Hant` / `zh-Hans` preserve script distinction (`zh-Hant` prefers `zh-Hant*`, then
+ *   Traditional Chinese regional tags, and never maps to `zh-Hans`; symmetrically for `zh-Hans`).
+ * - Other locales prefer same primary + region subtag when present, then primary prefix match
+ *   (`lang === primary || lang.startsWith(primary + '-')`), else return `locale`.
+ */
+export function resolveSupportedSystemLanguage(
+  locale: string,
+  availableSystemLanguages: string[]
+): string {
+  const trimmed = (locale || '').trim();
+  if (trimmed.length === 0 || !availableSystemLanguages || availableSystemLanguages.length === 0) {
+    return trimmed;
+  }
+  const normTarget = normalizeBcp47(trimmed);
+  if (normTarget.length === 0) {
+    return trimmed;
+  }
+
+  for (let i = 0; i < availableSystemLanguages.length; i++) {
+    const candidate = availableSystemLanguages[i];
+    if (candidate && normalizeBcp47(candidate) === normTarget) {
+      return candidate;
+    }
+  }
+
+  const targetParts = normTarget.split('-');
+  const primary = targetParts[0];
+
+  if (primary === 'zh') {
+    const wantsHant = isTraditionalZhParts(targetParts);
+    const wantsHans = isSimplifiedZhParts(targetParts);
+    if (wantsHant) {
+      for (let i = 0; i < availableSystemLanguages.length; i++) {
+        const candidate = availableSystemLanguages[i];
+        const normCand = normalizeBcp47(candidate);
+        if (normCand === 'zh-hant' || normCand.startsWith('zh-hant-')) {
+          return candidate;
+        }
+      }
+      for (let i = 0; i < availableSystemLanguages.length; i++) {
+        const candidate = availableSystemLanguages[i];
+        const candParts = normalizeBcp47(candidate).split('-');
+        if (isTraditionalZhParts(candParts)) {
+          return candidate;
+        }
+      }
+      return trimmed;
+    }
+    if (wantsHans) {
+      for (let i = 0; i < availableSystemLanguages.length; i++) {
+        const candidate = availableSystemLanguages[i];
+        const normCand = normalizeBcp47(candidate);
+        if (normCand === 'zh-hans' || normCand.startsWith('zh-hans-')) {
+          return candidate;
+        }
+      }
+      for (let i = 0; i < availableSystemLanguages.length; i++) {
+        const candidate = availableSystemLanguages[i];
+        const candParts = normalizeBcp47(candidate).split('-');
+        if (isSimplifiedZhParts(candParts) || (candParts.length === 1 && candParts[0] === 'zh')) {
+          return candidate;
+        }
+      }
+      return trimmed;
+    }
+  }
+
+  if (targetParts.length >= 2) {
+    const lastSubtag = targetParts[targetParts.length - 1];
+    if (lastSubtag.length === 2 || lastSubtag.length === 3) {
+      for (let i = 0; i < availableSystemLanguages.length; i++) {
+        const candidate = availableSystemLanguages[i];
+        const candParts = normalizeBcp47(candidate).split('-');
+        if (candParts[0] === primary && candParts.length >= 2 && candParts.includes(lastSubtag)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  const prefix = primary + '-';
+  for (let i = 0; i < availableSystemLanguages.length; i++) {
+    const candidate = availableSystemLanguages[i];
+    const normCand = normalizeBcp47(candidate);
+    if (normCand === primary || normCand.startsWith(prefix)) {
+      return candidate;
+    }
+  }
+
+  return trimmed;
+}
+
 /**
  * Formats `{0}`, `{1}`, `{2}`, ... positional placeholders in a single pass (preventing chained
  * placeholder expansion when an argument contains `{1}`). Optionally strips `::context`
@@ -211,6 +350,30 @@ export function formatLocalizedString(
     const idx = Number.parseInt(idxStr, 10);
     if (idx >= 0 && idx < values.length && values[idx] !== undefined) {
       return String(values[idx]);
+    }
+    return match;
+  });
+}
+
+/**
+ * Formats `{key}` named placeholders in a single pass (preventing chained placeholder expansion
+ * when a parameter value itself contains `{otherKey}`). Preserves unmatched `{key}` tokens verbatim
+ * and only consults own properties of `params` (ignoring inherited prototype keys).
+ */
+export function formatNamedLocalizedString(
+  template: string,
+  params: Record<string, string | number>
+): string {
+  const ownKeys: string[] = Object.keys(params);
+  if (ownKeys.length === 0) {
+    return template;
+  }
+  return template.replace(/\{([A-Za-z0-9_]+)\}/g, (match: string, key: string): string => {
+    if (ownKeys.indexOf(key) >= 0) {
+      const value = params[key];
+      if (value !== undefined) {
+        return String(value);
+      }
     }
     return match;
   });

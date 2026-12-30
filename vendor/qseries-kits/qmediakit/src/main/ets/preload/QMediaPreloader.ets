@@ -48,6 +48,15 @@ export interface QMediaPreloadCacheStats {
   totalMb: number;
 }
 
+export interface QMediaPreloadPrioritizeOptions {
+  /** Abort in-flight downloads for media IDs other than `activeMediaId` during cold start (default `true`). */
+  abortCompeting?: boolean;
+  /** Abort a duplicate in-flight background download for `activeMediaId` itself (default `false`). */
+  abortActive?: boolean;
+  /** Milliseconds to defer starting new queued background downloads while `activeMediaId` cold-starts (default `1400`). */
+  yieldMs?: number;
+}
+
 export interface QMediaPreloaderConfig {
   /** Base app cache directory (`context.cacheDir`). */
   baseCacheDir: string;
@@ -206,20 +215,56 @@ export class QMediaPreloader {
   }
 
   /**
-   * Called when an item becomes active: aborts competing downloads and pauses background
-   * prefetching briefly (`yieldMs`) so the active player cold-starts at full bandwidth.
+   * Called when an item becomes active: pauses queued background prefetching briefly (`yieldMs`)
+   * so the active player cold-starts at full bandwidth.
+   *
+   * Supports both legacy `(activeMediaId, yieldMs)` and options `(activeMediaId, options)` or
+   * `(activeMediaId, yieldMs, options)` forms:
+   * - Default `{ abortCompeting: true, abortActive: false }` preserves legacy behavior.
+   * - Non-destructive yield `{ abortCompeting: false, abortActive: true }` aborts only a duplicate
+   *   in-flight download for `activeMediaId` without killing an already-in-flight upcoming Reel.
    */
-  prioritize(activeMediaId: string, yieldMs: number = 1400): void {
+  prioritize(
+    activeMediaId: string,
+    yieldMsOrOptions: number | QMediaPreloadPrioritizeOptions = 1400,
+    options?: QMediaPreloadPrioritizeOptions
+  ): void {
     this.activeMediaId = activeMediaId;
+    this.pendingQueue = this.pendingQueue.filter((it: QMediaPreloadItem) => it.id !== activeMediaId);
+
+    let effectiveYieldMs: number = 1400;
+    let resolvedOptions: QMediaPreloadPrioritizeOptions | undefined = options;
+    if (typeof yieldMsOrOptions === 'number') {
+      effectiveYieldMs = yieldMsOrOptions;
+    } else if (yieldMsOrOptions !== undefined) {
+      resolvedOptions = yieldMsOrOptions;
+      if (yieldMsOrOptions.yieldMs !== undefined) {
+        effectiveYieldMs = yieldMsOrOptions.yieldMs;
+      }
+    }
+
+    const abortCompeting = resolvedOptions?.abortCompeting !== false;
+    const abortActive = resolvedOptions?.abortActive === true;
+
+    if (abortActive) {
+      const activeDl = this.activeById.get(activeMediaId);
+      if (activeDl) {
+        activeDl.aborted = true;
+        try { activeDl.req?.destroy(); } catch (_) {}
+      }
+    }
+
     const isCold = !this.getReadyLocalPath(activeMediaId);
-    if (isCold && yieldMs > 0) {
-      this.yieldUntilMs = Math.max(this.yieldUntilMs, Date.now() + yieldMs);
-      this.activeById.forEach((dl: ActiveDownload) => {
-        if (dl.id !== activeMediaId) {
-          dl.aborted = true;
-          try { dl.req?.destroy(); } catch (_) {}
-        }
-      });
+    if (isCold && effectiveYieldMs > 0) {
+      this.yieldUntilMs = Math.max(this.yieldUntilMs, Date.now() + effectiveYieldMs);
+      if (abortCompeting) {
+        this.activeById.forEach((dl: ActiveDownload) => {
+          if (dl.id !== activeMediaId) {
+            dl.aborted = true;
+            try { dl.req?.destroy(); } catch (_) {}
+          }
+        });
+      }
     }
   }
 

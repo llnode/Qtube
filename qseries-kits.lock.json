@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "monorepo": "QSeriesKits",
-  "monorepoCommit": "8a6d46d1b2bbb878913e16f1db9fbe0a13773af6",
+  "monorepoCommit": "5f7a44c17c8b7bada636174d5055ce4a2f8a27ab",
   "monorepoDirty": false,
-  "syncedAt": "2026-12-30T05:41:06.660364+00:00",
+  "syncedAt": "2026-12-30T11:06:49.799456+00:00",
   "kits": {
     "qnetworkkit": {
       "packageName": "@qseries/qnetworkkit",
-      "version": "1.1.1",
+      "version": "1.3.0",
       "openness": "open_source_core_eval",
-      "sha256": "02f679798458ffe2e95f8f1332ce4a7a951054d21fb2bec6703ee5359b3456e0",
+      "sha256": "5d871934612bae245e3d536c6ace4f6b15b2df3b17165aec5591d703866c1877",
       "fileCount": 10,
       "dependencies": [],
       "vendorPath": "vendor/qseries-kits/qnetworkkit",
@@ -17,9 +17,9 @@
     },
     "qlocalizationkit": {
       "packageName": "@qseries/qlocalizationkit",
-      "version": "1.1.0",
+      "version": "1.4.0",
       "openness": "open_source_priority",
-      "sha256": "5be5e96751c3d74caf148cdb09817373cdbefc81bb94b998bd3e2cf54f59590e",
+      "sha256": "c92c2a3b8cee00930b3d8950eff805e33f0af9f77ef2000b093b7aa9e6f5bb38",
       "fileCount": 8,
       "dependencies": [],
       "vendorPath": "vendor/qseries-kits/qlocalizationkit",
@@ -40,9 +40,9 @@
     },
     "qtranslatekit": {
       "packageName": "@qseries/qtranslatekit",
-      "version": "1.1.0",
+      "version": "1.2.1",
       "openness": "open_source_interfaces",
-      "sha256": "8a564ff4b68878f2a5df87ee8c1c838659422e8c08de40b9132ba0ec25e27742",
+      "sha256": "68105e3456ccc9fd978bca016132961a4e212141a622bb13c33717a7d3ce35ca",
       "fileCount": 9,
       "dependencies": [
         "qnetworkkit",
@@ -53,9 +53,9 @@
     },
     "qaccountkit": {
       "packageName": "@qseries/qaccountkit",
-      "version": "1.1.0",
+      "version": "1.4.0",
       "openness": "controlled_developer_sdk",
-      "sha256": "76265564112e16a350b051af521610db5afec27f471d77c2c525228d3ebd8856",
+      "sha256": "d2168bebc1ef91189956e4fcaaa0658ac80acccce556b416df1e77612e49ee9e",
       "fileCount": 16,
       "dependencies": [
         "qnetworkkit",
@@ -66,9 +66,9 @@
     },
     "qclouddeploykit": {
       "packageName": "@qseries/qclouddeploykit",
-      "version": "1.1.0",
+      "version": "1.4.0",
       "openness": "first_party_private",
-      "sha256": "6fa5113a27f7db3bab1e478ef6dce3180be34c0c30043cbbb602dfd9305c694a",
+      "sha256": "6b30943c8860a5be2a2e8a5d3b06d354ca159dff2978e565c7208bb8821c6ec7",
       "fileCount": 8,
       "dependencies": [
         "qnetworkkit",
@@ -79,9 +79,9 @@
     },
     "quikit": {
       "packageName": "@qseries/quikit",
-      "version": "1.1.0",
+      "version": "1.4.2",
       "openness": "open_source_priority",
-      "sha256": "edfa2c1e17a0f9a778fef605d27223e71480596129461962651150a933feced2",
+      "sha256": "a59db4ac2ed6dd8c23eab0538872fe87e9905e74cb3926fc9cd7c87f7233b6ce",
       "fileCount": 13,
       "dependencies": [
         "qlocalizationkit"
@@ -91,9 +91,9 @@
     },
     "qmediakit": {
       "packageName": "@qseries/qmediakit",
-      "version": "1.1.1",
+      "version": "1.5.1",
       "openness": "open_source_split_eval",
-      "sha256": "1908a1df8529473690f4a1b39eb19beb874d2e81a600d0ec2cf8e8483383660c",
+      "sha256": "538f396b3020a061fbc99e6ded3dacdd558e378f210db9bfcf4e77d2be8bc2e2",
       "fileCount": 26,
       "dependencies": [
         "qnetworkkit"

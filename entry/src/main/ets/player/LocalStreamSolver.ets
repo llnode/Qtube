@@ -56,6 +56,7 @@ const MAX_AUDIO_WARM_BYTES = 384 * 1024;
 
 interface CachedBaseManifest {
   at: number;
+  clientKey: string;
   manifest: BridgeStreamManifest;
   formatWidths: Map<number, number>;
 }
@@ -347,6 +348,7 @@ function projectManifestForHeight(
  */
 export class LocalStreamSolver {
   private static cache: Map<string, CachedBaseManifest> = new Map();
+  private static lastResolvedClient: Map<string, string> = new Map();
   private static inFlight: Map<string, Promise<CachedBaseManifest>> = new Map();
   private static prefetchInFlight: Set<string> = new Set();
   private static clientCooldownUntil: Map<string, number> = new Map();
@@ -377,6 +379,7 @@ export class LocalStreamSolver {
 
   static clearCaches(): void {
     LocalStreamSolver.cache.clear();
+    LocalStreamSolver.lastResolvedClient.clear();
     LocalStreamSolver.clientCooldownUntil.clear();
     LocalStreamSolver.clientCooldownStrikes.clear();
     LocalYouTubeVisitor.clear();
@@ -389,6 +392,23 @@ export class LocalStreamSolver {
   static invalidate(videoId: string): void {
     if (videoId) {
       LocalStreamSolver.cache.delete(videoId);
+    }
+  }
+
+  /**
+   * Called when an actively playing resolved stream stalls or fails mid-playback (e.g. HTTP 206
+   * text/html poison or HTTP 403 expiration). Invalidates the cached manifest AND cools down the
+   * client that produced it so the immediate retry rotates to an alternate working client.
+   */
+  static reportStreamFailure(videoId: string, reason: string = 'mid-stream failure'): void {
+    if (!videoId) {
+      return;
+    }
+    const cached = LocalStreamSolver.cache.get(videoId);
+    const failedClient = cached?.clientKey || LocalStreamSolver.lastResolvedClient.get(videoId) || '';
+    LocalStreamSolver.cache.delete(videoId);
+    if (failedClient) {
+      LocalStreamSolver.coolDownClient(failedClient, reason);
     }
   }
 
@@ -440,6 +460,14 @@ export class LocalStreamSolver {
       LocalStreamSolver.cache.delete(videoId);
     }
     LocalStreamSolver.cache.set(videoId, entry);
+    if (entry.clientKey) {
+      LocalStreamSolver.lastResolvedClient.set(videoId, entry.clientKey);
+      while (LocalStreamSolver.lastResolvedClient.size > STREAM_CACHE_MAX * 2) {
+        const oldestKey = LocalStreamSolver.lastResolvedClient.keys().next().value as string | undefined;
+        if (oldestKey === undefined) break;
+        LocalStreamSolver.lastResolvedClient.delete(oldestKey);
+      }
+    }
     while (LocalStreamSolver.cache.size > STREAM_CACHE_MAX) {
       const oldest = LocalStreamSolver.cache.keys().next().value as string | undefined;
       if (oldest === undefined) break;
@@ -1145,6 +1173,15 @@ export class LocalStreamSolver {
         LATE_PROBE_TIMEOUT_MS,
         LATE_PROBE_TIMEOUT_MS
       );
+      if (resp.status === 206 || resp.status === 200) {
+        const ct = (resp.headers['content-type'] || '').toLowerCase().trim();
+        if (ct.startsWith('text/html') || ct.startsWith('application/json') ||
+          ct.startsWith('application/xml') || ct.includes('mpegurl')) {
+          hilog.warn(0, TAG, '%{public}s probe rejected poison HTTP %{public}d (ct=%{public}s @ %{public}d)',
+            def.key, resp.status, ct, bytePos);
+          return 403;
+        }
+      }
       return resp.status;
     } catch (_) {
       // Transient network errors shouldn't misclassify as 403 PO-token cutoff
@@ -1539,6 +1576,7 @@ export class LocalStreamSolver {
     const wrapped = await LocalStreamSolver.wrapManifestViaProxy(built.manifest, def, cookie, metaMap);
     return {
       at: Date.now(),
+      clientKey: def.key,
       manifest: wrapped,
       formatWidths: built.formatWidths
     };

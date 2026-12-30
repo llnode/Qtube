@@ -7,7 +7,9 @@ import { AudioSyncManager } from './AudioSyncManager';
 
 function monotonicNowMs(): number {
   try {
-    return systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, false);
+    // Use TimeType.STARTUP (CLOCK_BOOTTIME, includes deep sleep) instead of ACTIVE so
+    // screen-off background audio playback never reports false 1000ms clock jumps on wake.
+    return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP, false);
   } catch (_) {
     return Date.now();
   }
@@ -44,6 +46,7 @@ export class MpvControlPlayer {
   private zoom: number = 0;
   private videoOutputEnabled: boolean = true;
   private audioOnlySource: boolean = false;
+  private hardwareDecodeUsed: boolean = false;
   private muted: boolean = false;
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
@@ -89,6 +92,7 @@ export class MpvControlPlayer {
     // OHCodec copy can produce corrupt frames on HarmonyOS PCs and TVs, and can be toggled off in settings
     // or explicitly disabled by SABR capability probing.
     const hardwareDecode = isHardwareDecodeAllowed() && !outputFrameRateLimit && allowHardwareOverride !== false;
+    this.hardwareDecodeUsed = hardwareDecode && !audioOnlySource;
     const shaderCacheDir = AppStorage.get<string>('qtubeShaderCacheDir') ?? '';
     const waitAudioFocus = autoplay && !muted && this.background !== undefined && !BackgroundPlayback.isAudioSessionReady();
     const initialPlay = autoplay && !waitAudioFocus;
@@ -99,12 +103,13 @@ export class MpvControlPlayer {
       if (initialPlay) {
         MpvControlPlayer.activePlayingIds.add(this.id);
       }
-      // Subscribe to C++ event-thread push wakeups so state transitions react in <1ms
-      // and paused/idle JS polling drops to 0 Hz.
+      // Subscribe to C++ event-thread push wakeups so state transitions react cleanly
+      // and paused/idle JS polling drops to 0 Hz. Always defer poll() via schedulePoll(0)
+      // so onCompleted/onFailure/release NEVER run synchronously on the TSFN callback stack.
       try {
         bridge.setEventCallback(this.id, () => {
           if (this.id > 0 && !this.completed) {
-            this.poll();
+            this.schedulePoll(0);
           }
         });
       } catch (_) {}
@@ -228,8 +233,8 @@ export class MpvControlPlayer {
           const mediaDelta = (sample.position - this.lastTickPosition) * 1000;
           const expectedMediaDelta = Math.max(0, now - this.lastTickAt) * Math.max(0.25, this.speed);
           if (mediaDelta - expectedMediaDelta > 750) {
-            hilog.warn(0, TAG, 'Playback clock jumped at %{public}d ms by %{public}d ms (speed=%{public}.2f)',
-              Math.round(this.clock * 1000), Math.round(mediaDelta), this.speed);
+            hilog.warn(0, TAG, 'Playback clock jumped at %{public}d ms by %{public}d ms (speed=%{public}s)',
+              Math.round(this.clock * 1000), Math.round(mediaDelta), this.speed.toFixed(2));
           }
           this.lastTickAt = now;
           this.lastTickPosition = sample.position;
@@ -470,6 +475,10 @@ export class MpvControlPlayer {
 
   isAudioOnlySource(): boolean {
     return this.audioOnlySource;
+  }
+
+  isUsingHardwareDecode(): boolean {
+    return this.hardwareDecodeUsed && !this.audioOnlySource;
   }
 
   syncNow(): number {

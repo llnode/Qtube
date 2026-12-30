@@ -1,6 +1,6 @@
 // @qseries/qtranslatekit — Public API Barrel Export
 
-export const QTRANSLATEKIT_VERSION: string = '1.1.0';
+export const QTRANSLATEKIT_VERSION: string = '1.2.1';
 
 export {
   QTranslateProvider,
@@ -12,6 +12,7 @@ export {
   QOpenAiTranslateOptions,
   QOpenAiUrlValidationResult,
   QTranslateConfig,
+  QTranslateRequestOptions,
   QTranslateBatchItem,
   QTranslateSingleResult,
   QTranslateBatchItemResult,
@@ -34,6 +35,7 @@ export {
   toBingLangCode,
   toMyMemoryLangCode,
   languagePromptName,
+  isSameLanguagePair,
   shouldSkipTranslationForText,
   fnv1aHashHex,
   fnv1aHashHexAlt,
@@ -45,6 +47,7 @@ export {
   splitTranslatedBatch,
   splitLongTextForMyMemory,
   parseGoogleGtxResponse,
+  parseGoogleClients5BatchResponse,
   parseGoogleClients5Response,
   decodeBasicHtmlEntities,
   parseMyMemoryResponse,
@@ -56,6 +59,7 @@ export {
   buildBingTranslateFormBody,
   parseBingTranslateResponse,
   isPrivateLanHost,
+  isPrivateOrLocalEndpoint,
   validateOpenAiCompletionsUrl,
   normalizeOpenAiCompletionsUrl,
   isLoopbackOpenAiUrl,

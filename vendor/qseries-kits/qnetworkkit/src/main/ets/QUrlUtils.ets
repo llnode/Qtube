@@ -405,8 +405,8 @@ export function isFakeIpAddress(ip: string): boolean {
 
 /**
  * Validates that a URL is a public HTTPS URL (rejects non-HTTPS, userinfo `@`, backslashes,
- * trailing-dot `localhost.`/`.local.`, non-canonical IPv4, RFC 6890 non-global IPv4/IPv6,
- * and control characters). Suitable for SSRF-safe cover/media/config fetches.
+ * trailing-dot `localhost.`/`.local.`/`.internal`/`.home.arpa`/`.lan`, non-canonical IPv4,
+ * RFC 6890 non-global IPv4/IPv6, and control characters). Suitable for SSRF-safe cover/media/config fetches.
  */
 export function isValidPublicHttpsUrl(rawUrl: string): boolean {
   const parsed = parseStrictHttpUrl(rawUrl);
@@ -419,7 +419,10 @@ export function isValidPublicHttpsUrl(rawUrl: string): boolean {
   }
   const canonicalHost = host.replace(/\.+$/, '');
   if (!canonicalHost || canonicalHost === 'localhost' ||
-    canonicalHost.endsWith('.localhost') || canonicalHost.endsWith('.local')) {
+    canonicalHost.endsWith('.localhost') || canonicalHost.endsWith('.local') ||
+    canonicalHost === 'internal' || canonicalHost.endsWith('.internal') ||
+    canonicalHost === 'home.arpa' || canonicalHost.endsWith('.home.arpa') ||
+    canonicalHost === 'lan' || canonicalHost.endsWith('.lan')) {
     return false;
   }
   if (isNonCanonicalNumericHost(canonicalHost)) {
@@ -520,6 +523,68 @@ export function getHeaderCaseInsensitive(
     }
   }
   return '';
+}
+
+/**
+ * Splits a potentially comma-joined `Set-Cookie` header string into individual cookie strings
+ * without breaking on commas inside `Expires=Wed, 23 Dec 2026 ...` date clauses or quoted values.
+ */
+export function splitSetCookieHeaders(raw: string): string[] {
+  const input = (raw || '').trim();
+  if (!input) {
+    return [];
+  }
+  const parts: string[] = [];
+  let start = 0;
+  let inExpires = false;
+  let inQuotes = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charAt(i);
+    if (ch === '"' && (i === 0 || input.charAt(i - 1) !== '\\')) {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) {
+      continue;
+    }
+    if (ch === ';') {
+      inExpires = false;
+      continue;
+    }
+    if (!inExpires && (ch === 'e' || ch === 'E')) {
+      const prev = i > 0 ? input.charAt(i - 1) : '';
+      if (prev === ';' || prev === ' ' || prev === '\t') {
+        const slice = input.slice(i, i + 8).toLowerCase();
+        if (slice === 'expires=') {
+          inExpires = true;
+        }
+      }
+    }
+    if (ch === ',') {
+      const after = input.slice(i + 1).replace(/^\s+/, '');
+      if (inExpires) {
+        inExpires = false;
+        // Skip the day-of-week comma inside `Expires=Wed, 23 Dec 2026 ...`, while still
+        // splitting if `Expires=...` was the final attribute before `, nextCookie=...`.
+        if (!/^[A-Za-z0-9_!#$%&'*+\-.^`|~]+=/.test(after)) {
+          continue;
+        }
+      }
+      // Only split when the segment after `,` looks like `<cookie-name>=` (not a bare attribute word).
+      if (/^[A-Za-z0-9_!#$%&'*+\-.^`|~]+=/.test(after)) {
+        const piece = input.slice(start, i).trim();
+        if (piece) {
+          parts.push(piece);
+        }
+        start = i + 1;
+      }
+    }
+  }
+  const tail = input.slice(start).trim();
+  if (tail) {
+    parts.push(tail);
+  }
+  return parts;
 }
 
 export function redactSecretsInText(raw: string): string {

@@ -72,6 +72,7 @@ export class QAvPlayerBackend implements IQMediaBackend {
   private surfaceId: string = '';
   private generation: number = 0;
   private avActiveGen: number = 0;
+  private loadOpSeq: number = 0;
   private wantsPlay: boolean = false;
   private loop: boolean = false;
   private pendingStartSec: number = 0;
@@ -246,7 +247,7 @@ export class QAvPlayerBackend implements IQMediaBackend {
     return run;
   }
 
-  private async ensurePlayer(expectedGen: number): Promise<media.AVPlayer | undefined> {
+  private async ensurePlayer(expectedGen: number, expectedOpSeq: number): Promise<media.AVPlayer | undefined> {
     if (this.avPlayer) {
       if (this.avState === 'released') {
         this.avPlayer = undefined;
@@ -254,13 +255,20 @@ export class QAvPlayerBackend implements IQMediaBackend {
         if (this.avState !== 'idle' || this.isResetting() || this.inFlightLoad) {
           await this.enqueueReset(this.avPlayer);
         }
-        if (this.disposed || this.generation !== expectedGen) return undefined;
+        if (this.disposed || this.generation !== expectedGen || this.loadOpSeq !== expectedOpSeq) return undefined;
         return this.avPlayer;
       }
     }
 
+    // Wait for any in-flight release() on avResetChain to complete before creating a new AVPlayer
+    // so the previous instance has finished detaching from the shared OHNativeWindow surface.
+    await this.avResetChain.catch(() => {});
+    if (this.disposed || this.generation !== expectedGen || this.loadOpSeq !== expectedOpSeq) {
+      return undefined;
+    }
+
     const player = await media.createAVPlayer();
-    if (this.disposed || this.generation !== expectedGen) {
+    if (this.disposed || this.generation !== expectedGen || this.loadOpSeq !== expectedOpSeq) {
       player.release().catch(() => {});
       return undefined;
     }
@@ -452,7 +460,7 @@ export class QAvPlayerBackend implements IQMediaBackend {
   }
 
   attachSurface(surfaceId: string, _width: number, _height: number): void {
-    if (this.disposed) return;
+    this.disposed = false;
     const prev = this.surfaceId;
     this.surfaceId = surfaceId;
     if (!this.currentAudioOnly && prev && prev !== surfaceId && this.avPlayer && !this.isResetting() && surfaceId) {
@@ -487,7 +495,9 @@ export class QAvPlayerBackend implements IQMediaBackend {
   }
 
   async load(source: QMediaSource, generation: number): Promise<void> {
-    if (this.disposed || !source.url) return;
+    if (!source.url) return;
+    this.disposed = false;
+    const opSeq = ++this.loadOpSeq;
     this.generation = generation;
     this.currentAudioOnly = this.resolveAudioOnly(source);
     this.pendingStartSec = Math.max(0, source.startPositionSec ?? 0);
@@ -520,8 +530,8 @@ export class QAvPlayerBackend implements IQMediaBackend {
     this.pendingSource = undefined;
 
     try {
-      const player = await this.ensurePlayer(generation);
-      if (!player || this.disposed || this.generation !== generation) {
+      const player = await this.ensurePlayer(generation, opSeq);
+      if (!player || this.disposed || this.generation !== generation || this.loadOpSeq !== opSeq) {
         return;
       }
       if (!this.currentAudioOnly && !this.surfaceId) {
@@ -537,7 +547,7 @@ export class QAvPlayerBackend implements IQMediaBackend {
       const targetUrl = source.url;
       if (targetUrl.startsWith('/')) {
         const f = fs.openSync(targetUrl, fs.OpenMode.READ_ONLY);
-        if (this.disposed || this.generation !== generation || this.avPlayer !== player) {
+        if (this.disposed || this.generation !== generation || this.loadOpSeq !== opSeq || this.avPlayer !== player) {
           this.closeFd(f.fd);
           return;
         }
@@ -550,7 +560,7 @@ export class QAvPlayerBackend implements IQMediaBackend {
           await player.setMediaSource(mediaSource, strategy);
         } catch (_) {
           // Fallback to direct url assignment on APIs where setMediaSource rejects custom header shapes.
-          if (!this.disposed && this.generation === generation && this.avPlayer === player) {
+          if (!this.disposed && this.generation === generation && this.loadOpSeq === opSeq && this.avPlayer === player) {
             player.url = targetUrl;
           }
         }
@@ -559,7 +569,7 @@ export class QAvPlayerBackend implements IQMediaBackend {
       }
     } catch (err) {
       this.closeLocalFd();
-      if (this.disposed || this.generation !== generation) return;
+      if (this.disposed || this.generation !== generation || this.loadOpSeq !== opSeq) return;
       const msg = String(err || 'AVPlayer load failed');
       this.snapshot.buffering = false;
       this.snapshot.errorCode = -1;
@@ -676,7 +686,24 @@ export class QAvPlayerBackend implements IQMediaBackend {
     this.stop().catch(() => {});
   }
 
+  /**
+   * Synchronously detaches event listeners and queues native AVPlayer release on `avResetChain`
+   * while retaining `surfaceId` so a subsequent `load()` can cleanly recreate AVPlayer.
+   */
+  releaseNativeKeepSurfaceSync(): void {
+    this.releaseActivePlayer(false, false).catch(() => {});
+    this.snapshot.started = false;
+    this.snapshot.playing = false;
+    this.snapshot.paused = true;
+    this.snapshot.buffering = false;
+    this.snapshot.completed = false;
+    this.snapshot.errorCode = 0;
+    this.snapshot.errorMessage = '';
+    this.emitSnapshot();
+  }
+
   async stop(): Promise<void> {
+    this.loadOpSeq++;
     this.generation++;
     this.pendingSource = undefined;
     this.wantsPlay = false;
@@ -692,21 +719,29 @@ export class QAvPlayerBackend implements IQMediaBackend {
     }
   }
 
-  async release(): Promise<void> {
-    this.disposed = true;
+  private releaseActivePlayer(clearSurface: boolean, markDisposed: boolean): Promise<void> {
+    if (markDisposed) {
+      this.disposed = true;
+    }
+    this.loadOpSeq++;
     this.generation++;
+    this.avActiveGen = 0;
     this.pendingSource = undefined;
     this.inFlightLoad = false;
+    this.wantsPlay = false;
     this.clearRevealTimer();
+    if (clearSurface) {
+      this.surfaceId = '';
+    }
     const fdToClose = this.avLocalFd;
     this.avLocalFd = -1;
     const player = this.avPlayer;
     this.avPlayer = undefined;
     this.avState = 'released';
     if (!player) {
-      await this.avResetChain.catch(() => {});
-      this.closeFd(fdToClose);
-      return;
+      return this.avResetChain.catch(() => {}).then(() => {
+        this.closeFd(fdToClose);
+      });
     }
     try { player.off('stateChange'); } catch (_) {}
     try { player.off('startRenderFrame'); } catch (_) {}
@@ -723,6 +758,10 @@ export class QAvPlayerBackend implements IQMediaBackend {
       this.closeFd(fdToClose);
     });
     this.avResetChain = task;
-    await task;
+    return task;
+  }
+
+  async release(): Promise<void> {
+    await this.releaseActivePlayer(true, true);
   }
 }

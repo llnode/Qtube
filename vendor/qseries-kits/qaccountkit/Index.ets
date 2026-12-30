@@ -1,6 +1,6 @@
 // @qseries/qaccountkit — Public API Barrel Export
 
-export const QACCOUNTKIT_VERSION: string = '1.1.0';
+export const QACCOUNTKIT_VERSION: string = '1.4.0';
 
 export {
   QidSdk,
@@ -102,6 +102,7 @@ export {
   QidAppSessionConfig,
   buildAppRedirectUri,
   matchDeployedAppEndpoint,
+  normalizeQidAvatarUrl,
   extractProfileSnapshot,
   isLegacyClientId,
   sortServersForApp,

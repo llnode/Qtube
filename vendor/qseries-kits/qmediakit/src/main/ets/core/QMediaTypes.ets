@@ -264,6 +264,8 @@ export interface IQMediaBackend {
   setVideoOutput(enabled: boolean): void;
   setStandbyMode(standby: boolean): void;
   stopIdle(): void;
+  /** Optional synchronous native handle release retaining surfaceId/dimensions (avoids Vulkan swapchain UAF on XComponent unmount). */
+  releaseNativeKeepSurfaceSync?(): void;
   stop(): Promise<void>;
   release(): Promise<void>;
 }

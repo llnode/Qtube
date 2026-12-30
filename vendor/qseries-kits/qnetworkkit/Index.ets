@@ -1,6 +1,6 @@
 // @qseries/qnetworkkit — Public API Barrel Export
 
-export const QNETWORKKIT_VERSION: string = '1.1.1';
+export const QNETWORKKIT_VERSION: string = '1.3.0';
 
 export {
   QParsedHttpUrl,
@@ -17,6 +17,7 @@ export {
   resolveRedirectUrl,
   normalizeHeaders,
   getHeaderCaseInsensitive,
+  splitSetCookieHeaders,
   redactSecretsInText,
   redactUrlForLog
 } from './src/main/ets/QUrlUtils';

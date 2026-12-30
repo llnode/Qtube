@@ -3,7 +3,12 @@
 // Zero @kit.* imports so every function is directly unit-testable in Node.js.
 
 import { resolveAppLocale } from '@qseries/qlocalizationkit';
-import { parseCanonicalIpv4, parseStrictHttpUrl, redactSecretsInText } from '@qseries/qnetworkkit';
+import {
+  parseCanonicalIpv4,
+  parseIpv6Hextets,
+  parseStrictHttpUrl,
+  redactSecretsInText
+} from '@qseries/qnetworkkit';
 import {
   QBingSession,
   QOpenAiChatPayload,
@@ -128,19 +133,82 @@ export function languagePromptName(locale: string): string {
   return entry !== null ? entry.promptName : 'English';
 }
 
-function langBase(code: string): string {
-  return (code || '').trim().replace(/_/g, '-').toLowerCase().split('-')[0];
+function normalizeLangPrimary(code: string): string {
+  const base = (code || '').trim().replace(/_/g, '-').toLowerCase().split('-')[0];
+  if (base === 'fil') {
+    return 'tl';
+  }
+  if (base === 'in') {
+    return 'id';
+  }
+  if (base === 'iw') {
+    return 'he';
+  }
+  return base;
+}
+
+function isTraditionalChineseTag(code: string): boolean {
+  const parts = (code || '').trim().replace(/_/g, '-').toLowerCase().split('-');
+  for (let i = 1; i < parts.length; i++) {
+    const p = parts[i];
+    if (p === 'hant' || p === 'tw' || p === 'hk' || p === 'mo') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether `sourceLang` and `targetLang` represent the same language, matching normalized
+ * primary language subtags while strictly distinguishing Simplified (`zh-Hans`/`zh-CN`) from
+ * Traditional (`zh-Hant`/`zh-TW`/`zh-HK`/`zh-MO`) Chinese.
+ */
+export function isSameLanguagePair(sourceLang: string, targetLang: string): boolean {
+  const src = (sourceLang || '').trim().replace(/_/g, '-').toLowerCase();
+  const dst = (targetLang || '').trim().replace(/_/g, '-').toLowerCase();
+  if (
+    src.length === 0 ||
+    dst.length === 0 ||
+    src === 'auto' ||
+    dst === 'auto' ||
+    src === 'auto-detect' ||
+    dst === 'auto-detect'
+  ) {
+    return false;
+  }
+  if (src === dst) {
+    return true;
+  }
+  const srcBase = normalizeLangPrimary(src);
+  const dstBase = normalizeLangPrimary(dst);
+  if (srcBase.length === 0 || dstBase.length === 0 || srcBase !== dstBase) {
+    return false;
+  }
+  if (srcBase === 'zh') {
+    return isTraditionalChineseTag(src) === isTraditionalChineseTag(dst);
+  }
+  return true;
+}
+
+function stripSocialTokensForLangDetect(text: string): string {
+  return (text || '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/(^|[\s\u3000])[@#][\p{L}\p{N}_-]+/gu, '$1')
+    .trim();
 }
 
 /**
  * Decides whether a piece of text can safely bypass translation:
+ * - Strips URLs (`https?://...`), `@mentions`, and `#hashtags` before letter/script counting so
+ *   URL-only or mention-only posts skip cleanly and CJK posts containing URLs are not misclassified.
  * - Skips empty/whitespace-only strings and pure digits/emoji/punctuation strings using
  *   Unicode `/\p{L}/u` so Hindi/Greek/Hebrew/Indic/Bengali/Tamil/Georgian/Vietnamese-extended
  *   scripts are NEVER falsely skipped.
- * - Skips when `sourceLangHint` matches `targetLocale`.
- * - For Chinese targets (`zh-Hans`/`zh-Hant`), applies a CJK script guard that skips already-Chinese
- *   text while NEVER falsely skipping Japanese (Hiragana/Katakana or `ja` hint) or Korean (Hangul),
- *   and still allows explicit Simplified <-> Traditional conversion.
+ * - Honors explicit `sourceLangHint` via `isSameLanguagePair` (skipping matching hints, never
+ *   falsely skipping explicit non-matching hints like `zh-CN` -> `zh-Hant` or `fr` -> `en-US`).
+ * - Applies script-ratio skip guards for `zh-Hans`/`zh-Hant` (never falsely skipping Japanese
+ *   Hiragana/Katakana or Korean Hangul), `ja` (kana >= 15%), `ko` (hangul >= 35%), and `en`
+ *   (ASCII latin >= 85% with zero CJK/kana/hangul).
  */
 export function shouldSkipTranslationForText(
   text: string,
@@ -151,52 +219,74 @@ export function shouldSkipTranslationForText(
   if (trimmed.length === 0) {
     return true;
   }
+  const cleaned = stripSocialTokensForLangDetect(trimmed);
+  if (cleaned.length === 0) {
+    return true;
+  }
   // Must contain at least one Unicode letter across any world script
-  if (!/\p{L}/u.test(trimmed)) {
+  const letters = cleaned.match(/\p{L}/gu);
+  if (!letters || letters.length === 0) {
     return true;
   }
 
   const target = resolveAppLocale(targetLocale);
   const srcNorm = (sourceLangHint || '').trim().replace(/_/g, '-').toLowerCase();
-  const srcIsZhHans = srcNorm === 'zh-cn' || srcNorm === 'zh-hans';
-  const srcIsZhHant = srcNorm === 'zh-tw' || srcNorm === 'zh-hant' || srcNorm === 'zh-hk' || srcNorm === 'zh-mo';
+  const hasExplicitSrc = srcNorm.length > 0 && srcNorm !== 'auto' && srcNorm !== 'auto-detect';
+  if (hasExplicitSrc) {
+    return isSameLanguagePair(srcNorm, target);
+  }
 
-  if (target === 'zh-Hans' && srcIsZhHans) {
-    return true;
-  }
-  if (target === 'zh-Hant' && srcIsZhHant) {
-    return true;
-  }
-  if (target !== 'zh-Hans' && target !== 'zh-Hant' && srcNorm.length > 0 && srcNorm !== 'auto') {
-    if (langBase(srcNorm) === langBase(target)) {
-      return true;
+  let cjk = 0;
+  let kana = 0;
+  let hangul = 0;
+  let latin = 0;
+  const totalLetters = letters.length;
+  for (let i = 0; i < totalLetters; i++) {
+    const cp = letters[i].codePointAt(0);
+    if (cp === undefined) {
+      continue;
+    }
+    if (
+      (cp >= 0x4E00 && cp <= 0x9FFF) ||
+      (cp >= 0x3400 && cp <= 0x4DBF) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0x20000 && cp <= 0x2EBEF)
+    ) {
+      cjk += 1;
+    } else if ((cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF)) {
+      kana += 1;
+    } else if (
+      (cp >= 0xAC00 && cp <= 0xD7AF) ||
+      (cp >= 0x1100 && cp <= 0x11FF) ||
+      (cp >= 0x3130 && cp <= 0x318F)
+    ) {
+      hangul += 1;
+    } else if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) {
+      latin += 1;
     }
   }
 
   // Script-level guard for Chinese targets: NEVER falsely skip Japanese (Hiragana/Katakana) or Korean (Hangul)
   if (target === 'zh-Hans' || target === 'zh-Hant') {
-    if (langBase(srcNorm) === 'ja' || langBase(srcNorm) === 'ko') {
+    if (kana > 0 || hangul > 0) {
       return false;
     }
-    if (/[\u3040-\u30FF]/.test(trimmed)) {
-      return false;
-    }
-    if (/[\uAC00-\uD7AF]/.test(trimmed)) {
-      return false;
-    }
-    const cjkMatches = trimmed.match(/[\u4E00-\u9FFF]/g);
-    const nonCjkLetterMatches = trimmed.match(/(?!\p{Script=Han})\p{L}/gu);
-    const cjkCount = cjkMatches ? cjkMatches.length : 0;
-    const otherLetterCount = nonCjkLetterMatches ? nonCjkLetterMatches.length : 0;
-    if (cjkCount >= 4 && cjkCount > otherLetterCount) {
-      if (target === 'zh-Hant' && srcIsZhHans) {
-        return false;
-      }
-      if (target === 'zh-Hans' && srcIsZhHant) {
-        return false;
-      }
+    const otherLetters = totalLetters - cjk;
+    if (cjk >= 4 && cjk > otherLetters) {
       return true;
     }
+    return false;
+  }
+
+  const targetBase = normalizeLangPrimary(target);
+  if (targetBase === 'ja') {
+    return kana / totalLetters >= 0.15;
+  }
+  if (targetBase === 'ko') {
+    return hangul / totalLetters >= 0.35;
+  }
+  if (targetBase === 'en') {
+    return latin / totalLetters >= 0.85 && cjk === 0 && kana === 0 && hangul === 0;
   }
 
   return false;
@@ -387,6 +477,103 @@ export function parseGoogleGtxResponse(rawJson: string): QParsedGoogleTranslatio
   }
 }
 
+function looksLikeLangCode(val: string): boolean {
+  const clean = (val || '').trim();
+  return /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?$/i.test(clean);
+}
+
+/**
+ * Parses Google `clients5.google.com/translate_a/t` responses for single or multi-`q=` batch
+ * requests, returning aligned per-item `{ text, detectedLang }` entries while preserving
+ * intra-item newlines.
+ */
+export function parseGoogleClients5BatchResponse(
+  rawJson: string,
+  expectedCount: number
+): QParsedGoogleTranslation[] | undefined {
+  const trimmed = (rawJson || '').trim();
+  if (trimmed.length === 0 || expectedCount <= 0) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Object;
+    if (Array.isArray(parsed)) {
+      const outer = parsed as Object[];
+      if (outer.length === 0) {
+        return undefined;
+      }
+      if (expectedCount === 1 && Array.isArray(outer[0]) && Array.isArray((outer[0] as Object[])[0])) {
+        const gtx = parseGoogleGtxResponse(trimmed);
+        return gtx.text.length > 0 ? [gtx] : undefined;
+      }
+      if (Array.isArray(outer[0])) {
+        if (outer.length !== expectedCount) {
+          return undefined;
+        }
+        const out: QParsedGoogleTranslation[] = [];
+        for (let i = 0; i < expectedCount; i++) {
+          const item = outer[i];
+          if (Array.isArray(item)) {
+            const pair = item as Object[];
+            const txt = typeof pair[0] === 'string' ? (pair[0] as string).trim() : '';
+            const lang = typeof pair[1] === 'string' ? (pair[1] as string).trim() : '';
+            if (txt.length === 0) {
+              return undefined;
+            }
+            out.push({ text: txt, detectedLang: lang });
+          } else if (typeof item === 'string') {
+            const txt = (item as string).trim();
+            if (txt.length === 0) {
+              return undefined;
+            }
+            out.push({ text: txt, detectedLang: '' });
+          } else {
+            return undefined;
+          }
+        }
+        return out;
+      }
+      if (typeof outer[0] === 'string') {
+        if (expectedCount === 1) {
+          const firstStr = (outer[0] as string).trim();
+          if (firstStr.length === 0) {
+            return undefined;
+          }
+          if (outer.length === 2 && typeof outer[1] === 'string' && looksLikeLangCode(outer[1] as string)) {
+            return [{ text: firstStr, detectedLang: (outer[1] as string).trim() }];
+          }
+          if (outer.length === 1) {
+            return [{ text: firstStr, detectedLang: '' }];
+          }
+          return undefined;
+        }
+        if (outer.length === expectedCount) {
+          const out: QParsedGoogleTranslation[] = [];
+          for (let i = 0; i < expectedCount; i++) {
+            if (typeof outer[i] !== 'string') {
+              return undefined;
+            }
+            const txt = (outer[i] as string).trim();
+            if (txt.length === 0) {
+              return undefined;
+            }
+            out.push({ text: txt, detectedLang: '' });
+          }
+          return out;
+        }
+      }
+      return undefined;
+    }
+    if (expectedCount === 1 && parsed && typeof parsed === 'object') {
+      const single = parseGoogleClients5Response(trimmed);
+      return single.text.length > 0 ? [single] : undefined;
+    }
+    return undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
 export function parseGoogleClients5Response(rawJson: string): QParsedGoogleTranslation {
   const trimmed = (rawJson || '').trim();
   if (trimmed.length === 0) {
@@ -420,6 +607,9 @@ export function parseGoogleClients5Response(rawJson: string): QParsedGoogleTrans
         return { text: parts.join('\n').trim(), detectedLang: detected };
       }
       if (typeof outer[0] === 'string') {
+        if (outer.length === 2 && typeof outer[1] === 'string' && looksLikeLangCode(outer[1] as string)) {
+          return { text: (outer[0] as string).trim(), detectedLang: (outer[1] as string).trim() };
+        }
         const parts: string[] = [];
         for (let i = 0; i < outer.length; i++) {
           if (typeof outer[i] === 'string') {
@@ -748,9 +938,102 @@ export function parseBingTranslateResponse(rawJson: string): QParsedBingTranslat
   }
 }
 
+function isPrivateIpv4Octets(a: number, b: number, c: number): boolean {
+  if (a === 0 || a === 10 || a === 127) {
+    return true;
+  }
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  if (a === 172 && b >= 16 && b <= 31) {
+    return true;
+  }
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) {
+    return true;
+  }
+  if (a === 192 && b === 168) {
+    return true;
+  }
+  if (a === 198 && (b === 18 || b === 19)) {
+    return true;
+  }
+  if (a === 198 && b === 51 && c === 100) {
+    return true;
+  }
+  if (a === 203 && b === 0 && c === 113) {
+    return true;
+  }
+  if (a === 100 && b >= 64 && b <= 127) {
+    return true;
+  }
+  if (a >= 224) {
+    return true;
+  }
+  return false;
+}
+
+function isPrivateIpv6Host(rawHost: string): boolean {
+  const noZone = rawHost.indexOf('%') >= 0 ? rawHost.slice(0, rawHost.indexOf('%')) : rawHost;
+  const s = parseIpv6Hextets(noZone);
+  if (!s) {
+    return false;
+  }
+  const s0 = s[0];
+  const s1 = s[1];
+  const s2 = s[2];
+  const s3 = s[3];
+  const s4 = s[4];
+  const s5 = s[5];
+  const s6 = s[6];
+  const s7 = s[7];
+
+  // Unspecified (::) and loopback (::1)
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0 && s6 === 0 && (s7 === 0 || s7 === 1)) {
+    return true;
+  }
+  // IPv4-mapped IPv6 (::ffff:0:0/96)
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    return isPrivateIpv4Octets((s6 >> 8) & 0xff, s6 & 0xff, (s7 >> 8) & 0xff);
+  }
+  // ULA (fc00::/7)
+  if ((s0 & 0xfe00) === 0xfc00) {
+    return true;
+  }
+  // Link-local (fe80::/10)
+  if ((s0 & 0xffc0) === 0xfe80) {
+    return true;
+  }
+  // Multicast (ff00::/8)
+  if ((s0 & 0xff00) === 0xff00) {
+    return true;
+  }
+  // NAT64 (64:ff9b::/32, covering well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48)
+  if (s0 === 0x0064 && s1 === 0xff9b) {
+    return true;
+  }
+  // 6to4 (2002::/16)
+  if (s0 === 0x2002) {
+    return true;
+  }
+  // Teredo (2001:0::/32)
+  if (s0 === 0x2001 && s1 === 0x0000) {
+    return true;
+  }
+  // Documentation (RFC 3849: 2001:db8::/32)
+  if (s0 === 0x2001 && s1 === 0x0db8) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Checks whether a host is loopback, RFC 1918 private LAN (`10.x`, `172.16-31.x`, `192.168.x`),
- * CGNAT/Tailscale (`100.64-127.x`), or mDNS `.local`.
+ * Checks whether a host is loopback, private/local/documentation IPv4 (`0.0.0.0/8`, `10.0.0.0/8`,
+ * `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`,
+ * `192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`,
+ * multicast/reserved `224+`), private/special/documentation IPv6 (`::`, `::1`, ULA `fc00::/7`,
+ * link-local `fe80::/10`, multicast `ff00::/8`, NAT64 `64:ff9b::`, 6to4 `2002::`, Teredo
+ * `2001:0::`, RFC 3849 `2001:db8::/32`, or private IPv4-mapped `::ffff:...`), or local/internal
+ * hostname (`localhost`, `*.localhost`, `*.local`, `*.internal`, `*.lan`, `metadata.google.internal`).
  */
 export function isPrivateLanHost(host: string): boolean {
   const raw = (host || '').trim().toLowerCase();
@@ -760,32 +1043,54 @@ export function isPrivateLanHost(host: string): boolean {
   const unbracketed = raw.startsWith('[') && raw.endsWith(']')
     ? raw.slice(1, raw.length - 1)
     : raw;
-  if (unbracketed === '::1') {
-    return true;
+  if (unbracketed.includes(':')) {
+    return isPrivateIpv6Host(unbracketed);
   }
   const clean = unbracketed.replace(/\.+$/, '');
-  if (clean === 'localhost' || clean.endsWith('.localhost') || clean.endsWith('.local')) {
+  if (
+    clean === 'localhost' ||
+    clean.endsWith('.localhost') ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.internal') ||
+    clean.endsWith('.lan') ||
+    clean === 'metadata.google.internal'
+  ) {
     return true;
   }
   const octets = parseCanonicalIpv4(clean);
   if (!octets) {
     return false;
   }
-  const a = octets[0];
-  const b = octets[1];
-  if (a === 127 || a === 10) {
-    return true;
+  return isPrivateIpv4Octets(octets[0], octets[1], octets[2]);
+}
+
+/**
+ * Checks whether an endpoint URL (or schemeless host/authority) points to a loopback, private LAN,
+ * internal cloud metadata, or special-use IPv4/IPv6 address that must not be routed via a public
+ * cloud relay.
+ */
+export function isPrivateOrLocalEndpoint(rawUrl: string): boolean {
+  const clean = (rawUrl || '').trim();
+  if (clean.length === 0) {
+    return false;
   }
-  if (a === 192 && b === 168) {
-    return true;
+  if (!clean.includes('/') && clean.includes(':') && !clean.startsWith('[') && !/^https?:/i.test(clean)) {
+    if (parseIpv6Hextets(clean.indexOf('%') >= 0 ? clean.slice(0, clean.indexOf('%')) : clean) !== null) {
+      return isPrivateLanHost(clean);
+    }
   }
-  if (a === 172 && b >= 16 && b <= 31) {
-    return true;
+  let candidate = clean;
+  if (!/^https?:\/\//i.test(candidate)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+      return false;
+    }
+    candidate = `https://${candidate}`;
   }
-  if (a === 100 && b >= 64 && b <= 127) {
-    return true;
+  const parsed = parseStrictHttpUrl(candidate);
+  if (!parsed) {
+    return false;
   }
-  return false;
+  return isPrivateLanHost(parsed.host);
 }
 
 export function validateOpenAiCompletionsUrl(

@@ -391,6 +391,21 @@ export class QNativeEngineAdapter implements IQMediaBackend {
     this.stop().catch(() => {});
   }
 
+  releaseNativeKeepSurfaceSync(): void {
+    if (this.disposed) return;
+    this.generation++;
+    this.pendingSource = undefined;
+    this.destroyActiveHandle();
+    this.snapshot.started = false;
+    this.snapshot.playing = false;
+    this.snapshot.paused = true;
+    this.snapshot.buffering = false;
+    this.snapshot.completed = false;
+    this.snapshot.errorCode = 0;
+    this.snapshot.errorMessage = '';
+    this.emitSnapshot();
+  }
+
   async stop(): Promise<void> {
     this.generation++;
     this.pendingSource = undefined;

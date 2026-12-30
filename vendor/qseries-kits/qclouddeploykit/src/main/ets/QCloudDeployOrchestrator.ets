@@ -5,7 +5,13 @@
 
 import { common } from '@kit.AbilityKit';
 import { QHttpPool, redactSecretsInText } from '@qseries/qnetworkkit';
-import { QidCloudServerCredentials, QidCloudVault } from '@qseries/qaccountkit';
+import {
+  QidCloudServerCredentials,
+  QidCloudServerSummary,
+  QidCloudVault,
+  QidDeployedAppInfo,
+} from '@qseries/qaccountkit';
+import { QCloudBridgeClient } from './QCloudBridgeClient';
 import {
   buildSharedAppEndpoint,
   compareServerVersions,
@@ -29,12 +35,27 @@ export interface QCloudSshExecResult {
   stdout: string;
   stderr: string;
   error?: string;
+  authMethods?: string;
+  resolvedIp?: string;
+  errorCode?: number;
 }
 
 export interface QCloudSshUploadResult {
   ok: boolean;
   bytesWritten?: number;
   error?: string;
+}
+
+export type QCloudSshConnection = QCloudSshTarget;
+
+export interface QCloudSshTestResult {
+  ok: boolean;
+  banner?: string;
+  error?: string;
+  latencyMs?: number;
+  authMethods?: string;
+  resolvedIp?: string;
+  errorCode?: number;
 }
 
 /**
@@ -66,6 +87,10 @@ export interface IQCloudSshTransport {
     timeoutMs?: number,
     onLog?: (line: string) => void
   ): Promise<QCloudSshExecResult>;
+  /**
+   * Optional lightweight SSH handshake/authentication probe without running a remote shell command.
+   */
+  testConnection?(conn: QCloudSshConnection): Promise<QCloudSshTestResult>;
 }
 
 export interface QCloudAppDeploySpec extends QCloudDeploySpecLike {
@@ -75,7 +100,16 @@ export interface QCloudAppDeploySpec extends QCloudDeploySpecLike {
   probeTimeoutMs?: number;
 }
 
-export interface QCloudReuseOrDeployOptions {
+export interface QCloudProbeExistingOptions {
+  /**
+   * Optional phone-side external reachability probe for the parsed public endpoint after an SSH
+   * probe finds a live local container on `127.0.0.1`. Returning `false` prevents returning an
+   * unreachable endpoint so broken Caddy/TLS routes fall through to auto-heal deploy.
+   */
+  publicHealthChecker?: (endpoint: string) => Promise<boolean>;
+}
+
+export interface QCloudReuseOrDeployOptions extends QCloudProbeExistingOptions {
   forceRedeploy?: boolean;
   sharedGateway?: boolean;
   bearerToken?: string;
@@ -84,6 +118,11 @@ export interface QCloudReuseOrDeployOptions {
   context?: common.Context;
   reportToVault?: boolean;
   tryDirectProbeFirst?: boolean;
+  /**
+   * Optional custom health checker for Vault-token zero-SSH Fast Path A.
+   * When omitted, Fast Path A probes via `QCloudBridgeClient.checkHealth`.
+   */
+  healthChecker?: (endpoint: string, token: string) => Promise<boolean>;
 }
 
 export interface QCloudDirectProbeResult {
@@ -110,6 +149,95 @@ function normalizePath(rawPath: string, fallback: string): string {
 }
 
 /**
+ * Formats an SSH exec or connection-test error with optional `libssh2` diagnostic metadata
+ * (e.g. `[libssh2=-18, IP=203.0.113.10, auth=publickey]`).
+ */
+export function formatSshDiagnosticError(
+  result: QCloudSshExecResult | QCloudSshTestResult,
+  fallback: string = 'SSH operation failed'
+): string {
+  const rawErr = (result.error || '').trim();
+  let base = rawErr.length > 0 ? rawErr : fallback;
+  const diagParts: string[] = [];
+  const errorCode = typeof result.errorCode === 'number' && Number.isFinite(result.errorCode)
+    ? Math.trunc(result.errorCode)
+    : 0;
+  const resolvedIp = (result.resolvedIp || '').trim();
+  const authMethods = (result.authMethods || '').trim();
+  if (errorCode !== 0 && !base.includes(String(errorCode))) {
+    diagParts.push(`libssh2=${errorCode}`);
+  }
+  if (resolvedIp.length > 0 && !base.includes(resolvedIp)) {
+    diagParts.push(`IP=${resolvedIp}`);
+  }
+  if (authMethods.length > 0 && !base.includes(authMethods)) {
+    diagParts.push(`auth=${authMethods}`);
+  }
+  if (diagParts.length > 0) {
+    base = `${base} [${diagParts.join(', ')}]`;
+  }
+  return base;
+}
+
+function findDeployedAppInfo(
+  server: QidCloudServerSummary | undefined,
+  appSlug: string
+): QidDeployedAppInfo | undefined {
+  if (!server || !server.deployedApps) {
+    return undefined;
+  }
+  const rawSlug = (appSlug || '').trim();
+  const lowerSlug = rawSlug.toLowerCase();
+  if (rawSlug && server.deployedApps[rawSlug]) {
+    return server.deployedApps[rawSlug];
+  }
+  if (lowerSlug && server.deployedApps[lowerSlug]) {
+    return server.deployedApps[lowerSlug];
+  }
+  const keys = Object.keys(server.deployedApps);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const info = server.deployedApps[k];
+    if (!info) {
+      continue;
+    }
+    const candidate = (info.appSlug || k).trim().toLowerCase();
+    if (candidate === lowerSlug) {
+      return info;
+    }
+  }
+  return undefined;
+}
+
+function findVaultAppToken(
+  appTokens: Record<string, string> | undefined,
+  appSlug: string
+): string {
+  if (!appTokens) {
+    return '';
+  }
+  const rawSlug = (appSlug || '').trim();
+  const lowerSlug = rawSlug.toLowerCase();
+  if (rawSlug && typeof appTokens[rawSlug] === 'string' && appTokens[rawSlug].trim().length > 0) {
+    return appTokens[rawSlug].trim();
+  }
+  if (lowerSlug && typeof appTokens[lowerSlug] === 'string' && appTokens[lowerSlug].trim().length > 0) {
+    return appTokens[lowerSlug].trim();
+  }
+  const keys = Object.keys(appTokens);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k.trim().toLowerCase() === lowerSlug && typeof appTokens[k] === 'string') {
+      const val = appTokens[k].trim();
+      if (val.length > 0) {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
+/**
  * Redacts `*_INSTALL_RESULT=...` and `QCLOUD_GATEWAY_RESULT=...` payloads, `--hub-secret` flags,
  * `BRIDGE_TOKEN=...`, bearer tokens, and JSON secrets so live bridge/OIDC credentials NEVER leak
  * into UI deploy logs.
@@ -133,11 +261,40 @@ export function redactDeployLogLine(rawLine: string, extraMarkers?: string[]): s
   return masked;
 }
 
+function isInstallResultLogLine(rawLine: string, extraMarkers?: string[]): boolean {
+  const clean = stripAnsiSequences(rawLine || '');
+  if (/[A-Z0-9_]+_INSTALL_RESULT=/.test(clean) || /\bQCLOUD_GATEWAY_RESULT=/.test(clean)) {
+    return true;
+  }
+  if (extraMarkers && extraMarkers.length > 0) {
+    for (let i = 0; i < extraMarkers.length; i++) {
+      const m = extraMarkers[i];
+      if (m && clean.includes(m)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function createRedactedLogHandler(
   onLog: (line: string) => void,
-  extraMarkers?: string[]
+  extraMarkers?: string[],
+  capturedResultLines?: string[]
 ): (line: string) => void {
   return (line: string): void => {
+    if (capturedResultLines && line && isInstallResultLogLine(line, extraMarkers)) {
+      const parts = line.split(/\r?\n/);
+      for (let i = 0; i < parts.length; i++) {
+        const sub = parts[i];
+        if (sub && isInstallResultLogLine(sub, extraMarkers)) {
+          capturedResultLines.push(sub);
+          if (capturedResultLines.length > 16) {
+            capturedResultLines.shift();
+          }
+        }
+      }
+    }
     const safeLine = redactDeployLogLine(line, extraMarkers);
     if (safeLine.length > 0) {
       onLog(safeLine);
@@ -161,7 +318,7 @@ export function buildDefaultProbeCommand(spec: QCloudAppDeploySpec): string {
     : 8789;
 
   return (
-    'SUDO=""; [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"; ' +
+    'SUDO=""; if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo"; fi; ' +
     `ENVF=${optDirArg}/.env; ` +
     `HP=${healthPathArg}; ` +
     `MK=${markerArg}; ` +
@@ -354,41 +511,70 @@ async function probeOrDeploySanitizedTarget(
     const probeCmd = spec.probeCommand && spec.probeCommand.trim().length > 0
       ? spec.probeCommand
       : buildDefaultProbeCommand(spec);
+    const probeCapturedLines: string[] = [];
+    const probeSafeOnLog = createRedactedLogHandler(onLog, markers, probeCapturedLines);
     const probeRes = await transport.exec(
       target,
       probeCmd,
       spec.probeTimeoutMs ?? 20000,
-      safeOnLog
+      probeSafeOnLog
     );
-    const parsedProbe = parseInstallOutputJson(
-      probeRes.stdout,
-      markers,
-      target.domain || '',
-      target.host,
-      defaultPort,
-      spec.pathPrefix
-    );
+    const parsedProbe =
+      parseInstallOutputJson(
+        probeRes.stdout,
+        markers,
+        target.domain || '',
+        target.host,
+        defaultPort,
+        spec.pathPrefix
+      ) ||
+      parseInstallOutputJson(
+        probeCapturedLines.join('\n'),
+        markers,
+        target.domain || '',
+        target.host,
+        defaultPort,
+        spec.pathPrefix
+      );
     if (parsedProbe && parsedProbe.ok && parsedProbe.endpoint) {
       const remoteVer = (parsedProbe.version || '').trim();
       const targetVer = (spec.bundledVersion || '').trim();
       const isUpToDate = !targetVer || (remoteVer.length > 0 && compareServerVersions(remoteVer, targetVer) >= 0);
       if (isUpToDate) {
-        onLog(`[STEP] Reusing live ${spec.appSlug} ${remoteVer ? `v${remoteVer}` : ''} at ${parsedProbe.endpoint}`);
-        return {
-          ok: true,
-          endpoint: parsedProbe.endpoint,
-          token: parsedProbe.token,
-          reusedExisting: true,
-          directProbed: false,
-          vaultReported: false,
-          port: parsedProbe.port || defaultPort,
-          version: remoteVer || targetVer,
-          serverId: serverId,
-          error: '',
-        };
+        let publicReachable = true;
+        if (options && options.publicHealthChecker) {
+          try {
+            publicReachable = await options.publicHealthChecker(parsedProbe.endpoint);
+          } catch (_) {
+            publicReachable = false;
+          }
+        }
+        if (publicReachable) {
+          onLog(`[STEP] Reusing live ${spec.appSlug} ${remoteVer ? `v${remoteVer}` : ''} at ${parsedProbe.endpoint}`);
+          return {
+            ok: true,
+            endpoint: parsedProbe.endpoint,
+            token: parsedProbe.token,
+            reusedExisting: true,
+            directProbed: false,
+            vaultReported: false,
+            port: parsedProbe.port || defaultPort,
+            version: remoteVer || targetVer,
+            serverId: serverId,
+            error: '',
+          };
+        }
+        onLog(
+          `[STEP] Local ${spec.appSlug} instance responded on 127.0.0.1, but public endpoint ${parsedProbe.endpoint} is unreachable; falling through to full deploy to auto-heal gateway/TLS route...`
+        );
+      } else {
+        onLog(`[STEP] Upgrade available (${remoteVer || 'legacy'} -> v${targetVer}); proceeding to deploy...`);
       }
-      onLog(`[STEP] Upgrade available (${remoteVer || 'legacy'} -> v${targetVer}); proceeding to deploy...`);
-    } else if (!probeRes.ok && probeRes.exitCode < 0 && probeRes.error) {
+    } else if (
+      !probeRes.ok &&
+      probeRes.exitCode < 0 &&
+      (Boolean(probeRes.error) || (typeof probeRes.errorCode === 'number' && probeRes.errorCode !== 0))
+    ) {
       return {
         ok: false,
         endpoint: '',
@@ -399,7 +585,7 @@ async function probeOrDeploySanitizedTarget(
         port: 0,
         version: '',
         serverId: serverId,
-        error: probeRes.error,
+        error: formatSshDiagnosticError(probeRes, 'SSH probe failed'),
       };
     }
   }
@@ -446,6 +632,8 @@ async function probeOrDeploySanitizedTarget(
     ownerSub,
     sharedGateway
   );
+  const installCapturedLines: string[] = [];
+  const installSafeOnLog = createRedactedLogHandler(onLog, markers, installCapturedLines);
   let execRes: QCloudSshExecResult;
   if (transport.uploadAndExec) {
     onLog(`[STEP] Uploading ${tarballBytes.byteLength} bytes and running installer on ${target.domain || target.host}...`);
@@ -455,7 +643,7 @@ async function probeOrDeploySanitizedTarget(
       tarballBytes,
       installCmd,
       spec.execTimeoutMs ?? 300000,
-      safeOnLog
+      installSafeOnLog
     );
   } else {
     onLog(`[STEP] Uploading ${tarballBytes.byteLength} bytes to ${remoteTarballPath}...`);
@@ -480,24 +668,33 @@ async function probeOrDeploySanitizedTarget(
       target,
       installCmd,
       spec.execTimeoutMs ?? 300000,
-      safeOnLog
+      installSafeOnLog
     );
   }
 
-  // 5) Parse JSON install result from noisy SSH stdout
-  const parsedInstall = parseInstallOutputJson(
-    execRes.stdout,
-    markers,
-    target.domain || '',
-    target.host,
-    defaultPort,
-    spec.pathPrefix
-  );
+  // 5) Parse JSON install result from noisy SSH stdout (falling back to raw streamed lines captured before redaction)
+  const parsedInstall =
+    parseInstallOutputJson(
+      execRes.stdout,
+      markers,
+      target.domain || '',
+      target.host,
+      defaultPort,
+      spec.pathPrefix
+    ) ||
+    parseInstallOutputJson(
+      installCapturedLines.join('\n'),
+      markers,
+      target.domain || '',
+      target.host,
+      defaultPort,
+      spec.pathPrefix
+    );
   if (!parsedInstall || !parsedInstall.ok || !parsedInstall.endpoint) {
     const detail = parsedInstall && parsedInstall.error
       ? parsedInstall.error
       : extractDeployFailureDetail(execRes.stderr, execRes.stdout);
-    const baseErr = execRes.error || 'Remote installer did not return a valid result';
+    const baseErr = formatSshDiagnosticError(execRes, 'Remote installer did not return a valid result');
     return {
       ok: false,
       endpoint: '',
@@ -636,13 +833,84 @@ export async function reuseOrDeployVaultServer(
     };
   }
 
+  const effectiveDomain = (serverDomain || (creds.server ? creds.server.domain : '') || '').trim();
+  const appInfo = findDeployedAppInfo(creds.server, spec.appSlug);
+  const vaultToken = findVaultAppToken(creds.appTokens, spec.appSlug);
+  const rawVaultEndpoint = (appInfo && appInfo.endpointUrl)
+    ? appInfo.endpointUrl
+    : (effectiveDomain ? QidCloudVault.buildSharedAppUrl(effectiveDomain, spec.appSlug) : '');
+  const vaultEndpoint = normalizeEndpointOrigin(rawVaultEndpoint);
+
+  // Vault-token zero-SSH Fast Path A: when decrypted Vault credentials already hold a valid
+  // bridge token (>= 16 chars) for `spec.appSlug` and the Vault endpoint passes health checks,
+  // return immediately with zero SSH traffic.
+  if (options?.forceRedeploy !== true && vaultEndpoint && vaultToken.length >= 16) {
+    onLog(`[STEP] Verifying QID Vault endpoint ${vaultEndpoint} with saved app token (zero SSH)...`);
+    let vaultHealthy = false;
+    let liveVersion = '';
+    if (options && options.healthChecker) {
+      try {
+        vaultHealthy = await options.healthChecker(vaultEndpoint, vaultToken);
+      } catch (_) {
+        vaultHealthy = false;
+      }
+    } else {
+      try {
+        const bridgeClient = new QCloudBridgeClient({
+          baseUrl: vaultEndpoint,
+          bridgeToken: vaultToken,
+          qidBearerProvider: options && options.bearerToken
+            ? (): string | null => (options.bearerToken ? options.bearerToken : null)
+            : undefined,
+          poolName: 'qcloud_deploy',
+        });
+        const health = await bridgeClient.checkHealth(normalizePath(spec.healthPath, '/health'), {
+          connectTimeoutMs: 6000,
+          readTimeoutMs: 6000,
+        });
+        vaultHealthy = health.ok;
+        liveVersion = health.version;
+      } catch (_) {
+        vaultHealthy = false;
+      }
+    }
+    if (vaultHealthy) {
+      if (
+        spec.bundledVersion &&
+        liveVersion &&
+        isServerUpgradeAvailable(liveVersion, spec.bundledVersion)
+      ) {
+        onLog(
+          `[STEP] Vault endpoint reported older version v${liveVersion} (< v${spec.bundledVersion}); falling through to SSH upgrade...`
+        );
+      } else {
+        const resolvedVersion = liveVersion || (appInfo && appInfo.version ? appInfo.version.trim() : '');
+        onLog(`[STEP] Reusing live QID Vault ${spec.appSlug} at ${vaultEndpoint} (zero SSH)`);
+        return {
+          ok: true,
+          endpoint: vaultEndpoint,
+          token: vaultToken,
+          reusedExisting: true,
+          directProbed: true,
+          vaultReported: false,
+          port: appInfo && appInfo.port > 0 ? appInfo.port : (spec.defaultPort ?? 0),
+          version: resolvedVersion,
+          serverId: cleanServerId,
+          error: '',
+        };
+      }
+    } else {
+      onLog(`[STEP] Vault endpoint ${vaultEndpoint} did not pass health check; falling through to SSH probe/deploy...`);
+    }
+  }
+
   const rawTarget: QCloudSshTarget = {
     host: creds.sshHost,
     port: creds.sshPort > 0 ? creds.sshPort : 22,
     username: creds.sshUsername || 'root',
     password: creds.sshPassword,
     privateKey: creds.sshPrivateKey,
-    domain: (serverDomain || creds.server.domain || '').trim(),
+    domain: effectiveDomain,
   };
   const validated = validateDeployTarget(rawTarget);
   if (!validated.ok) {
@@ -783,6 +1051,7 @@ export async function deployDirectSsh(
     loadTarballBytes: options?.loadTarballBytes,
     context: options?.context,
     reportToVault: false,
+    publicHealthChecker: options?.publicHealthChecker,
   };
   return await probeOrDeploySanitizedTarget(
     spec,
@@ -803,7 +1072,8 @@ export async function probeExistingOnTarget(
   spec: QCloudAppDeploySpec,
   transport: IQCloudSshTransport,
   target: QCloudSshTarget,
-  onLog: (line: string) => void
+  onLog: (line: string) => void,
+  options?: QCloudProbeExistingOptions
 ): Promise<QCloudDeployOutcome | null> {
   const specCheck = validateDeploySpec(spec);
   if (!specCheck.ok) {
@@ -827,7 +1097,8 @@ export async function probeExistingOnTarget(
   }
   markers.push(`${spec.appSlug.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_INSTALL_RESULT=`);
   markers.push('QCLOUD_INSTALL_RESULT=');
-  const safeOnLog = createRedactedLogHandler(onLog, markers);
+  const capturedResultLines: string[] = [];
+  const safeOnLog = createRedactedLogHandler(onLog, markers, capturedResultLines);
   const probeCmd = spec.probeCommand && spec.probeCommand.trim().length > 0
     ? spec.probeCommand
     : buildDefaultProbeCommand(spec);
@@ -841,16 +1112,39 @@ export async function probeExistingOnTarget(
     return null;
   }
   const defaultPort = spec.defaultPort && spec.defaultPort > 0 ? spec.defaultPort : 0;
-  const parsed = parseInstallOutputJson(
-    probeRes.stdout,
-    markers,
-    safeTarget.domain || '',
-    safeTarget.host,
-    defaultPort,
-    spec.pathPrefix
-  );
+  const parsed =
+    parseInstallOutputJson(
+      probeRes.stdout,
+      markers,
+      safeTarget.domain || '',
+      safeTarget.host,
+      defaultPort,
+      spec.pathPrefix
+    ) ||
+    parseInstallOutputJson(
+      capturedResultLines.join('\n'),
+      markers,
+      safeTarget.domain || '',
+      safeTarget.host,
+      defaultPort,
+      spec.pathPrefix
+    );
   if (!parsed || !parsed.ok || !parsed.endpoint) {
     return null;
+  }
+  if (options && options.publicHealthChecker) {
+    let publicReachable = false;
+    try {
+      publicReachable = await options.publicHealthChecker(parsed.endpoint);
+    } catch (_) {
+      publicReachable = false;
+    }
+    if (!publicReachable) {
+      onLog(
+        `[STEP] Local ${spec.appSlug} instance responded on 127.0.0.1, but public endpoint ${parsed.endpoint} is unreachable; skipping reuse so gateway/TLS route can auto-heal...`
+      );
+      return null;
+    }
   }
   return {
     ok: true,
@@ -870,13 +1164,21 @@ export async function probeExistingOnTarget(
  * Static facade grouping qCloud deployment orchestration helpers.
  */
 export class QCloudDeployOrchestrator {
+  static formatSshDiagnosticError(
+    result: QCloudSshExecResult | QCloudSshTestResult,
+    fallback: string = 'SSH operation failed'
+  ): string {
+    return formatSshDiagnosticError(result, fallback);
+  }
+
   static async probeExistingOnTarget(
     spec: QCloudAppDeploySpec,
     transport: IQCloudSshTransport,
     target: QCloudSshTarget,
-    onLog: (line: string) => void
+    onLog: (line: string) => void,
+    options?: QCloudProbeExistingOptions
   ): Promise<QCloudDeployOutcome | null> {
-    return await probeExistingOnTarget(spec, transport, target, onLog);
+    return await probeExistingOnTarget(spec, transport, target, onLog, options);
   }
   static async probeDirectWithQidToken(
     endpointUrl: string,

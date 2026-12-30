@@ -2,7 +2,7 @@
 // Consolidates duplicated *QidService.ets boilerplate across first-party Q-series HarmonyOS apps.
 
 import { common } from '@kit.AbilityKit';
-import { isValidPublicHttpsUrl, QHttpPool } from '@qseries/qnetworkkit';
+import { isValidPublicHttpsUrl, parseStrictHttpUrl, QHttpPool } from '@qseries/qnetworkkit';
 import {
   QidCloudServerCredentials,
   QidCloudServerSaveInput,
@@ -180,12 +180,49 @@ export function matchDeployedAppEndpoint(
 }
 
 /**
+ * Pure helper: normalizes a QID profile avatar URL.
+ * - Resolves root-relative paths (`/avatars/...`) against the HTTPS `issuer` origin.
+ * - Accepts explicit HTTPS URLs (without embedded userinfo or control chars).
+ * - Rejects protocol-relative URLs (`//...`) and non-HTTPS schemes (`http:`, `javascript:`, `data:`, etc.).
+ */
+export function normalizeQidAvatarUrl(
+  rawUrl: string,
+  issuer: string = QID_DEFAULT_ISSUER
+): string {
+  const clean = (rawUrl || '').trim();
+  if (clean.length === 0 || /[\x00-\x1f\x7f\s\\]/.test(clean)) {
+    return '';
+  }
+  if (clean.startsWith('/')) {
+    if (clean.startsWith('//')) {
+      return '';
+    }
+    const parsedIssuer = parseStrictHttpUrl((issuer || QID_DEFAULT_ISSUER).trim());
+    if (!parsedIssuer || parsedIssuer.scheme !== 'https' || parsedIssuer.hasUserinfo) {
+      return '';
+    }
+    const hostOut = parsedIssuer.host.includes(':') ? `[${parsedIssuer.host}]` : parsedIssuer.host;
+    const portSuffix = parsedIssuer.port === 443 ? '' : `:${parsedIssuer.port}`;
+    return `https://${hostOut}${portSuffix}${clean}`;
+  }
+  const parsedAvatar = parseStrictHttpUrl(clean);
+  if (!parsedAvatar || parsedAvatar.scheme !== 'https' || parsedAvatar.hasUserinfo) {
+    return '';
+  }
+  if (clean.startsWith('https://')) {
+    return clean;
+  }
+  return `https://${clean.slice(8)}`;
+}
+
+/**
  * Pure helper: derives a UI-safe profile snapshot (zero raw tokens) from a QID session and optional cached fallback fields.
  */
 export function extractProfileSnapshot(
   session: QidSession | null | undefined,
   activeClientId: string,
-  fallback?: QidProfileFallback
+  fallback?: QidProfileFallback,
+  issuer: string = QID_DEFAULT_ISSUER
 ): QidProfileSnapshot {
   const clientId = (activeClientId || '').trim();
   if (!session || !session.accessToken || session.accessToken.trim().length === 0) {
@@ -201,12 +238,14 @@ export function extractProfileSnapshot(
   const userSub = session.user && typeof session.user.sub === 'string' ? session.user.sub.trim() : '';
   const userName = session.user && typeof session.user.name === 'string' ? session.user.name.trim() : '';
   const userEmail = session.user && typeof session.user.email === 'string' ? session.user.email.trim() : '';
-  const userAvatar = session.user && typeof session.user.picture === 'string' ? session.user.picture.trim() : '';
+  const userAvatar = session.user && typeof session.user.picture === 'string'
+    ? normalizeQidAvatarUrl(session.user.picture, issuer)
+    : '';
 
   const fbSub = fallback && fallback.sub ? fallback.sub.trim() : '';
   const fbName = fallback && fallback.name ? fallback.name.trim() : '';
   const fbEmail = fallback && fallback.email ? fallback.email.trim() : '';
-  const fbAvatar = fallback && fallback.avatar ? fallback.avatar.trim() : '';
+  const fbAvatar = fallback && fallback.avatar ? normalizeQidAvatarUrl(fallback.avatar, issuer) : '';
   const defaultName = fallback && fallback.defaultName ? fallback.defaultName.trim() : 'QID User';
 
   const resolvedEmail = userEmail || fbEmail;
@@ -262,11 +301,14 @@ export function sortServersForApp(servers: QidCloudServerSummary[], appSlug: str
 
 /**
  * Pure helper: parses Q Push `/api/v1/qid/me` HTTP responses into a structured `QPushDeviceStatus`.
+ * Supports BOTH structured `apps: Array<{ client_id?: string, enabled?: boolean }>` (matching `clientId`
+ * or `appSlug`) AND legacy `enabled_apps: string[]` (matching `appSlug`).
  */
 export function parseQPushStatusResponse(
   statusCode: number,
   bodyText: string,
-  appSlug?: string
+  appSlug?: string,
+  clientId?: string
 ): QPushDeviceStatus {
   if (statusCode === 200) {
     let parsed: JsonRecord | null = null;
@@ -283,27 +325,98 @@ export function parseQPushStatusResponse(
     }
     const devices = parsed && Array.isArray(parsed['devices']) ? (parsed['devices'] as Object[]) : [];
     const cleanSlug = (appSlug || '').trim().toLowerCase();
-    let appEnabled = true;
-    if (cleanSlug.length > 0 && parsed) {
-      const enabledApps = parsed['enabled_apps'];
-      if (Array.isArray(enabledApps)) {
-        appEnabled = false;
-        const list = enabledApps as Object[];
-        for (let i = 0; i < list.length; i++) {
-          if (String(list[i] || '').trim().toLowerCase() === cleanSlug) {
-            appEnabled = true;
-            break;
+    const cleanClientId = (clientId || '').trim().toLowerCase();
+    const rawApps = parsed ? parsed['apps'] : undefined;
+    const rawEnabledApps = parsed ? parsed['enabled_apps'] : undefined;
+    const hasApps = Array.isArray(rawApps);
+    const hasEnabledApps = Array.isArray(rawEnabledApps);
+
+    let appEnabled = false;
+    if (hasApps || hasEnabledApps) {
+      let matchedInApps = false;
+      if (hasApps) {
+        const appsList = rawApps as Object[];
+        if (cleanClientId.length > 0 || cleanSlug.length > 0) {
+          for (let i = 0; i < appsList.length; i++) {
+            const entry = asJsonRecord(appsList[i]);
+            if (!entry) {
+              continue;
+            }
+            const entryClientId = typeof entry['client_id'] === 'string'
+              ? (entry['client_id'] as string).trim().toLowerCase()
+              : '';
+            const entrySlugRaw = typeof entry['app_slug'] === 'string'
+              ? (entry['app_slug'] as string)
+              : (typeof entry['slug'] === 'string' ? (entry['slug'] as string) : '');
+            const entrySlug = entrySlugRaw.trim().toLowerCase();
+            let isMatch = false;
+            if (cleanClientId.length > 0) {
+              if (entryClientId === cleanClientId) {
+                isMatch = true;
+              } else if (entryClientId.length === 0 && cleanSlug.length > 0 && entrySlug === cleanSlug) {
+                isMatch = true;
+              }
+            } else if (cleanSlug.length > 0) {
+              if (
+                entrySlug === cleanSlug ||
+                entryClientId === cleanSlug ||
+                entryClientId === `qid_app_${cleanSlug}`
+              ) {
+                isMatch = true;
+              }
+            }
+            if (isMatch) {
+              matchedInApps = true;
+              const rawEnabled = entry['enabled'];
+              appEnabled = rawEnabled === true || rawEnabled === undefined;
+              break;
+            }
+          }
+        } else {
+          for (let i = 0; i < appsList.length; i++) {
+            const entry = asJsonRecord(appsList[i]);
+            if (entry && (entry['enabled'] === true || entry['enabled'] === undefined)) {
+              matchedInApps = true;
+              appEnabled = true;
+              break;
+            }
           }
         }
       }
+
+      if (!matchedInApps && hasEnabledApps) {
+        const list = rawEnabledApps as Object[];
+        if (cleanSlug.length > 0 || cleanClientId.length > 0) {
+          for (let i = 0; i < list.length; i++) {
+            const val = String(list[i] || '').trim().toLowerCase();
+            if (val.length === 0) {
+              continue;
+            }
+            if (
+              (cleanSlug.length > 0 && val === cleanSlug) ||
+              (cleanClientId.length > 0 && val === cleanClientId)
+            ) {
+              appEnabled = true;
+              break;
+            }
+          }
+        } else {
+          appEnabled = list.length > 0;
+        }
+      }
+    } else {
+      appEnabled = devices.length > 0;
     }
+
     return {
       ok: devices.length > 0 && appEnabled,
       statusCode: 200,
       deviceCount: devices.length,
       appEnabled: appEnabled,
       message: devices.length > 0
-        ? `Q Push connected (${devices.length} device${devices.length === 1 ? '' : 's'})`
+        ? (appEnabled
+          ? `Q Push connected (${devices.length} device${devices.length === 1 ? '' : 's'})`
+          : 'Q Push notifications are disabled for this app in Q Push')
         : 'No HarmonyOS device registered on Q Push for this QID account',
     };
   }
@@ -473,7 +586,8 @@ export async function discoverCloudServers(
 export async function checkQPushStatus(
   appSlug: string,
   bearerToken?: string,
-  qpushBaseUrl: string = QID_DEFAULT_QPUSH_BASE
+  qpushBaseUrl: string = QID_DEFAULT_QPUSH_BASE,
+  clientId?: string
 ): Promise<QPushDeviceStatus> {
   const cleanBase = (qpushBaseUrl || QID_DEFAULT_QPUSH_BASE).trim().replace(/\/+$/, '');
   if (!isValidPublicHttpsUrl(cleanBase)) {
@@ -531,7 +645,7 @@ export async function checkQPushStatus(
       connectTimeoutMs: 10000,
       readTimeoutMs: 12000,
     });
-    return parseQPushStatusResponse(resp.status, resp.body, cleanSlug);
+    return parseQPushStatusResponse(resp.status, resp.body, cleanSlug, clientId);
   } catch (_) {
     return {
       ok: false,
@@ -635,7 +749,10 @@ export class QidAppSessionHelper {
   }
 
   private async runInit(): Promise<void> {
-    const savedClient = this.config.readSavedClientId ? (this.config.readSavedClientId() || '').trim() : '';
+    const explicitSaved = this.config.readSavedClientId ? (this.config.readSavedClientId() || '').trim() : '';
+    const savedClient = explicitSaved.length > 0
+      ? explicitSaved
+      : (this.appCtx ? await QidSdk.peekSavedClientId(this.appCtx) : '');
     const isLegacy = isLegacyClientId(savedClient, this.config.legacyClientIds);
     const primaryClient = this.config.primaryClientId.trim();
 
@@ -696,12 +813,12 @@ export class QidAppSessionHelper {
   }
 
   getProfile(fallback?: QidProfileFallback): QidProfileSnapshot {
-    return extractProfileSnapshot(QidSdk.getSession(), this.activeClientId, fallback);
+    return extractProfileSnapshot(QidSdk.getSession(), this.activeClientId, fallback, this.issuer);
   }
 
-  async getBearerToken(): Promise<string | null> {
+  async getBearerToken(forceRefresh: boolean = false): Promise<string | null> {
     try {
-      return await QidSdk.getBearerToken();
+      return await QidSdk.getBearerToken(forceRefresh);
     } catch (_) {
       return null;
     }
@@ -740,7 +857,7 @@ export class QidAppSessionHelper {
       }
       return null;
     }
-    const snap = extractProfileSnapshot(latest, this.activeClientId);
+    const snap = extractProfileSnapshot(latest, this.activeClientId, undefined, this.issuer);
     if (this.config.saveProfileSnapshot) {
       await this.config.saveProfileSnapshot(snap);
     }
@@ -862,11 +979,12 @@ export class QidAppSessionHelper {
     return list[0];
   }
 
-  async checkQPushStatus(appSlug?: string, bearerToken?: string): Promise<QPushDeviceStatus> {
+  async checkQPushStatus(appSlug?: string, bearerToken?: string, clientId?: string): Promise<QPushDeviceStatus> {
     const slug = (appSlug || this.config.appSlug).trim();
     const effectiveBearer = bearerToken && bearerToken.trim().length > 0
       ? bearerToken.trim()
       : await this.getValidQPushBearer();
-    return await checkQPushStatus(slug, effectiveBearer, this.qpushBaseUrl);
+    const effectiveClientId = (clientId || this.activeClientId || this.config.primaryClientId || '').trim();
+    return await checkQPushStatus(slug, effectiveBearer, this.qpushBaseUrl, effectiveClientId);
   }
 }

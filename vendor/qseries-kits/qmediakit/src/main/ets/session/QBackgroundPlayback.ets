@@ -15,7 +15,7 @@ import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
 import { avSession } from '@kit.AVSessionKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo, runningLock } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -37,6 +37,24 @@ const LIVE_DURATION_METADATA_STEP_MS = 15000;
 const MAX_COVER_BYTES = 4 * 1024 * 1024;
 const MAX_COVER_REDIRECTS = 3;
 const COVER_PIXELMAP_SIZE = 256;
+const WAKE_LOCK_WATCHDOG_MS = 60000;
+
+/**
+ * Explicit AVSession playback state override for audio players that distinguish
+ * buffering/warming (`'prepare'`) and empty-queue idle (`'idle'`) from `'play'` / `'pause'`.
+ * Never emits `PLAYBACK_STATE_BUFFERING` (rejected on HarmonyOS 7) and always maintains
+ * `speed > 0` per OpenHarmony `AVPlaybackState::IsValid()`.
+ */
+export type QBackgroundPlaybackStateKind = 'idle' | 'prepare' | 'play' | 'pause';
+
+export interface QBackgroundPlaybackUpdateOptions {
+  /** Keep AudioSession & continuous task alive across brief track transitions (default `false`). */
+  preserveAudioSession?: boolean;
+  /** Report `PLAYBACK_STATE_PREPARE` during buffering/warming while maintaining `speed > 0`. */
+  isBuffering?: boolean;
+  /** Explicit state override (`'idle' | 'prepare' | 'play' | 'pause'`); takes precedence over `isBuffering` & `playing`. */
+  playbackStateOverride?: QBackgroundPlaybackStateKind;
+}
 
 export interface QBackgroundPlaybackConfig {
   /** Display app name fallback when media title is empty (e.g. 'Qflix', 'Qtube', 'Musique', 'Qast'). */
@@ -45,6 +63,8 @@ export interface QBackgroundPlaybackConfig {
   sessionTag?: string;
   /** Session media kind ('video' or 'audio', default 'video'). */
   sessionType?: avSession.AVSessionType;
+  /** AudioSession concurrency mode (defaults to CONCURRENCY_DEFAULT; e.g. Qilo may pass CONCURRENCY_PAUSE_OTHERS). */
+  concurrencyMode?: audio.AudioConcurrencyMode;
   /** Launch UIAbility name for WantAgent (default 'EntryAbility'). */
   abilityName?: string;
   /** AppStorage boolean key tracking active background playback (e.g. 'qflixPlaybackActive'). */
@@ -53,10 +73,21 @@ export interface QBackgroundPlaybackConfig {
   sessionPinStorageKey?: string;
   /** Hilog tag (default 'QMediaBgPlay'). */
   logTag?: string;
+  /** Optional custom HTTP headers merged into remote cover artwork fetches (e.g. User-Agent, Referer). */
+  coverHeaders?: Record<string, string>;
+  /** Optional debounce delay in ms before fetching remote cover artwork (0 or unset = immediate). */
+  coverDebounceMs?: number;
+  /**
+   * Opt-in `RunningLockType.BACKGROUND` CPU wake lock + 60s refresh watchdog + `continuousTaskCancel`
+   * auto-recovery for screen-off software audio decoding (default `false` so existing apps require
+   * zero extra `ohos.permission.RUNNING_LOCK` permission).
+   */
+  holdCpuWakeLock?: boolean;
 }
 
 export interface QBackgroundPlaybackHandlers {
   control: (playing: boolean) => void;
+  onStop?: () => void;
   seekTo?: (seconds: number) => void;
   nextHandler?: () => void;
   previousHandler?: () => void;
@@ -89,10 +120,14 @@ export class QBackgroundPlayback {
   private static appName: string = 'QMedia';
   private static sessionTag: string = 'QMedia';
   private static sessionType: avSession.AVSessionType = 'video';
+  private static concurrencyMode: audio.AudioConcurrencyMode = audio.AudioConcurrencyMode.CONCURRENCY_DEFAULT;
   private static abilityName: string = 'EntryAbility';
   private static playbackActiveKey: string = 'qmediaPlaybackActive';
   private static sessionPinKey: string = '__qmedia_avsession_pin';
   private static logTag: string = 'QMediaBgPlay';
+  private static coverHeaders?: Record<string, string>;
+  private static coverDebounceMs: number = 0;
+  private static holdCpuWakeLock: boolean = false;
 
   private static activeTaskId?: number;
   private static startingTask?: Promise<void>;
@@ -101,9 +136,15 @@ export class QBackgroundPlayback {
   private static teardownSessionTimer: number = -1;
   private static deactivateAudioTimer: number = -1;
   private static handoffExpiryTimer: number = -1;
+  private static cpuWakeLock?: runningLock.RunningLock;
+  private static wakeLockHeld: boolean = false;
+  private static wakeLockCreating?: Promise<void>;
+  private static wakeLockWatchdogTimer: number = -1;
+  private static continuousTaskCancelRegistered: boolean = false;
   private static audioSessionManager?: audio.AudioSessionManager;
   private static audioSessionActive: boolean = false;
   private static audioListenersRegistered: boolean = false;
+  private static audioStateListenerRegistered: boolean = false;
   private static sharedSession?: avSession.AVSession;
   private static sharedSessionActive: boolean = false;
   private static registeredFastForward: boolean = false;
@@ -128,6 +169,9 @@ export class QBackgroundPlayback {
   };
 
   private static readonly onAudioSessionStateChanged = (event: audio.AudioSessionStateChangedEvent): void => {
+    if (deviceInfo.sdkApiVersion < 20) {
+      return;
+    }
     const owner = QBackgroundPlayback.activeOwner;
     const hint = event.stateChangeHint;
     hilog.info(DOMAIN, QBackgroundPlayback.logTag, 'AudioSession state hint=%{public}d ownerPlaying=%{public}d',
@@ -165,7 +209,27 @@ export class QBackgroundPlayback {
     }
   };
 
+  private static readonly onContinuousTaskCancel = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+    const cancelId: number = info && typeof info.id === 'number' ? info.id : -1;
+    const cancelReason: number = info && typeof info.reason === 'number' ? info.reason : -1;
+    hilog.warn(DOMAIN, QBackgroundPlayback.logTag,
+      'Continuous task cancelled by system reason=%{public}d id=%{public}d', cancelReason, cancelId);
+    if (QBackgroundPlayback.activeTaskId !== undefined &&
+      cancelId >= 0 && QBackgroundPlayback.activeTaskId >= 0 && QBackgroundPlayback.activeTaskId !== cancelId) {
+      return;
+    }
+    QBackgroundPlayback.activeTaskId = undefined;
+    const owner = QBackgroundPlayback.activeOwner;
+    if (owner && !owner.closed && (owner.playing || owner.preservedOnPause)) {
+      QBackgroundPlayback.startContinuousTask(owner.context).catch((error: BusinessError) => {
+        hilog.warn(DOMAIN, QBackgroundPlayback.logTag,
+          'Auto-recovery startBackgroundRunning failed code=%{public}s', String(error.code ?? error));
+      });
+    }
+  };
+
   private playing: boolean = false;
+  private playbackStateOverride?: QBackgroundPlaybackStateKind;
   private preservedOnPause: boolean = false;
   private closed: boolean = false;
   private pausedByFocus: boolean = false;
@@ -181,6 +245,8 @@ export class QBackgroundPlayback {
   private decodedCoverPixelMap?: image.PixelMap;
   private coverLoadSeq: number = 0;
   private coverLoadingUrl: string = '';
+  private coverPendingUrl: string = '';
+  private coverDebounceTimer: number = -1;
   private isFavorite?: boolean;
   private durationMs: number = 0;
   private publishedDurationMs: number = 0;
@@ -188,6 +254,7 @@ export class QBackgroundPlayback {
   private speed: number = 1;
   private lastTimelineUpdate: number = 0;
   private lastPublishedPlaying?: boolean;
+  private lastPublishedAvState?: avSession.PlaybackState;
   private lastPublishedStateAt: number = 0;
   private lastPublishedStatePosMs: number = 0;
   private lastPublishedStateSpeed: number = 1;
@@ -203,6 +270,7 @@ export class QBackgroundPlayback {
   private readonly context: common.UIAbilityContext;
   private assetId: string;
   private readonly control: (playing: boolean) => void;
+  private readonly onStopHandler?: () => void;
   private readonly seekTo?: (seconds: number) => void;
   private readonly nextHandler?: () => void;
   private readonly previousHandler?: () => void;
@@ -220,6 +288,9 @@ export class QBackgroundPlayback {
     if (config.sessionType) {
       QBackgroundPlayback.sessionType = config.sessionType;
     }
+    if (config.concurrencyMode !== undefined) {
+      QBackgroundPlayback.concurrencyMode = config.concurrencyMode;
+    }
     if (config.abilityName && config.abilityName.trim().length > 0) {
       QBackgroundPlayback.abilityName = config.abilityName.trim();
     }
@@ -232,12 +303,39 @@ export class QBackgroundPlayback {
     if (config.logTag && config.logTag.trim().length > 0) {
       QBackgroundPlayback.logTag = config.logTag.trim();
     }
+    if (config.coverHeaders !== undefined) {
+      const copied: Record<string, string> = {};
+      const keys = Object.keys(config.coverHeaders);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = config.coverHeaders[k];
+        if (v !== undefined && v !== null) {
+          copied[k] = v;
+        }
+      }
+      QBackgroundPlayback.coverHeaders = Object.keys(copied).length > 0 ? copied : undefined;
+    }
+    if (config.coverDebounceMs !== undefined) {
+      QBackgroundPlayback.coverDebounceMs =
+        Number.isFinite(config.coverDebounceMs) && config.coverDebounceMs > 0
+          ? Math.round(config.coverDebounceMs)
+          : 0;
+    }
+    if (config.holdCpuWakeLock !== undefined) {
+      QBackgroundPlayback.holdCpuWakeLock = config.holdCpuWakeLock === true;
+      if (!QBackgroundPlayback.holdCpuWakeLock) {
+        QBackgroundPlayback.stopWakeLockWatchdog();
+        QBackgroundPlayback.releaseCpuWakeLock();
+        QBackgroundPlayback.unregisterContinuousTaskCancelListener();
+      }
+    }
   }
 
   constructor(context: common.UIAbilityContext, assetId: string, handlers: QBackgroundPlaybackHandlers) {
     this.context = context;
     this.assetId = assetId;
     this.control = handlers.control;
+    this.onStopHandler = handlers.onStop;
     this.seekTo = handlers.seekTo;
     this.nextHandler = handlers.nextHandler;
     this.previousHandler = handlers.previousHandler;
@@ -275,7 +373,10 @@ export class QBackgroundPlayback {
    * SSRF-guarded, per-hop redirect-validated (`maxRedirects: 0`), byte-capped, strict Content-Type
    * & magic-byte verified 256x256 cover artwork decoder.
    */
-  static async decodeCoverPixelMapSafe(url: string): Promise<image.PixelMap | undefined> {
+  static async decodeCoverPixelMapSafe(
+    url: string,
+    extraHeaders?: Record<string, string>
+  ): Promise<image.PixelMap | undefined> {
     let currentUrl = (url || '').trim();
     if (!isValidPublicHttpsUrl(currentUrl)) {
       return undefined;
@@ -290,7 +391,36 @@ export class QBackgroundPlayback {
         let resp: http.HttpResponse;
         try {
           const reqHeaders: Record<string, string> = {};
-          reqHeaders['Accept'] = 'image/jpeg, image/png, image/webp, image/gif';
+          let hasAccept = false;
+          if (QBackgroundPlayback.coverHeaders) {
+            const cfgKeys = Object.keys(QBackgroundPlayback.coverHeaders);
+            for (let i = 0; i < cfgKeys.length; i++) {
+              const k = cfgKeys[i];
+              const v = QBackgroundPlayback.coverHeaders[k];
+              if (v !== undefined && v !== null) {
+                reqHeaders[k] = v;
+                if (k.toLowerCase() === 'accept') {
+                  hasAccept = true;
+                }
+              }
+            }
+          }
+          if (extraHeaders) {
+            const extKeys = Object.keys(extraHeaders);
+            for (let i = 0; i < extKeys.length; i++) {
+              const k = extKeys[i];
+              const v = extraHeaders[k];
+              if (v !== undefined && v !== null) {
+                reqHeaders[k] = v;
+                if (k.toLowerCase() === 'accept') {
+                  hasAccept = true;
+                }
+              }
+            }
+          }
+          if (!hasAccept) {
+            reqHeaders['Accept'] = 'image/*';
+          }
           resp = await client.request(currentUrl, {
             method: http.RequestMethod.GET,
             header: reqHeaders,
@@ -355,12 +485,135 @@ export class QBackgroundPlayback {
     QBackgroundPlayback.registeredToggleFavorite = false;
   }
 
+  private static registerContinuousTaskCancelListener(): void {
+    if (!QBackgroundPlayback.holdCpuWakeLock || QBackgroundPlayback.continuousTaskCancelRegistered) {
+      return;
+    }
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', QBackgroundPlayback.onContinuousTaskCancel);
+      QBackgroundPlayback.continuousTaskCancelRegistered = true;
+    } catch (_) {
+      // Ignore on SDK versions / environments without continuousTaskCancel support
+    }
+  }
+
+  private static unregisterContinuousTaskCancelListener(): void {
+    if (!QBackgroundPlayback.continuousTaskCancelRegistered) {
+      return;
+    }
+    QBackgroundPlayback.continuousTaskCancelRegistered = false;
+    try {
+      backgroundTaskManager.off('continuousTaskCancel', QBackgroundPlayback.onContinuousTaskCancel);
+    } catch (_) {
+      // Ignore unregister errors
+    }
+  }
+
+  private static async ensureCpuWakeLockHeld(): Promise<void> {
+    if (!QBackgroundPlayback.holdCpuWakeLock) {
+      return;
+    }
+    const owner = QBackgroundPlayback.activeOwner;
+    if (!owner || owner.closed || (!owner.playing && !owner.preservedOnPause)) {
+      return;
+    }
+    if (QBackgroundPlayback.wakeLockHeld && QBackgroundPlayback.cpuWakeLock) {
+      try {
+        if (QBackgroundPlayback.cpuWakeLock.isHolding()) {
+          return;
+        }
+      } catch (_) {}
+    }
+    if (QBackgroundPlayback.wakeLockCreating) {
+      await QBackgroundPlayback.wakeLockCreating;
+      return;
+    }
+    const op = (async (): Promise<void> => {
+      try {
+        if (!runningLock.isSupported(runningLock.RunningLockType.BACKGROUND)) {
+          return;
+        }
+        if (!QBackgroundPlayback.cpuWakeLock) {
+          const lockTag = `${QBackgroundPlayback.sessionTag || QBackgroundPlayback.appName || 'qmedia'}_audio_playback`;
+          QBackgroundPlayback.cpuWakeLock = await runningLock.create(
+            lockTag,
+            runningLock.RunningLockType.BACKGROUND
+          );
+        }
+        const curOwner = QBackgroundPlayback.activeOwner;
+        if (QBackgroundPlayback.holdCpuWakeLock && curOwner && !curOwner.closed &&
+          (curOwner.playing || curOwner.preservedOnPause) && QBackgroundPlayback.cpuWakeLock) {
+          QBackgroundPlayback.cpuWakeLock.hold(-1);
+          QBackgroundPlayback.wakeLockHeld = true;
+          hilog.info(DOMAIN, QBackgroundPlayback.logTag, 'Acquired BACKGROUND RunningLock');
+        }
+      } catch (error) {
+        hilog.warn(DOMAIN, QBackgroundPlayback.logTag, 'RunningLock hold warning: %{public}s', String(error));
+      }
+    })();
+    QBackgroundPlayback.wakeLockCreating = op;
+    try {
+      await op;
+    } finally {
+      if (QBackgroundPlayback.wakeLockCreating === op) {
+        QBackgroundPlayback.wakeLockCreating = undefined;
+      }
+    }
+  }
+
+  private static releaseCpuWakeLock(): void {
+    QBackgroundPlayback.wakeLockHeld = false;
+    const lock = QBackgroundPlayback.cpuWakeLock;
+    if (!lock) {
+      return;
+    }
+    try {
+      if (lock.isHolding()) {
+        lock.unhold();
+        hilog.info(DOMAIN, QBackgroundPlayback.logTag, 'Released BACKGROUND RunningLock');
+      }
+    } catch (_) {
+      // Ignore release errors
+    }
+  }
+
+  private static startWakeLockWatchdog(): void {
+    if (!QBackgroundPlayback.holdCpuWakeLock || QBackgroundPlayback.wakeLockWatchdogTimer !== -1) {
+      return;
+    }
+    QBackgroundPlayback.wakeLockWatchdogTimer = setInterval(() => {
+      const owner = QBackgroundPlayback.activeOwner;
+      if (!QBackgroundPlayback.holdCpuWakeLock || !owner || owner.closed ||
+        (!owner.playing && !owner.preservedOnPause)) {
+        QBackgroundPlayback.stopWakeLockWatchdog();
+        QBackgroundPlayback.releaseCpuWakeLock();
+        return;
+      }
+      QBackgroundPlayback.ensureCpuWakeLockHeld().catch(() => {});
+      if (QBackgroundPlayback.activeTaskId === undefined) {
+        QBackgroundPlayback.startContinuousTask(owner.context).catch(() => {});
+      }
+    }, WAKE_LOCK_WATCHDOG_MS);
+  }
+
+  private static stopWakeLockWatchdog(): void {
+    if (QBackgroundPlayback.wakeLockWatchdogTimer !== -1) {
+      clearInterval(QBackgroundPlayback.wakeLockWatchdogTimer);
+      QBackgroundPlayback.wakeLockWatchdogTimer = -1;
+    }
+  }
+
   static shutdown(context: common.UIAbilityContext): void {
     QBackgroundPlayback.cancelPendingTeardown();
+    QBackgroundPlayback.stopWakeLockWatchdog();
+    QBackgroundPlayback.releaseCpuWakeLock();
+    QBackgroundPlayback.cpuWakeLock = undefined;
+    QBackgroundPlayback.unregisterContinuousTaskCancelListener();
     const prevOwner = QBackgroundPlayback.activeOwner;
     QBackgroundPlayback.activeOwner = undefined;
     let ownerCoverPm: image.PixelMap | undefined = undefined;
     if (prevOwner) {
+      prevOwner.cancelCoverDebounce();
       prevOwner.coverLoadSeq++;
       prevOwner.coverLoadingUrl = '';
       prevOwner.artwork = undefined;
@@ -410,6 +663,11 @@ export class QBackgroundPlayback {
     if (QBackgroundPlayback.isActuallyPlaying() || QBackgroundPlayback.isHandoffPreserved()) {
       clearTimeout(QBackgroundPlayback.stopTaskTimer);
       QBackgroundPlayback.stopTaskTimer = -1;
+      if (QBackgroundPlayback.holdCpuWakeLock) {
+        QBackgroundPlayback.registerContinuousTaskCancelListener();
+        QBackgroundPlayback.ensureCpuWakeLockHeld().catch(() => {});
+        QBackgroundPlayback.startWakeLockWatchdog();
+      }
     }
     if (QBackgroundPlayback.activeTaskId !== undefined) return;
     QBackgroundPlayback.startContinuousTask(context).catch((error: BusinessError) => {
@@ -422,6 +680,9 @@ export class QBackgroundPlayback {
       QBackgroundPlayback.isHandoffPreserved()) {
       return;
     }
+    QBackgroundPlayback.stopWakeLockWatchdog();
+    QBackgroundPlayback.releaseCpuWakeLock();
+    QBackgroundPlayback.unregisterContinuousTaskCancelListener();
     clearTimeout(QBackgroundPlayback.stopTaskTimer);
     QBackgroundPlayback.stopTaskTimer = -1;
     const id = QBackgroundPlayback.activeTaskId;
@@ -452,6 +713,8 @@ export class QBackgroundPlayback {
       QBackgroundPlayback.handoffExpiryTimer = -1;
       if (QBackgroundPlayback.activeOwner !== owner || owner.playing || owner.pausedByFocus) return;
       owner.preservedOnPause = false;
+      QBackgroundPlayback.stopWakeLockWatchdog();
+      QBackgroundPlayback.releaseCpuWakeLock();
       AppStorage.setOrCreate(QBackgroundPlayback.playbackActiveKey, false);
       QBackgroundPlayback.scheduleDeactivateAudioSession(owner, PAUSE_AUDIO_SESSION_GRACE_MS);
       QBackgroundPlayback.scheduleStopContinuousTask(context, PAUSE_TASK_GRACE_MS);
@@ -543,6 +806,9 @@ export class QBackgroundPlayback {
         });
       }
       if (QBackgroundPlayback.isFocusHeld()) return;
+      QBackgroundPlayback.stopWakeLockWatchdog();
+      QBackgroundPlayback.releaseCpuWakeLock();
+      QBackgroundPlayback.unregisterContinuousTaskCancelListener();
       const id = QBackgroundPlayback.activeTaskId;
       if (id === undefined) return;
       QBackgroundPlayback.activeTaskId = undefined;
@@ -564,15 +830,22 @@ export class QBackgroundPlayback {
       } catch (_) {}
       if (!QBackgroundPlayback.audioListenersRegistered) {
         manager.on('audioSessionDeactivated', QBackgroundPlayback.onAudioSessionDeactivated);
-        manager.on('audioSessionStateChanged', QBackgroundPlayback.onAudioSessionStateChanged);
         QBackgroundPlayback.audioListenersRegistered = true;
       }
+      if (!QBackgroundPlayback.audioStateListenerRegistered && deviceInfo.sdkApiVersion >= 20) {
+        try {
+          manager.on('audioSessionStateChanged', QBackgroundPlayback.onAudioSessionStateChanged);
+          QBackgroundPlayback.audioStateListenerRegistered = true;
+        } catch (_) {}
+      }
       if (alreadyActive) return;
-      try {
-        manager.setAudioSessionScene(audio.AudioSessionScene.AUDIO_SESSION_SCENE_MEDIA);
-      } catch (_) {}
+      if (deviceInfo.sdkApiVersion >= 20) {
+        try {
+          manager.setAudioSessionScene(audio.AudioSessionScene.AUDIO_SESSION_SCENE_MEDIA);
+        } catch (_) {}
+      }
       const strategy: audio.AudioSessionStrategy = {
-        concurrencyMode: audio.AudioConcurrencyMode.CONCURRENCY_DEFAULT
+        concurrencyMode: QBackgroundPlayback.concurrencyMode
       };
       await manager.activateAudioSession(strategy);
       QBackgroundPlayback.audioSessionActive = true;
@@ -584,12 +857,19 @@ export class QBackgroundPlayback {
   private static async deactivateAudioSessionNow(releaseListeners: boolean): Promise<void> {
     const manager = QBackgroundPlayback.audioSessionManager;
     if (!manager) return;
-    if (releaseListeners && QBackgroundPlayback.audioListenersRegistered) {
-      try {
-        manager.off('audioSessionDeactivated', QBackgroundPlayback.onAudioSessionDeactivated);
-        manager.off('audioSessionStateChanged', QBackgroundPlayback.onAudioSessionStateChanged);
-      } catch (_) {}
-      QBackgroundPlayback.audioListenersRegistered = false;
+    if (releaseListeners) {
+      if (QBackgroundPlayback.audioListenersRegistered) {
+        try {
+          manager.off('audioSessionDeactivated', QBackgroundPlayback.onAudioSessionDeactivated);
+        } catch (_) {}
+        QBackgroundPlayback.audioListenersRegistered = false;
+      }
+      if (QBackgroundPlayback.audioStateListenerRegistered) {
+        try {
+          manager.off('audioSessionStateChanged', QBackgroundPlayback.onAudioSessionStateChanged);
+        } catch (_) {}
+        QBackgroundPlayback.audioStateListenerRegistered = false;
+      }
     }
     if (QBackgroundPlayback.audioSessionActive) {
       QBackgroundPlayback.audioSessionActive = false;
@@ -620,6 +900,9 @@ export class QBackgroundPlayback {
     QBackgroundPlayback.teardownSessionTimer = setTimeout(() => {
       QBackgroundPlayback.teardownSessionTimer = -1;
       if (QBackgroundPlayback.activeOwner !== undefined) return;
+      QBackgroundPlayback.stopWakeLockWatchdog();
+      QBackgroundPlayback.releaseCpuWakeLock();
+      QBackgroundPlayback.unregisterContinuousTaskCancelListener();
       QBackgroundPlayback.enqueue(async () => {
         if (QBackgroundPlayback.activeOwner !== undefined) return;
         await QBackgroundPlayback.deactivateAudioSessionNow(true);
@@ -743,6 +1026,14 @@ export class QBackgroundPlayback {
     }, 80);
   }
 
+  private cancelCoverDebounce(): void {
+    if (this.coverDebounceTimer !== -1) {
+      clearTimeout(this.coverDebounceTimer);
+      this.coverDebounceTimer = -1;
+    }
+    this.coverPendingUrl = '';
+  }
+
   private startAsyncCoverDecode(url: string): void {
     const cleanUrl = (url || '').trim();
     if (!cleanUrl || this.closed) return;
@@ -755,7 +1046,35 @@ export class QBackgroundPlayback {
     if (!isValidPublicHttpsUrl(cleanUrl)) {
       return;
     }
+    const debounceMs = QBackgroundPlayback.coverDebounceMs;
+    if (debounceMs > 0) {
+      if (this.coverDebounceTimer !== -1 && this.coverPendingUrl === cleanUrl) {
+        return;
+      }
+      this.cancelCoverDebounce();
+      const seq = ++this.coverLoadSeq;
+      this.coverPendingUrl = cleanUrl;
+      this.coverDebounceTimer = setTimeout(() => {
+        this.coverDebounceTimer = -1;
+        if (this.coverPendingUrl === cleanUrl) {
+          this.coverPendingUrl = '';
+        }
+        if (seq !== this.coverLoadSeq || this.closed || QBackgroundPlayback.activeOwner !== this) {
+          return;
+        }
+        this.executeAsyncCoverDecode(cleanUrl, seq);
+      }, debounceMs);
+      return;
+    }
+    this.cancelCoverDebounce();
     const seq = ++this.coverLoadSeq;
+    this.executeAsyncCoverDecode(cleanUrl, seq);
+  }
+
+  private executeAsyncCoverDecode(cleanUrl: string, seq: number): void {
+    if (cleanUrl === this.coverLoadingUrl || this.closed) {
+      return;
+    }
     this.coverLoadingUrl = cleanUrl;
     QBackgroundPlayback.decodeCoverPixelMapSafe(cleanUrl).then((pm: image.PixelMap | undefined) => {
       if (this.coverLoadingUrl === cleanUrl) {
@@ -793,6 +1112,15 @@ export class QBackgroundPlayback {
   }
 
   setAsset(assetId: string, title: string): void {
+    if (assetId === this.assetId) {
+      if (title && title !== this.title) {
+        this.title = title;
+        if (QBackgroundPlayback.sharedSession && QBackgroundPlayback.activeOwner === this) {
+          this.queueMetadataPublish();
+        }
+      }
+      return;
+    }
     this.assetId = assetId;
     this.title = title;
     this.artist = '';
@@ -801,6 +1129,7 @@ export class QBackgroundPlayback {
     this.nextAssetId = '';
     this.artwork = undefined;
     this.artworkUrl = '';
+    this.cancelCoverDebounce();
     this.coverLoadSeq++;
     this.coverLoadingUrl = '';
     if (this.decodedCoverPixelMap) {
@@ -812,6 +1141,8 @@ export class QBackgroundPlayback {
     this.artworkVersion++;
     this.lastMetadataSignature = '';
     this.lastPublishedPlaying = undefined;
+    this.lastPublishedAvState = undefined;
+    this.playbackStateOverride = undefined;
     this.durationMs = 0;
     this.publishedDurationMs = 0;
     this.positionMs = 0;
@@ -885,6 +1216,7 @@ export class QBackgroundPlayback {
 
     let shouldTriggerAsyncCover = false;
     if (nextPixelMap) {
+      this.cancelCoverDebounce();
       this.coverLoadSeq++;
       this.coverLoadingUrl = '';
       this.artworkUrl = '';
@@ -896,6 +1228,7 @@ export class QBackgroundPlayback {
     } else if (nextArtworkUrl) {
       const sameCoverCached = Boolean(nextArtworkUrl === this.decodedCoverUrl && this.decodedCoverPixelMap);
       if (sameCoverCached && this.decodedCoverPixelMap) {
+        this.cancelCoverDebounce();
         this.artworkUrl = nextArtworkUrl;
         if (this.artwork !== this.decodedCoverPixelMap) {
           this.artwork = this.decodedCoverPixelMap;
@@ -911,6 +1244,7 @@ export class QBackgroundPlayback {
           textChanged = true;
         }
         if (urlChanged) {
+          this.cancelCoverDebounce();
           this.coverLoadSeq++;
           this.coverLoadingUrl = '';
           textChanged = true;
@@ -918,6 +1252,7 @@ export class QBackgroundPlayback {
         shouldTriggerAsyncCover = true;
       }
     } else {
+      this.cancelCoverDebounce();
       this.coverLoadSeq++;
       this.coverLoadingUrl = '';
       if (this.artworkUrl !== '' || this.artwork !== undefined) {
@@ -961,8 +1296,40 @@ export class QBackgroundPlayback {
     });
   }
 
+  /**
+   * Sets an explicit AVSession playback state override (`'idle' | 'prepare' | 'play' | 'pause'`,
+   * or `undefined` to resume deriving state from `playing`). Publishes immediately when active
+   * while maintaining `speed > 0` per OpenHarmony `AVPlaybackState::IsValid()`.
+   */
+  setPlaybackStateOverride(override?: QBackgroundPlaybackStateKind): void {
+    if (this.playbackStateOverride === override) return;
+    this.playbackStateOverride = override;
+    if (!QBackgroundPlayback.sharedSession || !QBackgroundPlayback.sharedSessionActive ||
+      QBackgroundPlayback.activeOwner !== this || this.closed) {
+      return;
+    }
+    QBackgroundPlayback.enqueue(async () => {
+      if (QBackgroundPlayback.activeOwner === this && !this.closed) {
+        await this.publishPlaybackState(this.playing);
+      }
+    });
+  }
+
+  /**
+   * Convenience helper for audio players: `true` reports `PLAYBACK_STATE_PREPARE` (avoiding
+   * `PLAYBACK_STATE_BUFFERING` rejected on HarmonyOS 7) and `false` clears the `'prepare'` override.
+   */
+  setBuffering(isBuffering: boolean): void {
+    if (isBuffering) {
+      this.setPlaybackStateOverride('prepare');
+    } else if (this.playbackStateOverride === 'prepare') {
+      this.setPlaybackStateOverride(undefined);
+    }
+  }
+
   reportTimeline(seconds: number, duration: number = 0, speed: number = 1, isLive: boolean = false): void {
     if (!Number.isFinite(seconds) || seconds < 0) return;
+    const now = Date.now();
     const durationMs = isLive
       ? 0
       : (Number.isFinite(duration) && duration > 0 ? Math.round(duration * 1000) : this.durationMs);
@@ -970,7 +1337,14 @@ export class QBackgroundPlayback {
     const durationChanged = durationMs !== this.durationMs;
     const changed = durationChanged || normalizedSpeed !== this.speed;
     const positionMs = Math.round(seconds * 1000);
-    const jump = Math.abs(positionMs - this.positionMs) >= 2000;
+    // Compare against the wall-clock extrapolated AVSession position while playing so
+    // normal 1.5-3s background/doze poll gaps are NOT misclassified as >= 2s seek jumps
+    // (prevents periodic SetAVPlaybackState syncExecutor timeouts when screen is off).
+    const expectedPosMs = (this.playing && this.lastPublishedStateAt > 0)
+      ? this.lastPublishedStatePosMs +
+        Math.round(Math.max(0, now - this.lastPublishedStateAt) * this.lastPublishedStateSpeed)
+      : this.positionMs;
+    const jump = Math.abs(positionMs - expectedPosMs) >= 2000;
     if (durationChanged) {
       const prevPublished = this.publishedDurationMs;
       this.durationMs = durationMs;
@@ -984,7 +1358,6 @@ export class QBackgroundPlayback {
       QBackgroundPlayback.activeOwner !== this || this.timelineQueued) {
       return;
     }
-    const now = Date.now();
     const elapsedSinceLast = now - this.lastTimelineUpdate;
     // Throttle routine playback timeline IPC to >= 3000ms (2500ms when paused) to prevent
     // HarmonyOS AVSession syncExecutor timeouts during rapid startup/playback ticks.
@@ -1009,8 +1382,27 @@ export class QBackgroundPlayback {
     }
   }
 
-  update(playing: boolean, title: string, preserveAudioSession: boolean = false): Promise<void> {
+  update(
+    playing: boolean,
+    title: string,
+    preserveAudioSessionOrOptions: boolean | QBackgroundPlaybackUpdateOptions = false
+  ): Promise<void> {
     if (this.closed && playing) return QBackgroundPlayback.sessionQueue;
+    let preserveAudioSession = false;
+    let nextOverride: QBackgroundPlaybackStateKind | undefined = undefined;
+    if (typeof preserveAudioSessionOrOptions === 'boolean') {
+      preserveAudioSession = preserveAudioSessionOrOptions;
+    } else if (preserveAudioSessionOrOptions) {
+      preserveAudioSession = preserveAudioSessionOrOptions.preserveAudioSession === true;
+      if (preserveAudioSessionOrOptions.playbackStateOverride !== undefined) {
+        nextOverride = preserveAudioSessionOrOptions.playbackStateOverride;
+      } else if (preserveAudioSessionOrOptions.isBuffering === true) {
+        nextOverride = 'prepare';
+      }
+    }
+    const overrideChanged = this.playbackStateOverride !== nextOverride;
+    this.playbackStateOverride = nextOverride;
+
     if (title && this.title !== title) {
       this.title = title;
       this.queueMetadataPublish();
@@ -1054,6 +1446,13 @@ export class QBackgroundPlayback {
           QBackgroundPlayback.activeTaskId !== undefined)) || (wasPreserved && this.pausedByFocus))) {
         return QBackgroundPlayback.enqueue(() => this.apply(false, false));
       }
+      if (overrideChanged && QBackgroundPlayback.activeOwner === this && !this.closed) {
+        return QBackgroundPlayback.enqueue(async () => {
+          if (QBackgroundPlayback.activeOwner === this && !this.closed) {
+            await this.publishPlaybackState(playing);
+          }
+        });
+      }
       return QBackgroundPlayback.sessionQueue;
     }
     this.playing = playing;
@@ -1085,8 +1484,11 @@ export class QBackgroundPlayback {
   close(): void {
     this.closed = true;
     this.playing = false;
+    this.playbackStateOverride = undefined;
+    this.lastPublishedAvState = undefined;
     this.pausedByFocus = false;
     this.preservedOnPause = false;
+    this.cancelCoverDebounce();
     this.coverLoadSeq++;
     this.coverLoadingUrl = '';
     this.artwork = undefined;
@@ -1101,6 +1503,9 @@ export class QBackgroundPlayback {
     }
     if (QBackgroundPlayback.activeOwner === this) {
       QBackgroundPlayback.activeOwner = undefined;
+      QBackgroundPlayback.stopWakeLockWatchdog();
+      QBackgroundPlayback.releaseCpuWakeLock();
+      QBackgroundPlayback.unregisterContinuousTaskCancelListener();
       clearTimeout(QBackgroundPlayback.handoffExpiryTimer);
       QBackgroundPlayback.handoffExpiryTimer = -1;
       AppStorage.setOrCreate(QBackgroundPlayback.playbackActiveKey, false);
@@ -1141,31 +1546,53 @@ export class QBackgroundPlayback {
     await session.setAVMetadata(metadata);
   }
 
+  private resolveAvPlaybackState(playing: boolean): avSession.PlaybackState {
+    const ov = this.playbackStateOverride;
+    if (ov === 'idle') {
+      return avSession.PlaybackState.PLAYBACK_STATE_IDLE;
+    }
+    if (ov === 'prepare') {
+      return avSession.PlaybackState.PLAYBACK_STATE_PREPARE;
+    }
+    if (ov === 'play') {
+      return avSession.PlaybackState.PLAYBACK_STATE_PLAY;
+    }
+    if (ov === 'pause') {
+      return avSession.PlaybackState.PLAYBACK_STATE_PAUSE;
+    }
+    return playing
+      ? avSession.PlaybackState.PLAYBACK_STATE_PLAY
+      : avSession.PlaybackState.PLAYBACK_STATE_PAUSE;
+  }
+
   private async publishPlaybackState(playing: boolean): Promise<void> {
     const session = QBackgroundPlayback.sharedSession;
     if (!session || !QBackgroundPlayback.sharedSessionActive || QBackgroundPlayback.activeOwner !== this) return;
     const now = Date.now();
-    const speed = Number.isFinite(this.speed) && this.speed > 0 ? this.speed : 1;
+    const speed = Number.isFinite(this.speed) && this.speed > 0 ? this.speed : 1.0;
     const posMs = Math.max(0, this.positionMs);
-    if (this.lastPublishedPlaying === playing &&
+    const resolvedState = this.resolveAvPlaybackState(playing);
+    if (this.lastPublishedAvState === resolvedState &&
+      this.lastPublishedPlaying === playing &&
       this.lastPublishedStateDurationMs === this.durationMs &&
       this.lastPublishedStateSpeed === speed &&
       this.lastPublishedStateFavorite === this.isFavorite &&
-      (now - this.lastPublishedStateAt) < 2500) {
-      const expectedPos = playing
+      (now - this.lastPublishedStateAt) < 30000) {
+      const expectedPos = resolvedState === avSession.PlaybackState.PLAYBACK_STATE_PLAY
         ? this.lastPublishedStatePosMs + Math.round((now - this.lastPublishedStateAt) * speed)
         : this.lastPublishedStatePosMs;
       if (Math.abs(posMs - expectedPos) < 2000) return;
     }
     this.lastTimelineUpdate = now;
     this.lastPublishedPlaying = playing;
+    this.lastPublishedAvState = resolvedState;
     this.lastPublishedStateAt = now;
     this.lastPublishedStatePosMs = posMs;
     this.lastPublishedStateSpeed = speed;
     this.lastPublishedStateDurationMs = this.durationMs;
     this.lastPublishedStateFavorite = this.isFavorite;
     const state: avSession.AVPlaybackState = {
-      state: playing ? avSession.PlaybackState.PLAYBACK_STATE_PLAY : avSession.PlaybackState.PLAYBACK_STATE_PAUSE,
+      state: resolvedState,
       position: { elapsedTime: posMs, updateTime: now },
       speed
     };
@@ -1178,6 +1605,10 @@ export class QBackgroundPlayback {
     if (!playing) {
       if (QBackgroundPlayback.activeOwner === this) {
         await this.publishPlaybackState(false).catch(() => {});
+        if (!preserveAudioSession) {
+          QBackgroundPlayback.stopWakeLockWatchdog();
+          QBackgroundPlayback.releaseCpuWakeLock();
+        }
         if (!preserveAudioSession && !this.pausedByFocus) {
           QBackgroundPlayback.scheduleDeactivateAudioSession(this, PAUSE_AUDIO_SESSION_GRACE_MS);
         }
@@ -1206,13 +1637,25 @@ export class QBackgroundPlayback {
         try {
           session.on('play', () => QBackgroundPlayback.activeOwner?.control(true));
           session.on('pause', () => QBackgroundPlayback.activeOwner?.control(false));
-          session.on('stop', () => QBackgroundPlayback.activeOwner?.control(false));
+          session.on('stop', () => {
+            const owner = QBackgroundPlayback.activeOwner;
+            if (!owner) return;
+            if (owner.onStopHandler) {
+              owner.onStopHandler();
+            } else {
+              owner.control(false);
+            }
+          });
           session.on('seek', (milliseconds: number) => QBackgroundPlayback.activeOwner?.seekTo?.(milliseconds / 1000));
           session.on('playNext', () => QBackgroundPlayback.activeOwner?.nextHandler?.());
           session.on('playPrevious', () => QBackgroundPlayback.activeOwner?.previousHandler?.());
           this.syncOptionalSessionHandlers(session);
           await session.setLaunchAbility(agent).catch(() => {});
-          await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY).catch(() => {});
+          if (deviceInfo.sdkApiVersion >= 24) {
+            try {
+              await session.setBackgroundPlayMode(avSession.BackgroundPlayMode.ENABLE_BACKGROUND_PLAY);
+            } catch (_) {}
+          }
           await session.activate();
           QBackgroundPlayback.sharedSession = session;
           QBackgroundPlayback.sharedSessionActive = true;
@@ -1252,6 +1695,16 @@ export class QBackgroundPlayback {
       // SetAVPlaybackState syncExecutor timeout under concurrent backgroundTaskManager IPC.
       await sessionReadyPromise;
       if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) return;
+      if (QBackgroundPlayback.holdCpuWakeLock) {
+        QBackgroundPlayback.registerContinuousTaskCancelListener();
+        await QBackgroundPlayback.ensureCpuWakeLockHeld();
+        if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) {
+          QBackgroundPlayback.stopWakeLockWatchdog();
+          QBackgroundPlayback.releaseCpuWakeLock();
+          return;
+        }
+        QBackgroundPlayback.startWakeLockWatchdog();
+      }
       if (QBackgroundPlayback.activeTaskId === undefined) {
         try {
           await QBackgroundPlayback.startContinuousTask(this.context, agent);
@@ -1267,13 +1720,28 @@ export class QBackgroundPlayback {
     } else {
       // Warm AVSession reuse: launch continuous task in parallel with session refresh so
       // rapid foreground-to-background transitions never stall waiting for AVSession IPCs.
+      if (QBackgroundPlayback.holdCpuWakeLock) {
+        QBackgroundPlayback.registerContinuousTaskCancelListener();
+      }
       const continuousTaskPromise = QBackgroundPlayback.startContinuousTask(this.context, agent)
         .catch((error: BusinessError) => {
           hilog.warn(DOMAIN, QBackgroundPlayback.logTag, 'Parallel background audio task failed code=%{public}s',
             String(error.code ?? error));
         });
-      await Promise.all([continuousTaskPromise, sessionReadyPromise]);
-      if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) return;
+      const wakeLockPromise = QBackgroundPlayback.holdCpuWakeLock
+        ? QBackgroundPlayback.ensureCpuWakeLockHeld()
+        : Promise.resolve();
+      await Promise.all([continuousTaskPromise, sessionReadyPromise, wakeLockPromise]);
+      if (!this.playing || this.closed || QBackgroundPlayback.activeOwner !== this) {
+        if (QBackgroundPlayback.holdCpuWakeLock) {
+          QBackgroundPlayback.stopWakeLockWatchdog();
+          QBackgroundPlayback.releaseCpuWakeLock();
+        }
+        return;
+      }
+      if (QBackgroundPlayback.holdCpuWakeLock) {
+        QBackgroundPlayback.startWakeLockWatchdog();
+      }
       if (QBackgroundPlayback.activeTaskId === undefined) {
         await QBackgroundPlayback.startContinuousTask(this.context, agent);
       }

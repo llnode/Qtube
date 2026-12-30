@@ -140,6 +140,7 @@ uint64_t nextSeekReplyId = 100;
 
 struct RetireTask {
     std::shared_ptr<Player> player;
+    napi_threadsafe_function tsfn = nullptr;
     mpv_handle* rawHandle = nullptr;
     std::string surface;
     uint64_t seq = 0;
@@ -181,12 +182,24 @@ struct RetireCoordinator {
                     if (task.player->eventThread.joinable()) {
                         task.player->eventThread.join();
                     }
+                    // Release TSFN off the JS main thread AFTER eventThread has exited so
+                    // napi_release_threadsafe_function can never execute re-entrantly inside TsfnCallJs.
+                    if (task.tsfn) {
+                        napi_release_threadsafe_function(task.tsfn, napi_tsfn_release);
+                        task.tsfn = nullptr;
+                    }
                     if (task.player->handle) {
                         mpv.terminate(task.player->handle);
                         task.player->handle = nullptr;
                     }
-                } else if (task.rawHandle) {
-                    mpv.terminate(task.rawHandle);
+                } else {
+                    if (task.tsfn) {
+                        napi_release_threadsafe_function(task.tsfn, napi_tsfn_release);
+                        task.tsfn = nullptr;
+                    }
+                    if (task.rawHandle) {
+                        mpv.terminate(task.rawHandle);
+                    }
                 }
                 if (task.done) {
                     task.done->set_value();
@@ -283,17 +296,12 @@ void WaitForSurfaceRetirement(const std::string& surface)
     }
 }
 
-void ReleasePlayerTsfn(Player& player)
+napi_threadsafe_function DetachPlayerTsfn(Player& player)
 {
-    napi_threadsafe_function tsfn = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(player.tsfnMutex);
-        tsfn = player.notifyTsfn;
-        player.notifyTsfn = nullptr;
-    }
-    if (tsfn) {
-        napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
-    }
+    std::lock_guard<std::mutex> lock(player.tsfnMutex);
+    napi_threadsafe_function tsfn = player.notifyTsfn;
+    player.notifyTsfn = nullptr;
+    return tsfn;
 }
 
 void EnqueueRetireTask(RetireTask&& task)
@@ -345,7 +353,7 @@ void RetirePlayer(std::shared_ptr<Player> player)
         return;
     }
     player->stopping.store(true, std::memory_order_release);
-    ReleasePlayerTsfn(*player);
+    napi_threadsafe_function tsfn = DetachPlayerTsfn(*player);
     if (player->handle) {
         int flag = 1;
         double zero = 0.0;
@@ -364,6 +372,7 @@ void RetirePlayer(std::shared_ptr<Player> player)
     }
     RetireTask task {};
     task.surface = player->surface;
+    task.tsfn = tsfn;
     task.player = std::move(player);
     EnqueueRetireTask(std::move(task));
 }
@@ -1278,7 +1287,12 @@ napi_value SetEventCallback(napi_env env, napi_callback_info info)
         return Boolean(env, false);
     }
     auto player = it->second;
-    ReleasePlayerTsfn(*player);
+    napi_threadsafe_function prevTsfn = DetachPlayerTsfn(*player);
+    if (prevTsfn) {
+        RetireTask retireOld {};
+        retireOld.tsfn = prevTsfn;
+        EnqueueRetireTask(std::move(retireOld));
+    }
     napi_value workName = CreateString(env, "QtubeMpvEvent");
     auto* weakHint = new std::weak_ptr<Player>(player);
     napi_threadsafe_function tsfn = nullptr;

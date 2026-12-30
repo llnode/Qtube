@@ -1,6 +1,6 @@
 // @qseries/qmediakit — Public API Barrel Export
 
-export const QMEDIAKIT_VERSION: string = '1.1.1';
+export const QMEDIAKIT_VERSION: string = '1.5.1';
 
 // 1. Unified Player Contract & Multi-Backend Controller (V1 + V2 Dual Ergonomics)
 export {
@@ -58,12 +58,16 @@ export {
 
 export {
   QVideoSurfaceRect,
-  computeVideoSurfaceRect
+  QEvenVideoSurfaceBox,
+  computeVideoSurfaceRect,
+  computeEvenVideoSurfaceBox
 } from './src/main/ets/policy/QMediaVideoGeometry';
 
 export {
   QVerticalGestureSide,
   QDoubleTapSeekSide,
+  QSpeedHoldZone,
+  QSpeedHoldReserves,
   QMEDIA_LEFT_BRIGHTNESS_ZONE_RATIO,
   QMEDIA_RIGHT_VOLUME_ZONE_RATIO,
   QMEDIA_DOUBLE_TAP_SEEK_SECONDS,
@@ -74,12 +78,17 @@ export {
   QMEDIA_DEFAULT_BRIGHTNESS_START,
   QMEDIA_DEFAULT_SWIPE_COOLDOWN_MS,
   QMEDIA_DEFAULT_TAP_SLOP_VP,
+  SIDE_SPEED_HOLD_EDGE_RATIO,
+  SIDE_SPEED_HOLD_DURATION_MS,
+  SIDE_SPEED_HOLD_RATE,
   classifyDoubleTapSeekZone,
   verticalGestureSpan,
   classifyVerticalGestureZone,
   computeBrightnessFromDrag,
   computeVolumeFromDrag,
   volumePercent,
+  computeSpeedHoldReserves,
+  resolveSideSpeedHoldZone,
   QSwipeTapGuard
 } from './src/main/ets/policy/QPlayerGesturePolicy';
 
@@ -126,6 +135,7 @@ export {
 export {
   QMediaPreloadItem,
   QMediaPreloadCacheStats,
+  QMediaPreloadPrioritizeOptions,
   QMediaPreloaderConfig,
   QMediaPreloader
 } from './src/main/ets/preload/QMediaPreloader';
@@ -140,6 +150,8 @@ export {
 export {
   QBackgroundPlaybackConfig,
   QBackgroundPlaybackHandlers,
+  QBackgroundPlaybackStateKind,
+  QBackgroundPlaybackUpdateOptions,
   QMediaPresentation,
   QBackgroundPlayback
 } from './src/main/ets/session/QBackgroundPlayback';

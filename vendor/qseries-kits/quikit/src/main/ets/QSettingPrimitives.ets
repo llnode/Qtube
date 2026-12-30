@@ -181,7 +181,9 @@ export struct QSettingRow {
         }
 
         if (this.showArrow) {
-          SymbolGlyph(this.isRtl ? $r('sys.symbol.chevron_left') : $r('sys.symbol.chevron_right'))
+          // HarmonyOS auto-mirrors sys.symbol.chevron_right to '<' under Direction.Rtl;
+          // swapping to chevron_left manually causes double-mirroring back to '>'.
+          SymbolGlyph($r('sys.symbol.chevron_right'))
             .fontSize(13)
             .fontColor([this.resolvedChevronColor()])
         }
@@ -208,6 +210,7 @@ export struct QSettingRow {
       }
     }
     .width('100%')
+    .direction(this.isRtl ? Direction.Rtl : Direction.Ltr)
   }
 }
 
@@ -309,6 +312,7 @@ export struct QSettingChoiceRow {
       }
     }
     .width('100%')
+    .direction(this.isRtl ? Direction.Rtl : Direction.Ltr)
   }
 }
 
@@ -361,10 +365,9 @@ export struct QSettingSubpageHeader {
   build() {
     Row({ space: 12 }) {
       if (this.useGlassBackButton) {
+        // HarmonyOS auto-mirrors sys.symbol.chevron_left to '>' under Direction.Rtl.
         QGlassIconButton({
           symbol: $r('sys.symbol.chevron_left'),
-          altSymbol: $r('sys.symbol.chevron_right'),
-          useAltSymbol: this.isRtl,
           sizeVp: 38,
           iconSize: 18,
           darkMode: this.darkMode,
@@ -378,7 +381,7 @@ export struct QSettingSubpageHeader {
         })
       } else {
         Button({ type: ButtonType.Circle, buttonStyle: ButtonStyleMode.TEXTUAL }) {
-          SymbolGlyph(this.isRtl ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_left'))
+          SymbolGlyph($r('sys.symbol.chevron_left'))
             .fontSize(20)
             .fontColor([this.resolvedTextColor()])
         }
@@ -398,6 +401,7 @@ export struct QSettingSubpageHeader {
         .layoutWeight(1)
     }
     .width('100%')
+    .direction(this.isRtl ? Direction.Rtl : Direction.Ltr)
     .height(this.effectiveTopInset() + 56)
     .padding({
       top: this.effectiveTopInset() + 4,

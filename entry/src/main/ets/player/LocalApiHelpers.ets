@@ -181,7 +181,7 @@ export function buildLocalSolverClients(signedIn: boolean): LocalSolverClientDef
     useSts: false,
     needsEjs: false,
     playerVariant: '',
-    cooldownOnLate403: false,
+    cooldownOnLate403: true,
     deviceMake: 'Apple',
     deviceModel: 'RealityDevice17,1',
     osName: 'visionOS',

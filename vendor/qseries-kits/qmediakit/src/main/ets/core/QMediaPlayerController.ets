@@ -265,7 +265,17 @@ export class QMediaPlayerController {
     const next = this.backends[targetIndex];
     if (prev && prev !== next) {
       prev.setCallbacks(undefined);
-      await prev.stop().catch(() => {});
+      const releaseAvSurfaceProducer =
+        prev.kind === 'avplayer' &&
+        next.kind === 'mpv' &&
+        this.surfaceId.length > 0;
+      if (releaseAvSurfaceProducer) {
+        // AVPlayer.reset() retains its BufferQueue producer binding on the OHNativeWindow;
+        // call full release() before mpv creates a Vulkan swapchain on the same surfaceId.
+        await prev.release().catch(() => {});
+      } else {
+        await prev.stop().catch(() => {});
+      }
       if (this.disposed || gen !== this.generation) return;
       this.activeBackendIndex = targetIndex;
       this.bindBackendCallbacks(next);
@@ -503,6 +513,54 @@ export class QMediaPlayerController {
     const active = this.getActiveBackend();
     if (active) {
       active.stopIdle();
+    }
+  }
+
+  /**
+   * Synchronously releases native playback handles while retaining `surfaceId`/`surfaceW`/`surfaceH`
+   * and bypassing `opChain`. Prevents Vulkan swapchain UAF SIGSEGV when an `XComponent` unmounts
+   * synchronously while async controller operations are queued.
+   */
+  releaseNativeKeepSurfaceSync(): void {
+    if (this.disposed) return;
+    this.generation++;
+    this.refreshInFlight = false;
+    this.currentSource = undefined;
+    this.retriedRemote = false;
+    this.refreshedStreamOnce = false;
+    this.triedBackendIndices.clear();
+    const active = this.getActiveBackend();
+    for (let i = 0; i < this.backends.length; i++) {
+      const backend = this.backends[i];
+      if (backend.releaseNativeKeepSurfaceSync !== undefined) {
+        try {
+          backend.releaseNativeKeepSurfaceSync();
+        } catch (_) {}
+      } else if (backend === active) {
+        try {
+          backend.stopIdle();
+        } catch (_) {}
+      }
+    }
+    const needsStateSync =
+      this.state.started ||
+      this.state.playing ||
+      !this.state.paused ||
+      this.state.buffering ||
+      this.state.completed ||
+      this.state.errorCode !== 0 ||
+      this.state.errorMessage.length > 0;
+    if (needsStateSync) {
+      this.state.started = false;
+      this.state.playing = false;
+      this.state.paused = true;
+      this.state.buffering = false;
+      this.state.completed = false;
+      this.state.errorCode = 0;
+      this.state.errorMessage = '';
+      const copy = this.state.toSnapshot();
+      this.events?.onSnapshot?.(copy);
+      this.notifySnapshotListeners(copy);
     }
   }
 

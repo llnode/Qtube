@@ -144,9 +144,9 @@ export async function verifyRs256JwtOffline(
     if (decoded.header.alg !== 'RS256') return null;
     if (expectedTyp.length > 0 && decoded.header.typ !== expectedTyp) return null;
 
-    const iss = String(decoded.payload['iss'] || '');
+    const iss = String(decoded.payload['iss'] || '').replace(/\/+$/, '');
     const exp = Number(decoded.payload['exp'] || 0);
-    if (iss !== expectedIssuer.replace(/\/+$/, '')) return null;
+    if (iss.length === 0 || iss !== expectedIssuer.trim().replace(/\/+$/, '')) return null;
     if (!matchesJwtAudience(decoded.payload['aud'], expectedAudience)) return null;
     if (!Number.isFinite(exp) || exp <= nowSec) return null;
 

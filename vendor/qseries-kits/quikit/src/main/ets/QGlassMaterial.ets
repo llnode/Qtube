@@ -7,6 +7,7 @@ import { uiMaterial } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 
 export type QGlassStyleLevel = 'ultra_thin' | 'thin' | 'regular' | 'thick' | 'ultra_thick';
+export type QGlassStateListener = (active: boolean) => void;
 
 export interface QGlassDiagnostics {
   supported: boolean;
@@ -25,6 +26,7 @@ export interface QGlassSurfaceOptions {
   applyShadow?: boolean;
   colorInvert?: boolean;
   lightColor?: ResourceColor;
+  disableLightEffect?: boolean;
   fallbackColor?: ResourceColor;
   rimColor?: ResourceColor;
   rimWidth?: number;
@@ -71,6 +73,7 @@ const MAX_CACHED_GLASS_MATERIALS: number = 48;
 let cachedDeviceGlassSupported: boolean | undefined = undefined;
 let userImmersiveGlassEnabled: boolean = true;
 let glassRuntimeFailed: boolean = false;
+const GLASS_STATE_LISTENERS: Set<QGlassStateListener> = new Set<QGlassStateListener>();
 
 const CACHED_HEADER_MATERIALS: Map<QGlassStyleLevel, uiMaterial.ImmersiveMaterial> =
   new Map<QGlassStyleLevel, uiMaterial.ImmersiveMaterial>();
@@ -238,22 +241,72 @@ export function isGlassRuntimeFailed(): boolean {
   return glassRuntimeFailed;
 }
 
+export function subscribeGlassStateChange(listener: QGlassStateListener): () => void {
+  GLASS_STATE_LISTENERS.add(listener);
+  return (): void => {
+    GLASS_STATE_LISTENERS.delete(listener);
+  };
+}
+
+export function unsubscribeGlassStateChange(listener: QGlassStateListener): void {
+  GLASS_STATE_LISTENERS.delete(listener);
+}
+
+function notifyGlassStateChange(active: boolean): void {
+  if (GLASS_STATE_LISTENERS.size === 0) {
+    return;
+  }
+  const snapshot: QGlassStateListener[] = [];
+  GLASS_STATE_LISTENERS.forEach((fn: QGlassStateListener) => {
+    snapshot.push(fn);
+  });
+  for (let i = 0; i < snapshot.length; i++) {
+    try {
+      snapshot[i](active);
+    } catch (_) {}
+  }
+}
+
 export function setUserImmersiveGlassEnabled(
   enabled: boolean,
   clearRuntimeFailure: boolean = false
 ): void {
+  const hasListeners = GLASS_STATE_LISTENERS.size > 0;
+  const prevActive = hasListeners ? isSystemGlassActive() : false;
   if (enabled && clearRuntimeFailure) {
     glassRuntimeFailed = false;
   }
   userImmersiveGlassEnabled = enabled;
+  if (hasListeners) {
+    const nextActive = isSystemGlassActive();
+    if (nextActive !== prevActive) {
+      notifyGlassStateChange(nextActive);
+    }
+  }
 }
 
 export function reportGlassRuntimeFailure(): void {
+  const hasListeners = GLASS_STATE_LISTENERS.size > 0;
+  const prevActive = hasListeners ? isSystemGlassActive() : false;
   glassRuntimeFailed = true;
+  if (hasListeners) {
+    const nextActive = isSystemGlassActive();
+    if (nextActive !== prevActive) {
+      notifyGlassStateChange(nextActive);
+    }
+  }
 }
 
 export function clearGlassRuntimeFailure(): void {
+  const hasListeners = GLASS_STATE_LISTENERS.size > 0;
+  const prevActive = hasListeners ? isSystemGlassActive() : false;
   glassRuntimeFailed = false;
+  if (hasListeners) {
+    const nextActive = isSystemGlassActive();
+    if (nextActive !== prevActive) {
+      notifyGlassStateChange(nextActive);
+    }
+  }
 }
 
 export function isSystemGlassActive(): boolean {
@@ -261,12 +314,13 @@ export function isSystemGlassActive(): boolean {
 }
 
 /**
- * Resets cached probe state, toggle state, failure latch, and material singletons (for unit tests).
+ * Resets cached probe state, toggle state, failure latch, listeners, and material singletons (for unit tests).
  */
 export function resetGlassDetectionForTests(): void {
   cachedDeviceGlassSupported = undefined;
   userImmersiveGlassEnabled = true;
   glassRuntimeFailed = false;
+  GLASS_STATE_LISTENERS.clear();
   CACHED_HEADER_MATERIALS.clear();
   CACHED_CUSTOM_MATERIALS.clear();
   cachedOverlayMaterial = undefined;
@@ -433,16 +487,19 @@ export function getCachedGlassMaterial(
   applyShadow: boolean = false,
   materialColor?: ResourceColor,
   lightColor?: ResourceColor,
-  colorInvert: boolean = false
+  colorInvert: boolean = false,
+  disableLightEffect: boolean = false
 ): uiMaterial.ImmersiveMaterial | undefined {
   if (!isSystemGlassActive()) {
     return undefined;
   }
   const canonicalStyle = normalizeStyleLevel(style);
   const colorKey = serializeResourceColorKey(materialColor);
-  const lightKey = lightColor !== undefined ? serializeResourceColorKey(lightColor) : '';
+  const lightKey = disableLightEffect
+    ? 'none'
+    : (lightColor !== undefined ? serializeResourceColorKey(lightColor) : '');
   const cacheKey =
-    `${canonicalStyle}|${interactive ? 1 : 0}|${applyShadow ? 1 : 0}|${colorInvert ? 1 : 0}|${colorKey}|${lightKey}`;
+    `${canonicalStyle}|${interactive ? 1 : 0}|${applyShadow ? 1 : 0}|${colorInvert ? 1 : 0}|${disableLightEffect ? 1 : 0}|${colorKey}|${lightKey}`;
   const hit = CACHED_CUSTOM_MATERIALS.get(cacheKey);
   if (hit !== undefined) {
     return hit;
@@ -459,7 +516,9 @@ export function getCachedGlassMaterial(
       applyShadow: applyShadow,
       interactive: interactive
     };
-    if (lightColor !== undefined) {
+    if (disableLightEffect) {
+      opts.lightEffect = null;
+    } else if (lightColor !== undefined) {
       opts.lightEffect = { color: lightColor };
     }
     const mat = new uiMaterial.ImmersiveMaterial(opts);
@@ -476,6 +535,23 @@ export function getCachedGlassMaterial(
 export function menuGlassContextOptions(): ContextMenuOptions | undefined {
   const mat = getMenuGlassMaterial();
   return mat !== undefined ? { systemMaterial: mat } : undefined;
+}
+
+/**
+ * AttributeModifier applying `safeEmptyMaterial()` only when Liquid Glass is inactive
+ * (leaving native system control styling intact when active, e.g. `Select` controls).
+ */
+export class QEmptyMaterialOnInactiveModifier implements AttributeModifier<CommonAttribute> {
+  applyNormalAttribute(instance: CommonAttribute): void {
+    if (!isSystemGlassActive()) {
+      const emptyMat = safeEmptyMaterial();
+      if (emptyMat !== undefined) {
+        try {
+          instance.systemMaterial(emptyMat);
+        } catch (_) {}
+      }
+    }
+  }
 }
 
 /**
@@ -694,6 +770,7 @@ export function createGlassSurfaceModifier(options?: QGlassSurfaceOptions): QGla
   const colorInvert = options?.colorInvert === true;
   const materialColor = options?.materialColor;
   const lightColor = options?.lightColor;
+  const disableLightEffect = options?.disableLightEffect === true;
   const fallback = options?.fallbackColor !== undefined
     ? options.fallbackColor
     : DEFAULT_LIGHT_GLASS_FALLBACK;
@@ -710,7 +787,8 @@ export function createGlassSurfaceModifier(options?: QGlassSurfaceOptions): QGla
       applyShadow,
       materialColor,
       lightColor,
-      colorInvert
+      colorInvert,
+      disableLightEffect
     ),
     fallback,
     rim,

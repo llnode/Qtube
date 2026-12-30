@@ -1,6 +1,6 @@
 // @qseries/quikit — Public API Barrel Export (Layer 0 + Layer 1)
 
-export const QUIKIT_VERSION: string = '1.1.0';
+export const QUIKIT_VERSION: string = '1.4.2';
 
 // Layer 0: Theme Tokens (Pure TS)
 export {
@@ -19,6 +19,7 @@ export {
 // Layer 0: Unified HarmonyOS Liquid Glass Manager & Modifiers
 export {
   QGlassStyleLevel,
+  QGlassStateListener,
   QGlassDiagnostics,
   QGlassSurfaceOptions,
   QTabsFloatingBarWidth,
@@ -34,6 +35,8 @@ export {
   isDeviceImmersiveGlassSupported,
   isUserImmersiveGlassEnabled,
   isGlassRuntimeFailed,
+  subscribeGlassStateChange,
+  unsubscribeGlassStateChange,
   setUserImmersiveGlassEnabled,
   reportGlassRuntimeFailure,
   clearGlassRuntimeFailure,
@@ -46,6 +49,7 @@ export {
   getMenuGlassMaterial,
   getCachedGlassMaterial,
   menuGlassContextOptions,
+  QEmptyMaterialOnInactiveModifier,
   QSystemMaterialModifier,
   QGlassSurfaceModifier,
   QTabsFloatingModifier,

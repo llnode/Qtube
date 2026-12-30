@@ -22,6 +22,7 @@ struct QSplitDivider {
   @Prop mutedColor: string = '#8E95A2';
   @Prop raisedColor: string = '#EBEEF2';
   @Prop accessibilityLabel: string = '';
+  @Prop dividerId: string = 'qseries-split-divider';
   onResizeStart: () => void = () => {};
   onResize: (offset: number) => void = () => {};
   onResizeEnd: () => void = () => {};
@@ -30,6 +31,10 @@ struct QSplitDivider {
   @State private dragging: boolean = false;
   @State private hovered: boolean = false;
   private dragStartGlobalX: number = Number.NaN;
+
+  private resolvedDividerId(): string {
+    return this.dividerId.length > 0 ? this.dividerId : 'qseries-split-divider';
+  }
 
   private extractGlobalX(event: GestureEvent): number {
     if (event.fingerList !== undefined && event.fingerList.length > 0) {
@@ -46,6 +51,7 @@ struct QSplitDivider {
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Column() {}
+        .id(`${this.resolvedDividerId()}-line`)
         .width(this.dragging ? 2 : 0.8)
         .height('100%')
         .backgroundColor(this.dragging ? this.accentColor : this.ruleColor)
@@ -57,6 +63,7 @@ struct QSplitDivider {
           .borderRadius(1)
           .backgroundColor(this.dragging ? Color.White : this.mutedColor)
       }
+      .id(`${this.resolvedDividerId()}-handle`)
       .width(12)
       .height(42)
       .borderRadius(6)
@@ -66,6 +73,7 @@ struct QSplitDivider {
           : (this.hovered ? this.ruleColor : this.raisedColor)
       )
     }
+    .id(this.resolvedDividerId())
     .width(24)
     .height('100%')
     .backgroundColor(Color.Transparent)
@@ -114,6 +122,7 @@ struct QSplitDivider {
  */
 @Component
 export struct QResizableSplit {
+  @Prop @Watch('onPaneKeyChanged') paneKey: string = '';
   @Prop showSideBar: boolean = true;
   @Prop rightSide: boolean = false;
   @Prop isRtl: boolean = false;
@@ -122,19 +131,27 @@ export struct QResizableSplit {
   @Prop @Watch('onInitialWidthChanged') maxWidth: number = QLAYOUT_SPLIT_MAX_WIDTH;
   @Prop minDetailWidth: number = 0;
   @Prop defaultWidth: number = QLAYOUT_SPLIT_DEFAULT_WIDTH;
+  @Prop rightInset: number = 0;
+  @Prop fallbackAvailableWidth: number = 0;
+  @Prop dividerZIndex: number = 6;
   @Prop darkMode: boolean = false;
   @Prop accentColor: string = DEFAULT_ACCENT_HEX;
   @Prop ruleColor: string = '';
   @Prop mutedColor: string = '';
   @Prop raisedColor: string = '';
   @Prop dividerLabel: string = '';
-  onWidthSettled: (width: number) => void = () => {};
+  @Prop dividerId: string = 'qseries-split-divider';
+  onWidthSettled: (width: number, paneKey: string) => void = () => {};
   @BuilderParam sidebarContent: () => void = this.emptySlot;
   @BuilderParam detailContent: () => void = this.emptySlot;
 
   @State private sideWidth: number = QLAYOUT_SPLIT_DEFAULT_WIDTH;
-  @State private availableWidth: number = 840;
+  @State private availableWidth: number = 0;
   private dragStartWidth: number = QLAYOUT_SPLIT_DEFAULT_WIDTH;
+  private dragPaneKey: string = '';
+  private dragActive: boolean = false;
+  private dragCancelled: boolean = false;
+  private paneSwitchGen: number = 0;
   private settleTimer: number = -1;
   private alive: boolean = false;
 
@@ -157,7 +174,23 @@ export struct QResizableSplit {
     return this.raisedColor.length > 0 ? this.raisedColor : this.palette().raisedBackground;
   }
 
+  private cancelSettleTimer(): void {
+    if (this.settleTimer >= 0) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = -1;
+    }
+  }
+
   onInitialWidthChanged(): void {
+    this.applyInitialWidth();
+  }
+
+  onPaneKeyChanged(): void {
+    this.paneSwitchGen += 1;
+    this.cancelSettleTimer();
+    if (this.dragActive) {
+      this.dragCancelled = true;
+    }
     this.applyInitialWidth();
   }
 
@@ -168,19 +201,44 @@ export struct QResizableSplit {
 
   aboutToDisappear(): void {
     this.alive = false;
-    if (this.settleTimer >= 0) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = -1;
+    this.dragActive = false;
+    this.dragCancelled = false;
+    this.cancelSettleTimer();
+  }
+
+  private safeRightInset(): number {
+    return Number.isFinite(this.rightInset) && this.rightInset > 0 ? this.rightInset : 0;
+  }
+
+  private resolvedAvailableWidth(): number {
+    if (Number.isFinite(this.availableWidth) && this.availableWidth > 0) {
+      return this.availableWidth;
     }
+    if (Number.isFinite(this.fallbackAvailableWidth) && this.fallbackAvailableWidth > 0) {
+      return this.fallbackAvailableWidth;
+    }
+    return 840;
   }
 
   private effectiveBounds(): QSplitBounds {
+    const usableWidth = Math.max(1, this.resolvedAvailableWidth() - this.safeRightInset());
     return computeEffectiveSplitBounds(
-      this.availableWidth,
+      usableWidth,
       this.minWidth,
       this.maxWidth,
       this.minDetailWidth > 0 ? this.minDetailWidth : undefined
     );
+  }
+
+  private sidebarColumnWidth(): number {
+    return this.clampedSideWidth() + (this.rightSide ? this.safeRightInset() : 0);
+  }
+
+  private dividerX(): number {
+    if (this.rightSide) {
+      return Math.max(0, this.resolvedAvailableWidth() - this.sidebarColumnWidth() - 12);
+    }
+    return Math.max(0, this.clampedSideWidth() - 12);
   }
 
   private applyInitialWidth(): void {
@@ -195,23 +253,33 @@ export struct QResizableSplit {
     return clampSplitSidebarWidth(this.sideWidth, bounds.minWidth, bounds.maxWidth);
   }
 
+  private startDrag(): void {
+    this.dragPaneKey = this.paneKey;
+    this.dragActive = true;
+    this.dragCancelled = false;
+    this.dragStartWidth = this.clampedSideWidth();
+  }
+
   private scheduleDragSettle(): void {
     if (!this.alive) {
       return;
     }
-    if (this.settleTimer >= 0) {
-      clearTimeout(this.settleTimer);
-    }
+    this.cancelSettleTimer();
+    const dragPaneKey = this.dragActive ? this.dragPaneKey : this.paneKey;
+    const settleGen = this.paneSwitchGen;
     const settled = this.clampedSideWidth();
     this.settleTimer = setTimeout(() => {
       this.settleTimer = -1;
-      if (this.alive) {
-        this.onWidthSettled(settled);
+      if (this.alive && this.paneKey === dragPaneKey && this.paneSwitchGen === settleGen) {
+        this.onWidthSettled(settled, dragPaneKey);
       }
     }, 160);
   }
 
   private dragWidth(offset: number): void {
+    if (this.dragCancelled || (this.dragActive && this.dragPaneKey !== this.paneKey)) {
+      return;
+    }
     const bounds = this.effectiveBounds();
     const raw = this.dragStartWidth + offset * (this.rightSide ? -1 : 1);
     this.sideWidth = clampSplitSidebarWidth(raw, bounds.minWidth, bounds.maxWidth);
@@ -219,27 +287,30 @@ export struct QResizableSplit {
   }
 
   private finishDrag(): void {
-    if (this.settleTimer >= 0) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = -1;
+    this.cancelSettleTimer();
+    const dragPaneKey = this.dragActive ? this.dragPaneKey : this.paneKey;
+    const isStaleDrag = this.dragCancelled || (this.dragActive && this.dragPaneKey !== this.paneKey);
+    this.dragActive = false;
+    this.dragCancelled = false;
+    if (isStaleDrag) {
+      return;
     }
     const settled = this.clampedSideWidth();
     this.sideWidth = settled;
-    if (this.alive) {
-      this.onWidthSettled(settled);
+    if (this.alive && this.paneKey === dragPaneKey) {
+      this.onWidthSettled(settled, this.paneKey);
     }
   }
 
   private resetWidth(): void {
-    if (this.settleTimer >= 0) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = -1;
-    }
+    this.cancelSettleTimer();
+    this.dragActive = false;
+    this.dragCancelled = false;
     const bounds = this.effectiveBounds();
     const next = clampSplitSidebarWidth(this.defaultWidth, bounds.minWidth, bounds.maxWidth);
     this.sideWidth = next;
     if (this.alive) {
-      this.onWidthSettled(next);
+      this.onWidthSettled(next, this.paneKey);
     }
   }
 
@@ -250,8 +321,9 @@ export struct QResizableSplit {
           Column() {
             this.sidebarContent()
           }
-          .width(this.clampedSideWidth())
+          .width(this.sidebarColumnWidth())
           .height('100%')
+          .padding({ right: this.rightSide ? this.safeRightInset() : 0 })
           .clip(true)
           .direction(this.isRtl ? Direction.Rtl : Direction.Ltr)
         }
@@ -261,6 +333,7 @@ export struct QResizableSplit {
         }
         .layoutWeight(1)
         .height('100%')
+        .padding({ right: (this.rightSide && this.showSideBar) ? 0 : this.safeRightInset() })
         .clip(true)
         .direction(this.isRtl ? Direction.Rtl : Direction.Ltr)
       }
@@ -275,19 +348,17 @@ export struct QResizableSplit {
           mutedColor: this.resolvedMutedColor(),
           raisedColor: this.resolvedRaisedColor(),
           accessibilityLabel: this.dividerLabel,
-          onResizeStart: () => {
-            this.dragStartWidth = this.clampedSideWidth();
-          },
+          dividerId: this.dividerId,
+          onResizeStart: () => this.startDrag(),
           onResize: (offset: number) => this.dragWidth(offset),
           onResizeEnd: () => this.finishDrag(),
           onResetDefault: () => this.resetWidth()
         })
           .position({
-            x: this.rightSide
-              ? Math.max(0, this.availableWidth - this.clampedSideWidth() - 12)
-              : Math.max(0, this.clampedSideWidth() - 12),
+            x: this.dividerX(),
             y: 0
           })
+          .zIndex(this.dividerZIndex)
       }
     }
     .width('100%')

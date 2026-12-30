@@ -1,6 +1,6 @@
 {
   "name": "@qseries/qtranslatekit",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "Shared HarmonyOS NEXT (API 24-26+) headless multi-provider translation engine (Google GTX, Google clients5, Bing Translator, MyMemory, OpenAI-compatible) with BUG-000424 cooldown protection, bounded LRU + pluggable disk cache, single-flight dedup, and smart CJK/Japanese skip detection.",
   "main": "Index.ets",
   "author": "Q Studio",

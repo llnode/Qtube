@@ -47,16 +47,45 @@ export interface QCloudInstallResult {
   version: string;
   mode: string;
   error: string;
+  hubUrl?: string;
+  pathPrefix?: string;
+  sharedGateway?: boolean;
+  https?: boolean;
+  httpsVerified?: boolean;
+  ip?: string;
+  legacyCompatActive?: boolean;
+  legacyCompatUntil?: string;
+}
+
+export interface QParsedHostPort {
+  host: string;
+  port: number;
+}
+
+export interface QDetachedDeploySpec {
+  jobId: string;
+  workDir: string;
+  scriptCommand: string;
 }
 
 interface RawInstallJson {
   ok?: boolean;
   endpoint?: string;
+  serverUrl?: string;
+  url?: string;
   token?: string;
   port?: number | string;
   version?: string;
   mode?: string;
   error?: string;
+  hubUrl?: string;
+  pathPrefix?: string;
+  sharedGateway?: boolean;
+  https?: boolean;
+  httpsVerified?: boolean;
+  ip?: string;
+  legacyCompatActive?: boolean;
+  legacyCompatUntil?: string;
 }
 
 interface ParsedSemver {
@@ -450,6 +479,74 @@ export function extractEndpointHost(rawUrl: string): string {
 }
 
 /**
+ * Builds the shared-gateway Hub root URL (e.g. `https://cloud.example.com/`) from an HTTPS
+ * path-prefixed app endpoint URL (e.g. `https://cloud.example.com/qwitter`) or an explicit Hub URL.
+ * Returns `''` for IP-only HTTP URLs or standalone root endpoints without a path prefix.
+ */
+export function buildHubUrlFromEndpoint(endpointUrl: string, explicitHubUrl: string = ''): string {
+  const explicit = (explicitHubUrl || '').trim();
+  if (/^https?:\/\//i.test(explicit)) {
+    const normExplicit = normalizeEndpointOrigin(explicit);
+    if (!normExplicit) {
+      return '';
+    }
+    const metaExplicit = parseEndpointMeta(normExplicit);
+    if (!metaExplicit) {
+      return '';
+    }
+    const hostOut = metaExplicit.host.includes(':') ? `[${metaExplicit.host}]` : metaExplicit.host;
+    const isDefaultPort =
+      (metaExplicit.scheme === 'https' && metaExplicit.port === 443) ||
+      (metaExplicit.scheme === 'http' && metaExplicit.port === 80);
+    const portSuffix = isDefaultPort ? '' : `:${metaExplicit.port}`;
+    return `${metaExplicit.scheme}://${hostOut}${portSuffix}/`;
+  }
+  const clean = (endpointUrl || '').trim();
+  if (!/^https:\/\//i.test(clean)) {
+    return '';
+  }
+  const norm = normalizeEndpointOrigin(clean);
+  if (!norm) {
+    return '';
+  }
+  const meta = parseEndpointMeta(norm);
+  if (!meta || meta.scheme !== 'https' || meta.path.length === 0) {
+    return '';
+  }
+  const hostOut = meta.host.includes(':') ? `[${meta.host}]` : meta.host;
+  const portSuffix = meta.port === 443 ? '' : `:${meta.port}`;
+  return `https://${hostOut}${portSuffix}/`;
+}
+
+/**
+ * Returns `true` when `endpointUrl` is a non-HTTPS IP-only endpoint (e.g. `http://203.0.113.10:8787`,
+ * `http://[2001:db8::1]:8787`, or bare `203.0.113.10:8787`). Returns `false` for HTTPS or domain URLs.
+ */
+export function isIpOnlyEndpoint(endpointUrl: string): boolean {
+  const trimmed = (endpointUrl || '').trim();
+  if (!trimmed) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('https://')) {
+    return false;
+  }
+  const hasScheme = trimmed.indexOf('://') > 0;
+  if (hasScheme && !lower.startsWith('http://')) {
+    return false;
+  }
+  const norm = normalizeEndpointOrigin(hasScheme ? trimmed : `http://${trimmed}`);
+  if (!norm) {
+    return false;
+  }
+  const meta = parseEndpointMeta(norm);
+  if (!meta || meta.scheme !== 'http') {
+    return false;
+  }
+  return IPV4_ADDR_RE.test(meta.host) || meta.host.includes(':');
+}
+
+/**
  * Builds a shared-gateway HTTPS endpoint URL from a domain and app path prefix
  * (e.g. `buildSharedAppEndpoint('cloud.example.com', '/musique')` -> `'https://cloud.example.com/musique'`).
  */
@@ -624,6 +721,36 @@ export function mergeOwnerSubs(rawSubs: string[]): string {
   return out.join(',');
 }
 
+function attachOptionalInstallFields(result: QCloudInstallResult, parsed: RawInstallJson): void {
+  if (typeof parsed.hubUrl === 'string' && parsed.hubUrl.trim().length > 0) {
+    const cleanHub = parsed.hubUrl.trim();
+    if (normalizeEndpointOrigin(cleanHub).length > 0) {
+      result.hubUrl = cleanHub;
+    }
+  }
+  if (typeof parsed.pathPrefix === 'string' && parsed.pathPrefix.trim().length > 0) {
+    result.pathPrefix = parsed.pathPrefix.trim();
+  }
+  if (typeof parsed.sharedGateway === 'boolean') {
+    result.sharedGateway = parsed.sharedGateway;
+  }
+  if (typeof parsed.https === 'boolean') {
+    result.https = parsed.https;
+  }
+  if (typeof parsed.httpsVerified === 'boolean') {
+    result.httpsVerified = parsed.httpsVerified;
+  }
+  if (typeof parsed.ip === 'string' && parsed.ip.trim().length > 0) {
+    result.ip = parsed.ip.trim();
+  }
+  if (typeof parsed.legacyCompatActive === 'boolean') {
+    result.legacyCompatActive = parsed.legacyCompatActive;
+  }
+  if (typeof parsed.legacyCompatUntil === 'string' && parsed.legacyCompatUntil.trim().length > 0) {
+    result.legacyCompatUntil = parsed.legacyCompatUntil.trim();
+  }
+}
+
 function finalizeParsedInstallJson(
   parsed: RawInstallJson,
   fallbackDomain: string,
@@ -640,7 +767,7 @@ function finalizeParsedInstallJson(
   const effectivePort = parsedPort > 0 && parsedPort <= 65535 ? parsedPort : (defaultPort > 0 ? defaultPort : 0);
 
   if (!parsed.ok) {
-    return {
+    const errResult: QCloudInstallResult = {
       ok: false,
       endpoint: '',
       token: '',
@@ -649,9 +776,11 @@ function finalizeParsedInstallJson(
       mode: (parsed.mode || '').trim(),
       error: (parsed.error || 'Remote installer reported failure').trim(),
     };
+    attachOptionalInstallFields(errResult, parsed);
+    return errResult;
   }
 
-  let rawEndpoint = (parsed.endpoint || '').trim();
+  let rawEndpoint = (parsed.endpoint || '').trim() || (parsed.serverUrl || '').trim() || (parsed.url || '').trim();
   if (fallbackHost && rawEndpoint.includes('<SERVER_IP>')) {
     rawEndpoint = rawEndpoint.split('<SERVER_IP>').join(fallbackHost);
   }
@@ -668,7 +797,7 @@ function finalizeParsedInstallJson(
     endpoint = `http://${cleanHost}:${effectivePort}${suffix}`;
   }
 
-  return {
+  const okResult: QCloudInstallResult = {
     ok: true,
     endpoint: endpoint,
     token: (parsed.token || '').trim(),
@@ -677,6 +806,8 @@ function finalizeParsedInstallJson(
     mode: (parsed.mode || '').trim(),
     error: '',
   };
+  attachOptionalInstallFields(okResult, parsed);
+  return okResult;
 }
 
 /**
@@ -715,7 +846,7 @@ export function parseInstallOutputJson(
       }
     }
     if (!jsonCandidate) {
-      const genericMatch = line.match(/[A-Z0-9_]+_INSTALL_RESULT=(\{.*\})\s*$/);
+      const genericMatch = line.match(/(?:[A-Z0-9_]+_INSTALL_RESULT|QCLOUD_GATEWAY_RESULT)=(\{.*\})\s*$/);
       if (genericMatch && genericMatch[1]) {
         jsonCandidate = genericMatch[1].trim();
       }
@@ -744,7 +875,12 @@ export function parseInstallOutputJson(
     }
     try {
       const parsed = JSON.parse(line) as RawInstallJson;
-      const hasResultField = parsed.endpoint !== undefined || parsed.token !== undefined || parsed.error !== undefined;
+      const hasResultField =
+        parsed.endpoint !== undefined ||
+        parsed.serverUrl !== undefined ||
+        parsed.url !== undefined ||
+        parsed.token !== undefined ||
+        parsed.error !== undefined;
       if (typeof parsed.ok === 'boolean' && hasResultField) {
         const result = finalizeParsedInstallJson(
           parsed,
@@ -769,7 +905,12 @@ export function extractDeployFailureDetail(stderr: string, stdout: string): stri
   const combined = `${stderr || ''}\n${stdout || ''}`;
   const lines = combined.split(/\r?\n/);
   const isNoise = (t: string): boolean => {
-    if (!t || /[A-Z0-9_]+_INSTALL_RESULT=/.test(t) || /[A-Z0-9_]+_ATTACH_MISSING/.test(t)) {
+    if (
+      !t ||
+      /[A-Z0-9_]+_INSTALL_RESULT=/.test(t) ||
+      /\bQCLOUD_GATEWAY_RESULT=/.test(t) ||
+      /[A-Z0-9_]+_ATTACH_MISSING/.test(t)
+    ) {
       return true;
     }
     if (t === '[STEP:BUILDING]' || t.includes('Ignoring unknown extended header keyword')) {
@@ -778,7 +919,7 @@ export function extractDeployFailureDetail(stderr: string, stdout: string): stri
     return false;
   };
   const isHighSignal = (t: string): boolean => {
-    return /\[ERROR\]|ERROR:|failed to solve|error:|cannot connect|permission denied|no space left|out of memory|oom|killed|timed out|exit code|health_check_timeout|EACCES|ENOSPC|ENOTFOUND/i.test(t);
+    return /\[ERROR\]|ERROR:|fatal:|failed to solve|error:|port is already allocated|address already in use|cannot connect|permission denied|no space left|cannot allocate memory|out of memory|oom|killed|could not get lock|connection refused|timed out|exit code|health_check_timeout|EACCES|ENOSPC|ENOTFOUND/i.test(t);
   };
 
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -916,4 +1057,271 @@ export function validateDeployTarget(target: QCloudSshTarget): QCloudTargetValid
     domain: cleanDomain,
     error: '',
   };
+}
+
+const DOMAIN_FQDN_RE: RegExp = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const IPV4_ADDR_RE: RegExp = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+function clampPortNumber(rawPort: number, fallback: number = 22): number {
+  if (!Number.isFinite(rawPort)) {
+    return fallback;
+  }
+  const floored = Math.floor(rawPort);
+  if (floored < 1) {
+    return 1;
+  }
+  if (floored > 65535) {
+    return 65535;
+  }
+  return floored;
+}
+
+/**
+ * Parses `host`, `host:port`, `[IPv6]:port`, or `[IPv6]` inputs (stripping surrounding
+ * whitespace, optional `http(s)://` / `ssh://` scheme, and trailing URL path/query/fragment),
+ * clamping port values to `1..65535`.
+ */
+export function parseHostAndPort(raw: string, defaultPort: number = 22): QParsedHostPort {
+  const safeDefault = clampPortNumber(defaultPort, 22);
+  const trimmed = (raw || '').trim().replace(/：/g, ':');
+  if (!trimmed) {
+    return { host: '', port: safeDefault };
+  }
+  const cleaned = trimmed
+    .replace(/^(?:https?|ssh):\/\//i, '')
+    .replace(/[/?#].*$/, '')
+    .trim();
+  if (!cleaned) {
+    return { host: '', port: safeDefault };
+  }
+
+  const v6Match = /^\[([^\]]+)\](?::(\d+))?$/.exec(cleaned);
+  if (v6Match) {
+    const v6Host = (v6Match[1] || '').trim();
+    if (!v6Match[2]) {
+      return { host: v6Host, port: safeDefault };
+    }
+    const parsedV6Port = Number.parseInt(v6Match[2], 10);
+    return { host: v6Host, port: clampPortNumber(parsedV6Port, safeDefault) };
+  }
+
+  const firstColon = cleaned.indexOf(':');
+  const lastColon = cleaned.lastIndexOf(':');
+  if (firstColon > 0 && firstColon === lastColon) {
+    const hostPart = cleaned.slice(0, firstColon).trim();
+    const portStr = cleaned.slice(firstColon + 1).trim();
+    if (hostPart && /^\d+$/.test(portStr)) {
+      const parsedPort = Number.parseInt(portStr, 10);
+      return { host: hostPart, port: clampPortNumber(parsedPort, safeDefault) };
+    }
+  }
+  return { host: cleaned, port: safeDefault };
+}
+
+/**
+ * Sanitizes a user-provided domain string: strips whitespace, `http(s)://`, trailing slash/path,
+ * port suffix, lowercases, trims a trailing DNS root dot, and rejects IPv4 literals or invalid FQDNs.
+ */
+export function normalizeDomainInput(raw: string): string {
+  const clean = (raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/:.*$/, '')
+    .replace(/\.$/, '');
+  if (!clean || clean.length > 253 || hasControlChars(clean)) {
+    return '';
+  }
+  if (!DOMAIN_FQDN_RE.test(clean) || IPV4_ADDR_RE.test(clean)) {
+    return '';
+  }
+  return clean;
+}
+
+/**
+ * Returns `true` when `ip` is a valid IPv4 address within published Cloudflare proxy CIDR ranges.
+ */
+export function isLikelyCloudflareIp(ip: string): boolean {
+  const clean = (ip || '').trim();
+  if (!IPV4_ADDR_RE.test(clean)) {
+    return false;
+  }
+  const segments = clean.split('.');
+  if (segments.length !== 4) {
+    return false;
+  }
+  const parts: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const n = Number.parseInt(segments[i], 10);
+    if (!Number.isFinite(n) || n < 0 || n > 255) {
+      return false;
+    }
+    parts.push(n);
+  }
+  const a = parts[0];
+  const b = parts[1];
+  const c = parts[2];
+  if (a === 104 && b >= 16 && b <= 31) return true;
+  if (a === 172 && b >= 64 && b <= 71) return true;
+  if (a === 188 && b === 114) return true;
+  if (a === 162 && (b === 158 || b === 159)) return true;
+  if (a === 198 && b === 41) return true;
+  if (a === 108 && b === 162) return true;
+  if (a === 141 && b === 101) return true;
+  if (a === 173 && b === 245) return true;
+  if (a === 190 && b === 93) return true;
+  if (a === 197 && b === 234) return true;
+  if (a === 131 && b === 0) return true;
+  if (a === 103 && b === 21 && c >= 244 && c <= 247) return true;
+  if (a === 103 && b === 22 && c >= 200 && c <= 203) return true;
+  if (a === 103 && b === 31 && c >= 4 && c <= 7) return true;
+  return false;
+}
+
+/**
+ * Strictly sanitizes a detached deploy job ID to `[a-zA-Z0-9_-]+` (max 64 chars).
+ */
+export function sanitizeDetachedJobId(raw: string): string {
+  const clean = (raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  if (clean.length === 0) {
+    throw new Error('Invalid detached deploy jobId: must contain [a-zA-Z0-9_-]');
+  }
+  return clean;
+}
+
+function resolveDetachedWorkDir(rawWorkDir: string): string {
+  const rawTrimmed = (rawWorkDir || '').trim();
+  if (rawTrimmed.length === 0) {
+    return '/tmp';
+  }
+  const normalized = rawTrimmed.replace(/\/+$/, '');
+  if (normalized.length === 0 || !validateOptDir(normalized)) {
+    throw new Error('Invalid detached deploy workDir: must be a safe non-root absolute path');
+  }
+  return normalized;
+}
+
+function buildDetachedTailLoop(startLine: number): string {
+  const safeLine = Number.isFinite(startLine) && startLine > 0 ? Math.floor(startLine) : 0;
+  return [
+    `LINE=${safeLine}`,
+    'while true; do',
+    '  CUR=$(wc -l < "$LOG" 2>/dev/null | tr -d "[:space:]")',
+    '  [ -z "$CUR" ] && CUR=0',
+    '  if [ "$CUR" -gt "$LINE" ]; then',
+    '    sed -n "$((LINE + 1)),${CUR}p" "$LOG" 2>/dev/null',
+    '    LINE="$CUR"',
+    '  fi',
+    '  if [ -f "$RC" ]; then',
+    '    tail -n +$((LINE + 1)) "$LOG" 2>/dev/null',
+    '    CODE=$(cat "$RC" 2>/dev/null | tr -d "[:space:]")',
+    '    rm -rf "$JOB_DIR" 2>/dev/null || true',
+    '    exit "${CODE:-1}"',
+    '  fi',
+    '  if [ -f "$PIDF" ]; then',
+    '    PID=$(cat "$PIDF" 2>/dev/null | tr -d "[:space:]")',
+    '    if [ -n "$PID" ] && ! kill -0 "$PID" 2>/dev/null && [ ! -f "$RC" ]; then',
+    '      sleep 1',
+    '      if [ ! -f "$RC" ]; then',
+    '        tail -n +$((LINE + 1)) "$LOG" 2>/dev/null',
+    '        echo "[qcloud-deploy][ERROR] Remote deploy process exited unexpectedly" >&2',
+    '        rm -rf "$JOB_DIR" 2>/dev/null || true',
+    '        exit 137',
+    '      fi',
+    '    fi',
+    '  fi',
+    '  sleep 1',
+    'done',
+  ].join('\n');
+}
+
+/**
+ * Builds a POSIX shell command that launches `spec.scriptCommand` detached under `nohup`
+ * inside `<workDir>/qdeploy-<sanitizedJobId>`, emits `DETACHED_STARTED=<jobId>`, and tails
+ * log output until completion so mobile SSH disconnects can cleanly reattach without losing work.
+ */
+export function buildDetachedDeployCommand(spec: QDetachedDeploySpec): string {
+  const safeJob = sanitizeDetachedJobId(spec.jobId);
+  const safeWorkDir = resolveDetachedWorkDir(spec.workDir);
+  const rawScript = (spec.scriptCommand || '').replace(/\r/g, '');
+  if (rawScript.trim().length === 0 || rawScript.includes('\0')) {
+    throw new Error('Invalid detached deploy scriptCommand');
+  }
+
+  const jobDir = `${safeWorkDir}/qdeploy-${safeJob}`;
+  const jobDirQuoted = shellSingleQuote(jobDir);
+  const workDirQuoted = shellSingleQuote(safeWorkDir);
+  const runScript = [
+    '#!/bin/sh',
+    'RC_VAL=1',
+    'cleanup() {',
+    `  printf '%s\\n' "$RC_VAL" > ${jobDirQuoted}/deploy.rc.tmp && mv -f ${jobDirQuoted}/deploy.rc.tmp ${jobDirQuoted}/deploy.rc`,
+    '}',
+    'trap cleanup EXIT',
+    '(',
+    rawScript,
+    ')',
+    'RC_VAL=$?',
+    'exit "$RC_VAL"',
+  ].join('\n');
+
+  let eofMarker = 'QCLOUD_DEPLOY_EOF_9F3A';
+  let suffix = 0;
+  while (runScript.includes(eofMarker)) {
+    suffix++;
+    eofMarker = `QCLOUD_DEPLOY_EOF_9F3A_${suffix}`;
+  }
+
+  return [
+    'set -e',
+    `mkdir -p ${workDirQuoted}`,
+    `find ${workDirQuoted} -maxdepth 1 -name 'qdeploy-*' -mmin +120 -exec rm -rf {} + 2>/dev/null || true`,
+    `JOB_DIR=${jobDirQuoted}`,
+    'LOG="$JOB_DIR/deploy.log"',
+    'RC="$JOB_DIR/deploy.rc"',
+    'PIDF="$JOB_DIR/deploy.pid"',
+    'RUNSH="$JOB_DIR/run.sh"',
+    'mkdir -p "$JOB_DIR"',
+    'chmod 700 "$JOB_DIR" 2>/dev/null || true',
+    ': > "$LOG"',
+    `cat > "$RUNSH" <<'${eofMarker}'`,
+    runScript,
+    eofMarker,
+    'chmod +x "$RUNSH"',
+    'if command -v nohup >/dev/null 2>&1; then',
+    '  nohup sh "$RUNSH" </dev/null >"$LOG" 2>&1 &',
+    'else',
+    '  (trap "" HUP; exec sh "$RUNSH" </dev/null >"$LOG" 2>&1) &',
+    'fi',
+    'echo $! > "$PIDF"',
+    `echo "[qcloud-deploy] DETACHED_STARTED=${safeJob}"`,
+    'set +e',
+    buildDetachedTailLoop(0),
+  ].join('\n');
+}
+
+/**
+ * Builds a POSIX shell command to reattach to a previously started detached deploy job and
+ * stream log output starting after `startLine` (0-based line offset already received by the client).
+ */
+export function buildDetachedAttachCommand(
+  jobId: string,
+  workDir: string = '/tmp',
+  startLine: number = 0
+): string {
+  const safeJob = sanitizeDetachedJobId(jobId);
+  const safeWorkDir = resolveDetachedWorkDir(workDir);
+  const jobDirQuoted = shellSingleQuote(`${safeWorkDir}/qdeploy-${safeJob}`);
+  return [
+    `JOB_DIR=${jobDirQuoted}`,
+    'LOG="$JOB_DIR/deploy.log"',
+    'RC="$JOB_DIR/deploy.rc"',
+    'PIDF="$JOB_DIR/deploy.pid"',
+    'if [ ! -d "$JOB_DIR" ] || [ ! -f "$LOG" ]; then',
+    '  echo "[qcloud-deploy][ERROR] QCLOUD_ATTACH_MISSING" >&2',
+    '  exit 2',
+    'fi',
+    buildDetachedTailLoop(startLine),
+  ].join('\n');
 }

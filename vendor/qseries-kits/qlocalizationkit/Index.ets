@@ -1,6 +1,6 @@
 // @qseries/qlocalizationkit — Public API Barrel Export
 
-export const QLOCALIZATIONKIT_VERSION: string = '1.1.0';
+export const QLOCALIZATIONKIT_VERSION: string = '1.4.0';
 
 export {
   QAppLanguage,
@@ -11,7 +11,9 @@ export {
   languageNativeName,
   isRtlLocale,
   localePackFileCandidates,
-  formatLocalizedString
+  resolveSupportedSystemLanguage,
+  formatLocalizedString,
+  formatNamedLocalizedString
 } from './src/main/ets/QLocalePolicy';
 
 export {

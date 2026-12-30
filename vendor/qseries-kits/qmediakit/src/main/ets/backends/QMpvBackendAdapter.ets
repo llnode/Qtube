@@ -613,6 +613,32 @@ export class QMpvBackendAdapter implements IQMediaBackend {
     this.emitSnapshot();
   }
 
+  /**
+   * Synchronously detaches `vo=null` and releases the underlying libmpv native handle
+   * while retaining `surfaceId`, `surfaceW`, and `surfaceH`, preventing Vulkan swapchain
+   * use-after-free SIGSEGV when an `XComponent` unmounts synchronously.
+   */
+  releaseNativeKeepSurfaceSync(): void {
+    if (this.disposed) return;
+    this.generation++;
+    this.pendingSource = undefined;
+    this.lastSource = undefined;
+    this.wantsPlay = false;
+    this.loadStartedAtMs = 0;
+    this.unstartedPollTicks = 0;
+    this.completedDispatched = false;
+    this.firstFrameDispatched = false;
+    this.safeReleaseMpv(true);
+    this.snapshot.started = false;
+    this.snapshot.playing = false;
+    this.snapshot.paused = true;
+    this.snapshot.buffering = false;
+    this.snapshot.completed = false;
+    this.snapshot.errorCode = 0;
+    this.snapshot.errorMessage = '';
+    this.emitSnapshot();
+  }
+
   async stop(): Promise<void> {
     this.generation++;
     this.pendingSource = undefined;

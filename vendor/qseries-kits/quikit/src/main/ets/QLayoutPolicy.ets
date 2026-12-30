@@ -34,6 +34,8 @@ export interface QDisplayPolicyInput {
   isFloatingWindow: boolean;
   hasMirrorOrExternalDisplay?: boolean;
   manualOverride?: QBigScreenOverride;
+  /** Default browse orientation for standard non-forced phones (default `'auto_rotation_restricted'`). */
+  defaultPhoneOrientation?: QBrowseOrientationKind;
 }
 
 export interface QDisplayPolicyDecision {
@@ -129,9 +131,9 @@ const EXTERNAL_MIRROR_MIN_WIDTH_PX: number = 1280;
 const DIRECTION_REVERSAL_EPS_VP: number = 2;
 
 const PROJECTED_DISPLAY_NAME_PATTERN: RegExp =
-  /superlauncher|hicar|carlink|smartscreen|cast|projection/i;
+  /superlauncher|hicar|carlink|smartscreen|cast|projection|harmonyos.?space|harmonyspace|cockpit|\bcar\b|hdmi|displayport|\btv\b/i;
 const SCREEN_CAPTURE_DISPLAY_NAME_PATTERN: RegExp =
-  /screenrecord|screen_?record|screencap|screen_?capture|avscreencapture|screenshot|scrcpy|record_?screen/i;
+  /screenrecord|screen_?record|screencap|screen_?capture|avscreencapture|screenshot|scrcpy|record_?screen|hdc|media.?projection|virtual/i;
 
 export function isScreenCaptureDisplayName(name?: string): boolean {
   return typeof name === 'string' && name.length > 0 && SCREEN_CAPTURE_DISPLAY_NAME_PATTERN.test(name);
@@ -181,7 +183,7 @@ export function hasActiveMirrorOrExternalDisplay(
 }
 
 export function evaluateDisplayPolicy(input: QDisplayPolicyInput): QDisplayPolicyDecision {
-  const device = input.deviceType || 'phone';
+  const device = (input.deviceType || '').trim().toLowerCase() || 'phone';
   if (device === 'tv') {
     return {
       bigLandscapeDisplay: true,
@@ -193,7 +195,7 @@ export function evaluateDisplayPolicy(input: QDisplayPolicyInput): QDisplayPolic
   }
 
   const isCar = device === 'car';
-  const isLargeDevice = device === 'tablet' || device === '2in1';
+  const isLargeDevice = device === 'tablet' || device === '2in1' || device === 'pc';
   const isWideLandscapeDisplay = input.displayWidthVp >= QLAYOUT_BIG_LANDSCAPE_MIN_WIDTH_VP &&
     input.displayHeightVp > 0 && input.displayWidthVp > input.displayHeightVp;
   const isExternalWide = input.isExternalDisplay &&
@@ -215,7 +217,7 @@ export function evaluateDisplayPolicy(input: QDisplayPolicyInput): QDisplayPolic
   } else if (isExternalWide) {
     browseOrientation = 'auto_rotation_unspecified';
   } else {
-    browseOrientation = 'auto_rotation_restricted';
+    browseOrientation = input.defaultPhoneOrientation ?? 'auto_rotation_restricted';
   }
 
   const enableLandscapeMultiWindow = bigLandscapeDisplay || isLargeDevice;

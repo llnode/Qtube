@@ -5,6 +5,16 @@
 
 export type QVerticalGestureSide = 'none' | 'brightness' | 'volume' | 'fullscreen';
 export type QDoubleTapSeekSide = 'none' | 'back' | 'forward';
+export type QSpeedHoldZone = 'none' | 'left' | 'right';
+
+export interface QSpeedHoldReserves {
+  topReserve: number;
+  bottomReserve: number;
+}
+
+export const SIDE_SPEED_HOLD_EDGE_RATIO: number = 0.28;
+export const SIDE_SPEED_HOLD_DURATION_MS: number = 300;
+export const SIDE_SPEED_HOLD_RATE: number = 2.0;
 
 export const QMEDIA_LEFT_BRIGHTNESS_ZONE_RATIO = 0.25;
 export const QMEDIA_RIGHT_VOLUME_ZONE_RATIO = 0.75;
@@ -122,6 +132,67 @@ export function volumePercent(volume: number, minVolume: number, maxVolume: numb
   }
   const clamped = Math.max(minVolume, Math.min(maxVolume, Number.isFinite(volume) ? volume : minVolume));
   return Math.round(((clamped - minVolume) / (maxVolume - minVolume)) * 100);
+}
+
+/**
+ * Computes vertical safe exclusion bands so side edge 2x fast-forward holds stay responsive
+ * across the upper-to-lower edge while never hijacking the top toolbar or bottom scrubber.
+ */
+export function computeSpeedHoldReserves(
+  controlsVisible: boolean,
+  pcBorderless: boolean,
+  topInset: number,
+  bottomInset: number
+): QSpeedHoldReserves {
+  const safeTopInset = Number.isFinite(topInset) && topInset > 0 ? topInset : 0;
+  const safeBottomInset = Number.isFinite(bottomInset) && bottomInset > 0 ? bottomInset : 0;
+  if (controlsVisible) {
+    return {
+      topReserve: (pcBorderless ? 8 : safeTopInset + 10) + 48,
+      bottomReserve: safeBottomInset + 104
+    };
+  }
+  return {
+    topReserve: pcBorderless ? 8 : safeTopInset + 16,
+    bottomReserve: safeBottomInset + 24
+  };
+}
+
+/**
+ * Classifies whether a long-press coordinate falls inside the left or right edge
+ * fast-forward zones (28% edge bands), keeping center tap/double-tap, top controls,
+ * and bottom caption/scrubber controls free of accidental 2x speed holds.
+ */
+export function resolveSideSpeedHoldZone(
+  localX: number,
+  localY: number,
+  viewportW: number,
+  viewportH: number,
+  topReserve: number = 96,
+  bottomReserve: number = 140
+): QSpeedHoldZone {
+  if (
+    !Number.isFinite(localX) ||
+    !Number.isFinite(localY) ||
+    !Number.isFinite(viewportW) ||
+    !Number.isFinite(viewportH) ||
+    viewportW <= 80 ||
+    viewportH <= 120
+  ) {
+    return 'none';
+  }
+  const safeTop = Math.max(0, Number.isFinite(topReserve) ? topReserve : 0);
+  const safeBottom = Math.max(0, Number.isFinite(bottomReserve) ? bottomReserve : 0);
+  if (localY < safeTop || localY > viewportH - safeBottom) {
+    return 'none';
+  }
+  if (localX >= 0 && localX <= viewportW * SIDE_SPEED_HOLD_EDGE_RATIO) {
+    return 'left';
+  }
+  if (localX >= viewportW * (1 - SIDE_SPEED_HOLD_EDGE_RATIO) && localX <= viewportW) {
+    return 'right';
+  }
+  return 'none';
 }
 
 /**

@@ -42,6 +42,7 @@ import {
 } from './player/DisplayLayoutPolicy';
 import { WebPowerCoordinator } from './player/WebPowerCoordinator';
 import { HttpPool } from './player/HttpPool';
+import { MpvControlPlayer } from './player/MpvControlPlayer';
 import { WindowDisplayAdapter } from './player/WindowDisplayAdapter';
 
 const PC_WINDOW_DECOR_HEIGHT = 56;
@@ -180,7 +181,10 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     const bgDurationMs = this.lastBackgroundAt > 0 ? Date.now() - this.lastBackgroundAt : 0;
     this.lastBackgroundAt = 0;
-    if (bgDurationMs >= 3000) {
+    // Only reset pooled HTTP/RCP sessions when idle in background; if native audio was actively
+    // streaming in background, its pooled HTTP/2+3 sockets are already warm and healthy, and
+    // nuking them right before restoreForegroundVideo() starves the dual-surface video candidate.
+    if (bgDurationMs >= 3000 && !MpvControlPlayer.hasActivePlaying()) {
       HttpPool.resetAll();
       try {
         playerBridge.resetNativeStreamSession();

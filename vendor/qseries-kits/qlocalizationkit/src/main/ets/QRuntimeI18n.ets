@@ -15,13 +15,21 @@ import {
   languageNativeName,
   localePackFileCandidates,
   normalizeLanguageChoice,
-  resolveAppLocale
+  resolveAppLocale,
+  resolveSupportedSystemLanguage
 } from './QLocalePolicy';
 import { commonT } from './QCommonStrings';
 
 export interface QRuntimeI18nConfig {
   /** Base language written in source code literals (default `'zh-Hans'`). */
   sourceLocale?: string;
+  /**
+   * When true, lookup keys are message IDs rather than display literals in `sourceLocale`:
+   * - `sourceLocale` (e.g. `'zh-Hans'`) loads its own pack instead of short-circuiting.
+   * - Every non-`'en-US'` locale (including `sourceLocale` and `'zh-Hant'`) falls back to `'en-US'` on missing keys.
+   * Default `false`.
+   */
+  keyBasedMode?: boolean;
   /** Rawfile directory containing `<locale>.json` packs (default `'locales'`). */
   rawfileDir?: string;
   /** Optional single bundled JSON rawfile path mapping `{ "<locale>": { "<key>": "<val>" } }`. */
@@ -48,6 +56,7 @@ export interface QRuntimeI18nConfig {
 
 export class QRuntimeI18n {
   private readonly sourceLocale: string;
+  private readonly keyBasedMode: boolean;
   private readonly rawfileDir: string;
   private readonly singleBundleRawfile: string;
   private readonly choiceStorageKey: string;
@@ -69,6 +78,7 @@ export class QRuntimeI18n {
   private initializedWithCtx: boolean = false;
   private applyingLanguage: boolean = false;
   private dictCache: Map<string, Record<string, string>> = new Map();
+  private registeredPacks: Map<string, Record<string, string>> = new Map();
   private singleBundleCache: Record<string, Record<string, string>> | null = null;
   private singleBundleLoaded: boolean = false;
   private activeDict: Record<string, string> = {};
@@ -79,6 +89,7 @@ export class QRuntimeI18n {
 
   constructor(config?: QRuntimeI18nConfig) {
     this.sourceLocale = config?.sourceLocale || 'zh-Hans';
+    this.keyBasedMode = config?.keyBasedMode === true;
     this.rawfileDir = (config?.rawfileDir ?? 'locales').replace(/^\/+|\/+$/g, '');
     this.singleBundleRawfile = (config?.singleBundleRawfile || '').replace(/^\/+/, '');
     this.choiceStorageKey = config?.choiceStorageKey || 'qseriesAppLanguage';
@@ -132,13 +143,30 @@ export class QRuntimeI18n {
     return null;
   }
 
+  private evictInactiveDictCache(keepLocale: string): void {
+    const toDelete: string[] = [];
+    this.dictCache.forEach((_dict: Record<string, string>, key: string) => {
+      if (key !== keepLocale && key !== 'en-US') {
+        toDelete.push(key);
+      }
+    });
+    for (let i = 0; i < toDelete.length; i++) {
+      this.dictCache.delete(toDelete[i]);
+    }
+  }
+
   private loadLocalePack(locale: string): Record<string, string> {
-    if (locale === this.sourceLocale) {
+    if (!this.keyBasedMode && locale === this.sourceLocale) {
       return {};
     }
     const cached = this.dictCache.get(locale);
     if (cached) {
       return cached;
+    }
+    const registered = this.registeredPacks.get(locale);
+    if (registered) {
+      this.dictCache.set(locale, registered);
+      return registered;
     }
     const candidates = localePackFileCandidates(locale);
     if (this.singleBundleRawfile) {
@@ -176,6 +204,7 @@ export class QRuntimeI18n {
    */
   registerPack(locale: string, dict: Record<string, string>): void {
     const resolved = resolveAppLocale(locale);
+    this.registeredPacks.set(resolved, dict);
     this.dictCache.set(resolved, dict);
     if (this.activeLocale === resolved) {
       this.activeDict = dict;
@@ -239,7 +268,10 @@ export class QRuntimeI18n {
     this.choice = cleanChoice;
     this.activeLocale = resolved;
     this.activeDict = this.loadLocalePack(resolved);
-    this.englishFallbackNeeded = resolved !== this.sourceLocale && resolved !== 'zh-Hant' && resolved !== 'en-US';
+    this.evictInactiveDictCache(resolved);
+    this.englishFallbackNeeded = this.keyBasedMode
+      ? resolved !== 'en-US'
+      : (resolved !== this.sourceLocale && resolved !== 'zh-Hant' && resolved !== 'en-US');
     this.englishFallbackLoaded = false;
     this.englishFallback = {};
     this.initialized = true;
@@ -265,17 +297,29 @@ export class QRuntimeI18n {
     // Synchronize OS-level ApplicationContext language when explicitly switching languages
     // (including returning to 'system' after a previous manual override), while strictly
     // skipping calls inside onConfigurationUpdate to prevent synchronous recursion loops.
-    const shouldSyncOs = this.syncOsLanguage && !fromConfigUpdate && !this.applyingLanguage && this.appCtx !== null &&
-      (cleanChoice !== 'system' || (this.lastAppliedOsLanguage.length > 0 && this.lastAppliedOsLanguage !== resolved));
-    if (shouldSyncOs && this.appCtx) {
-      this.applyingLanguage = true;
+    const maySyncOs = this.syncOsLanguage && !fromConfigUpdate && !this.applyingLanguage && this.appCtx !== null &&
+      (cleanChoice !== 'system' || this.lastAppliedOsLanguage.length > 0);
+    if (maySyncOs && this.appCtx) {
+      let systemLangs: string[] = [];
       try {
-        this.appCtx.setLanguage(resolved);
-        this.lastAppliedOsLanguage = resolved;
+        const raw: string[] = i18n.System.getSystemLanguages();
+        if (raw && raw.length > 0) {
+          systemLangs = raw;
+        }
       } catch (_) {
-        // Keep app-level runtime strings active even if system rejects an optional locale tag.
-      } finally {
-        this.applyingLanguage = false;
+        systemLangs = [];
+      }
+      const target = resolveSupportedSystemLanguage(resolved, systemLangs);
+      if (cleanChoice !== 'system' || this.lastAppliedOsLanguage !== target) {
+        this.applyingLanguage = true;
+        try {
+          this.appCtx.setLanguage(target);
+          this.lastAppliedOsLanguage = target;
+        } catch (_) {
+          // Keep app-level runtime strings active even if system rejects an optional locale tag.
+        } finally {
+          this.applyingLanguage = false;
+        }
       }
     }
     return resolved;
@@ -297,7 +341,7 @@ export class QRuntimeI18n {
   ): string {
     let out = source;
     let isSourceFallback = true;
-    if (this.activeLocale === this.sourceLocale) {
+    if (!this.keyBasedMode && this.activeLocale === this.sourceLocale) {
       if (this.sourceDisplayOverrides !== undefined) {
         const override = this.sourceDisplayOverrides[source];
         if (typeof override === 'string' && override.length > 0) {
@@ -307,7 +351,7 @@ export class QRuntimeI18n {
       }
     } else {
       const hit = this.activeDict[source];
-      if (hit && hit.length > 0) {
+      if (typeof hit === 'string' && hit.length > 0) {
         out = hit;
         isSourceFallback = false;
       } else if (this.englishFallbackNeeded) {
@@ -316,7 +360,57 @@ export class QRuntimeI18n {
           this.englishFallback = this.loadLocalePack('en-US');
         }
         const enHit = this.englishFallback[source];
-        if (enHit && enHit.length > 0) {
+        if (typeof enHit === 'string' && enHit.length > 0) {
+          out = enHit;
+          isSourceFallback = false;
+        }
+      }
+      if (isSourceFallback && this.sourceDisplayOverrides !== undefined) {
+        const override = this.sourceDisplayOverrides[source];
+        if (typeof override === 'string' && override.length > 0) {
+          out = override;
+          isSourceFallback = false;
+        }
+      }
+    }
+    return formatLocalizedString(out, p0, p1, p2, extra, isSourceFallback);
+  }
+
+  tForLocale(
+    source: string,
+    explicitLocale: string,
+    p0?: string | number,
+    p1?: string | number,
+    p2?: string | number,
+    extra?: Array<string | number>
+  ): string {
+    const trimmed = (explicitLocale || '').trim();
+    const targetLocale = trimmed.length === 0
+      ? this.activeLocale
+      : (trimmed.toLowerCase() === 'system' ? this.deviceLocale() : resolveAppLocale(trimmed));
+    if (targetLocale === this.activeLocale) {
+      return this.t(source, p0, p1, p2, extra);
+    }
+    let out = source;
+    let isSourceFallback = true;
+    if (!this.keyBasedMode && targetLocale === this.sourceLocale) {
+      if (this.sourceDisplayOverrides !== undefined) {
+        const override = this.sourceDisplayOverrides[source];
+        if (typeof override === 'string' && override.length > 0) {
+          out = override;
+          isSourceFallback = false;
+        }
+      }
+    } else {
+      const dict = this.loadLocalePack(targetLocale);
+      const hit = dict[source];
+      if (typeof hit === 'string' && hit.length > 0) {
+        out = hit;
+        isSourceFallback = false;
+      } else if (this.keyBasedMode ? targetLocale !== 'en-US' : (targetLocale !== 'zh-Hant' && targetLocale !== 'en-US')) {
+        const enDict = this.loadLocalePack('en-US');
+        const enHit = enDict[source];
+        if (typeof enHit === 'string' && enHit.length > 0) {
           out = enHit;
           isSourceFallback = false;
         }
@@ -385,5 +479,16 @@ export class QLocalization {
     extra?: Array<string | number>
   ): string {
     return QLocalization.defaultInstance.t(source, p0, p1, p2, extra);
+  }
+
+  static tForLocale(
+    source: string,
+    explicitLocale: string,
+    p0?: string | number,
+    p1?: string | number,
+    p2?: string | number,
+    extra?: Array<string | number>
+  ): string {
+    return QLocalization.defaultInstance.tForLocale(source, explicitLocale, p0, p1, p2, extra);
   }
 }

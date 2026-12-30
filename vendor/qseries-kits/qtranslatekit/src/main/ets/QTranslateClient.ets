@@ -25,9 +25,10 @@ import {
   hashTextList,
   isLoopbackOpenAiUrl,
   isOpenAiQuotaExhaustedBody,
+  isSameLanguagePair,
   normalizeOpenAiCompletionsUrl,
   parseBingTranslateResponse,
-  parseGoogleClients5Response,
+  parseGoogleClients5BatchResponse,
   parseGoogleGtxResponse,
   parseMyMemoryResponse,
   parseOpenAiBatchResponse,
@@ -60,6 +61,7 @@ const GOOGLE_CLIENTS5_ENDPOINT: string = 'https://clients5.google.com/translate_
 const MYMEMORY_ENDPOINT: string = 'https://api.mymemory.translated.net/get';
 
 const DEFAULT_MAX_CACHE_ENTRIES: number = 1500;
+const BING_MAX_TEXT_CHARS: number = 1000;
 const DEFAULT_CONNECT_TIMEOUT_MS: number = 5000;
 const DEFAULT_READ_TIMEOUT_MS: number = 8000;
 const DEFAULT_OPENAI_CONNECT_TIMEOUT_MS: number = 10000;
@@ -84,12 +86,118 @@ interface ProviderBatchOutcome {
   provider: QTranslateProviderOrNone;
   items: string[];
   detectedSourceLang: string;
+  detectedSourceLangs?: string[];
   error: string;
   attempted: boolean;
   rateLimited: boolean;
   quotaExhausted: boolean;
   cooldownActive: boolean;
   abortRemainingChunks: boolean;
+}
+
+interface CachedTranslationEntry {
+  text: string;
+  detectedSourceLang: string;
+}
+
+interface BingSplitSegment {
+  text: string;
+  joinerBefore: string;
+}
+
+type PreserveNewlinesMode = 'auto' | 'always' | 'never';
+
+function normalizeTextPreservingNewlines(text: string): string {
+  return (text || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trim();
+}
+
+function splitOverlongLine(line: string, maxChars: number): string[] {
+  const safeMax = Math.max(80, Math.floor(maxChars));
+  if (line.length <= safeMax) {
+    return [line];
+  }
+  const parts: string[] = [];
+  let remaining = line;
+  const puncts: string[] = ['. ', '! ', '? ', '。', '！', '？', '; ', '；', ', ', '，', ' '];
+  while (remaining.length > safeMax) {
+    let splitAt = -1;
+    const windowStr = remaining.slice(0, safeMax);
+    for (let p = 0; p < puncts.length; p++) {
+      const idx = windowStr.lastIndexOf(puncts[p]);
+      if (idx >= Math.floor(safeMax * 0.45)) {
+        splitAt = idx + puncts[p].length;
+        break;
+      }
+    }
+    if (splitAt <= 0) {
+      splitAt = safeMax;
+    }
+    const head = remaining.slice(0, splitAt).trim();
+    if (head.length > 0) {
+      parts.push(head);
+    }
+    remaining = remaining.slice(splitAt).trim();
+  }
+  if (remaining.length > 0) {
+    parts.push(remaining);
+  }
+  return parts;
+}
+
+function splitTextForBing(text: string, maxChars: number, preserveNewlines: boolean): BingSplitSegment[] {
+  const safeMax = Math.max(80, Math.floor(maxChars));
+  const normalized = preserveNewlines ? normalizeTextPreservingNewlines(text) : sanitizeForBatch(text);
+  if (normalized.length === 0) {
+    return [];
+  }
+  if (normalized.length <= safeMax) {
+    return [{ text: normalized, joinerBefore: '' }];
+  }
+  if (!preserveNewlines) {
+    const pieces = splitOverlongLine(normalized, safeMax);
+    const out: BingSplitSegment[] = [];
+    for (let i = 0; i < pieces.length; i++) {
+      out.push({ text: pieces[i], joinerBefore: i === 0 ? '' : ' ' });
+    }
+    return out;
+  }
+
+  const lines = normalized.split('\n');
+  const out: BingSplitSegment[] = [];
+  let buf = '';
+  let bufJoinerBefore = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.length <= safeMax) {
+      if (buf.length === 0) {
+        buf = line;
+        bufJoinerBefore = out.length === 0 ? '' : '\n';
+      } else if (buf.length + 1 + line.length <= safeMax) {
+        buf = `${buf}\n${line}`;
+      } else {
+        out.push({ text: buf, joinerBefore: bufJoinerBefore });
+        buf = line;
+        bufJoinerBefore = '\n';
+      }
+    } else {
+      if (buf.length > 0) {
+        out.push({ text: buf, joinerBefore: bufJoinerBefore });
+        buf = '';
+      }
+      const subParts = splitOverlongLine(line, safeMax);
+      for (let s = 0; s < subParts.length; s++) {
+        const joiner = s === 0 ? (out.length === 0 ? '' : '\n') : ' ';
+        out.push({ text: subParts[s], joinerBefore: joiner });
+      }
+    }
+  }
+  if (buf.length > 0) {
+    out.push({ text: buf, joinerBefore: bufJoinerBefore });
+  }
+  return out;
 }
 
 class ProviderRequestError extends Error {
@@ -135,6 +243,7 @@ interface ResolvedRunConfig {
   bypassCache: boolean;
   manualProbe: boolean;
   skipLanguageGuard: boolean;
+  preserveNewlinesMode: PreserveNewlinesMode;
   httpPoolName: string;
 }
 
@@ -161,7 +270,7 @@ export class QTranslateClient {
   private readonly maxCacheEntries: number;
   private cacheStore: IQTranslateCacheStore | null;
   private readonly cooldowns: QCooldownTracker;
-  private readonly memoryCache: Map<string, string> = new Map();
+  private readonly memoryCache: Map<string, CachedTranslationEntry> = new Map();
   private readonly inFlightSingle: Map<string, Promise<QTranslateSingleResult>> = new Map();
   private readonly inFlightBatch: Map<string, Promise<QTranslateBatchResult>> = new Map();
   private readonly defaultPoolName: string;
@@ -253,11 +362,14 @@ export class QTranslateClient {
       bypassCache: config.bypassCache === true,
       manualProbe: config.manualProbe === true,
       skipLanguageGuard: config.skipLanguageGuard !== false,
+      preserveNewlinesMode: config.preserveNewlines === true
+        ? 'always'
+        : (config.preserveNewlines === false ? 'never' : 'auto'),
       httpPoolName: (config.httpPoolName || this.defaultPoolName).trim() || this.defaultPoolName
     };
   }
 
-  private getFromMemoryLru(key: string): string | null {
+  private getFromMemoryLru(key: string): CachedTranslationEntry | null {
     const hit = this.memoryCache.get(key);
     if (hit === undefined) {
       return null;
@@ -267,14 +379,14 @@ export class QTranslateClient {
     return hit;
   }
 
-  private putInMemoryLru(key: string, value: string): void {
-    if (value.length === 0) {
+  private putInMemoryLru(key: string, entry: CachedTranslationEntry): void {
+    if (entry.text.length === 0) {
       return;
     }
     if (this.memoryCache.has(key)) {
       this.memoryCache.delete(key);
     }
-    this.memoryCache.set(key, value);
+    this.memoryCache.set(key, entry);
     while (this.memoryCache.size > this.maxCacheEntries) {
       const oldest = this.memoryCache.keys().next();
       if (oldest.done) {
@@ -284,7 +396,7 @@ export class QTranslateClient {
     }
   }
 
-  private async readCache(key: string, reqEpoch: number): Promise<string | null> {
+  private async readCache(key: string, reqEpoch: number): Promise<CachedTranslationEntry | null> {
     const memHit = this.getFromMemoryLru(key);
     if (memHit !== null) {
       return memHit;
@@ -293,21 +405,27 @@ export class QTranslateClient {
       try {
         const stored = await this.cacheStore.get(key);
         if (typeof stored === 'string' && stored.length > 0) {
+          const entry: CachedTranslationEntry = { text: stored, detectedSourceLang: '' };
           if (reqEpoch === this.cacheEpoch) {
-            this.putInMemoryLru(key, stored);
+            this.putInMemoryLru(key, entry);
           }
-          return stored;
+          return entry;
         }
       } catch (_) {}
     }
     return null;
   }
 
-  private async writeCache(key: string, value: string, reqEpoch: number): Promise<void> {
+  private async writeCache(
+    key: string,
+    value: string,
+    reqEpoch: number,
+    detectedSourceLang: string = ''
+  ): Promise<void> {
     if (reqEpoch !== this.cacheEpoch || value.length === 0) {
       return;
     }
-    this.putInMemoryLru(key, value);
+    this.putInMemoryLru(key, { text: value, detectedSourceLang: detectedSourceLang });
     if (this.cacheStore !== null) {
       try {
         await this.cacheStore.set(key, value);
@@ -318,13 +436,17 @@ export class QTranslateClient {
   async translateText(text: string, config: QTranslateConfig): Promise<QTranslateSingleResult> {
     const cfg = this.resolveConfig(config);
     const trimmed = (text || '').trim();
-    if (trimmed.length === 0 || (cfg.skipLanguageGuard && shouldSkipTranslationForText(trimmed, cfg.targetLocale, cfg.sourceLangHint))) {
+    const skippedByGuard = trimmed.length > 0 &&
+      cfg.skipLanguageGuard &&
+      shouldSkipTranslationForText(trimmed, cfg.targetLocale, cfg.sourceLangHint);
+    if (trimmed.length === 0 || skippedByGuard) {
       return {
         ok: true,
         text: trimmed,
         provider: 'none',
         targetLocale: cfg.targetLocale,
         detectedSourceLang: cfg.sourceLangHint,
+        sameLanguage: skippedByGuard,
         fromCache: false,
         skipped: true,
         error: '',
@@ -351,10 +473,11 @@ export class QTranslateClient {
       if (cached !== null) {
         return {
           ok: true,
-          text: cached,
+          text: cached.text,
           provider: 'none',
           targetLocale: cfg.targetLocale,
-          detectedSourceLang: '',
+          detectedSourceLang: cached.detectedSourceLang,
+          sameLanguage: isSameLanguagePair(cached.detectedSourceLang, cfg.targetLocale),
           fromCache: true,
           skipped: false,
           error: '',
@@ -378,6 +501,7 @@ export class QTranslateClient {
           provider: 'none',
           targetLocale: cfg.targetLocale,
           detectedSourceLang: '',
+          sameLanguage: false,
           fromCache: false,
           skipped: false,
           error: outcome.error || 'Translation failed',
@@ -387,13 +511,18 @@ export class QTranslateClient {
         };
       }
       const translated = outcome.items[0];
-      await this.writeCache(cacheKey, translated, reqEpoch);
+      const detectedLang = (outcome.detectedSourceLangs && outcome.detectedSourceLangs.length > 0)
+        ? outcome.detectedSourceLangs[0]
+        : outcome.detectedSourceLang;
+      const sameLang = isSameLanguagePair(detectedLang, cfg.targetLocale);
+      await this.writeCache(cacheKey, translated, reqEpoch, detectedLang);
       return {
         ok: true,
         text: translated,
         provider: outcome.provider,
         targetLocale: cfg.targetLocale,
-        detectedSourceLang: outcome.detectedSourceLang,
+        detectedSourceLang: detectedLang,
+        sameLanguage: sameLang,
         fromCache: false,
         skipped: false,
         error: '',
@@ -454,7 +583,7 @@ export class QTranslateClient {
     const aiSig = cfg.providers.indexOf('openai_compatible') >= 0
       ? `${cfg.openaiModel}@${dualHashHex(normalizeOpenAiCompletionsUrl(cfg.openaiBaseUrl, true))}@${dualHashHex(cfg.openaiPrompt)}@t${Math.round(cfg.openaiTemperature * 100)}@${cfg.openaiPlainSingleText ? 'p' : 'b'}`
       : 'builtin';
-    const batchKey = `batch2|${cfg.targetLocale}|${cfg.providers.join(',')}|${aiSig}|c${cfg.maxChunkChars}x${cfg.maxChunkItems}|${hashTextList(sigParts)}`;
+    const batchKey = `batch2|${cfg.targetLocale}|${cfg.providers.join(',')}|${aiSig}|c${cfg.maxChunkChars}x${cfg.maxChunkItems}|nl:${cfg.preserveNewlinesMode}|${hashTextList(sigParts)}`;
     if (!cfg.bypassCache) {
       const existing = this.inFlightBatch.get(batchKey);
       if (existing !== undefined) {
@@ -492,13 +621,18 @@ export class QTranslateClient {
       const trimmed = (item.text || '').trim();
       const hint = (item.sourceLangHint || cfg.sourceLangHint || '').trim();
 
-      if (trimmed.length === 0 || (cfg.skipLanguageGuard && shouldSkipTranslationForText(trimmed, cfg.targetLocale, hint))) {
+      const skippedByGuard = trimmed.length > 0 &&
+        cfg.skipLanguageGuard &&
+        shouldSkipTranslationForText(trimmed, cfg.targetLocale, hint);
+      if (trimmed.length === 0 || skippedByGuard) {
         skippedCount += 1;
         results.push({
           id: item.id,
           original: item.text,
           translated: trimmed,
           provider: 'none',
+          detectedSourceLang: hint,
+          sameLanguage: skippedByGuard,
           fromCache: false,
           skipped: true,
           ok: true
@@ -524,8 +658,10 @@ export class QTranslateClient {
           results.push({
             id: item.id,
             original: item.text,
-            translated: cached,
+            translated: cached.text,
             provider: 'none',
+            detectedSourceLang: cached.detectedSourceLang,
+            sameLanguage: isSameLanguagePair(cached.detectedSourceLang, cfg.targetLocale),
             fromCache: true,
             skipped: false,
             ok: true
@@ -539,6 +675,8 @@ export class QTranslateClient {
         original: item.text,
         translated: '',
         provider: 'none',
+        detectedSourceLang: '',
+        sameLanguage: false,
         fromCache: false,
         skipped: false,
         ok: false
@@ -641,11 +779,17 @@ export class QTranslateClient {
           if (translated.length === 0) {
             continue;
           }
-          await this.writeCache(entry.key, translated, reqEpoch);
+          const itemDetected = (outcome.detectedSourceLangs && j < outcome.detectedSourceLangs.length)
+            ? outcome.detectedSourceLangs[j]
+            : outcome.detectedSourceLang;
+          const itemSameLang = isSameLanguagePair(itemDetected, cfg.targetLocale);
+          await this.writeCache(entry.key, translated, reqEpoch, itemDetected);
           for (let k = 0; k < entry.itemIndices.length; k++) {
             const origIdx = entry.itemIndices[k];
             results[origIdx].translated = translated;
             results[origIdx].provider = outcome.provider;
+            results[origIdx].detectedSourceLang = itemDetected;
+            results[origIdx].sameLanguage = itemSameLang;
             results[origIdx].ok = true;
             translatedCount += 1;
           }
@@ -712,6 +856,7 @@ export class QTranslateClient {
       bypassCache: true,
       manualProbe: true,
       skipLanguageGuard: config.skipLanguageGuard,
+      preserveNewlines: config.preserveNewlines,
       httpPoolName: config.httpPoolName
     };
 
@@ -1002,19 +1147,19 @@ export class QTranslateClient {
     cooldownEpoch: number,
     reqStartMs: number
   ): Promise<ProviderBatchOutcome> {
-    const cleanItems: string[] = [];
-    for (let i = 0; i < texts.length; i++) {
-      cleanItems.push(sanitizeForBatch(texts[i]));
-    }
     try {
-      if (cleanItems.length === 1) {
-        const one = await this.translateSingleGoogleGtx(cleanItems[0], sourceLangHint, cfg);
+      if (texts.length === 1) {
+        const singleInput = cfg.preserveNewlinesMode !== 'never'
+          ? normalizeTextPreservingNewlines(texts[0])
+          : sanitizeForBatch(texts[0]);
+        const one = await this.translateSingleGoogleGtx(singleInput, sourceLangHint, cfg);
         this.cooldowns.recordSuccess('google_gtx', cooldownEpoch, reqStartMs, cfg.manualProbe);
         return {
           ok: true,
           provider: 'google_gtx',
           items: [one.text],
           detectedSourceLang: one.detectedLang,
+          detectedSourceLangs: [one.detectedLang],
           error: '',
           attempted: true,
           rateLimited: false,
@@ -1022,6 +1167,51 @@ export class QTranslateClient {
           cooldownActive: false,
           abortRemainingChunks: false
         };
+      }
+
+      let hasIntraNewline = false;
+      if (cfg.preserveNewlinesMode === 'always') {
+        for (let i = 0; i < texts.length; i++) {
+          if (texts[i].indexOf('\n') >= 0 || texts[i].indexOf('\r') >= 0) {
+            hasIntraNewline = true;
+            break;
+          }
+        }
+      }
+      if (hasIntraNewline) {
+        const singles: string[] = [];
+        const langs: string[] = [];
+        let firstDetected = '';
+        for (let i = 0; i < texts.length; i++) {
+          if (reqEpoch !== this.cacheEpoch) {
+            throw new ProviderRequestError('Translation cancelled');
+          }
+          const one = await this.translateSingleGoogleGtx(normalizeTextPreservingNewlines(texts[i]), sourceLangHint, cfg);
+          if (firstDetected.length === 0 && one.detectedLang.length > 0) {
+            firstDetected = one.detectedLang;
+          }
+          singles.push(one.text);
+          langs.push(one.detectedLang);
+        }
+        this.cooldowns.recordSuccess('google_gtx', cooldownEpoch, reqStartMs, cfg.manualProbe);
+        return {
+          ok: true,
+          provider: 'google_gtx',
+          items: singles,
+          detectedSourceLang: firstDetected,
+          detectedSourceLangs: langs,
+          error: '',
+          attempted: true,
+          rateLimited: false,
+          quotaExhausted: false,
+          cooldownActive: false,
+          abortRemainingChunks: false
+        };
+      }
+
+      const cleanItems: string[] = [];
+      for (let i = 0; i < texts.length; i++) {
+        cleanItems.push(sanitizeForBatch(texts[i]));
       }
       const joined = cleanItems.join('\n\n');
       const res = await this.translateSingleGoogleGtx(joined, sourceLangHint, cfg);
@@ -1042,6 +1232,7 @@ export class QTranslateClient {
         };
       }
       const singles: string[] = [];
+      const langs: string[] = [];
       let detected = res.detectedLang;
       for (let i = 0; i < cleanItems.length; i++) {
         if (reqEpoch !== this.cacheEpoch) {
@@ -1052,6 +1243,7 @@ export class QTranslateClient {
           detected = one.detectedLang;
         }
         singles.push(one.text);
+        langs.push(one.detectedLang);
       }
       this.cooldowns.recordSuccess('google_gtx', cooldownEpoch, reqStartMs, cfg.manualProbe);
       return {
@@ -1059,6 +1251,7 @@ export class QTranslateClient {
         provider: 'google_gtx',
         items: singles,
         detectedSourceLang: detected,
+        detectedSourceLangs: langs,
         error: '',
         attempted: true,
         rateLimited: false,
@@ -1071,15 +1264,19 @@ export class QTranslateClient {
     }
   }
 
-  private async translateSingleGoogleClients5(
-    text: string,
+  private async requestGoogleClients5Multi(
+    items: string[],
     sourceLangHint: string,
     cfg: ResolvedRunConfig
-  ): Promise<QParsedGoogleTranslation> {
+  ): Promise<QParsedGoogleTranslation[] | undefined> {
     const sl = this.resolveGoogleSourceParam(sourceLangHint);
     const tl = toGoogleLangCode(cfg.targetLocale);
     const url = `${GOOGLE_CLIENTS5_ENDPOINT}?client=dict-chrome-ex&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}`;
-    const body = `q=${encodeURIComponent(text)}`;
+    const bodyParts: string[] = [];
+    for (let i = 0; i < items.length; i++) {
+      bodyParts.push(`q=${encodeURIComponent(items[i])}`);
+    }
+    const body = bodyParts.join('&');
     const resp = await QHttpPool.requestText(url, {
       pool: cfg.httpPoolName,
       method: 'POST',
@@ -1103,11 +1300,19 @@ export class QTranslateClient {
         resp.status === 408
       );
     }
-    const parsed = parseGoogleClients5Response(resp.body);
-    if (parsed.text.length === 0) {
+    return parseGoogleClients5BatchResponse(resp.body, items.length);
+  }
+
+  private async translateSingleGoogleClients5(
+    text: string,
+    sourceLangHint: string,
+    cfg: ResolvedRunConfig
+  ): Promise<QParsedGoogleTranslation> {
+    const parsedList = await this.requestGoogleClients5Multi([text], sourceLangHint, cfg);
+    if (!parsedList || parsedList.length === 0 || parsedList[0].text.length === 0) {
       throw new ProviderRequestError('Google clients5 returned empty translation');
     }
-    return parsed;
+    return parsedList[0];
   }
 
   private async translateBatchGoogleClients5(
@@ -1118,19 +1323,31 @@ export class QTranslateClient {
     cooldownEpoch: number,
     reqStartMs: number
   ): Promise<ProviderBatchOutcome> {
-    const cleanItems: string[] = [];
+    const sendItems: string[] = [];
+    const keepNewlines = cfg.preserveNewlinesMode !== 'never';
     for (let i = 0; i < texts.length; i++) {
-      cleanItems.push(sanitizeForBatch(texts[i]));
+      sendItems.push(keepNewlines ? normalizeTextPreservingNewlines(texts[i]) : sanitizeForBatch(texts[i]));
     }
     try {
-      if (cleanItems.length === 1) {
-        const one = await this.translateSingleGoogleClients5(cleanItems[0], sourceLangHint, cfg);
+      const batchParsed = await this.requestGoogleClients5Multi(sendItems, sourceLangHint, cfg);
+      if (batchParsed && batchParsed.length === sendItems.length) {
+        const outTexts: string[] = [];
+        const outLangs: string[] = [];
+        let firstDetected = '';
+        for (let i = 0; i < batchParsed.length; i++) {
+          outTexts.push(batchParsed[i].text);
+          outLangs.push(batchParsed[i].detectedLang);
+          if (firstDetected.length === 0 && batchParsed[i].detectedLang.length > 0) {
+            firstDetected = batchParsed[i].detectedLang;
+          }
+        }
         this.cooldowns.recordSuccess('google_clients5', cooldownEpoch, reqStartMs, cfg.manualProbe);
         return {
           ok: true,
           provider: 'google_clients5',
-          items: [one.text],
-          detectedSourceLang: one.detectedLang,
+          items: outTexts,
+          detectedSourceLang: firstDetected,
+          detectedSourceLangs: outLangs,
           error: '',
           attempted: true,
           rateLimited: false,
@@ -1139,35 +1356,22 @@ export class QTranslateClient {
           abortRemainingChunks: false
         };
       }
-      const joined = cleanItems.join('\n\n');
-      const res = await this.translateSingleGoogleClients5(joined, sourceLangHint, cfg);
-      const split = splitTranslatedBatch(res.text, cleanItems.length);
-      if (split && split.length === cleanItems.length) {
-        this.cooldowns.recordSuccess('google_clients5', cooldownEpoch, reqStartMs, cfg.manualProbe);
-        return {
-          ok: true,
-          provider: 'google_clients5',
-          items: split,
-          detectedSourceLang: res.detectedLang,
-          error: '',
-          attempted: true,
-          rateLimited: false,
-          quotaExhausted: false,
-          cooldownActive: false,
-          abortRemainingChunks: false
-        };
+      if (sendItems.length === 1) {
+        throw new ProviderRequestError('Google clients5 returned empty translation');
       }
       const singles: string[] = [];
-      let detected = res.detectedLang;
-      for (let i = 0; i < cleanItems.length; i++) {
+      const langs: string[] = [];
+      let detected = '';
+      for (let i = 0; i < sendItems.length; i++) {
         if (reqEpoch !== this.cacheEpoch) {
           throw new ProviderRequestError('Translation cancelled');
         }
-        const one = await this.translateSingleGoogleClients5(cleanItems[i], sourceLangHint, cfg);
+        const one = await this.translateSingleGoogleClients5(sendItems[i], sourceLangHint, cfg);
         if (detected.length === 0 && one.detectedLang.length > 0) {
           detected = one.detectedLang;
         }
         singles.push(one.text);
+        langs.push(one.detectedLang);
       }
       this.cooldowns.recordSuccess('google_clients5', cooldownEpoch, reqStartMs, cfg.manualProbe);
       return {
@@ -1175,6 +1379,7 @@ export class QTranslateClient {
         provider: 'google_clients5',
         items: singles,
         detectedSourceLang: detected,
+        detectedSourceLangs: langs,
         error: '',
         attempted: true,
         rateLimited: false,
@@ -1187,11 +1392,12 @@ export class QTranslateClient {
     }
   }
 
-  private async translateSingleBing(
+  private async translateSingleBingRaw(
     text: string,
     sourceLangHint: string,
     cfg: ResolvedRunConfig
   ): Promise<QParsedGoogleTranslation> {
+    const cappedText = text.length > BING_MAX_TEXT_CHARS ? text.slice(0, BING_MAX_TEXT_CHARS) : text;
     for (let attempt = 0; attempt < 2; attempt++) {
       const session = await this.bingSessions.getSession(
         false,
@@ -1204,7 +1410,7 @@ export class QTranslateClient {
       }
       const seq = this.bingSessions.nextRequestSeq();
       const url = buildBingTranslateUrl(session, seq);
-      const formBody = buildBingTranslateFormBody(text, cfg.targetLocale, session, sourceLangHint);
+      const formBody = buildBingTranslateFormBody(cappedText, cfg.targetLocale, session, sourceLangHint);
       const headers: Record<string, string> = {
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
         'Accept': 'application/json, text/plain, */*',
@@ -1260,6 +1466,38 @@ export class QTranslateClient {
     throw new ProviderRequestError('Bing Translator session refresh exhausted');
   }
 
+  private async translateSingleBing(
+    text: string,
+    sourceLangHint: string,
+    cfg: ResolvedRunConfig,
+    reqEpoch: number,
+    preserveNewlines: boolean
+  ): Promise<QParsedGoogleTranslation> {
+    const segments = splitTextForBing(text, BING_MAX_TEXT_CHARS, preserveNewlines);
+    if (segments.length === 0) {
+      throw new ProviderRequestError('Bing Translator returned empty translation');
+    }
+    if (segments.length === 1) {
+      return await this.translateSingleBingRaw(segments[0].text, sourceLangHint, cfg);
+    }
+    let combined = '';
+    let detected = '';
+    for (let i = 0; i < segments.length; i++) {
+      if (reqEpoch !== this.cacheEpoch) {
+        throw new ProviderRequestError('Translation cancelled');
+      }
+      const res = await this.translateSingleBingRaw(segments[i].text, sourceLangHint, cfg);
+      if (detected.length === 0 && res.detectedLang.length > 0) {
+        detected = res.detectedLang;
+      }
+      if (i > 0) {
+        combined += segments[i].joinerBefore;
+      }
+      combined += res.text;
+    }
+    return { text: combined.trim(), detectedLang: detected };
+  }
+
   private async translateBatchBing(
     texts: string[],
     sourceLangHint: string,
@@ -1268,19 +1506,17 @@ export class QTranslateClient {
     cooldownEpoch: number,
     reqStartMs: number
   ): Promise<ProviderBatchOutcome> {
-    const cleanItems: string[] = [];
-    for (let i = 0; i < texts.length; i++) {
-      cleanItems.push(sanitizeForBatch(texts[i]));
-    }
     try {
-      if (cleanItems.length === 1) {
-        const one = await this.translateSingleBing(cleanItems[0], sourceLangHint, cfg);
+      if (texts.length === 1) {
+        const keepNewlines = cfg.preserveNewlinesMode !== 'never';
+        const one = await this.translateSingleBing(texts[0], sourceLangHint, cfg, reqEpoch, keepNewlines);
         this.cooldowns.recordSuccess('bing', cooldownEpoch, reqStartMs, cfg.manualProbe);
         return {
           ok: true,
           provider: 'bing',
           items: [one.text],
           detectedSourceLang: one.detectedLang,
+          detectedSourceLangs: [one.detectedLang],
           error: '',
           attempted: true,
           rateLimited: false,
@@ -1289,16 +1525,29 @@ export class QTranslateClient {
           abortRemainingChunks: false
         };
       }
-      const joined = cleanItems.join('\n\n');
-      const res = await this.translateSingleBing(joined, sourceLangHint, cfg);
-      const split = splitTranslatedBatch(res.text, cleanItems.length);
-      if (split && split.length === cleanItems.length) {
+
+      if (cfg.preserveNewlinesMode === 'always') {
+        const singles: string[] = [];
+        const langs: string[] = [];
+        let firstDetected = '';
+        for (let i = 0; i < texts.length; i++) {
+          if (reqEpoch !== this.cacheEpoch) {
+            throw new ProviderRequestError('Translation cancelled');
+          }
+          const one = await this.translateSingleBing(texts[i], sourceLangHint, cfg, reqEpoch, true);
+          if (firstDetected.length === 0 && one.detectedLang.length > 0) {
+            firstDetected = one.detectedLang;
+          }
+          singles.push(one.text);
+          langs.push(one.detectedLang);
+        }
         this.cooldowns.recordSuccess('bing', cooldownEpoch, reqStartMs, cfg.manualProbe);
         return {
           ok: true,
           provider: 'bing',
-          items: split,
-          detectedSourceLang: res.detectedLang,
+          items: singles,
+          detectedSourceLang: firstDetected,
+          detectedSourceLangs: langs,
           error: '',
           attempted: true,
           rateLimited: false,
@@ -1307,17 +1556,45 @@ export class QTranslateClient {
           abortRemainingChunks: false
         };
       }
+
+      const cleanItems: string[] = [];
+      for (let i = 0; i < texts.length; i++) {
+        cleanItems.push(sanitizeForBatch(texts[i]));
+      }
+      const joined = cleanItems.join('\n\n');
+      if (joined.length <= BING_MAX_TEXT_CHARS) {
+        const res = await this.translateSingleBingRaw(joined, sourceLangHint, cfg);
+        const split = splitTranslatedBatch(res.text, cleanItems.length);
+        if (split && split.length === cleanItems.length) {
+          this.cooldowns.recordSuccess('bing', cooldownEpoch, reqStartMs, cfg.manualProbe);
+          return {
+            ok: true,
+            provider: 'bing',
+            items: split,
+            detectedSourceLang: res.detectedLang,
+            error: '',
+            attempted: true,
+            rateLimited: false,
+            quotaExhausted: false,
+            cooldownActive: false,
+            abortRemainingChunks: false
+          };
+        }
+      }
+
       const singles: string[] = [];
-      let detected = res.detectedLang;
+      const langs: string[] = [];
+      let detected = '';
       for (let i = 0; i < cleanItems.length; i++) {
         if (reqEpoch !== this.cacheEpoch) {
           throw new ProviderRequestError('Translation cancelled');
         }
-        const one = await this.translateSingleBing(cleanItems[i], sourceLangHint, cfg);
+        const one = await this.translateSingleBing(cleanItems[i], sourceLangHint, cfg, reqEpoch, false);
         if (detected.length === 0 && one.detectedLang.length > 0) {
           detected = one.detectedLang;
         }
         singles.push(one.text);
+        langs.push(one.detectedLang);
       }
       this.cooldowns.recordSuccess('bing', cooldownEpoch, reqStartMs, cfg.manualProbe);
       return {
@@ -1325,6 +1602,7 @@ export class QTranslateClient {
         provider: 'bing',
         items: singles,
         detectedSourceLang: detected,
+        detectedSourceLangs: langs,
         error: '',
         attempted: true,
         rateLimited: false,

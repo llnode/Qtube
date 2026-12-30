@@ -1,6 +1,6 @@
 {
   "name": "@qseries/qaccountkit",
-  "version": "1.1.0",
+  "version": "1.4.0",
   "description": "Shared HarmonyOS NEXT (API 24-26+) account, identity & security kit for Q-series apps: QID OIDC + PKCE SSO, Qmart Broker & Unified IAP, QID Encrypted Cloud Vault, Friends & E2EE Cloud Shares, App Session Helper, Hardware-Backed Secure Vaults (HUKS AES-256-GCM + AssetStoreKit), and OAuth2 PKCE Helper.",
   "main": "Index.ets",
   "author": "Q Studio",

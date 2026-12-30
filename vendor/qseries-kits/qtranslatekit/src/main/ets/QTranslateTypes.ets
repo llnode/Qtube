@@ -101,8 +101,15 @@ export interface QTranslateConfig {
    * or non-letter strings. Set false to force explicit translation (e.g. Zh-Hans <-> Zh-Hant).
    */
   skipLanguageGuard?: boolean;
+  /**
+   * When true, preserves intra-item `\n` newlines rather than collapsing them to spaces.
+   * Defaults to `true` for single-item requests and native multi-`q=` requests (`google_clients5`).
+   */
+  preserveNewlines?: boolean;
   httpPoolName?: string;
 }
+
+export type QTranslateRequestOptions = QTranslateConfig;
 
 export interface QTranslateBatchItem {
   id?: string;
@@ -116,6 +123,7 @@ export interface QTranslateSingleResult {
   provider: QTranslateProviderOrNone;
   targetLocale: string;
   detectedSourceLang: string;
+  sameLanguage?: boolean;
   fromCache: boolean;
   skipped: boolean;
   error: string;
@@ -129,6 +137,8 @@ export interface QTranslateBatchItemResult {
   original: string;
   translated: string;
   provider: QTranslateProviderOrNone;
+  detectedSourceLang?: string;
+  sameLanguage?: boolean;
   fromCache: boolean;
   skipped: boolean;
   ok: boolean;

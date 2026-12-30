@@ -374,8 +374,11 @@ public:
         if (retired) {
             OH_LOG_Print(LOG_APP, LOG_INFO, kStreamLogDomain, kStreamLogTag,
                 "Rotated pooled RCP stream session (%{public}s)", reason ? reason : "reset");
+            // Drop retired RcpSessionHolder off the UI main thread so HMS_Rcp_CloseSession never blocks or crashes JS.
+            std::thread([old = std::move(retired)]() mutable {
+                old.reset();
+            }).detach();
         }
-        // `retired` drops outside sessionMutex_, closing Rcp_Session once in-flight fetches finish.
     }
 
     std::string Register(const std::string& url, const std::string& userAgent,

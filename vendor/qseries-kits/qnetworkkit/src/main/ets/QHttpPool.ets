@@ -11,7 +11,7 @@ import { rcp } from '@kit.RemoteCommunicationKit';
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { getHeaderCaseInsensitive, normalizeHeaders, redactUrlForLog } from './QUrlUtils';
+import { getHeaderCaseInsensitive, normalizeHeaders, redactUrlForLog, splitSetCookieHeaders } from './QUrlUtils';
 import {
   computeBackoffDelayMs,
   isIdempotentHttpMethod,
@@ -144,28 +144,71 @@ function toRcpHeaders(headers?: Record<string, string>, addAcceptEncoding: boole
   return out;
 }
 
-function extractSetCookieList(rawHeaders: Object | undefined): string[] {
+function extractSetCookieList(rawHeaders: Object | undefined, rcpResp?: rcp.Response): string[] {
   const out: string[] = [];
-  if (!rawHeaders || typeof rawHeaders !== 'object') {
-    return out;
-  }
-  const rec = rawHeaders as Record<string, Object | null | undefined>;
-  const keys = Object.keys(rec);
-  for (let i = 0; i < keys.length; i++) {
-    if (keys[i].toLowerCase() !== 'set-cookie') {
-      continue;
-    }
-    const v = rec[keys[i]];
-    if (typeof v === 'string' && v.length > 0) {
-      out.push(v);
-    } else if (Array.isArray(v)) {
-      const arr = v as Object[];
-      for (let j = 0; j < arr.length; j++) {
-        const s = String(arr[j] ?? '');
-        if (s.length > 0) {
-          out.push(s);
+  if (rawHeaders && typeof rawHeaders === 'object') {
+    const rec = rawHeaders as Record<string, Object | null | undefined>;
+    const keys = Object.keys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      if (keys[i].toLowerCase() !== 'set-cookie') {
+        continue;
+      }
+      const v = rec[keys[i]];
+      if (typeof v === 'string' && v.length > 0) {
+        const split = splitSetCookieHeaders(v);
+        for (let j = 0; j < split.length; j++) {
+          out.push(split[j]);
+        }
+      } else if (Array.isArray(v)) {
+        const arr = v as Object[];
+        for (let j = 0; j < arr.length; j++) {
+          const s = String(arr[j] ?? '');
+          if (s.length > 0) {
+            const split = splitSetCookieHeaders(s);
+            for (let k = 0; k < split.length; k++) {
+              out.push(split[k]);
+            }
+          }
         }
       }
+    }
+  }
+  if (rcpResp && rcpResp.cookies && rcpResp.cookies.length > 0) {
+    const seenLower: Set<string> = new Set<string>();
+    const seenPairs: Set<string> = new Set<string>();
+    for (let i = 0; i < out.length; i++) {
+      const firstSeg = out[i].split(';')[0].trim();
+      const eq = firstSeg.indexOf('=');
+      if (eq > 0) {
+        const nameLower = firstSeg.slice(0, eq).trim().toLowerCase();
+        const valLower = firstSeg.slice(eq + 1).trim().toLowerCase();
+        seenLower.add(nameLower);
+        seenPairs.add(`${nameLower}=${valLower}`);
+      }
+    }
+    for (let i = 0; i < rcpResp.cookies.length; i++) {
+      const c = rcpResp.cookies[i];
+      if (!c || !c.name) {
+        continue;
+      }
+      const name = String(c.name).trim();
+      if (!name) {
+        continue;
+      }
+      const val = String(c.value ?? '');
+      const lower = name.toLowerCase();
+      const valLower = val.trim().toLowerCase();
+      const pairKey = `${lower}=${valLower}`;
+      if (seenPairs.has(pairKey)) {
+        continue;
+      }
+      const isDeletion = valLower === '' || valLower === '""' || valLower === 'deleted';
+      if (seenLower.has(lower) && !isDeletion) {
+        continue;
+      }
+      seenLower.add(lower);
+      seenPairs.add(pairKey);
+      out.push(`${name}=${val}`);
     }
   }
   return out;
@@ -550,7 +593,7 @@ export class QHttpPool {
         const resp = await entry.session.fetch(req);
         const dur = Date.now() - startMs;
         const headers = normalizeHeaders(resp.headers as Object);
-        const setCookies = extractSetCookieList(resp.headers as Object);
+        const setCookies = extractSetCookieList(resp.headers as Object, resp);
         const effectiveUrl = resp.effectiveUrl ? String(resp.effectiveUrl) : url;
         if (limitExceeded || (maxLimitBytes && maxLimitBytes > 0 && resp.body && resp.body.byteLength > maxLimitBytes)) {
           QHttpPool.emitTrace(method, url, 413, dur, 'rcp', 'maxLimitBytes exceeded');
@@ -633,6 +676,13 @@ export class QHttpPool {
       }
       if (maxLimitBytes && maxLimitBytes > 0) {
         opts.maxLimit = maxLimitBytes;
+      }
+      const poolOpt = QHttpPool.poolConfigs.get(pool);
+      const effectiveAutoRedirect = options?.autoRedirect !== undefined
+        ? options.autoRedirect
+        : (poolOpt?.autoRedirect !== false);
+      if (!effectiveAutoRedirect) {
+        opts.maxRedirects = 0;
       }
       const resp = await client.request(url, opts);
       const dur = Date.now() - startMs;
@@ -743,7 +793,7 @@ export class QHttpPool {
         const buf = resp.body ? resp.body : new ArrayBuffer(0);
         const dur = Date.now() - startMs;
         const headers = normalizeHeaders(resp.headers as Object);
-        const setCookies = extractSetCookieList(resp.headers as Object);
+        const setCookies = extractSetCookieList(resp.headers as Object, resp);
         const effectiveUrl = resp.effectiveUrl ? String(resp.effectiveUrl) : url;
         if (limitExceeded || (maxLimitBytes && maxLimitBytes > 0 && buf.byteLength > maxLimitBytes)) {
           QHttpPool.emitTrace(method, url, 413, dur, 'rcp', 'maxLimitBytes exceeded');
@@ -830,6 +880,13 @@ export class QHttpPool {
       }
       if (maxLimitBytes && maxLimitBytes > 0) {
         opts.maxLimit = maxLimitBytes;
+      }
+      const poolOpt = QHttpPool.poolConfigs.get(pool);
+      const effectiveAutoRedirect = options?.autoRedirect !== undefined
+        ? options.autoRedirect
+        : (poolOpt?.autoRedirect !== false);
+      if (!effectiveAutoRedirect) {
+        opts.maxRedirects = 0;
       }
       const resp = await client.request(url, opts);
       const buf = resp.result instanceof ArrayBuffer ? resp.result : new ArrayBuffer(0);

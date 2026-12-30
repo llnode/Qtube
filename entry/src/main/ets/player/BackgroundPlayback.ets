@@ -21,7 +21,8 @@ export class BackgroundPlayback {
       sessionType: 'video',
       playbackActiveStorageKey: 'qtubePlaybackActive',
       sessionPinStorageKey: '__qtube_avsession_pin',
-      logTag: 'QtubeRelay'
+      logTag: 'QtubeRelay',
+      holdCpuWakeLock: true
     };
     QBackgroundPlayback.configure(config);
   }
